@@ -985,6 +985,40 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 Value::zero(32)
             }
         }
+        // §11.4.13: `e inside {a, [lo:hi]}` is `e ==? a || (e >= lo && e <= hi)`
+        // over the same operands, so the comparison width and sign rules of
+        // §11.8.2 apply as they would to those operators.
+        ExprKind::Inside { expr: e, ranges } => {
+            let bin = |op, l: &Expression, r: &Expression| {
+                Expression::new(
+                    ExprKind::Binary {
+                        op,
+                        left: Box::new(l.clone()),
+                        right: Box::new(r.clone()),
+                    },
+                    expr.span,
+                )
+            };
+            let mut any: Option<Expression> = None;
+            for r in ranges {
+                let term = match &r.kind {
+                    ExprKind::Range(lo, hi) => bin(
+                        BinaryOp::LogAnd,
+                        &bin(BinaryOp::Geq, e, lo),
+                        &bin(BinaryOp::Leq, e, hi),
+                    ),
+                    _ => bin(BinaryOp::WildcardEq, e, r),
+                };
+                any = Some(match any {
+                    Some(a) => bin(BinaryOp::LogOr, &a, &term),
+                    None => term,
+                });
+            }
+            match any {
+                Some(x) => eval_const_expr_val_inner(&x, params, types),
+                None => Value::zero(1),
+            }
+        }
         ExprKind::Conditional {
             condition,
             then_expr,

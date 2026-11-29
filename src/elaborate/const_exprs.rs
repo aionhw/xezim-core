@@ -137,6 +137,11 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
         }
         ExprKind::Concatenation(parts) => parts.iter().all(|p| is_const_expr(p, params)),
         ExprKind::Paren(inner) => is_const_expr(inner, params),
+        // §11.2.1, §11.4.13: `inside` over constant operands.
+        ExprKind::Inside { expr, ranges } => {
+            is_const_expr(expr, params) && ranges.iter().all(|r| is_const_expr(r, params))
+        }
+        ExprKind::Range(lo, hi) => is_const_expr(lo, params) && is_const_expr(hi, params),
         // Struct member / packed-array element select on a constant base — e.g.
         // a generate-if on a config-struct parameter field `CVA6Cfg.RVF` (ariane)
         // or `all_cfgs_gp[idx]`. eval_const_expr_val resolves these via the

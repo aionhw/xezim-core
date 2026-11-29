@@ -733,6 +733,26 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
             }
         }
         ExprKind::Paren(e) => const_eval_i64_with_params_env(e, params),
+        // §11.2.1, §11.4.13: `e inside {...}` over constant operands is a
+        // constant expression. A singleton matches by equality and a
+        // `[lo:hi]` range by `lo <= e <= hi`; an operand this evaluator
+        // cannot fold (an unpacked array, `$`, an x/z literal) leaves the
+        // whole expression unevaluated.
+        ExprKind::Inside { expr: e, ranges } => {
+            let v = const_eval_i64_with_params_env(e, params)?;
+            let mut hit = false;
+            for r in ranges {
+                hit |= match &r.kind {
+                    ExprKind::Range(lo, hi) => {
+                        let lo = const_eval_i64_with_params_env(lo, params)?;
+                        let hi = const_eval_i64_with_params_env(hi, params)?;
+                        lo <= v && v <= hi
+                    }
+                    _ => const_eval_i64_with_params_env(r, params)? == v,
+                };
+            }
+            Some(hit as i64)
+        }
         // LRM §20.8 / §20.9 — constant integer system functions commonly used
         // in array bounds: $clog2, $unsigned, $signed are size-preserving;
         // $min/$max take two args. Real math reaches integer dimensions
