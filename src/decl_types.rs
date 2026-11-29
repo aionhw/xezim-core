@@ -519,23 +519,43 @@ mod tests {
         assert!(Rc::ptr_eq(map.get_shared("u1.d").unwrap(), &shared));
         assert_eq!(map.len(), 3);
 
-        // The same inserts into the plain map it replaces write the same bytes.
+        // It keeps the format of the plain map it replaces: each reads what
+        // the other writes. Entry order is that of the hash table and is not
+        // part of the format, so compare the entries, not the bytes.
         let mut plain: HashMap<String, DataType> = HashMap::default();
         plain.insert("u1.d".to_string(), vector("7", 40));
         plain.insert("u2.d".to_string(), vector("7", 40));
         plain.insert("top.q".to_string(), vector("3", 90));
         let config = crate::xez_bincode_config();
+        let entries = |pairs: Vec<(String, &DataType)>| {
+            let mut out: Vec<(String, Vec<u8>)> = pairs
+                .into_iter()
+                .map(|(k, v)| (k, bincode::serde::encode_to_vec(v, config).unwrap()))
+                .collect();
+            out.sort();
+            out
+        };
+        let plain_entries =
+            entries(plain.iter().map(|(k, v)| (k.clone(), v)).collect());
         let bytes = bincode::serde::encode_to_vec(&map, config).unwrap();
-        assert_eq!(
-            bytes,
-            bincode::serde::encode_to_vec(&plain, config).unwrap()
-        );
-        let (loaded, _): (DeclTypeMap, usize) =
+        let (as_plain, _): (HashMap<String, DataType>, usize) =
             bincode::serde::decode_from_slice(&bytes, config).unwrap();
+        assert_eq!(
+            entries(as_plain.iter().map(|(k, v)| (k.clone(), v)).collect()),
+            plain_entries
+        );
+        let plain_bytes = bincode::serde::encode_to_vec(&plain, config).unwrap();
+        let (loaded, _): (DeclTypeMap, usize) =
+            bincode::serde::decode_from_slice(&plain_bytes, config).unwrap();
         assert_eq!(loaded.len(), 3);
         assert_eq!(
-            bincode::serde::encode_to_vec(&loaded, config).unwrap(),
-            bytes
+            entries(
+                ["u1.d", "u2.d", "top.q"]
+                    .into_iter()
+                    .map(|k| (k.to_string(), loaded.get(k).unwrap()))
+                    .collect()
+            ),
+            plain_entries
         );
         assert!(!std::ptr::eq(
             loaded.get("u1.d").unwrap(),
