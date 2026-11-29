@@ -17,7 +17,7 @@ mod stdio;
 // opts out with `default-features = false`.
 #[cfg(feature = "mimalloc-allocator")]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: alloc_trace::Tracing<mimalloc::MiMalloc> = alloc_trace::Tracing(mimalloc::MiMalloc);
 
 #[cfg(feature = "mimalloc-allocator")]
 unsafe extern "C" {
@@ -73,6 +73,7 @@ pub(crate) fn elab_phase(label: &str, since: &mut std::time::Instant) {
 }
 
 mod ast_intern;
+pub mod alloc_trace;
 pub mod oom_trace;
 pub mod bits2;
 pub mod decl_types;

@@ -23,10 +23,25 @@
 //!   counts of the constructs that did;
 //! - `error` (on failure): the failing step, with the message reduced to its
 //!   class when redacting;
-//! - `phase_summary` and `definition_summary` (at finish): for each phase and
-//!   for the definitions that grew memory most, the number of scopes entered,
-//!   the time, and the resident-memory growth of the scope itself, excluding
-//!   nested scopes. These are small enough to share whole.
+//! - `phase_summary` and `definition_summary` (at finish or failure): for each
+//!   phase and for the definitions that grew memory most, the number of
+//!   scopes entered, the time, and what the scope itself, excluding nested
+//!   scopes, left allocated, released and allocated in all. These are small
+//!   enough to share whole.
+//! - `note` records: facts about the work in progress, such as what an
+//!   identifier reported as undeclared is known as elsewhere.
+//!
+//! Memory is counted by the process's own allocator wrapper
+//! ([`crate::alloc_trace`]): every record carries `heap_kib` (bytes allocated
+//! and not freed), `heap_peak_kib`, and the running `alloc_kib` and `allocs`.
+//! These are exact and cost no system call; `rss_kib` is still read for the
+//! records that are written, and shows what the allocator keeps on top.
+//!
+//! Set `XEZIM_OOM_TRACE_SITES=1` (or a sampling distance in KiB) to also
+//! sample which code holds the heap. `heap_profile`, `heap_function` and
+//! `heap_stack` records are then written at the end of each expansion pass,
+//! at the end of elaboration, at each clearly higher heap peak, and at
+//! finish or failure. Their `frames` are names of this program's functions.
 
 use crate::hasher::HashMap;
 use std::cell::RefCell;
@@ -124,6 +139,9 @@ struct Frame {
     entered_rss: Option<u64>,
     nested_us: u128,
     nested_rss: i128,
+    entered_heap: Option<crate::alloc_trace::Counters>,
+    /// Live bytes, allocated bytes and allocation calls of nested scopes.
+    nested_heap: (i64, u64, u64),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -132,6 +150,13 @@ struct Stat {
     self_us: u128,
     grow_kib: u64,
     shrink_kib: u64,
+    /// From the allocator's own counters, in bytes: what the scopes left
+    /// allocated, what they released, and how much they allocated in all.
+    counted: bool,
+    heap_grow: u64,
+    heap_shrink: u64,
+    alloc_bytes: u64,
+    alloc_calls: u64,
 }
 
 impl Stat {
@@ -145,13 +170,46 @@ impl Stat {
         }
     }
 
-    fn counts(&self) -> [(&'static str, usize); 4] {
-        [
+    fn add_heap(&mut self, live: i64, alloc_bytes: u64, alloc_calls: u64) {
+        self.counted = true;
+        if live >= 0 {
+            self.heap_grow += live as u64;
+        } else {
+            self.heap_shrink += live.unsigned_abs();
+        }
+        self.alloc_bytes += alloc_bytes;
+        self.alloc_calls += alloc_calls;
+    }
+
+    /// What ranks a scope: heap bytes left allocated when counted, else
+    /// resident growth.
+    fn weight(&self) -> u64 {
+        if self.counted {
+            self.heap_grow / 1024
+        } else {
+            self.grow_kib
+        }
+    }
+
+    fn counts(&self) -> Vec<(&'static str, usize)> {
+        let mut counts = vec![
             ("scopes", self.scopes),
             ("self_ms", (self.self_us / 1000) as usize),
-            ("self_grow_kib", self.grow_kib as usize),
-            ("self_shrink_kib", self.shrink_kib as usize),
-        ]
+        ];
+        if self.counted {
+            counts.extend([
+                ("self_heap_grow_kib", (self.heap_grow / 1024) as usize),
+                ("self_heap_shrink_kib", (self.heap_shrink / 1024) as usize),
+                ("self_alloc_kib", (self.alloc_bytes / 1024) as usize),
+                ("self_allocs", self.alloc_calls as usize),
+            ]);
+        } else {
+            counts.extend([
+                ("self_grow_kib", self.grow_kib as usize),
+                ("self_shrink_kib", self.shrink_kib as usize),
+            ]);
+        }
+        counts
     }
 }
 
@@ -170,6 +228,14 @@ struct State {
     min_delta_kib: u64,
     failed: bool,
     last_rss: Option<u64>,
+    last_emitted_heap: Option<i64>,
+    /// Function names of the heap-profile record being written.
+    frames_out: Vec<String>,
+    /// Live heap at the last peak profile, to write the next one at a
+    /// clearly higher peak only.
+    profiled_peak_kib: i64,
+    /// The summaries were written (on failure); finish does not repeat them.
+    summarized: bool,
     /// The context of the first scope left since the last scope entry or
     /// checkpoint: where the work was when an error began to unwind.
     unwind_origin: Option<Context>,
@@ -197,7 +263,23 @@ struct Record<'a> {
     rss_kib: Option<u64>,
     peak_rss_kib: Option<u64>,
     delta_rss_kib: Option<i128>,
+    /// Bytes the process has allocated and not freed, counted by its own
+    /// allocator wrapper (`alloc_trace`); exact, unlike resident memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heap_kib: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heap_peak_kib: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta_heap_kib: Option<i64>,
+    /// Bytes and calls ever allocated: the churn behind the live figure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alloc_kib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allocs: Option<u64>,
     counts: &'a [(&'static str, usize)],
+    /// Function names of a heap-profile record, innermost first.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    frames: &'a [String],
 }
 
 fn env_flag_enabled(name: &str) -> bool {
@@ -243,16 +325,30 @@ impl Trace {
         if state.failed {
             return;
         }
+        let heap = crate::alloc_trace::counters();
+        let heap_kib = heap.map(|h| h.live_bytes / 1024);
+        let frequent = state.min_delta_kib > 0
+            && matches!(event, "enter" | "leave" | "checkpoint")
+            && is_high_frequency_phase(&state.context.phase);
+        // With the allocator's own count there is no need to ask the system
+        // for the resident size of a record that will not be written.
+        if frequent
+            && let (Some(now), Some(last)) = (heap_kib, state.last_emitted_heap)
+            && now.abs_diff(last) < state.min_delta_kib
+        {
+            return;
+        }
         let (rss_kib, peak_rss_kib) = resident_memory();
         state.last_rss = rss_kib;
-        if state.min_delta_kib > 0
-            && matches!(event, "enter" | "leave" | "checkpoint")
-            && is_high_frequency_phase(&state.context.phase)
+        if frequent
+            && heap_kib.is_none()
             && let (Some(now), Some(last)) = (rss_kib, state.last_emitted_rss)
             && now.abs_diff(last) < state.min_delta_kib
         {
             return;
         }
+        let delta_heap_kib = heap_kib.zip(state.last_emitted_heap).map(|(now, old)| now - old);
+        state.last_emitted_heap = heap_kib;
         let delta_rss_kib = rss_kib
             .zip(state.previous_rss)
             .map(|(now, old)| i128::from(now) - i128::from(old));
@@ -269,7 +365,13 @@ impl Trace {
             rss_kib,
             peak_rss_kib,
             delta_rss_kib,
+            heap_kib,
+            heap_peak_kib: heap.map(|h| h.peak_bytes / 1024),
+            delta_heap_kib,
+            alloc_kib: heap.map(|h| h.alloc_bytes / 1024),
+            allocs: heap.map(|h| h.alloc_calls),
             counts: &state.counts,
+            frames: &state.frames_out,
         };
         state.buffer.clear();
         let result = serde_json::to_writer(&mut state.buffer, &record)
@@ -294,9 +396,13 @@ impl Trace {
     /// Write the per-phase and per-definition totals gathered from the
     /// scopes. A definition's name is the alias its scopes already used.
     fn summaries(&self, state: &mut State) {
+        if std::mem::replace(&mut state.summarized, true) {
+            return;
+        }
+        self.heap_profile(state, "heap at end");
         let saved = std::mem::take(&mut state.context);
         let mut phases: Vec<(String, Stat)> = state.phase_stats.drain().collect();
-        phases.sort_by(|a, b| b.1.grow_kib.cmp(&a.1.grow_kib).then_with(|| a.0.cmp(&b.0)));
+        phases.sort_by(|a, b| b.1.weight().cmp(&a.1.weight()).then_with(|| a.0.cmp(&b.0)));
         for (phase, stat) in phases {
             state.context = Context {
                 phase,
@@ -308,7 +414,7 @@ impl Trace {
         }
         let mut definitions: Vec<(String, Stat)> = state.definition_stats.drain().collect();
         let total = definitions.len();
-        definitions.sort_by(|a, b| b.1.grow_kib.cmp(&a.1.grow_kib).then_with(|| a.0.cmp(&b.0)));
+        definitions.sort_by(|a, b| b.1.weight().cmp(&a.1.weight()).then_with(|| a.0.cmp(&b.0)));
         for (rank, (definition, stat)) in definitions
             .into_iter()
             .take(SUMMARY_DEFINITIONS)
@@ -336,7 +442,54 @@ impl Trace {
         state.counts.clear();
         state.context = saved;
     }
+
+    /// Write the sampled live heap by function and by call stack
+    /// (`XEZIM_OOM_TRACE_SITES`). `moment` becomes the records' phase.
+    fn heap_profile(&self, state: &mut State, moment: &str) {
+        let Some(profile) = crate::alloc_trace::profile(HEAP_STACKS, HEAP_FUNCTIONS) else {
+            return;
+        };
+        let saved = std::mem::take(&mut state.context);
+        let saved_counts = std::mem::take(&mut state.counts);
+        state.context.phase = moment.into();
+        state.counts = vec![
+            ("sampled_kib", (profile.sampled_bytes / 1024) as usize),
+            ("samples", profile.samples as usize),
+            ("functions", profile.functions.len()),
+            ("stacks", profile.stacks.len()),
+        ];
+        self.record(state, "heap_profile");
+        for (rank, function) in profile.functions.into_iter().enumerate() {
+            state.counts = vec![
+                ("rank", rank + 1),
+                ("inclusive_kib", (function.inclusive_bytes / 1024) as usize),
+                ("own_kib", (function.own_bytes / 1024) as usize),
+            ];
+            state.frames_out = vec![function.name];
+            self.record(state, "heap_function");
+        }
+        for (rank, stack) in profile.stacks.into_iter().enumerate() {
+            state.counts = vec![
+                ("rank", rank + 1),
+                ("kib", (stack.bytes / 1024) as usize),
+                ("samples", stack.samples as usize),
+            ];
+            state.frames_out = stack.frames;
+            self.record(state, "heap_stack");
+        }
+        state.frames_out.clear();
+        state.counts = saved_counts;
+        state.context = saved;
+    }
 }
+
+/// Functions and call stacks listed in one heap profile.
+const HEAP_FUNCTIONS: usize = 60;
+const HEAP_STACKS: usize = 40;
+/// A new heap peak is profiled once it is this far above the last profiled
+/// one, and at least `HEAP_PEAK_MIN_KIB`.
+const HEAP_PEAK_STEP_PERCENT: i64 = 25;
+const HEAP_PEAK_MIN_KIB: i64 = 256 << 10;
 
 /// Machine memory and the job's control-group memory limit and usage, in KiB.
 /// A limit of 0 means none was found (no control group, or `max`).
@@ -412,7 +565,13 @@ fn environment_counts() -> Vec<(&'static str, usize)> {
 /// With redaction on, anything that is not plain words is withheld, since a
 /// message can carry a path or an identifier outside quotes.
 fn error_class(message: &str, redacted: bool) -> String {
-    let line = message.lines().next().unwrap_or_default();
+    // A located diagnostic may open with the chain of files that include
+    // the one at fault: the line that says `error:` is the message.
+    let line = message
+        .lines()
+        .find(|line| line.contains(": error: "))
+        .or_else(|| message.lines().next())
+        .unwrap_or_default();
     if !redacted {
         return line.chars().take(300).collect();
     }
@@ -444,6 +603,9 @@ pub fn failure(message: &str) {
             state.context.phase = format!("{}: {class}", state.context.phase);
             trace.record(&mut state, "error");
             state.context = saved;
+            // A failed run often ends the process without unwinding to the
+            // session's owner: write the summaries now.
+            trace.summaries(&mut state);
         }
     });
 }
@@ -490,6 +652,7 @@ pub fn session() -> Session {
         }
     };
     let redacted = env_flag_enabled("XEZIM_OOM_TRACE_REDACT");
+    crate::alloc_trace::start(env_u64("XEZIM_OOM_TRACE_SITES") as usize);
     let min_delta_kib = env_u64("XEZIM_OOM_TRACE_MIN_DELTA_KIB");
     let trace = Arc::new(Trace {
         start: Instant::now(),
@@ -506,6 +669,10 @@ pub fn session() -> Session {
             min_delta_kib,
             failed: false,
             last_rss: None,
+            last_emitted_heap: None,
+            frames_out: Vec::new(),
+            profiled_peak_kib: 0,
+            summarized: false,
             unwind_origin: None,
             frames: Vec::new(),
             phase_stats: HashMap::default(),
@@ -523,6 +690,15 @@ pub fn session() -> Session {
             ) {
                 if let Ok(mut state) = sampler.state.lock() {
                     sampler.record(&mut state, "sample");
+                    // A kill leaves no summary: keep the profile of the
+                    // highest heap seen so far in the file.
+                    let live = crate::alloc_trace::counters().map_or(0, |h| h.live_bytes / 1024);
+                    if live >= HEAP_PEAK_MIN_KIB
+                        && live * 100 >= state.profiled_peak_kib * (100 + HEAP_PEAK_STEP_PERCENT)
+                    {
+                        state.profiled_peak_kib = live;
+                        sampler.heap_profile(&mut state, "heap peak");
+                    }
                 }
             }
         });
@@ -619,6 +795,8 @@ pub fn scope(phase: &str, source: &str, definition: &str, instance: &str) -> Sco
                 entered_rss: state.last_rss,
                 nested_us: 0,
                 nested_rss: 0,
+                entered_heap: crate::alloc_trace::counters(),
+                nested_heap: (0, 0, 0),
             };
             state.frames.push(frame);
             scope.0 = Some((Arc::clone(trace), previous));
@@ -645,23 +823,44 @@ impl Drop for Scope {
                     .last_rss
                     .zip(frame.entered_rss)
                     .map_or(0, |(now, old)| i128::from(now) - i128::from(old));
+                let heap = crate::alloc_trace::counters()
+                    .zip(frame.entered_heap)
+                    .map(|(now, old)| {
+                        (
+                            now.live_bytes - old.live_bytes,
+                            now.alloc_bytes.saturating_sub(old.alloc_bytes),
+                            now.alloc_calls.saturating_sub(old.alloc_calls),
+                        )
+                    });
                 if let Some(parent) = state.frames.last_mut() {
                     parent.nested_us += us;
                     parent.nested_rss += rss;
+                    if let Some(heap) = heap {
+                        parent.nested_heap.0 += heap.0;
+                        parent.nested_heap.1 += heap.1;
+                        parent.nested_heap.2 += heap.2;
+                    }
                 }
                 let self_us = us.saturating_sub(frame.nested_us);
                 let self_rss = rss - frame.nested_rss;
-                state
-                    .phase_stats
-                    .entry(frame.phase)
-                    .or_default()
-                    .add(self_us, self_rss);
+                let self_heap = heap.map(|heap| {
+                    (
+                        heap.0 - frame.nested_heap.0,
+                        heap.1.saturating_sub(frame.nested_heap.1),
+                        heap.2.saturating_sub(frame.nested_heap.2),
+                    )
+                });
+                let phase = state.phase_stats.entry(frame.phase).or_default();
+                phase.add(self_us, self_rss);
+                if let Some(heap) = self_heap {
+                    phase.add_heap(heap.0, heap.1, heap.2);
+                }
                 if !frame.definition.is_empty() {
-                    state
-                        .definition_stats
-                        .entry(frame.definition)
-                        .or_default()
-                        .add(self_us, self_rss);
+                    let definition = state.definition_stats.entry(frame.definition).or_default();
+                    definition.add(self_us, self_rss);
+                    if let Some(heap) = self_heap {
+                        definition.add_heap(heap.0, heap.1, heap.2);
+                    }
                 }
             }
         }
@@ -680,6 +879,26 @@ pub fn checkpoint(phase: &str, counts: &[(&'static str, usize)]) {
             state.counts.clear();
             state.counts.extend_from_slice(counts);
             trace.record(&mut state, "checkpoint");
+            if matches!(phase, "inline.top.ready" | "bind.rebuild" | "elaboration complete") {
+                let moment = format!("heap at {phase}");
+                trace.heap_profile(&mut state, &moment);
+            }
+        }
+    });
+}
+
+/// Write `counts` under `label` without moving the active phase: a fact about
+/// the work in progress, not a step of it.
+pub fn note(label: &str, counts: &[(&'static str, usize)]) {
+    ACTIVE.with(|active| {
+        if let Some(trace) = active.borrow().as_ref()
+            && let Ok(mut state) = trace.state.lock()
+        {
+            let phase = std::mem::replace(&mut state.context.phase, label.into());
+            let saved = std::mem::replace(&mut state.counts, counts.to_vec());
+            trace.record(&mut state, "note");
+            state.counts = saved;
+            state.context.phase = phase;
         }
     });
 }
@@ -809,6 +1028,13 @@ mod summary_tests {
         assert_eq!(error_class("module secret_mod not found", true), "unclassified");
         assert_eq!(error_class("secret_mod.x 'y'", true), "unclassified");
         assert_eq!(error_class("", true), "unclassified");
+        assert_eq!(
+            error_class(
+                "In file included from dir/a.sv:3:\ndir/b.svh:9:4: error: Undeclared identifier 'x'",
+                true
+            ),
+            "Undeclared identifier"
+        );
     }
 
     #[test]
@@ -818,7 +1044,7 @@ mod summary_tests {
         stat.add(2500, -10);
         assert_eq!(
             stat.counts(),
-            [
+            vec![
                 ("scopes", 2),
                 ("self_ms", 4),
                 ("self_grow_kib", 40),

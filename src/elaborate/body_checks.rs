@@ -148,6 +148,7 @@ pub(super) fn validate_inlined_bodies(
         });
     }
     if let Some((name, span, owner)) = first {
+        trace_undeclared(elab, definitions, &name, &owner, "", 1, &known);
         let loc = span_location_of(elab, span, &owner)
             .map(|l| format!(" at {}", l))
             .unwrap_or_default();
@@ -468,6 +469,8 @@ fn validate_subroutine_bodies(
             first_undeclared_in_subroutine(body, outside, Some(scope), &upward)
         };
         if let Some((name, span)) = found {
+            let site = if class.is_empty() { 2 } else { 3 };
+            trace_undeclared(elab, definitions, &name, body.owner, class, site, known);
             return Err(span_error_of(
                 elab,
                 span,
@@ -477,6 +480,119 @@ fn validate_subroutine_bodies(
         }
     }
     Ok(())
+}
+
+/// For the memory trace's failure record: what an identifier reported as
+/// undeclared is known as elsewhere in the design, as counts. A reporter who
+/// cannot share the source can share these, and they tell which lookup
+/// missed the name. `site` is 1 for a process or continuous assignment, 2 for
+/// a task or function, 3 for a class method.
+fn trace_undeclared(
+    elab: &ElaboratedModule,
+    definitions: &HashMap<String, Definition>,
+    name: &str,
+    owner: &str,
+    class: &str,
+    site: usize,
+    known: &HashSet<String>,
+) {
+    if !crate::oom_trace::enabled() {
+        return;
+    }
+    let leaf_is = |full: &str| {
+        full.len() > name.len()
+            && full.ends_with(name)
+            && full.as_bytes()[full.len() - name.len() - 1] == b'.'
+    };
+    let owner_kind = match definitions.get(owner) {
+        Some(Definition::Module(_)) => 1,
+        Some(Definition::Interface(_)) => 2,
+        Some(Definition::Program(_)) => 3,
+        Some(Definition::Package(_)) => 4,
+        Some(Definition::Class(_)) => 5,
+        Some(_) => 6,
+        None => 0,
+    };
+    let class_entry = elab.classes.get(class);
+    let mut base_depth = 0;
+    let mut base_missing = 0;
+    let mut in_base_properties = 0;
+    let mut next = class_entry.and_then(|c| c.extends.clone());
+    while let Some(base) = next {
+        base_depth += 1;
+        match elab.classes.get(&base) {
+            Some(entry) => {
+                if entry.properties.contains_key(name) {
+                    in_base_properties += 1;
+                }
+                next = entry.extends.clone();
+            }
+            None => {
+                base_missing = 1;
+                next = None;
+            }
+        }
+        if base_depth > 64 {
+            break;
+        }
+    }
+    let counts = [
+        ("site", site),
+        ("owner_kind", owner_kind),
+        ("in_class", usize::from(!class.is_empty())),
+        ("class_elaborated", usize::from(class_entry.is_some())),
+        (
+            "in_own_properties",
+            usize::from(class_entry.is_some_and(|c| c.properties.contains_key(name))),
+        ),
+        (
+            "in_own_methods",
+            usize::from(class_entry.is_some_and(|c| c.methods.contains_key(name))),
+        ),
+        ("base_depth", base_depth),
+        ("base_missing", base_missing),
+        ("in_base_properties", in_base_properties),
+        (
+            "classes_with_property",
+            elab.classes
+                .values()
+                .filter(|c| c.properties.contains_key(name))
+                .count(),
+        ),
+        ("is_class_name", usize::from(elab.classes.contains_key(name))),
+        ("is_definition_name", usize::from(definitions.contains_key(name))),
+        ("is_top_signal", usize::from(elab.signals.contains_key(name))),
+        (
+            "signals_with_leaf_name",
+            elab.signals.keys().filter(|k| leaf_is(k.as_ref())).count(),
+        ),
+        (
+            "instances_with_leaf_name",
+            elab.instances
+                .iter()
+                .filter(|i| i.path.as_ref() == name || leaf_is(i.path.as_ref()))
+                .count(),
+        ),
+        (
+            "parameters_with_leaf_name",
+            elab.parameters
+                .keys()
+                .filter(|k| k.as_str() == name || leaf_is(k))
+                .count(),
+        ),
+        (
+            "tasks_with_leaf_name",
+            elab.tasks.keys().filter(|k| k.as_str() == name || leaf_is(k)).count(),
+        ),
+        ("in_design_names", usize::from(known.contains(name))),
+        (
+            "in_design_names_with_class_members",
+            usize::from(collect_design_declared_names(definitions, true).contains(name)),
+        ),
+        ("name_has_scope_operator", usize::from(name.contains("::"))),
+        ("name_is_escaped", usize::from(name.starts_with('\\'))),
+    ];
+    crate::oom_trace::note("undeclared identifier detail", &counts);
 }
 
 /// The first bare identifier (or called name) in a subroutine body that the
