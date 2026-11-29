@@ -1,6 +1,7 @@
 //! §23.3.2: a port that an instance leaves out of its connection list is
-//! unconnected. An input then reads z (or its declared default, §23.2.2.4)
-//! and an output drives nothing. That is legal, but it is the classic wiring
+//! unconnected. An input net then floats (or reads its declared default,
+//! §23.2.2.4, or the pull of `` `unconnected_drive ``, §22.9) and an output drives
+//! nothing. That is legal, but it is the classic wiring
 //! slip, and commercial simulators warn about it. An explicit `.p()` or an
 //! empty positional slot states that the port is meant to be open, and `.*`
 //! connects every port, so neither is reported.
@@ -55,8 +56,10 @@ pub(super) fn omitted_ports<'a>(ports: &'a PortList, conns: &[PortConnection]) -
 }
 
 /// Warn, once per (module, port), that instance `inst_prefix` of
-/// `sub_mod_name` leaves `port` out of its connection list.
+/// `sub_mod_name` (a `kind`: module, interface or program) leaves `port` out
+/// of its connection list.
 pub(super) fn warn_omitted_port(
+    kind: &str,
     sub_mod_name: &str,
     port: &str,
     inst_prefix: &str,
@@ -79,11 +82,10 @@ pub(super) fn warn_omitted_port(
         None => format!("at source offset {}", span.start),
     };
     crate::elab_diag(format!(
-        "[xezim][warning] unconnected port: module '{sub_mod_name}' port '{port}' is not in \
-         the connection list of instance '{}' ({where_}); an input left out reads z and an \
-         output left out drives nothing (IEEE 1800-2017 §23.3.2). Connect it, or write \
-         `.{port}()` to leave it open on purpose. Further instances of this (module, port) \
-         pair are not reported.",
+        "[xezim][warning] unconnected port: {kind} '{sub_mod_name}' port '{port}' is not in \
+         the connection list of instance '{}' ({where_}), so it is unconnected (IEEE \
+         1800-2023 §23.3.2). Connect it, or write `.{port}()` to leave it open on purpose. \
+         Further instances of this ({kind}, port) pair are not reported.",
         inst_prefix.trim_end_matches('.'),
     ));
 }

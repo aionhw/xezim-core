@@ -679,12 +679,21 @@ pub(super) fn inline_instantiation_items(
 
                 // §23.3.2: a port left out of the connection list is legal
                 // but usually a slip; warn once per (module, port).
-                if source_def.name() != crate::MULTI_TOP_WRAPPER {
+                let omit_kind = match sub_mod {
+                    Definition::Interface(_) => Some("interface"),
+                    Definition::Program(_) => Some("program"),
+                    Definition::Module(_) => Some("module"),
+                    _ => None,
+                };
+                if let Some(omit_kind) = omit_kind
+                    && source_def.name() != crate::MULTI_TOP_WRAPPER
+                {
                     for name in omitted_ports(sub_mod.ports(), &hi.connections) {
                         if sub_iface_ports.contains(name) || sub_interface_map.contains_key(name) {
                             continue;
                         }
                         warn_omitted_port(
+                            omit_kind,
                             sub_mod_name,
                             name,
                             &inst_prefix,
