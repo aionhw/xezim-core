@@ -7,6 +7,11 @@
 //! proprietary designs can be shared safely without leaking identifiers or
 //! directory layouts.
 //!
+//! Set `XEZIM_OOM_TRACE_REDACT=2` to also round every count to two
+//! significant digits (389,061 signals become 390,000), so that a trace
+//! shows a design's scale but not its exact size. Memory and time fields
+//! stay exact.
+//!
 //! Set `XEZIM_OOM_TRACE_MIN_DELTA_KIB=<N>` to suppress high-frequency
 //! per-instance records unless resident memory changed by at least `N` KiB
 //! since the previous emitted record (phase boundaries and 1 s samples are
@@ -247,6 +252,8 @@ struct State {
 struct Trace {
     start: Instant,
     redacted: bool,
+    /// `XEZIM_OOM_TRACE_REDACT=2`: design counts are rounded too.
+    rounded: bool,
     state: Mutex<State>,
 }
 
@@ -255,6 +262,8 @@ struct Record<'a> {
     event: &'a str,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     redacted: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    rounded: bool,
     pid: u32,
     sequence: u64,
     elapsed_ms: u128,
@@ -280,6 +289,21 @@ struct Record<'a> {
     /// Function names of a heap-profile record, innermost first.
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     frames: &'a [String],
+}
+
+/// `value` rounded to two significant digits, to the nearest: 389,061 is
+/// written as 390,000 and 7 as 7. Hides a design's exact size while keeping
+/// every count readable as an order of magnitude and a ratio.
+fn two_significant_digits(value: usize) -> usize {
+    if value < 100 {
+        return value;
+    }
+    let mut scale = 1usize;
+    while value / scale >= 100 {
+        scale *= 10;
+    }
+    let lead = value / scale + usize::from(value % scale >= scale / 2);
+    lead.saturating_mul(scale)
 }
 
 fn env_flag_enabled(name: &str) -> bool {
@@ -355,9 +379,21 @@ impl Trace {
         state.previous_rss = rss_kib;
         state.last_emitted_rss = rss_kib;
         state.sequence += 1;
+        let rounded_counts: Vec<(&'static str, usize)>;
+        let counts: &[(&'static str, usize)] = if self.rounded {
+            rounded_counts = state
+                .counts
+                .iter()
+                .map(|&(name, value)| (name, two_significant_digits(value)))
+                .collect();
+            &rounded_counts
+        } else {
+            &state.counts
+        };
         let record = Record {
             event,
             redacted: self.redacted,
+            rounded: self.rounded,
             pid: std::process::id(),
             sequence: state.sequence,
             elapsed_ms: self.start.elapsed().as_millis(),
@@ -370,7 +406,7 @@ impl Trace {
             delta_heap_kib,
             alloc_kib: heap.map(|h| h.alloc_bytes / 1024),
             allocs: heap.map(|h| h.alloc_calls),
-            counts: &state.counts,
+            counts,
             frames: &state.frames_out,
         };
         state.buffer.clear();
@@ -652,11 +688,13 @@ pub fn session() -> Session {
         }
     };
     let redacted = env_flag_enabled("XEZIM_OOM_TRACE_REDACT");
+    let rounded = std::env::var("XEZIM_OOM_TRACE_REDACT").is_ok_and(|v| v.trim() == "2");
     crate::alloc_trace::start(env_u64("XEZIM_OOM_TRACE_SITES") as usize);
     let min_delta_kib = env_u64("XEZIM_OOM_TRACE_MIN_DELTA_KIB");
     let trace = Arc::new(Trace {
         start: Instant::now(),
         redacted,
+        rounded,
         state: Mutex::new(State {
             sink,
             buffer: Vec::with_capacity(2048),
@@ -1035,6 +1073,21 @@ mod summary_tests {
             ),
             "Undeclared identifier"
         );
+    }
+
+    #[test]
+    fn counts_round_to_two_significant_digits() {
+        assert_eq!(two_significant_digits(0), 0);
+        assert_eq!(two_significant_digits(7), 7);
+        assert_eq!(two_significant_digits(99), 99);
+        assert_eq!(two_significant_digits(100), 100);
+        assert_eq!(two_significant_digits(104), 100);
+        assert_eq!(two_significant_digits(105), 110);
+        assert_eq!(two_significant_digits(994), 990);
+        assert_eq!(two_significant_digits(995), 1000);
+        assert_eq!(two_significant_digits(389_061), 390_000);
+        assert_eq!(two_significant_digits(27_164), 27_000);
+        assert!(two_significant_digits(usize::MAX) > 0);
     }
 
     #[test]
