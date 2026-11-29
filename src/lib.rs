@@ -929,6 +929,17 @@ pub fn elab_diag_capture_take() -> Vec<String> {
     ELAB_DIAG_SINK.with(|c| c.borrow_mut().take().unwrap_or_default())
 }
 
+/// Print a parser warning and record it like an elaboration diagnostic, so
+/// a warm design-cache hit, which skips parsing too, replays it.
+fn parse_warning(msg: String) {
+    eprintln!("{}", msg);
+    ELAB_DIAG_SINK.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut() {
+            v.push(msg);
+        }
+    });
+}
+
 /// How many times one KIND of elaboration diagnostic is reported before the
 /// rest are summarized away. A design with hundreds of implicit nets (or
 /// width-mismatched ports) otherwise buries every other message.
@@ -1682,10 +1693,15 @@ fn parse_and_elaborate_multi_traced(
             shown.push(diagnostics::Severity::Info);
         }
         for sev in shown {
+            let warning = sev == diagnostics::Severity::Warning;
             for w in render_parse_diagnostics(&diags, sev, &preprocessed, line_map.as_ref(), label)
             {
                 progress_clear();
-                eprintln!("{}", w);
+                if warning {
+                    parse_warning(w);
+                } else {
+                    eprintln!("{}", w);
+                }
             }
         }
         if compile_verbose() {
