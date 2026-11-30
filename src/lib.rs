@@ -325,7 +325,11 @@ pub use value::Value;
 /// \x79 adds `wildcard_assoc_arrays`, `assoc_key_struct_types` and their class counterparts,
 ///         `CollShape::queue_bounds`, `TypeQueryDims::is_string`, mixed fixed and dynamic array
 ///         shapes and bulk array-copy continuous assignments (§7.4–§7.11, aionhw/xezim#1661–#1664).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x79";
+/// \x7a groups sequence repetitions, `?:`, `->` and `<->` by A.2.10 and keeps `dist` sequence
+///         operands as `inside` (§16.9.2, §16.14.2, aionhw/xezim#1692); rounds `shortreal`
+///         parameter values to binary32 and resolves an instance's bare type names outside the
+///         instantiating module's types (§6.12, §6.20.2, §23.2, aionhw/xezim#1687).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7a";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
