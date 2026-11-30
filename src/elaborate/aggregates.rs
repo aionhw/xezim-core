@@ -640,7 +640,7 @@ pub(super) fn register_unpacked_aggregate(elab: &mut ElaboratedModule, base: &st
                             elab.queue_max_sizes.insert(mbase.clone(), (n + 1) as u32);
                         }
                     }
-                    elab.arrays.entry(mbase.clone()).or_insert((0, -1, w));
+                    elab.arrays.entry(mbase.clone()).or_insert((0, 63, w));
                     elab.var_decl_types
                         .insert(mbase.clone(), member.data_type.clone());
                     continue;
@@ -788,15 +788,15 @@ pub(super) fn register_unpacked_aggregate(elab: &mut ElaboratedModule, base: &st
                         }
                         if let Some(inner) = &tail_shape {
                             if let Some(td) = &tail_decl {
-                                let mut all = vec![(0i64, -1i64)];
+                                let mut all = vec![(0i64, 63i64)];
                                 all.extend(td.iter().copied());
                                 elab.unpacked_decl_dims.insert(en.clone(), all);
                             }
                             if inner.len() == 1 {
                                 elab.arrays_2d
-                                    .insert(en.clone(), ((0, -1), inner[0], ew));
+                                    .insert(en.clone(), ((0, 63), inner[0], ew));
                             } else {
-                                let mut full = vec![(0i64, -1i64)];
+                                let mut full = vec![(0i64, 63i64)];
                                 full.extend(inner.iter().copied());
                                 elab.arrays_nd.insert(en.clone(), (full, ew));
                             }
@@ -806,7 +806,7 @@ pub(super) fn register_unpacked_aggregate(elab: &mut ElaboratedModule, base: &st
                             }
                         } else {
                             elab.var_decl_types.insert(en.clone(), member.data_type.clone());
-                            elab.arrays.insert(en.clone(), (0, -1, ew));
+                            elab.arrays.insert(en.clone(), (0, 63, ew));
                             if let DataType::TypeReference { name: tn, .. } = &member.data_type {
                                 elab.array_elem_class.insert(en, tn.name.name.clone());
                             }

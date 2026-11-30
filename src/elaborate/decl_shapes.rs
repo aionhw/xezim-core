@@ -1319,8 +1319,8 @@ pub fn extract_array_range(
         }
         crate::ast::types::UnpackedDimension::Unsized(_)
         | crate::ast::types::UnpackedDimension::Queue { .. } => {
-            // Dynamic arrays and queues start empty (no pre-allocated slots).
-            Some((0, -1))
+            // For dynamic arrays and queues, allocate a fixed-size buffer for simulation
+            Some((0, 63))
         }
         crate::ast::types::UnpackedDimension::Associative {
             data_type: Some(dt),
@@ -1383,7 +1383,9 @@ pub(super) fn width_with_unpacked_dims(
             }
             crate::ast::types::UnpackedDimension::Unsized(_)
             | crate::ast::types::UnpackedDimension::Queue { .. }
-            | crate::ast::types::UnpackedDimension::Associative { .. } => {}
+            | crate::ast::types::UnpackedDimension::Associative { .. } => {
+                total_elements *= 64;
+            }
         }
     }
     base_width * total_elements

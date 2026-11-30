@@ -4671,7 +4671,7 @@ pub(super) fn inline_instantiation_items(
                                                     &effective_decl_dims[1..],
                                                     &sub_merged_params,
                                                 ) {
-                                                    let mut all = vec![(0i64, -1i64)];
+                                                    let mut all = vec![(0i64, 63i64)];
                                                     all.extend(dd_inner);
                                                     elab.unpacked_decl_dims
                                                         .insert(sig_name.clone(), all);
@@ -4679,10 +4679,10 @@ pub(super) fn inline_instantiation_items(
                                                 if inner.len() == 1 {
                                                     elab.arrays_2d.insert(
                                                         sig_name.clone(),
-                                                        ((0, -1), inner[0], width),
+                                                        ((0, 63), inner[0], width),
                                                     );
                                                 } else {
-                                                    let mut shape = vec![(0i64, -1i64)];
+                                                    let mut shape = vec![(0i64, 63i64)];
                                                     shape.extend(inner.iter().copied());
                                                     elab.arrays_nd
                                                         .insert(sig_name.clone(), (shape, width));
@@ -4925,7 +4925,7 @@ pub(super) fn inline_instantiation_items(
                                                     }
                                                     if let Some(inner) = &tail_shape {
                                                         if let Some(td) = &tail_decl {
-                                                            let mut all = vec![(0i64, -1i64)];
+                                                            let mut all = vec![(0i64, 63i64)];
                                                             all.extend(td.iter().copied());
                                                             elab.unpacked_decl_dims
                                                                 .insert(en.clone(), all);
@@ -4933,10 +4933,10 @@ pub(super) fn inline_instantiation_items(
                                                         if inner.len() == 1 {
                                                             elab.arrays_2d.insert(
                                                                 en.clone(),
-                                                                ((0, -1), inner[0], width),
+                                                                ((0, 63), inner[0], width),
                                                             );
                                                         } else {
-                                                            let mut full = vec![(0i64, -1i64)];
+                                                            let mut full = vec![(0i64, 63i64)];
                                                             full.extend(inner.iter().copied());
                                                             elab.arrays_nd
                                                                 .insert(en.clone(), (full, width));
@@ -4958,7 +4958,7 @@ pub(super) fn inline_instantiation_items(
                                                             en.clone(),
                                                             std::rc::Rc::clone(&shared_dt),
                                                         );
-                                                        elab.arrays.insert(en, (0, -1, width));
+                                                        elab.arrays.insert(en, (0, 63, width));
                                                     }
                                                 }
                                                 elab.var_decl_types
