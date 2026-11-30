@@ -61,6 +61,7 @@ pub fn elaborate_module_with_defs(
     // Process top-level typedefs and other global definitions from all_defs
     // Set below once the `$unit` typedefs are known; never another design's.
     CONST_FN_UNIT_TYPES.with(|c| *c.borrow_mut() = None);
+    reset_outer_typedefs();
     if let Some(defs) = all_defs {
         // §6.18: typedefs must be processed in DEPENDENCY order. A struct
         // typedef's width is resolved from the width map built by the
@@ -576,6 +577,7 @@ pub fn elaborate_module_with_defs(
             // source order). Instance type-overrides aren't threaded here yet.
             for a in assignments {
                 if let Some(dt) = &a.init {
+                    note_outer_typedef(&elab, &a.name.name, true);
                     let w = resolve_type_width(dt, Some(&elab.parameters), Some(&elab.typedefs));
                     typedefs_insert_traced(
                         &mut elab.typedefs,
@@ -3684,6 +3686,7 @@ pub fn elaborate_module_with_defs(
                 if let ParameterKind::Type { assignments } = &pd.kind {
                     for a in assignments {
                         if let Some(dt) = &a.init {
+                            note_outer_typedef(&elab, &a.name.name, true);
                             let w = resolve_type_width(
                                 dt,
                                 Some(&elab.parameters),

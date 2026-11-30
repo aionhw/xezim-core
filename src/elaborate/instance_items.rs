@@ -57,6 +57,16 @@ pub(super) fn inline_instantiation_items(
             if assignments.iter().any(|a| !a.dimensions.is_empty())));
     let nonlexical_params: std::cell::OnceCell<HashMap<String, Value>> = std::cell::OnceCell::new();
     let wildcard_interfaces = std::cell::OnceCell::new();
+    // The type names this scope declares: its typedefs and type parameters
+    // (see `hide_local_typedefs`).
+    let mut parent_scope_types = std::borrow::Cow::Borrowed(parent_local_typedefs);
+    for p_decl in source_def.params_and_body_types() {
+        if let ParameterKind::Type { assignments } = &p_decl.kind {
+            parent_scope_types
+                .to_mut()
+                .extend(assignments.iter().map(|a| a.name.name.clone()));
+        }
+    }
     for item in items {
         let item_floor = *items_end;
         *items_end = (*items_end).max(match item {
@@ -1301,8 +1311,23 @@ pub(super) fn inline_instantiation_items(
                         (name, shape, dims, width)
                     })
                     .collect();
+                // §3.12.1, §23.2: the instance's body resolves a bare type
+                // name in its own definition's scope, so the instantiating
+                // module's typedefs and type parameters give way to the outer
+                // ones (`$unit`) for the duration of the instance, beneath the
+                // instance's own bindings installed below. A nested module
+                // (§23.4) sees its enclosing module's types, so it keeps them.
+                // The actuals above were resolved in the instantiating scope.
+                let hidden_parent_typedefs = if matches!(sub_mod, Definition::Module(m)
+                    if m.lexical_parent.is_some())
+                {
+                    Vec::new()
+                } else {
+                    hide_local_typedefs(elab, &parent_scope_types)
+                };
                 let mut type_overrides = Vec::with_capacity(actuals.len());
                 for (tp_name, resolved_dt, dims, w) in actuals {
+                    note_outer_typedef(elab, &tp_name, false);
                     saved_type_binds.push((
                         tp_name.clone(),
                         elab.typedefs.get(&tp_name).copied(),
@@ -2798,6 +2823,7 @@ pub(super) fn inline_instantiation_items(
                                 Some(&sub_merged_params),
                                 Some(&elab.typedefs),
                             );
+                            note_outer_typedef(elab, &a.name.name, false);
                             saved_type_binds.push((
                                 a.name.name.clone(),
                                 elab.typedefs.get(&a.name.name).copied(),
@@ -3363,6 +3389,7 @@ pub(super) fn inline_instantiation_items(
                                 .entry(td.name.name.clone())
                                 .or_insert(inst_members);
                             // Prior-or-keep restore — see the non-enum twin below.
+                            note_outer_typedef(elab, &td.name.name, false);
                             saved_type_binds.push((
                                 td.name.name.clone(),
                                 elab.typedefs.get(&td.name.name).copied(),
@@ -3431,6 +3458,7 @@ pub(super) fn inline_instantiation_items(
                             // own member writes through the FIRST instance's
                             // baked layout — 39-bit field offsets in a 68-bit
                             // struct, order-dependent on instance order.
+                            note_outer_typedef(elab, &td.name.name, false);
                             saved_type_binds.push((
                                 td.name.name.clone(),
                                 elab.typedefs.get(&td.name.name).copied(),
@@ -5365,6 +5393,12 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
 
+                // §23.3.2: the connections below read the instantiating
+                // scope's types (an actual's declared type); the instance's
+                // own view is reinstalled after them.
+                let shown_parent_typedefs =
+                    show_local_typedefs(elab, &hidden_parent_typedefs, &sub_typedef_names_all);
+
                 // §10.11: an `alias` statement in the child's body names ONE
                 // physical net. The operands are the child's OWN port and net
                 // names, so they carry the instance prefix (`u.p`, `u.q`);
@@ -6377,6 +6411,7 @@ pub(super) fn inline_instantiation_items(
                 // the duplicated port-map entries (on c910: ~10.8M -> ~1.2M),
                 // the dominant elaboration memory cost. `local_names` was already
                 // Rc-shared across sibling instances.
+                restore_local_typedefs(elab, shown_parent_typedefs);
                 // Per-instance type-parameter bindings for statement
                 // substitution — see `RewriteCtx::type_binds`.
                 let mut pend_type_binds: HashMap<String, DataType> = HashMap::default();
@@ -6403,6 +6438,26 @@ pub(super) fn inline_instantiation_items(
                                 lsdd_data_type(&mut resolved, &sub_merged_params);
                                 pend_type_binds.insert(a.name.name.clone(), resolved);
                             }
+                        }
+                    }
+                }
+                // §3.12.1, §23.2: a name the top module's own type shadows
+                // names the outer (`$unit`) type in this instance's
+                // statements too, which are resolved after inlining against
+                // the bare tables that keep the top module's entry. A nested
+                // module (§23.4) sees the top module's type, and a package
+                // import may supply the name, so neither is bound here.
+                if !matches!(sub_mod, Definition::Module(m) if m.lexical_parent.is_some())
+                    && !prepared_sub
+                        .effective_items
+                        .iter()
+                        .any(|it| matches!(it, ModuleItem::ImportDeclaration(_)))
+                {
+                    for (name, dt) in top_shadowed_outer_types() {
+                        if !sub_typedef_names_all.contains(&name)
+                            && definition_mentions(&sub_mod, &name)
+                        {
+                            pend_type_binds.entry(name).or_insert(dt);
                         }
                     }
                 }
@@ -7513,6 +7568,7 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                 }
+                restore_local_typedefs(elab, hidden_parent_typedefs);
             }
         }
     }
