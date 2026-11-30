@@ -235,6 +235,11 @@ fn typedef_unpacked_elem_count<P: ParamLookup>(
     typedef_types: Option<&HashMap<String, DataType>>,
     typedef_unpacked_dims: Option<&HashMap<String, Vec<UnpackedDimension>>>,
 ) -> u32 {
+    // Only a bare typedef name can carry unpacked dimensions; every other
+    // member type (most of them) answers 1 without the clone below.
+    if !matches!(dt, DataType::TypeReference { dimensions, .. } if dimensions.is_empty()) {
+        return 1;
+    }
     let mut mul = 1u32;
     let mut cur = dt.clone();
     for _ in 0..64 {
