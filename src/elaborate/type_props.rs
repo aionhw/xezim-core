@@ -685,10 +685,19 @@ pub fn is_type_real(dt: &DataType) -> bool {
 /// Same bounded iterative walk as `is_type_signed_resolved` — a malformed
 /// typedef cycle must diagnose, never overflow the stack.
 pub fn is_type_real_resolved(dt: &DataType, typedef_types: &HashMap<String, DataType>) -> bool {
+    real_kind_resolved(dt, typedef_types).is_some()
+}
+
+/// The real type `dt` names, followed through the typedef table like
+/// `is_type_real_resolved`; `None` for a type that is not real.
+pub fn real_kind_resolved(
+    dt: &DataType,
+    typedef_types: &HashMap<String, DataType>,
+) -> Option<crate::ast::types::RealType> {
     let mut cur = dt;
     for _ in 0..64 {
-        if matches!(cur, DataType::Real { .. }) {
-            return true;
+        if let DataType::Real { kind, .. } = cur {
+            return Some(*kind);
         }
         let DataType::TypeReference { name, .. } = cur else {
             break;
@@ -702,7 +711,32 @@ pub fn is_type_real_resolved(dt: &DataType, typedef_types: &HashMap<String, Data
             _ => break,
         }
     }
-    is_type_real(cur)
+    match cur {
+        DataType::Real { kind, .. } => Some(*kind),
+        _ => None,
+    }
+}
+
+/// §6.12, §6.20.2: `v` assigned to a value of real type `kind`. A `real` or
+/// `realtime` holds an IEEE 754 binary64 value; a `shortreal` holds a binary32
+/// value, so the double rounds to the nearest single (`0.1` reads back as
+/// `64'h3fb99999a0000000`).
+pub fn conform_to_real_kind(v: &Value, kind: crate::ast::types::RealType) -> Value {
+    let f = v.to_f64();
+    Value::from_f64(match kind {
+        crate::ast::types::RealType::ShortReal => f as f32 as f64,
+        _ => f,
+    })
+}
+
+/// `conform_to_real_kind` for the declared type `dt`; `None` when `dt` is not
+/// a real type.
+pub fn conform_to_real_type(
+    dt: &DataType,
+    typedef_types: &HashMap<String, DataType>,
+    v: &Value,
+) -> Option<Value> {
+    real_kind_resolved(dt, typedef_types).map(|k| conform_to_real_kind(v, k))
 }
 
 /// `is_type_signed` that resolves a typedef reference (`typedef logic signed

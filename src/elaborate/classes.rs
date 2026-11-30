@@ -47,6 +47,8 @@ pub(super) struct ClassConstDecl {
     header_order: Vec<String>,
     /// Every value constant with its default initializer.
     values: Vec<(String, Option<Expression>)>,
+    /// §6.12: the constants declared with a real type, and which one.
+    real_kinds: HashMap<String, RealType>,
     /// The base class (§8.13): its constants are visible through this
     /// class's scope too.
     extends: Option<String>,
@@ -59,12 +61,19 @@ pub(super) struct ClassConstDecl {
 fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
     let mut header_order = Vec::new();
     let mut values = Vec::new();
+    let mut real_kinds = HashMap::default();
     for p in &c.params {
         match &p.kind {
-            ParameterKind::Data { assignments, .. } => {
+            ParameterKind::Data {
+                data_type,
+                assignments,
+            } => {
                 for a in assignments {
                     header_order.push(a.name.name.clone());
                     values.push((a.name.name.clone(), a.init.clone()));
+                    if let Some(kind) = class_const_real_kind(data_type, &a.dimensions) {
+                        real_kinds.insert(a.name.name.clone(), kind);
+                    }
                 }
             }
             ParameterKind::Type { assignments } => {
@@ -74,18 +83,24 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
     }
     for item in &c.items {
         if let ClassItem::Parameter(pd) = item {
-            if let ParameterKind::Data { assignments, .. } = &pd.kind {
-                values.extend(
-                    assignments
-                        .iter()
-                        .map(|a| (a.name.name.clone(), a.init.clone())),
-                );
+            if let ParameterKind::Data {
+                data_type,
+                assignments,
+            } = &pd.kind
+            {
+                for a in assignments {
+                    values.push((a.name.name.clone(), a.init.clone()));
+                    if let Some(kind) = class_const_real_kind(data_type, &a.dimensions) {
+                        real_kinds.insert(a.name.name.clone(), kind);
+                    }
+                }
             }
         }
     }
     ClassConstDecl {
         header_order,
         values,
+        real_kinds,
         extends: c.extends.as_ref().map(|e| e.name.name.clone()),
         extends_args: c
             .extends
@@ -100,6 +115,17 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
                     .collect()
             })
             .unwrap_or_default(),
+    }
+}
+
+/// §6.12, §6.20.2: the real type a scalar class constant is declared with.
+/// Only a type spelled without a typedef counts: a class constant is
+/// evaluated wherever it is referenced, so a typedef name would resolve in
+/// that scope rather than the class's.
+fn class_const_real_kind(dt: &DataType, dims: &[UnpackedDimension]) -> Option<RealType> {
+    match dt {
+        DataType::Real { kind, .. } if dims.is_empty() => Some(*kind),
+        _ => None,
     }
 }
 
@@ -342,12 +368,17 @@ pub(super) fn class_spec_consts(
         .iter()
         .take_while(|(n, _)| decl.header_order.contains(n))
         .count();
+    let conform = |n: &str, v: Value| match decl.real_kinds.get(n) {
+        Some(&kind) => conform_to_real_kind(&v, kind),
+        None => v,
+    };
     for (n, init) in &decl.values[..header_count] {
         let v = match (overrides.remove(n), init) {
             (Some(v), _) => v,
             (None, Some(init)) => eval_const_expr_val(init, &env),
             (None, None) => continue,
         };
+        let v = conform(n, v);
         env.insert(n.clone(), v.clone());
         own.push((n.clone(), v));
     }
@@ -366,6 +397,7 @@ pub(super) fn class_spec_consts(
             (None, Some(init)) => eval_const_expr_val(init, &env),
             (None, None) => continue,
         };
+        let v = conform(n, v);
         env.insert(n.clone(), v.clone());
         own.push((n.clone(), v));
     }
@@ -762,19 +794,31 @@ pub(super) fn class_const_scope(
             params.insert(n, v);
         }
     }
-    let mut bind = |name: &str, init: Option<&crate::ast::expr::Expression>| {
-        // A parameter with no default (`#(parameter int W)`) contributes
-        // nothing — leave it unbound so the dimension stays unresolved
-        // rather than silently binding zero.
-        if let Some(init) = init {
-            let v = eval_const_expr_val(init, &params);
-            params.insert(name.to_string(), v);
-        }
-    };
+    let mut bind =
+        |name: &str, init: Option<&crate::ast::expr::Expression>, real: Option<RealType>| {
+            // A parameter with no default (`#(parameter int W)`) contributes
+            // nothing — leave it unbound so the dimension stays unresolved
+            // rather than silently binding zero.
+            if let Some(init) = init {
+                let mut v = eval_const_expr_val(init, &params);
+                if let Some(kind) = real {
+                    v = conform_to_real_kind(&v, kind);
+                }
+                params.insert(name.to_string(), v);
+            }
+        };
     for p in &c.params {
-        if let crate::ast::decl::ParameterKind::Data { assignments, .. } = &p.kind {
+        if let crate::ast::decl::ParameterKind::Data {
+            data_type,
+            assignments,
+        } = &p.kind
+        {
             for a in assignments {
-                bind(&a.name.name, a.init.as_ref());
+                bind(
+                    &a.name.name,
+                    a.init.as_ref(),
+                    class_const_real_kind(data_type, &a.dimensions),
+                );
             }
         }
     }
@@ -782,9 +826,17 @@ pub(super) fn class_const_scope(
     // property declared after them.
     for item in &c.items {
         if let ClassItem::Parameter(pd) = item {
-            if let crate::ast::decl::ParameterKind::Data { assignments, .. } = &pd.kind {
+            if let crate::ast::decl::ParameterKind::Data {
+                data_type,
+                assignments,
+            } = &pd.kind
+            {
                 for a in assignments {
-                    bind(&a.name.name, a.init.as_ref());
+                    bind(
+                        &a.name.name,
+                        a.init.as_ref(),
+                        class_const_real_kind(data_type, &a.dimensions),
+                    );
                 }
             }
         }

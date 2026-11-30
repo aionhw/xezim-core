@@ -993,8 +993,10 @@ pub(super) fn inline_instantiation_items(
                                         {
                                             if assignments.iter().any(|a| a.name.name == name.name)
                                             {
-                                                if is_type_real_resolved(data_type, &elab.typedef_types) {
-                                                    val = Value::from_f64(val.to_f64());
+                                                if let Some(r) =
+                                                    conform_to_real_type(data_type, &elab.typedef_types, &val)
+                                                {
+                                                    val = r;
                                                 } else if matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty())
                                                     && val.is_real
                                                 {
@@ -1123,8 +1125,10 @@ pub(super) fn inline_instantiation_items(
                                                 val.to_u64().unwrap_or(0)
                                             );
                                         }
-                                        if is_type_real_resolved(data_type, &elab.typedef_types) {
-                                            val = Value::from_f64(val.to_f64());
+                                        if let Some(r) =
+                                            conform_to_real_type(data_type, &elab.typedef_types, &val)
+                                        {
+                                            val = r;
                                         } else if matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty())
                                             && val.is_real
                                         {
@@ -1496,8 +1500,15 @@ pub(super) fn inline_instantiation_items(
                                                         };
                                                     let mut val =
                                                         eval_const_expr_val(init, local_map);
-                                                    if is_type_real_resolved(data_type, &elab_ro.typedef_types) {
-                                                        val = Value::from_f64(val.to_f64());
+                                                    // A body typedef is read
+                                                    // from `local_types`.
+                                                    if let Some(r) = conform_to_real_type(
+                                                        bind_local_type(data_type, local_types)
+                                                            .unwrap_or(data_type),
+                                                        &elab_ro.typedef_types,
+                                                        &val,
+                                                    ) {
+                                                        val = r;
                                                     } else if let DataType::Implicit {
                                                         signing,
                                                         dimensions,
@@ -1988,15 +1999,19 @@ pub(super) fn inline_instantiation_items(
                                                         )
                                                         .to_dec_string(),
                                                     };
-                                                    let val_v = eval_init_for_target(
+                                                    let real = real_kind_resolved(
+                                                        data_type,
+                                                        &elab.typedef_types,
+                                                    );
+                                                    let mut val_v = eval_init_for_target(
                                                         v,
                                                         &sub_local_params,
                                                         elem_w,
-                                                        is_type_real_resolved(
-                                                            data_type,
-                                                            &elab.typedef_types,
-                                                        ),
+                                                        real.is_some(),
                                                     );
+                                                    if let Some(kind) = real {
+                                                        val_v = conform_to_real_kind(&val_v, kind);
+                                                    }
                                                     let sname =
                                                         format!("{}[{}]", arr_full, key_str);
                                                     signals_insert_traced(
@@ -2069,8 +2084,10 @@ pub(super) fn inline_instantiation_items(
                                         init
                                     };
                                     let mut val = eval_const_expr_val(init_eval, &sub_local_params);
-                                    if is_type_real_resolved(data_type, &elab.typedef_types) {
-                                        val = Value::from_f64(val.to_f64());
+                                    if let Some(r) =
+                                        conform_to_real_type(data_type, &elab.typedef_types, &val)
+                                    {
+                                        val = r;
                                     } else if matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty())
                                         && val.is_real
                                     {
@@ -2183,6 +2200,13 @@ pub(super) fn inline_instantiation_items(
                                         scoped_eval_params,
                                         t,
                                     ))
+                                } else if let Some(r) =
+                                    conform_to_real_type(data_type, &elab.typedef_types, cur)
+                                {
+                                    // §6.12: a `shortreal` formal holds the
+                                    // binary32 rounding of a `#(…)` or
+                                    // defparam value.
+                                    Some(r)
                                 } else if let Some(s) = no_range_signing.filter(|_| !cur.is_real) {
                                     let mut v = cur.clone();
                                     v.is_signed = s;
@@ -2247,6 +2271,10 @@ pub(super) fn inline_instantiation_items(
                                 scoped_eval_params,
                                 t,
                             );
+                            sub_local_params.insert(a.name.name.clone(), v);
+                        } else if let Some(v) =
+                            conform_to_real_type(data_type, &elab.typedef_types, cur)
+                        {
                             sub_local_params.insert(a.name.name.clone(), v);
                         } else if let DataType::Implicit {
                             signing: Some(s),
