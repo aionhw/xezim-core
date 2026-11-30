@@ -458,6 +458,37 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            // A.2.10 `expression_or_dist ::= expression [dist { dist_list }]`
+            // as a sequence operand. §16.14.2: an assertion checks the
+            // operand as `inside` the listed values, so the weights are
+            // dropped. Like a repetition it takes the whole expression
+            // before it, and a repetition may follow it.
+            if self.in_sva_seq && self.at(TokenKind::KwDist) {
+                if REPETITION_BP < min_bp {
+                    break;
+                }
+                self.bump();
+                let (values, _weights) = self.parse_dist_body();
+                let ranges = values
+                    .into_iter()
+                    .map(|value| match value {
+                        crate::ast::decl::ConstraintRange::Value(e) => e,
+                        crate::ast::decl::ConstraintRange::Range { lo, hi } => {
+                            let span = lo.span;
+                            Expression::new(ExprKind::Range(Box::new(lo), Box::new(hi)), span)
+                        }
+                    })
+                    .collect();
+                lhs = Expression::new(
+                    ExprKind::Inside {
+                        expr: Box::new(lhs),
+                        ranges,
+                    },
+                    self.span_from(start),
+                );
+                continue;
+            }
+
             // Check for postfix: ++ --
             if self.at(TokenKind::Increment) || self.at(TokenKind::Decrement) {
                 let op = if self.at(TokenKind::Increment) {
@@ -3717,7 +3748,8 @@ fn postfix_bp() -> (u8, ()) {
     (37, ())
 }
 /// Left binding power of a sequence repetition suffix (`[*n]`, `[=n]`,
-/// `[->n]`, `[*]`, `[+]`); see the `LBracket` arm of `parse_expr_bp_ctx`.
+/// `[->n]`, `[*]`, `[+]`) and of a sequence operand's `dist`; see the
+/// `LBracket` and `KwDist` arms of `parse_expr_bp_ctx`.
 const REPETITION_BP: u8 = 8;
 
 fn ternary_bp() -> (u8, u8) {
