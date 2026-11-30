@@ -830,23 +830,36 @@ impl<'a> Parser<'a> {
 
             // Index/range select: [expr] or [expr:expr] or [expr+:expr] or new[size]
             if self.at(TokenKind::LBracket) {
-                self.bump();
-                // IEEE 1800-2017 §16.9 SVA sequence repetition immediately
-                // after a sequence operand: `[*n:m]` (consecutive), `[=n:m]`
-                // (non-consecutive), `[->n:m]` (goto). The leading `*`/`=`/`->`
-                // can't begin a normal index expression, so this is
-                // unambiguous. Kept as `$sva_rep_<kind>(operand, lo, hi)`;
-                // `[*]` is `[*0:$]`, `[+]` is `[*1:$]`, a lone `[*n]` is `n:n`.
-                if self.at(TokenKind::Star)
-                    || self.at(TokenKind::Assign)
-                    || self.at(TokenKind::Arrow)
-                {
-                    let kind = match self.current_kind() {
-                        TokenKind::Star => "$sva_rep_consec",
-                        TokenKind::Assign => "$sva_rep_noncon",
-                        _ => "$sva_rep_goto",
-                    };
-                    self.bump();
+                // §16.9.2 / A.2.10 sequence repetition after a sequence
+                // operand: `[*n:m]` (consecutive), `[=n:m]` (non-consecutive),
+                // `[->n:m]` (goto), `[*]` (`[*0:$]`) and `[+]` (`[*1:$]`). The
+                // leading `*`/`=`/`->` can't begin an index expression, and
+                // `+` can only when an operand follows it, so this is
+                // unambiguous. Kept as `$sva_rep_<kind>(operand, lo, hi)`; a
+                // lone `[*n]` is `n:n`.
+                let rep = match self.peek_kind() {
+                    TokenKind::Star => Some("$sva_rep_consec"),
+                    TokenKind::Assign => Some("$sva_rep_noncon"),
+                    TokenKind::Arrow => Some("$sva_rep_goto"),
+                    TokenKind::Plus if self.peek_kind_n(2) == TokenKind::RBracket => {
+                        Some("$sva_rep_consec")
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = rep {
+                    // `sequence_expr ::= expression_or_dist [boolean_abbrev]`:
+                    // the suffix applies to the whole expression before it,
+                    // so `a == b [*2]` is `(a == b) [*2]`. It binds looser
+                    // than every expression operator (13 and above) and
+                    // tighter than `##` (right binding power 7), so
+                    // `p ##1 q [*2]` still repeats `q` alone.
+                    if REPETITION_BP < min_bp {
+                        break;
+                    }
+                    self.bump(); // [
+                    if !self.at(TokenKind::Plus) {
+                        self.bump(); // * = ->
+                    }
                     let mk_num = |this: &Self, v: &str| {
                         Expression::new(
                             ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
@@ -886,6 +899,7 @@ impl<'a> Parser<'a> {
                     lhs = Self::sva_marker(kind, vec![lhs, lo, hi], self.span_from(start));
                     continue;
                 }
+                self.bump(); // [
                 let idx = self.parse_expression();
 
                 // Special case: new[size] for dynamic arrays
@@ -3679,6 +3693,10 @@ fn prefix_bp() -> u8 {
 fn postfix_bp() -> (u8, ()) {
     (37, ())
 }
+/// Left binding power of a sequence repetition suffix (`[*n]`, `[=n]`,
+/// `[->n]`, `[*]`, `[+]`); see the `LBracket` arm of `parse_expr_bp_ctx`.
+const REPETITION_BP: u8 = 8;
+
 fn ternary_bp() -> (u8, u8) {
     (1, 1)
 }
