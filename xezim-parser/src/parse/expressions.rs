@@ -615,7 +615,7 @@ impl<'a> Parser<'a> {
 
             // Ternary: ? :
             if self.at(TokenKind::Question) {
-                let (l_bp, _) = ternary_bp();
+                let (l_bp, _) = self.sva_expr_bp(ternary_bp());
                 if l_bp < min_bp {
                     break;
                 }
@@ -3597,6 +3597,23 @@ impl<'a> Parser<'a> {
         )
     }
 
+    /// Binding powers of the conditional (`?:`), implication (`->`) and
+    /// equivalence (`<->`) operators. Outside an assertion they are the
+    /// loosest operators (1 and 2). In a sequence or property they are still
+    /// expression operators, and A.2.10 builds every sequence operator
+    /// (`##`, a repetition, `and`, `throughout`, ...) on whole
+    /// `expression_or_dist` operands, so they move above that band (`##` at
+    /// 6/7, a repetition at 8) and below `||` (13), keeping their order and
+    /// associativity: `a ##1 x ? b : c` is `a ##1 (x ? b : c)` and
+    /// `a -> b [*2]` is `(a -> b) [*2]`.
+    fn sva_expr_bp(&self, (l_bp, r_bp): (u8, u8)) -> (u8, u8) {
+        if self.in_sva_seq {
+            (l_bp + 8, r_bp + 8)
+        } else {
+            (l_bp, r_bp)
+        }
+    }
+
     fn infix_bp(&self, no_arrow: bool) -> Option<(BinaryOp, u8, u8)> {
         let kind = self.current_kind();
         match kind {
@@ -3630,8 +3647,14 @@ impl<'a> Parser<'a> {
             // Logical implication / equivalence (IEEE 1800-2017 Table
             // 11-2): lowest-precedence binary ops, below `||`, above the
             // ternary. `->` is right-associative.
-            TokenKind::Arrow if !no_arrow => Some((BinaryOp::LogImplies, 2, 1)),
-            TokenKind::LogEquiv => Some((BinaryOp::LogEquiv, 1, 2)),
+            TokenKind::Arrow if !no_arrow => {
+                let (l_bp, r_bp) = self.sva_expr_bp((2, 1));
+                Some((BinaryOp::LogImplies, l_bp, r_bp))
+            }
+            TokenKind::LogEquiv => {
+                let (l_bp, r_bp) = self.sva_expr_bp((1, 2));
+                Some((BinaryOp::LogEquiv, l_bp, r_bp))
+            }
             TokenKind::LogOr => Some((BinaryOp::LogOr, 13, 14)),
             TokenKind::LogAnd => Some((BinaryOp::LogAnd, 15, 16)),
             TokenKind::BitOr => Some((BinaryOp::BitOr, 17, 18)),
