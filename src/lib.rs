@@ -17,7 +17,7 @@ mod stdio;
 // opts out with `default-features = false`.
 #[cfg(feature = "mimalloc-allocator")]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: alloc_trace::Tracing<mimalloc::MiMalloc> = alloc_trace::Tracing(mimalloc::MiMalloc);
 
 #[cfg(feature = "mimalloc-allocator")]
 unsafe extern "C" {
@@ -73,6 +73,7 @@ pub(crate) fn elab_phase(label: &str, since: &mut std::time::Instant) {
 }
 
 mod ast_intern;
+pub mod alloc_trace;
 pub mod oom_trace;
 pub mod bits2;
 pub mod decl_types;
@@ -321,7 +322,11 @@ pub use value::Value;
 /// \x77 retains primitive drive strengths and distinguishes supply and unresolved nets.
 /// \x78 records member signals for bounded unpacked structure-array input and output ports
 ///         (§7.2.2, §7.4.2, §7.6, §23.2.2.3, §23.3.3.2–§23.3.3.3, §23.3.3.5).
-/// \x79 retains Chapter 6 forward-typedef kinds, explicit `#()` spec flags, UDN resolver scopes, and `interconnect` per-element types.
+/// \x79 retains Chapter 6 forward-typedef kinds, explicit `#()` spec flags, UDN resolver scopes,
+///         `interconnect` per-element types, and adds `wildcard_assoc_arrays`,
+///         `assoc_key_struct_types` and their class counterparts, `CollShape::queue_bounds`,
+///         `TypeQueryDims::is_string`, mixed fixed and dynamic array shapes and bulk array-copy
+///         continuous assignments (§7.4–§7.11, aionhw/xezim#1661–#1664).
 pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x79";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
@@ -927,6 +932,17 @@ pub fn elab_diag_capture_begin() {
 /// Stop capturing and return the captured messages (empty if not capturing).
 pub fn elab_diag_capture_take() -> Vec<String> {
     ELAB_DIAG_SINK.with(|c| c.borrow_mut().take().unwrap_or_default())
+}
+
+/// Print a parser warning and record it like an elaboration diagnostic, so
+/// a warm design-cache hit, which skips parsing too, replays it.
+fn parse_warning(msg: String) {
+    eprintln!("{}", msg);
+    ELAB_DIAG_SINK.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut() {
+            v.push(msg);
+        }
+    });
 }
 
 /// How many times one KIND of elaboration diagnostic is reported before the
@@ -1682,10 +1698,15 @@ fn parse_and_elaborate_multi_traced(
             shown.push(diagnostics::Severity::Info);
         }
         for sev in shown {
+            let warning = sev == diagnostics::Severity::Warning;
             for w in render_parse_diagnostics(&diags, sev, &preprocessed, line_map.as_ref(), label)
             {
                 progress_clear();
-                eprintln!("{}", w);
+                if warning {
+                    parse_warning(w);
+                } else {
+                    eprintln!("{}", w);
+                }
             }
         }
         if compile_verbose() {

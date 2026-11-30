@@ -2069,6 +2069,158 @@ impl Value {
         }
     }
 
+    /// Build a 4-state value from little-endian value and x/z word slices.
+    pub fn from_val_xz_words(v: &[u64], x: &[u64], width: u32, signed: bool) -> Value {
+        if width <= 64 {
+            let mut val = Value::from_inline(
+                v.first().copied().unwrap_or(0),
+                x.first().copied().unwrap_or(0),
+                width,
+            );
+            val.is_signed = signed;
+            return val;
+        }
+        let n = ValueStorage::wide_nwords(width);
+        let mut val = vec![0u64; n];
+        let mut xz = vec![0u64; n];
+        let vn = v.len().min(n);
+        val[..vn].copy_from_slice(&v[..vn]);
+        let xn = x.len().min(n);
+        xz[..xn].copy_from_slice(&x[..xn]);
+        val[n - 1] &= ValueStorage::top_word_mask(width);
+        xz[n - 1] &= ValueStorage::top_word_mask(width);
+        let storage = if xz.iter().any(|&w| w != 0) {
+            let mut buf = vec![0u64; 2 * n].into_boxed_slice();
+            buf[..n].copy_from_slice(&val);
+            buf[n..].copy_from_slice(&xz);
+            ValueStorage::Wide4State(buf)
+        } else {
+            ValueStorage::Wide2State(val.into_boxed_slice())
+        };
+        Value {
+            storage,
+            width,
+            is_signed: signed,
+            is_real: false,
+            is_fill: false,
+        }
+    }
+
+    /// Extract little-endian value and x/z words from `self` into `out_val` and
+    /// `out_xz` (whose length must match `ValueStorage::wide_nwords(self.width)`).
+    pub fn write_val_xz_words(&self, out_val: &mut [u64], out_xz: &mut [u64]) {
+        match &self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => {
+                if !out_val.is_empty() {
+                    out_val[0] = *val_bits;
+                    out_xz[0] = *xz_bits;
+                }
+                for w in out_val.iter_mut().skip(1) {
+                    *w = 0;
+                }
+                for w in out_xz.iter_mut().skip(1) {
+                    *w = 0;
+                }
+            }
+            ValueStorage::Wide2State(val) => {
+                for (i, w) in out_val.iter_mut().enumerate() {
+                    *w = val.get(i).copied().unwrap_or(0);
+                }
+                for w in out_xz.iter_mut() {
+                    *w = 0;
+                }
+            }
+            ValueStorage::Wide4State(buf) => {
+                let n = buf.len() / 2;
+                let (val, xz) = buf.split_at(n);
+                for (i, w) in out_val.iter_mut().enumerate() {
+                    *w = val.get(i).copied().unwrap_or(0);
+                }
+                for (i, w) in out_xz.iter_mut().enumerate() {
+                    *w = xz.get(i).copied().unwrap_or(0);
+                }
+            }
+            ValueStorage::Bytes(bytes) => {
+                let width = (bytes.len() * 8) as u32;
+                let nwords = ValueStorage::wide_nwords(width);
+                for (i, w) in out_val.iter_mut().enumerate() {
+                    *w = if i < nwords {
+                        ValueStorage::bytes_word(bytes, i)
+                    } else {
+                        0
+                    };
+                }
+                for w in out_xz.iter_mut() {
+                    *w = 0;
+                }
+            }
+        }
+    }
+
+    /// Convert X/Z bits to `0` at every position where `mask` is `1`,
+    /// returning `true` if any bit changed.
+    pub fn clear_xz_with_mask(&mut self, mask: &Value) -> bool {
+        if self.is_real || mask.is_real || !self.has_xz() {
+            return false;
+        }
+        // `self` is Inline or Wide4State here (Wide2State/Bytes carry no X/Z).
+        // mask_known_word yields the known-1 word of `mask` at word index `i`.
+        macro_rules! mask_known_word {
+            ($i:expr) => {{
+                match &mask.storage {
+                    ValueStorage::Inline { val_bits, xz_bits } => {
+                        if $i == 0 {
+                            *val_bits & !*xz_bits
+                        } else {
+                            0
+                        }
+                    }
+                    ValueStorage::Wide2State(val) => val.get($i).copied().unwrap_or(0),
+                    ValueStorage::Wide4State(buf) => {
+                        let h = buf.len() / 2;
+                        let v = buf.get($i).copied().unwrap_or(0);
+                        let x = buf.get(h + $i).copied().unwrap_or(0);
+                        v & !x
+                    }
+                    ValueStorage::Bytes(bytes) => {
+                        if $i == 0 {
+                            ValueStorage::bytes_word(bytes, 0)
+                        } else {
+                            0
+                        }
+                    }
+                }
+            }};
+        }
+        let mut changed = false;
+        match &mut self.storage {
+            ValueStorage::Inline { val_bits: dv, xz_bits: dx } => {
+                let m = mask_known_word!(0);
+                let cleared = *dx & m;
+                if cleared != 0 {
+                    *dv &= !cleared;
+                    *dx &= !cleared;
+                    changed = true;
+                }
+            }
+            ValueStorage::Wide4State(buf) => {
+                let n = buf.len() / 2;
+                let (val, xz) = buf.split_at_mut(n);
+                for i in 0..n {
+                    let m = mask_known_word!(i);
+                    let cleared = xz[i] & m;
+                    if cleared != 0 {
+                        val[i] &= !cleared;
+                        xz[i] &= !cleared;
+                        changed = true;
+                    }
+                }
+            }
+            ValueStorage::Wide2State(_) | ValueStorage::Bytes(_) => {}
+        }
+        changed
+    }
+
     #[inline]
     pub fn has_xz(&self) -> bool {
         match &self.storage {
