@@ -3463,6 +3463,13 @@ pub struct ElaboratedModule {
     /// `source_texts`.
     #[serde(skip)]
     pub source_line_maps: Vec<Option<sv_parser::source_map::LineMap>>,
+    /// The `-v`/`-y` library files elaboration adopted definitions from, in
+    /// adoption order (`crate::adopted_lib_files`), with the text each was
+    /// preprocessed to. Serialized so that a run that loads the design
+    /// instead of elaborating it (a design-cache hit) can restore that
+    /// record with `crate::restore_adopted_libs` and see the same library
+    /// definitions as the run that elaborated it (aionhw/xezim#1723).
+    pub adopted_libs: Vec<crate::AdoptedLib>,
 }
 
 /// A `tran` / `tranif0` / `tranif1` primitive: two terminals and an optional
@@ -3779,6 +3786,7 @@ impl ElaboratedModule {
             src_file_of_module: HashMap::default(),
             source_orig_lines: Vec::new(),
             source_line_maps: Vec::new(),
+            adopted_libs: Vec::new(),
         }
     }
 

@@ -1113,6 +1113,55 @@ pub fn adopted_lib_files() -> Vec<(std::path::PathBuf, Vec<String>)> {
         .unwrap_or_default()
 }
 
+/// One adopted library file as `ElaboratedModule::adopted_libs` keeps it:
+/// the `adopted_lib_files` entry and the `preprocess_adopted_lib` text.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AdoptedLib {
+    /// The file's path, as text (a path that is not UTF-8 is kept lossily
+    /// rather than failing the artifact write).
+    pub path: String,
+    pub modules: Vec<String>,
+    pub text: Option<std::sync::Arc<str>>,
+}
+
+/// The adopted-library record of the last elaboration with its texts, in
+/// adoption order. The texts are shared, not copied.
+fn adopted_lib_records() -> Vec<AdoptedLib> {
+    let files = adopted_lib_files();
+    let texts = adopted_lib_texts_cell().lock().ok();
+    files
+        .into_iter()
+        .map(|(path, modules)| {
+            let text = texts.as_ref().and_then(|t| t.get(&path).cloned().flatten());
+            AdoptedLib {
+                path: path.to_string_lossy().into_owned(),
+                modules,
+                text,
+            }
+        })
+        .collect()
+}
+
+/// Make `libs` the adopted-library record, as if the elaboration that
+/// produced them had just run: a design loaded from the design cache then
+/// answers `adopted_lib_files` and `preprocess_adopted_lib` as the run that
+/// elaborated it did (aionhw/xezim#1723).
+pub fn restore_adopted_libs(libs: &[AdoptedLib]) {
+    clear_adopted_libs();
+    if let Ok(mut v) = adopted_lib_files_cell().lock() {
+        v.extend(
+            libs.iter()
+                .map(|l| (std::path::PathBuf::from(&l.path), l.modules.clone())),
+        );
+    }
+    if let Ok(mut t) = adopted_lib_texts_cell().lock() {
+        t.extend(
+            libs.iter()
+                .map(|l| (std::path::PathBuf::from(&l.path), l.text.clone())),
+        );
+    }
+}
+
 /// The text each adopted library file's definitions were parsed from, as
 /// `-v`/`-y` indexing preprocessed it (§22.5.1: from the macros its
 /// `LibraryMacroCarry` mode starts it from), or `None` when that
@@ -1923,6 +1972,7 @@ fn parse_and_elaborate_multi_traced(
             .unwrap_or_default(),
     };
     elab.source_orig_lines.extend(extra_orig_lines);
+    elab.adopted_libs = adopted_lib_records();
     Ok((defs, elab))
 }
 
