@@ -4600,6 +4600,85 @@ mod real_relational_tests;
 
 #[cfg(test)]
 mod tests {
+    /// §11.4.3 Table 11-4 and §11.8.1: use the declared bits and both operand signs.
+    #[test]
+    fn power_negative_integral_exponents() {
+        use super::*;
+
+        fn signed(mut v: Value) -> Value {
+            v.is_signed = true;
+            v
+        }
+
+        fn check(base: Value, exp: &Value, expected: Value) {
+            let actual = base.power(exp);
+            assert_eq!(actual.width, base.width);
+            assert_eq!(actual.is_signed, base.is_signed && exp.is_signed);
+            assert_eq!(actual.case_eq(&expected).to_u64(), Some(1));
+        }
+
+        let odd = signed(Value::from_u64(13, 4));
+        let even = signed(Value::from_u64(14, 4));
+        for width in [1, 4, 8, 32, 64, 65, 128, 256, 4097] {
+            let zero = Value::zero(width);
+            let one = Value::from_u64(1, width);
+            let ones = Value::all_ones(width);
+            for base in [zero.clone(), signed(zero.clone())] {
+                check(base, &odd, Value::new(width));
+            }
+            check(one.clone(), &odd, one.clone());
+            check(signed(ones.clone()), &odd, ones.clone());
+            check(signed(ones.clone()), &even, one.clone());
+            if width > 1 {
+                check(signed(one.clone()), &odd, one);
+                check(ones, &odd, zero.clone());
+                check(Value::from_u64(2, width), &odd, zero.clone());
+                check(signed(Value::from_u64(2, width)), &odd, zero);
+            }
+        }
+
+        let wide_zero = Value::zero(128);
+        let wide_one = Value::from_u64(1, 128);
+        let wide_odd = signed(Value::all_ones(128));
+        let wide_even = signed(Value::from_u128(u128::MAX << 64, 128));
+        check(wide_zero.clone(), &wide_odd, Value::new(128));
+        check(Value::zero(32), &wide_even, Value::new(32));
+        check(Value::from_u64(5, 128), &wide_odd, wide_zero.clone());
+        for low in [0, 1] {
+            let base = Value::from_u128((1 << 64) | low, 128);
+            check(base, &wide_odd, wide_zero.clone());
+        }
+        check(signed(Value::all_ones(128)), &wide_even, wide_one.clone());
+        check(wide_zero.clone(), &Value::zero(1), wide_one);
+        check(wide_zero.clone(), &Value::from_u64(1, 1), wide_zero);
+        check(
+            Value::from_u64(2, 128),
+            &Value::from_u64(100, 8),
+            Value::from_u128(1 << 100, 128),
+        );
+        let mut wide_positive = signed(Value::from_u64(u64::MAX, 128));
+        wide_positive.set_bit(64, LogicBit::One);
+        check(Value::zero(32), &wide_positive, Value::zero(32));
+        check(
+            signed(Value::all_ones(32)),
+            &wide_positive,
+            Value::all_ones(32),
+        );
+        check(Value::all_ones(64), &wide_positive, Value::all_ones(64));
+        let wide_pos_odd = signed(Value::from_u128((1u128 << 63) | 1, 65));
+        let wide_pos_even = signed(Value::from_u128(1u128 << 63, 65));
+        check(
+            signed(Value::all_ones(32)),
+            &wide_pos_odd,
+            Value::all_ones(32),
+        );
+        check(
+            signed(Value::all_ones(32)),
+            &wide_pos_even,
+            Value::from_u64(1, 32),
+        );
+    }
+
     /// §11.4.9: every reduction against a bit-by-bit model, on widths that
     /// straddle the inline/wide boundary and 4-state contents.
     #[test]
