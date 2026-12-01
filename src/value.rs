@@ -4632,7 +4632,7 @@ mod tests {
         fn check(base: Value, exp: &Value, expected: Value) {
             let actual = base.power(exp);
             assert_eq!(actual.width, base.width);
-            assert_eq!(actual.is_signed, base.is_signed && exp.is_signed);
+            assert_eq!(actual.is_signed, base.is_signed);
             assert_eq!(actual.case_eq(&expected).to_u64(), Some(1));
         }
 
@@ -4696,6 +4696,47 @@ mod tests {
             &wide_pos_even,
             Value::from_u64(1, 32),
         );
+    }
+
+    /// §11.8.1 Table 11-21: the base alone types a power (the exponent is
+    /// self-determined); §11.4.3: every bit of the exponent counts.
+    #[test]
+    fn power_type_and_full_width_exponent() {
+        use super::*;
+
+        fn signed(mut v: Value) -> Value {
+            v.is_signed = true;
+            v
+        }
+
+        // (-2) ** 2'd3 is -8, and an unsigned base stays unsigned under a signed
+        // exponent (8'd2 ** 4'sd3 is 8).
+        let r = signed(Value::from_u64(0xffff_fffe, 32)).power(&Value::from_u64(3, 2));
+        assert!(r.is_signed);
+        assert_eq!(r.to_u64(), Some(0xffff_fff8));
+        let r = Value::from_u64(2, 8).power(&signed(Value::from_u64(3, 4)));
+        assert!(!r.is_signed);
+        assert_eq!(r.to_u64(), Some(8));
+        let r = signed(Value::from_u64(1, 8)).power(&Value::new(4));
+        assert!(r.is_signed && r.has_xz());
+
+        // An exponent of 2^64 is not 0: 2 ** 2^64 wraps to 0, 3 ** 2^64 is
+        // 1 modulo 2^32, and 3 ** (2^64 + 1) is 3.
+        let e64 = Value::from_u128(1 << 64, 128);
+        let e64_1 = Value::from_u128((1 << 64) | 1, 128);
+        assert_eq!(Value::from_u64(2, 32).power(&e64).to_u64(), Some(0));
+        assert_eq!(Value::from_u64(3, 32).power(&e64).to_u64(), Some(1));
+        assert_eq!(Value::from_u64(3, 32).power(&e64_1).to_u64(), Some(3));
+        assert_eq!(Value::from_u64(2, 256).power(&e64), Value::zero(256));
+        assert_eq!(Value::from_u64(1, 256).power(&e64_1), Value::from_u64(1, 256));
+        // Parity past the old 4096-step cap: 3 ** 5001 = 0xe3 modulo 2^8.
+        assert_eq!(
+            Value::from_u64(3, 8).power(&Value::from_u64(5001, 32)).to_u64(),
+            Some(0xe3)
+        );
+        let mut top = Value::zero(256);
+        top.set_bit(255, LogicBit::One);
+        assert_eq!(Value::from_u64(2, 256).power(&Value::from_u64(255, 16)), top);
     }
 
     /// §11.4.9: every reduction against a bit-by-bit model, on widths that
