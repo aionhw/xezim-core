@@ -329,7 +329,13 @@ pub use value::Value;
 ///         operands as `inside` (§16.9.2, §16.14.2, aionhw/xezim#1692); rounds `shortreal`
 ///         parameter values to binary32 and resolves an instance's bare type names outside the
 ///         instantiating module's types (§6.12, §6.20.2, §23.2, aionhw/xezim#1687).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7a";
+/// \x7b invalidates elaborated constants affected by integral powers (negative and wide
+///         exponents, base-typed results), typedef-typed parameters and the signedness of
+///         struct-parameter member constants (§6.20.2, §7.2.1, §11.4.3, §11.8.1,
+///         aionhw/xezim#1725); drops the `Void` placeholder of a forward class declaration from
+///         the type tables (§6.18, aionhw/xezim#1722); keeps the adopted `-v`/`-y` library files
+///         and their texts in the elaborated design (§37.17, aionhw/xezim#1723).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7b";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
