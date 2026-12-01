@@ -2885,6 +2885,31 @@ impl Value {
         }
     }
 
+    /// `base ** exp` by square-and-multiply, `exp` as little-endian words
+    /// read up to its highest set bit; `mul` multiplies modulo the width.
+    fn pow_words<T>(mut base: T, one: T, exp: &[u64], mul: impl Fn(&T, &T) -> T) -> T {
+        let mut acc = one;
+        let Some(top) = exp.iter().rposition(|&w| w != 0) else {
+            return acc;
+        };
+        for (i, &word) in exp[..=top].iter().enumerate() {
+            let bits = if i == top {
+                64 - word.leading_zeros()
+            } else {
+                64
+            };
+            for b in 0..bits {
+                if (word >> b) & 1 == 1 {
+                    acc = mul(&acc, &base);
+                }
+                if i != top || b + 1 != bits {
+                    base = mul(&base, &base);
+                }
+            }
+        }
+        acc
+    }
+
     pub fn power(&self, other: &Value) -> Value {
         if self.is_real || other.is_real {
             return Value::from_f64(self.to_f64().powf(other.to_f64()));
@@ -2927,43 +2952,35 @@ impl Value {
             v.is_signed = result_signed;
             v
         } else {
-            // Square-and-multiply modulo 2^width (in u128 for widths <= 128 so
-            // wide results like `2**100` survive and odd exponents keep parity).
-            let exp = other.to_u64().unwrap_or(0);
-            if self.width > 128 {
-                // Square-and-multiply modulo 2^width.
-                let mut base = self.arith_words(self.width, false);
-                let mut acc = vec![0u64; base.len()];
-                acc[0] = 1;
-                let mut e = exp;
-                while e != 0 {
-                    if e & 1 == 1 {
-                        acc = Self::words_mul(&acc, &base);
-                    }
-                    e >>= 1;
-                    if e != 0 {
-                        base = Self::words_mul(&base, &base);
-                    }
+            // Square-and-multiply modulo 2^width over every bit of the
+            // self-determined exponent (§11.4.3): its low 64 bits alone made
+            // `2 ** (128'd1 << 64)` read 1. A u128 accumulator keeps wide
+            // results like `2**100` for widths <= 128.
+            let inline_exp;
+            let wide_exp;
+            let exp: &[u64] = match &other.storage {
+                ValueStorage::Inline { val_bits, .. } => {
+                    inline_exp = [*val_bits & Self::mask(other.width)];
+                    &inline_exp
                 }
+                ValueStorage::Wide(_) => {
+                    wide_exp = other.arith_words(other.width, false);
+                    &wide_exp
+                }
+            };
+            if self.width > 128 {
+                let mut one = vec![0u64; WidePlanes::nwords(self.width)];
+                one[0] = 1;
+                let base = self.arith_words(self.width, false);
+                let acc = Self::pow_words(base, one, exp, |a, b| Self::words_mul(a, b));
                 let mut v = Value::from_words(&acc, self.width);
                 v.is_signed = result_signed;
                 return v;
             }
-            let mut base = self.to_u128();
-            let mut r: u128 = 1;
-            let mut e = exp;
-            while e != 0 {
-                if e & 1 == 1 {
-                    r = r.wrapping_mul(base);
-                }
-                e >>= 1;
-                if e != 0 {
-                    base = base.wrapping_mul(base);
-                }
-            }
+            let r = Self::pow_words(self.to_u128(), 1u128, exp, |a, b| a.wrapping_mul(*b));
             let mut v = Value::from_u128(r, self.width);
             v.is_signed = result_signed;
-            return v;
+            v
         }
     }
 
