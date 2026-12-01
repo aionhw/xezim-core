@@ -2181,6 +2181,13 @@ pub(super) fn inline_instantiation_items(
                                         val = pv;
                                     }
                                     sub_local_params.insert(assign.name.name.clone(), val);
+                                    register_struct_member_constants(
+                                        &mut sub_local_params,
+                                        &assign.name.name,
+                                        data_type,
+                                        &elab.typedefs,
+                                        &elab.typedef_types,
+                                    );
                                 }
                             } else if assign.dimensions.is_empty() {
                                 // §7.2.1: an OVERRIDDEN parameter skips the
@@ -2242,6 +2249,13 @@ pub(super) fn inline_instantiation_items(
                                 if let Some(v) = conv {
                                     sub_local_params.insert(assign.name.name.clone(), v);
                                 }
+                                register_struct_member_constants(
+                                    &mut sub_local_params,
+                                    &assign.name.name,
+                                    data_type,
+                                    &elab.typedefs,
+                                    &elab.typedef_types,
+                                );
                             }
                         }
                     }
@@ -2705,8 +2719,12 @@ pub(super) fn inline_instantiation_items(
                 // register the field layout under the SCOPED name so runtime
                 // member selects (`C.a` inside the instance → "c0.C" + field
                 // slice) resolve; without it they read x.
-                let mut struct_member_entries: Vec<(String, Value, Vec<(String, u32, u32)>)> =
-                    Vec::new();
+                let mut struct_member_entries: Vec<(
+                    String,
+                    Value,
+                    Vec<(String, u32, u32)>,
+                    Vec<bool>,
+                )> = Vec::new();
                 for p_decl in
                     sub_mod
                         .params()
@@ -2750,6 +2768,11 @@ pub(super) fn inline_instantiation_items(
                             &elab.typedef_types,
                         ) {
                             if !fields.is_empty() {
+                                let signs = struct_member_signs(
+                                    inlined.as_ref().unwrap_or(data_type),
+                                    &fields,
+                                    &elab.typedef_types,
+                                );
                                 for assign in assignments {
                                     let scoped = cat2(&inst_prefix, &assign.name.name);
                                     // §6.20.2: each member is a constant of
@@ -2768,11 +2791,13 @@ pub(super) fn inline_instantiation_items(
                                             &scoped,
                                             &val,
                                             &fields,
+                                            &signs,
                                         );
                                         struct_member_entries.push((
                                             assign.name.name.clone(),
                                             val,
                                             fields.clone(),
+                                            signs.clone(),
                                         ));
                                     }
                                     elab.packed_struct_fields.insert(scoped, fields.clone());
@@ -2782,7 +2807,7 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                 }
-                for (name, val, fields) in struct_member_entries {
+                for (name, val, fields, signs) in struct_member_entries {
                     register_struct_param_members(
                         |k, v| {
                             params_insert_traced(&mut sub_merged_params, line!(), k, v);
@@ -2790,6 +2815,7 @@ pub(super) fn inline_instantiation_items(
                         &name,
                         &val,
                         &fields,
+                        &signs,
                     );
                 }
                 let mut inst_flat_cache = FlattenStructCache::default();
@@ -7573,4 +7599,36 @@ pub(super) fn inline_instantiation_items(
         }
     }
     Ok(())
+}
+
+/// §6.20.2, §7.2.1: the `name.member` constants of a struct-typed parameter
+/// of an instance being bound, each with its member's own signedness, so a
+/// later parameter of the same instance (`localparam int N = H.c < 0;`) reads
+/// the member instead of an unsigned slice of `name`.
+fn register_struct_member_constants(
+    params: &mut HashMap<String, Value>,
+    name: &str,
+    data_type: &DataType,
+    typedefs: &HashMap<String, u32>,
+    typedef_types: &HashMap<String, DataType>,
+) {
+    let Some(fields) = flatten_struct_fields(data_type, params, typedefs, typedef_types) else {
+        return;
+    };
+    if fields.is_empty() {
+        return;
+    }
+    let Some(whole) = params.get(name).cloned() else {
+        return;
+    };
+    let signs = struct_member_signs(data_type, &fields, typedef_types);
+    register_struct_param_members(
+        |k, v| {
+            params.insert(k, v);
+        },
+        name,
+        &whole,
+        &fields,
+        &signs,
+    );
 }

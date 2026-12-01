@@ -575,6 +575,7 @@ fn register_bare_struct_param(elab: &mut ElaboratedModule, name: &str, data_type
     }
     tls_register_struct_layout(name, &fields);
     if let Some(v) = elab.parameters.get(name).cloned() {
+        let signs = struct_member_signs(data_type, &fields, &elab.typedef_types);
         register_struct_param_members(
             |k, v| {
                 elab.set_param(line!(), k, v);
@@ -582,6 +583,7 @@ fn register_bare_struct_param(elab: &mut ElaboratedModule, name: &str, data_type
             name,
             &v,
             &fields,
+            &signs,
         );
     }
     register_struct_member_elem_widths(name, data_type, &elab.parameters, &elab.typedef_types);

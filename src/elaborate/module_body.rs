@@ -3981,14 +3981,30 @@ pub fn elaborate_module_with_defs(
                             }
                         }
 
+                        if !elab.parameters.contains_key(&assign.name.name) {
+                            elab.set_param(line!(), assign.name.name.clone(), val.clone());
+                        }
                         if let Some(fields) = struct_fields {
                             tls_register_struct_layout(&assign.name.name, &fields);
+                            // §6.20.2, §7.2.1: `P.member` is a constant of the
+                            // member's own type, as for a header parameter; a
+                            // slice of `P` read a signed member as unsigned.
+                            if let Some(whole) = elab.parameters.get(&assign.name.name).cloned() {
+                                let signs =
+                                    struct_member_signs(data_type, &fields, &elab.typedef_types);
+                                register_struct_param_members(
+                                    |k, v| {
+                                        elab.set_param(line!(), k, v);
+                                    },
+                                    &assign.name.name,
+                                    &whole,
+                                    &fields,
+                                    &signs,
+                                );
+                            }
                             elab.packed_struct_fields
                                 .entry(assign.name.name.clone())
                                 .or_insert(fields);
-                        }
-                        if !elab.parameters.contains_key(&assign.name.name) {
-                            elab.set_param(line!(), assign.name.name.clone(), val.clone());
                         }
 
                         // Also add as a signal so it can be read in expressions

@@ -312,20 +312,23 @@ pub(crate) fn param_trace(site: &str, key: &str, detail: &str) {
 /// Register each member of a packed-struct parameter under its dotted name
 /// (`Cfg.VLEN`), sliced out of the struct's packed value. Nested members
 /// come flattened (`A.B`), so the key is simply `<param>.<member path>`.
+/// §7.2.1: a member keeps its own declared signedness (`signs`, from
+/// `struct_member_signs`); the slice alone read `Cfg.M < 0` of a signed
+/// member as false.
 fn register_struct_param_members(
     mut insert: impl FnMut(String, Value),
     key: &str,
     val: &Value,
     fields: &[(String, u32, u32)],
+    signs: &[bool],
 ) {
-    for (member, off, w) in fields {
+    for (i, (member, off, w)) in fields.iter().enumerate() {
         if *w == 0 || off + w > val.width {
             continue;
         }
-        insert(
-            format!("{}.{}", key, member),
-            val.range_select((off + w - 1) as usize, *off as usize),
-        );
+        let mut v = val.range_select((off + w - 1) as usize, *off as usize);
+        v.is_signed = signs.get(i).copied().unwrap_or(false);
+        insert(format!("{}.{}", key, member), v);
     }
 }
 
