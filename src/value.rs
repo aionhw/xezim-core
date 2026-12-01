@@ -2889,13 +2889,15 @@ impl Value {
         if self.is_real || other.is_real {
             return Value::from_f64(self.to_f64().powf(other.to_f64()));
         }
+        // §11.8.1, Table 11-21: the exponent is self-determined, so the base
+        // alone gives the result its type — `(-2) ** 2'd3` is -8, not
+        // 4294967288; the exponent's sign only says whether it is negative.
+        let result_signed = self.is_signed;
         if self.has_xz() || other.has_xz() {
-            return Value::new(self.width);
+            let mut v = Value::new(self.width);
+            v.is_signed = result_signed;
+            return v;
         }
-        // §11.8.1: the result of `**` is signed iff BOTH operands are signed.
-        // (Without this the two's-complement bits are right but the result reads
-        // as unsigned — `(-2)**3` prints 4294967288 instead of -8.)
-        let result_signed = self.is_signed && other.is_signed;
         // §11.4.3 Table 11-4: classify the base and exponent at their full widths.
         if other.is_signed
             && other.width != 0
