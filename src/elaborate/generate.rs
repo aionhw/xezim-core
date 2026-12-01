@@ -4,10 +4,10 @@ use super::*;
 /// expression — a parameter, a negative number, `$low(a)` — folded against
 /// the enclosing parameters (outer genvars included); the parser could only
 /// fold a plain literal, so every other start silently began at 0.
-pub fn generate_for_start(gf: &GenerateFor, params: &HashMap<String, Value>) -> i64 {
+pub fn generate_for_start<P: ParamLookup>(gf: &GenerateFor, params: &P) -> i64 {
     gf.init
         .as_ref()
-        .and_then(|e| const_eval_i64_with_params(e, Some(params)))
+        .and_then(|e| const_eval_i64_with_params_env(e, Some(params)))
         .unwrap_or(gf.init_val)
 }
 
