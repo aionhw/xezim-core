@@ -60,6 +60,7 @@ fn initial_assignment(name: &Identifier, value: Expression) -> ModuleItem {
         ),
         span: name.span,
         gen_scope: String::new(),
+        label_decls: Vec::new(),
     }))
 }
 

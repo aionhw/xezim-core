@@ -177,6 +177,11 @@ pub(super) fn visit_renamed_decls(
             // and rename names declared in the unconditional bodies, since a
             // nested generate-if may declare a name that the parent's other
             // siblings reference.
+            // §9.3.4, §27.6: a procedure's named block is a name of the
+            // block, so a path through it (`blk.v`) takes the block's path.
+            ModuleItem::InitialConstruct(c) => visit_process_labels(&c.stmt, &c.label_decls, visit),
+            ModuleItem::AlwaysConstruct(c) => visit_process_labels(&c.stmt, &c.label_decls, visit),
+            ModuleItem::FinalConstruct(c) => visit_process_labels(&c.stmt, &c.label_decls, visit),
             ModuleItem::GenerateRegion(gr) => visit_renamed_decls(&gr.items, visit),
             // §27.6: a nested block's label is a name of the block, so a path
             // through it (`h.V`) takes the block's path like a declaration.
@@ -220,6 +225,25 @@ fn visit_block_label(
     if let Some(l) = label.filter(|_| decl.as_decl().is_some()) {
         visit(l, decl, DeclKind::Label);
     }
+}
+
+/// The labels a procedure's body declares in the enclosing scope, with the
+/// declarations the binder found for them.
+fn visit_process_labels(
+    stmt: &Statement,
+    decls: &[Bound],
+    visit: &mut dyn FnMut(&str, Bound, DeclKind),
+) {
+    if decls.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    crate::scope_tree::for_each_block_label(stmt, &mut |l| {
+        if let Some(d) = decls.get(i) {
+            visit_block_label(Some(&l.name), *d, visit);
+        }
+        i += 1;
+    });
 }
 
 /// The implicit nets of a generate block (`Bound::block_implicit_net`) that
@@ -551,12 +575,14 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
             stmt: gen_stmt(&ac.stmt),
             span: ac.span,
             gen_scope: ac.gen_scope.clone(),
+            label_decls: ac.label_decls.clone(),
         })),
         ModuleItem::InitialConstruct(ic) => {
             ModuleItem::InitialConstruct(Box::new(InitialConstruct {
                 stmt: gen_stmt(&ic.stmt),
                 span: ic.span,
                 gen_scope: ic.gen_scope.clone(),
+                label_decls: ic.label_decls.clone(),
             }))
         }
         // §27.4/§16.14.1: assertion predicates and actions refer to this
@@ -1331,6 +1357,7 @@ pub(super) fn assertion_item_in_gen_scope(item: &mut ModuleItem, scope: &str) {
             stmt,
             span,
             gen_scope: scope.to_string(),
+            label_decls: Vec::new(),
         }));
     }
 }
