@@ -1300,6 +1300,10 @@ pub struct InitialConstruct {
 pub struct FinalConstruct {
     pub stmt: Statement,
     pub span: Span,
+    /// §21.2.1.7, §27.6: generate block scope prefix, as for an initial
+    /// procedure.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub gen_scope: String,
 }
 
 #[derive(Debug, Clone)]

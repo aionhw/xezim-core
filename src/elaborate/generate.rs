@@ -159,6 +159,7 @@ fn stamp_gen_scope(items: &mut [ModuleItem], scope: &str) {
         match item {
             ModuleItem::AlwaysConstruct(ac) => stamp(&mut ac.gen_scope),
             ModuleItem::InitialConstruct(ic) => stamp(&mut ic.gen_scope),
+            ModuleItem::FinalConstruct(fc) => stamp(&mut fc.gen_scope),
             ModuleItem::AssertionItem(_) => assertion_item_in_gen_scope(item, scope),
             ModuleItem::GenerateRegion(gr) => stamp_gen_scope(&mut gr.items, scope),
             ModuleItem::GenerateIf(gi) => {

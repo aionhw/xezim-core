@@ -1198,8 +1198,9 @@ pub(super) fn gen_scope_name(label: Option<&String>, implicit: &str) -> String {
 /// in an already-flattened item list. Declarations, assigns and processes are
 /// left alone: xezim's flattening keeps those in the parent namespace.
 ///
-/// Also sets the `gen_scope` field on AlwaysConstruct and InitialConstruct
-/// so that %m reports the full hierarchical path including generate block names.
+/// Also sets the `gen_scope` field on AlwaysConstruct, InitialConstruct and
+/// FinalConstruct so that %m reports the full hierarchical path including
+/// generate block names.
 /// `index` is a generate-for block's loop index, recorded on its instances.
 pub(super) fn prefix_gen_scope(items: &mut [ModuleItem], scope: &str, index: Option<i64>) {
     // §23.10.1: a `defparam` of the block names its targets from the block,
@@ -1264,6 +1265,13 @@ pub(super) fn prefix_gen_scope(items: &mut [ModuleItem], scope: &str, index: Opt
                     scope.to_string()
                 } else {
                     format!("{}.{}", scope, ic.gen_scope)
+                };
+            }
+            ModuleItem::FinalConstruct(fc) => {
+                fc.gen_scope = if fc.gen_scope.is_empty() {
+                    scope.to_string()
+                } else {
+                    format!("{}.{}", scope, fc.gen_scope)
                 };
             }
             ModuleItem::AssertionItem(_) => assertion_item_in_gen_scope(item, scope),

@@ -7388,10 +7388,16 @@ pub(super) fn inline_instantiation_items(
                             &pend_ctx.local_names,
                             &pend_ctx.interface_map,
                         );
-                        elab.final_blocks.push(InitialBlock {
-                            stmt,
-                            scope: pend_ctx.prefix.trim_end_matches('.').to_string(),
-                        });
+                        // §27.6: inside a generate block, the block's scope
+                        // follows the instance path.
+                        let mut scope = pend_ctx.prefix.trim_end_matches('.').to_string();
+                        if !fc.gen_scope.is_empty() {
+                            if !scope.is_empty() {
+                                scope.push('.');
+                            }
+                            scope.push_str(&fc.gen_scope);
+                        }
+                        elab.final_blocks.push(InitialBlock { stmt, scope });
                     }
                 }
                 clear_type_bind_tls();
