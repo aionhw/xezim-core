@@ -2896,29 +2896,37 @@ impl Value {
         // (Without this the two's-complement bits are right but the result reads
         // as unsigned — `(-2)**3` prints 4294967288 instead of -8.)
         let result_signed = self.is_signed && other.is_signed;
-        // §11.4.3: a negative integer exponent yields 0 for |base|>1, and 1 or
-        // -1 for base == 1 / -1 — not a huge unsigned loop count. Detect it via
-        // the signed operand rather than the wrapped u64.
-        let neg_exp = other.is_signed && other.to_i64().unwrap_or(0) < 0;
-        let result: u64 = if neg_exp {
-            match self.to_i64().unwrap_or(0) {
-                1 => 1,
-                // base -1: 1 for even exp, all-ones (-1 in the result width) for odd
-                -1 => {
-                    if other.to_i64().unwrap_or(0) % 2 == 0 {
-                        1
-                    } else {
-                        u64::MAX
-                    }
+        // §11.4.3 Table 11-4: classify the base and exponent at their full widths.
+        if other.is_signed
+            && other.width != 0
+            && other.get_bit(other.width as usize - 1) == LogicBit::One
+        {
+            let (low, high_zero) = match &self.storage {
+                ValueStorage::Inline { val_bits, .. } => (*val_bits & Self::mask(self.width), true),
+                ValueStorage::Wide(bits) => {
+                    let mut words = Self::wide_words(bits);
+                    let (low, _) = words.next().unwrap_or_default();
+                    (low, low <= 1 && words.all(|(word, _)| word == 0))
                 }
-                _ => 0,
-            }
+            };
+            let mut v = if low == 0 && high_zero {
+                Value::new(self.width)
+            } else if self.is_signed && self.reduce_and().get_bit(0) == LogicBit::One {
+                if other.get_bit(0) == LogicBit::One {
+                    Value::all_ones(self.width)
+                } else {
+                    Value::from_u64(1, self.width)
+                }
+            } else if low == 1 && high_zero {
+                Value::from_u64(1, self.width)
+            } else {
+                Value::zero(self.width)
+            };
+            v.is_signed = result_signed;
+            v
         } else {
-            // Accumulate in u128 so a WIDE result survives — `2**100` on a
-            // 128-bit operand computed in u64 wrapped to 0. The iteration cap
-            // grows with the width (an even base saturates to 0 well before
-            // it; an odd base cycles, and real designs don't raise to
-            // astronomic exponents).
+            // Square-and-multiply modulo 2^width (in u128 for widths <= 128 so
+            // wide results like `2**100` survive and odd exponents keep parity).
             let exp = other.to_u64().unwrap_or(0);
             if self.width > 128 {
                 // Square-and-multiply modulo 2^width.
@@ -2939,21 +2947,22 @@ impl Value {
                 v.is_signed = result_signed;
                 return v;
             }
-            let base = self.to_u128();
+            let mut base = self.to_u128();
             let mut r: u128 = 1;
-            for _ in 0..exp.min(4096) {
-                r = r.wrapping_mul(base);
-                if r == 0 {
-                    break;
+            let mut e = exp;
+            while e != 0 {
+                if e & 1 == 1 {
+                    r = r.wrapping_mul(base);
+                }
+                e >>= 1;
+                if e != 0 {
+                    base = base.wrapping_mul(base);
                 }
             }
             let mut v = Value::from_u128(r, self.width);
             v.is_signed = result_signed;
             return v;
-        };
-        let mut v = Value::from_u64(result, self.width);
-        v.is_signed = result_signed;
-        v
+        }
     }
 
     // === Bitwise ===
