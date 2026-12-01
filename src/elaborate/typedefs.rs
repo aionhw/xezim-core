@@ -778,6 +778,34 @@ pub(super) fn enum_member_names(
         .collect()
 }
 
+/// §6.18: `typedef class C;` registers a `Void` placeholder under `C` (and
+/// `P::C` in a package) so that the declarations between it and the class
+/// definition elaborate; the definition itself never replaces it. Once the
+/// design is elaborated, drop each placeholder that names a class, so a
+/// forward-declared class is the same type as one declared once: its
+/// typedef chain ends at the class reference, as every class's does
+/// (aionhw/xezim#1722).
+pub fn drop_forward_class_placeholders(elab: &mut ElaboratedModule) {
+    let names_class = |name: &str| {
+        elab.classes.contains_key(name)
+            || name
+                .rsplit_once("::")
+                .is_some_and(|(_, base)| elab.classes.contains_key(base))
+    };
+    let names: Vec<String> = elab
+        .typedef_types
+        .iter()
+        .filter(|(name, dt)| matches!(dt, DataType::Void(_)) && names_class(name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in names {
+        elab.typedef_types.remove(&name);
+        if elab.typedefs.get(&name) == Some(&0) {
+            elab.typedefs.remove(&name);
+        }
+    }
+}
+
 pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
     // A later package may reuse a bare typedef name with scalar geometry.
     // Do not carry an earlier declaration's packed element stride into it.

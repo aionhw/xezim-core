@@ -2193,7 +2193,9 @@ fn elaborate_class_in_scope(
             .items
             .iter()
             .filter_map(|it| match it {
-                ClassItem::Typedef(td) => Some(td.name.name.clone()),
+                ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
+                    Some(td.name.name.clone())
+                }
                 _ => None,
             })
             .collect(),
@@ -2202,7 +2204,7 @@ fn elaborate_class_in_scope(
             .iter()
             .filter_map(|it| match it {
                 // §8.23: a struct member sized by a constant (`m[Q]`).
-                ClassItem::Typedef(td) => {
+                ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
                     let dt = size_struct_member_dims(
                         &td.data_type,
                         const_scope,

@@ -4437,6 +4437,8 @@ fn parse_and_elaborate(
             }
         }
     }
+    // Every class is registered now (the hoists above included).
+    elaborate::drop_forward_class_placeholders(&mut elab);
     // Instance-scoped class handles (an interface's `proxy` handle) are only
     // known after inlining; the root pass above never saw them.
     elaborate::null_init_class_handles(&mut elab);
