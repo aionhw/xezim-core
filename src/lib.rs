@@ -2866,11 +2866,13 @@ fn parse_and_elaborate(
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Function(mut f)) => {
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
+                elaborate::scope_time_port_defaults(&mut f.ports, u, p);
                 elaborate::rewrite_scope_time_semantics(&mut f.items, u, p, tick_s);
                 top_level_functions.push(*f);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Task(mut t)) => {
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
+                elaborate::scope_time_port_defaults(&mut t.ports, u, p);
                 elaborate::rewrite_scope_time_semantics(&mut t.items, u, p, tick_s);
                 top_level_tasks.push(*t);
             }
@@ -2889,10 +2891,16 @@ fn parse_and_elaborate(
             ast::Description::PackageItem(ast::decl::PackageItem::DPIExport(e)) => {
                 top_level_dpi_exports.push(*e);
             }
-            ast::Description::PackageItem(ast::decl::PackageItem::Parameter(p)) => {
-                top_level_params.push(p);
+            // §3.14.2.3, §5.8: compilation-unit declarations are in the
+            // compilation unit's time unit, like its subroutines (#1689).
+            ast::Description::PackageItem(ast::decl::PackageItem::Parameter(mut pd)) => {
+                let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
+                elaborate::scope_time_param_decl(&mut pd, u, p);
+                top_level_params.push(pd);
             }
-            ast::Description::PackageItem(ast::decl::PackageItem::Data(d)) => {
+            ast::Description::PackageItem(ast::decl::PackageItem::Data(mut d)) => {
+                let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
+                elaborate::scope_time_data_decl(&mut d, u, p);
                 top_level_vars.push(d);
             }
             // §6.7 / §10.3.1: keep net kind, strengths, delays and continuous

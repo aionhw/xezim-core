@@ -131,28 +131,78 @@ pub fn rewrite_scope_time_semantics(
     }
 }
 
-/// Same rewrite over a whole class declaration (methods + nested classes).
+/// Same rewrite over a whole class declaration: its methods (bodies and
+/// argument defaults), the initializers of its properties, its parameters
+/// and the parameter values it passes to its base class, and nested classes
+/// (§3.14.2.3, §5.8, #1689).
 pub fn rewrite_class_time_semantics(
     c: &mut crate::ast::decl::ClassDeclaration,
     unit_exp: i32,
     prec_exp: i32,
     tick_s: f64,
 ) {
-    use crate::ast::decl::{ClassItem, ClassMethodKind};
+    use crate::ast::decl::{ClassItem, ClassMethodKind, ParamValue};
+    for pd in c.params.iter_mut() {
+        scope_time_param_decl(pd, unit_exp, prec_exp);
+    }
+    if let Some(ext) = c.extends.as_mut() {
+        for v in ext.args.iter_mut() {
+            if let ParamValue::Expr(e) = v {
+                scope_time_expr(e, unit_exp, prec_exp);
+            }
+        }
+    }
     for item in &mut c.items {
         match item {
             ClassItem::Method(m) => match &mut m.kind {
                 ClassMethodKind::Function(fd)
                 | ClassMethodKind::PureVirtual(fd)
                 | ClassMethodKind::Extern(fd) => {
+                    scope_time_port_defaults(&mut fd.ports, unit_exp, prec_exp);
                     rewrite_scope_time_semantics(&mut fd.items, unit_exp, prec_exp, tick_s)
                 }
                 ClassMethodKind::Task(td) => {
+                    scope_time_port_defaults(&mut td.ports, unit_exp, prec_exp);
                     rewrite_scope_time_semantics(&mut td.items, unit_exp, prec_exp, tick_s)
                 }
             },
+            ClassItem::Property(prop) => {
+                for d in prop.declarators.iter_mut() {
+                    if let Some(init) = d.init.as_mut() {
+                        scope_time_expr(init, unit_exp, prec_exp);
+                    }
+                }
+            }
+            ClassItem::Parameter(pd) => scope_time_param_decl(pd, unit_exp, prec_exp),
             ClassItem::Class(nc) => rewrite_class_time_semantics(nc, unit_exp, prec_exp, tick_s),
             _ => {}
+        }
+    }
+}
+
+/// §13.5.3: an argument default is evaluated in the scope that declares the
+/// subroutine, so its time literals and time reads use that scope's unit.
+pub fn scope_time_port_defaults(
+    ports: &mut [crate::ast::decl::FunctionPort],
+    unit_exp: i32,
+    prec_exp: i32,
+) {
+    for port in ports.iter_mut() {
+        if let Some(d) = port.default.as_mut() {
+            scope_time_expr(d, unit_exp, prec_exp);
+        }
+    }
+}
+
+/// §5.8 over a compilation-unit or package variable declaration.
+pub fn scope_time_data_decl(
+    dd: &mut crate::ast::decl::DataDeclaration,
+    unit_exp: i32,
+    prec_exp: i32,
+) {
+    for d in dd.declarators.iter_mut() {
+        if let Some(e) = d.init.as_mut() {
+            scope_time_expr(e, unit_exp, prec_exp);
         }
     }
 }
@@ -631,7 +681,9 @@ pub fn scope_time_param_decl(
     }
 }
 
-/// `rewrite_scope_time_semantics` over a package's subroutines and classes.
+/// `rewrite_scope_time_semantics` over a package's subroutines (bodies and
+/// argument defaults) and classes, and §5.8 over the initializers of its
+/// variables and parameters (#1689).
 pub fn rewrite_package_time_semantics(
     items: &mut [crate::ast::decl::PackageItem],
     unit_exp: i32,
@@ -643,11 +695,15 @@ pub fn rewrite_package_time_semantics(
         match item {
             PackageItem::Class(cd) => rewrite_class_time_semantics(cd, unit_exp, prec_exp, tick_s),
             PackageItem::Task(td) => {
+                scope_time_port_defaults(&mut td.ports, unit_exp, prec_exp);
                 rewrite_scope_time_semantics(&mut td.items, unit_exp, prec_exp, tick_s)
             }
             PackageItem::Function(f) => {
+                scope_time_port_defaults(&mut f.ports, unit_exp, prec_exp);
                 rewrite_scope_time_semantics(&mut f.items, unit_exp, prec_exp, tick_s)
             }
+            PackageItem::Data(dd) => scope_time_data_decl(dd, unit_exp, prec_exp),
+            PackageItem::Parameter(pd) => scope_time_param_decl(pd, unit_exp, prec_exp),
             _ => {}
         }
     }
