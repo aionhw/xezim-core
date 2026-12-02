@@ -565,27 +565,24 @@ impl Preprocessor {
         }
     }
 
-    /// True when `trimmed` is the directive `\`<name>` followed by whitespace
-    /// or end-of-line (so `\`line` matches but `\`linefoo` does not).
-    /// §34.2: does this `pragma`'s argument list OPEN a protected envelope?
-    /// Matches both `protect begin_protected` and the short `protect begin`.
-    /// A `begin_protected` may be followed by further arguments on the same
-    /// line, so only the leading keywords are inspected.
+    /// §34.2, §34.5.3: recognize a leading `protect begin_protected` pair
+    /// that opens a decryption envelope.
     fn protect_envelope_opens(args: &str) -> bool {
         let mut it = args.split_whitespace();
         if it.next() != Some("protect") {
             return false;
         }
-        matches!(it.next(), Some("begin_protected") | Some("begin"))
+        it.next() == Some("begin_protected")
     }
 
-    /// §34.2: does this `pragma`'s argument list CLOSE a protected envelope?
+    /// §34.2, §34.5.4: recognize a leading `protect end_protected` pair
+    /// that closes a decryption envelope.
     fn protect_envelope_closes(args: &str) -> bool {
         let mut it = args.split_whitespace();
         if it.next() != Some("protect") {
             return false;
         }
-        matches!(it.next(), Some("end_protected") | Some("end"))
+        it.next() == Some("end_protected")
     }
 
     /// Whether a `` `define `` line opens a formal argument list (a `(` right
@@ -627,6 +624,8 @@ impl Preprocessor {
         true
     }
 
+    /// True when `trimmed` is the directive `\`<name>` followed by whitespace
+    /// or end-of-line (so `\`line` matches but `\`linefoo` does not).
     fn is_directive(trimmed: &str, name: &str) -> bool {
         if let Some(rest) = trimmed
             .strip_prefix('`')
@@ -1920,14 +1919,9 @@ impl Preprocessor {
                         "`pragma requires a pragma_name (IEEE 1800-2017 §22.11)".into(),
                     );
                 }
-                // §34.2 protect pragmas: everything between
-                // `pragma protect begin_protected` and the matching
-                // `end_protected` (or the short `begin` / `end` pair) is
-                // PROTECTED payload — typically encrypted, and in general not
-                // valid SystemVerilog. It must never reach the lexer, where it
-                // explodes into Unknown tokens and unbalances the surrounding
-                // module. Skip to the matching end, emitting a newline per
-                // skipped line so diagnostics keep their line numbers.
+                // §34.2: skip encrypted payload and emit a newline per line
+                // to preserve source locations. The plaintext `begin` and
+                // `end` pragmas follow the ordinary pragma path below.
                 if Self::protect_envelope_opens(args) {
                     output.push('\n');
                     for (lj, skipped) in lines.by_ref() {
