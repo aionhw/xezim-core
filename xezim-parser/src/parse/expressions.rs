@@ -3972,6 +3972,9 @@ fn decode_string_escapes_inner(raw: &str, diags: &mut Vec<(bool, String)>) -> St
             continue;
         }
         match bytes[i + 1] {
+            // IEEE 1800-2023 §5.9: both string forms ignore escaped line endings.
+            b'\n' => i += 2,
+            b'\r' if bytes.get(i + 2) == Some(&b'\n') => i += 3,
             b'n' => {
                 out.push('\n');
                 i += 2;
