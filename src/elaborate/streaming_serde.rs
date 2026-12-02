@@ -314,6 +314,7 @@ impl Serialize for ElaboratedModule {
             elided_port_leaves,
             alias_pairs,
             alias_groups,
+            selected_port_connections: _,
             alias_canon,
             net_port_merges,
             source_texts: _,
