@@ -335,7 +335,8 @@ pub use value::Value;
 ///         aionhw/xezim#1725); drops the `Void` placeholder of a forward class declaration from
 ///         the type tables (§6.18, aionhw/xezim#1722); keeps the adopted `-v`/`-y` library files
 ///         and their texts in the elaborated design (§37.17, aionhw/xezim#1723).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7b";
+/// \x7c invalidates string literal ASTs and elaborated constants containing escaped newlines (§5.9).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7c";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
