@@ -38,8 +38,16 @@ pub(super) fn validate_method_override_markers(elab: &ElaboratedModule) -> Resul
             }
             // Walk strict ancestors looking for a same-named method.
             let mut found_in_ancestor = false;
+            let mut visited: HashSet<String> = HashSet::default();
+            visited.insert(cname.clone());
             let mut cur = cdef.extends.clone();
             while let Some(parent_name) = cur {
+                if !visited.insert(parent_name.clone()) {
+                    return Err(format!(
+                        "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
+                        cname
+                    ));
+                }
                 let Some(parent) = elab.classes.get(&parent_name) else {
                     break;
                 };
@@ -197,6 +205,65 @@ pub(super) fn validate_class_usage(
     elab: &ElaboratedModule,
     scope_typedefs: Option<&HashSet<String>>,
 ) -> Result<(), String> {
+    // §8.13: cyclic class inheritance, extending an interface class with a
+    // non-interface class, and extending a non-class typedef are illegal.
+    for (cname, cls) in &elab.classes {
+        let mut visited: HashSet<&str> = HashSet::default();
+        visited.insert(cname.as_str());
+        let mut cur = cls.extends.as_deref();
+        while let Some(parent_name) = cur {
+            if !visited.insert(parent_name) {
+                return Err(format!(
+                    "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
+                    cls.name
+                ));
+            }
+            cur = elab
+                .classes
+                .get(parent_name)
+                .and_then(|p| p.extends.as_deref());
+        }
+        if let Some(ext) = &cls.extends {
+            if !cls.is_interface
+                && elab.classes.get(ext).is_some_and(|p| p.is_interface)
+            {
+                return Err(format!(
+                    "Class '{}' cannot extend interface class '{}' (IEEE 1800-2023 §8.13, §8.26)",
+                    cls.name, ext
+                ));
+            }
+            if !cls.type_param_names.iter().any(|tp| tp == ext)
+                && !elab.classes.contains_key(ext)
+            {
+                let mut cur_t = elab.typedef_types.get(ext);
+                let mut hops = 0;
+                while let Some(dt) = cur_t {
+                    hops += 1;
+                    if hops > 16 {
+                        break;
+                    }
+                    if let DataType::TypeReference { name, .. } = dt {
+                        let target = name.name.name.as_str();
+                        if elab.classes.contains_key(target)
+                            || cls.type_param_names.iter().any(|tp| tp == target)
+                        {
+                            break;
+                        }
+                        if let Some(next) = elab.typedef_types.get(target) {
+                            cur_t = Some(next);
+                            continue;
+                        }
+                        break;
+                    } else {
+                        return Err(format!(
+                            "Class '{}' extends non-class typedef '{}' (IEEE 1800-2023 §8.13)",
+                            cls.name, ext
+                        ));
+                    }
+                }
+            }
+        }
+    }
     // §8.26.4: `implements T` where T is a class type parameter is illegal.
     for cls in elab.classes.values() {
         for imp in &cls.implements {

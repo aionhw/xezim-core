@@ -30,6 +30,15 @@ impl<'a> Parser<'a> {
         };
         let _lifetime = self.parse_optional_lifetime();
         let name = self.parse_identifier();
+        if is_iface && is_final {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                format!(
+                    "interface class '{}' cannot be declared ':final' (IEEE 1800-2023 §8.26, Syntax 8-3)",
+                    name.name
+                ),
+                name.span,
+            ));
+        }
         let params = self.parse_parameter_port_list();
         let mut bases = Vec::new();
         let mut unscoped_bases: Vec<Identifier> = Vec::new();
@@ -53,9 +62,13 @@ impl<'a> Parser<'a> {
             }
             let args_at = self.pos;
             let mut ext_default_args = false;
-            let args = if self.at(TokenKind::Hash) {
+            let mut has_ctor_args = false;
+            let mut args = if self.at(TokenKind::Hash) {
                 self.parse_param_args()
-            } else if self.at(TokenKind::LParen) {
+            } else {
+                Vec::new()
+            };
+            if self.at(TokenKind::LParen) {
                 // IEEE 1800-2023 §8.17: `extends Base(default)` forwards the
                 // subclass constructor's arguments to the superclass's.
                 if crate::is_sv2023()
@@ -66,15 +79,17 @@ impl<'a> Parser<'a> {
                     self.bump();
                     self.bump();
                     ext_default_args = true;
-                    Vec::new()
+                    has_ctor_args = true;
                 } else {
-                    self.parse_param_args()
+                    let ctor_args = self.parse_param_args();
+                    if !ctor_args.is_empty() {
+                        has_ctor_args = true;
+                    }
+                    if args.is_empty() {
+                        args = ctor_args;
+                    }
                 }
             }
-            // Support extends C(args) or C#(args)
-            else {
-                Vec::new()
-            };
             bases.push((base_name.name.clone(), self.param_args_text(args_at)));
             // §8.26: an interface class may extend MULTIPLE interface classes
             // (`extends ic1#(T), ic2#(T)`). Keep the first in the AST and
@@ -103,6 +118,7 @@ impl<'a> Parser<'a> {
                 span: self.span_from(ext_start),
                 scopes: base_scopes,
                 default_args: ext_default_args,
+                has_ctor_args,
                 bound: Default::default(),
             })
         } else {

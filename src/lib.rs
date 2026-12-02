@@ -342,7 +342,7 @@ pub use value::Value;
 ///         aionhw/xezim#1655); keeps the generate scope of a final procedure and gives a path
 ///         through a procedure's block label in a generate block the block's scope (§9.2.3,
 ///         §9.3.4, §27.6, aionhw/xezim#1651).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7c";
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7d";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -2564,7 +2564,7 @@ fn parse_and_elaborate(
     }
     // IEEE 1800-2023 §8.17: constructor argument forwarding, on the parsed
     // declarations themselves, before the registries below share them.
-    elaborate::constructor_forwarding::forward(&mut all_descriptions);
+    elaborate::constructor_forwarding::forward(&mut all_descriptions)?;
     let mut definitions: crate::hasher::HashMap<String, SourceDefinition> =
         crate::hasher::HashMap::default();
     // §3.13/§23.2: a module and a CLASS may legally share a name — they live in

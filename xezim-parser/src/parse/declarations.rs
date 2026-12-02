@@ -512,12 +512,14 @@ impl<'a> Parser<'a> {
         let return_type = self.parse_function_return_type(start);
         // Name can be 'new', a regular identifier, or class::method
         let name = self.parse_method_name();
-        let default_args = self.eat_default_constructor_args(&name.name.name);
-        let mut ports = if default_args {
-            Vec::new()
+        let (mut ports, default_args_pos) = if name.name.name == "new" {
+            self.parse_constructor_ports()
         } else {
-            self.parse_function_ports()
+            (self.parse_function_ports(), None)
         };
+        let default_args_pos = default_args_pos
+            .and_then(|p| u16::try_from(p + 1).ok())
+            .and_then(std::num::NonZeroU16::new);
         let ansi_ports = ports.len();
         self.expect(TokenKind::Semicolon);
         let mut items = Vec::new();
@@ -571,29 +573,16 @@ impl<'a> Parser<'a> {
             items: items.into(),
             endlabel,
             strict_body_ports,
-            default_args,
+            default_args_pos,
             decl: Default::default(),
             span: self.span_from(start),
         }
     }
 
-    /// IEEE 1800-2023 §8.17: `function new(default);` — consumes the
-    /// `(default)` argument list of a constructor and reports it, so the
-    /// constructor takes its superclass constructor's arguments. Leaves the
-    /// cursor untouched for any other port list (or in 2017 mode).
-    pub(super) fn eat_default_constructor_args(&mut self, method_name: &str) -> bool {
-        if method_name == "new"
-            && crate::is_sv2023()
-            && self.at(TokenKind::LParen)
-            && self.peek_kind() == TokenKind::KwDefault
-            && self.peek_kind_n(2) == TokenKind::RParen
-        {
-            self.bump();
-            self.bump();
-            self.bump();
-            return true;
-        }
-        false
+    /// IEEE 1800-2023 §8.17: parse a `new(...)` formal list, allowing `default`
+    /// standalone or mixed with explicit formals (e.g. `(int size, default)`).
+    pub(super) fn parse_constructor_ports(&mut self) -> (Vec<FunctionPort>, Option<usize>) {
+        self.parse_function_ports_inner(true)
     }
 
     /// Parse a NON-ANSI task/function body port declaration
@@ -1022,12 +1011,17 @@ impl<'a> Parser<'a> {
         let lifetime = self.parse_optional_lifetime();
         let return_type = self.parse_function_return_type(start);
         let name = self.parse_method_name();
-        let default_args = self.eat_default_constructor_args(&name.name.name);
-        let ports = if default_args {
-            Vec::new()
+        let (ports, default_args_pos) = if name.name.name == "new" {
+            let saved = std::mem::replace(&mut self.prototype_ports, true);
+            let res = self.parse_constructor_ports();
+            self.prototype_ports = saved;
+            res
         } else {
-            self.parse_prototype_ports()
+            (self.parse_prototype_ports(), None)
         };
+        let default_args_pos = default_args_pos
+            .and_then(|p| u16::try_from(p + 1).ok())
+            .and_then(std::num::NonZeroU16::new);
         self.expect(TokenKind::Semicolon);
         FunctionDeclaration {
             lifetime,
@@ -1038,7 +1032,7 @@ impl<'a> Parser<'a> {
             items: Default::default(),
             endlabel: None,
             strict_body_ports: Vec::new(),
-            default_args,
+            default_args_pos,
             decl: Default::default(),
             span: self.span_from(start),
         }
@@ -1175,13 +1169,22 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_function_ports(&mut self) -> Vec<FunctionPort> {
+        self.parse_function_ports_inner(false).0
+    }
+
+    fn parse_function_ports_inner(
+        &mut self,
+        allow_ctor_default: bool,
+    ) -> (Vec<FunctionPort>, Option<usize>) {
         let mut ports = Vec::new();
+        let mut default_args_pos: Option<usize> = None;
+        let mut just_saw_default = false;
         if self.eat(TokenKind::LParen).is_none() {
-            return ports;
+            return (ports, None);
         }
         if self.at(TokenKind::RParen) {
             self.bump();
-            return ports;
+            return (ports, None);
         }
         // §13.5.2: a formal whose direction is omitted takes the direction of
         // the PREVIOUS formal; only the first defaults to input. Defaulting
@@ -1193,6 +1196,29 @@ impl<'a> Parser<'a> {
         loop {
             if self.at(TokenKind::RParen) || self.at(TokenKind::Eof) {
                 break;
+            }
+            if allow_ctor_default && self.at(TokenKind::KwDefault) {
+                let tok = self.bump();
+                let span = self.token_span(tok);
+                if !crate::is_sv2023() {
+                    self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                        "'default' constructor argument forwarding requires SystemVerilog 2023 (IEEE 1800-2023 §8.17)",
+                        span,
+                    ));
+                } else if default_args_pos.is_some() {
+                    self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                        "duplicate 'default' in constructor argument list (IEEE 1800-2023 §8.17)",
+                        span,
+                    ));
+                } else {
+                    default_args_pos = Some(ports.len());
+                }
+                prev_direction = PortDirection::Input;
+                just_saw_default = true;
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
+                continue;
             }
             let start = self.current_span().start;
             let mut var_kw = self.eat(TokenKind::KwVar).is_some();
@@ -1212,10 +1238,15 @@ impl<'a> Parser<'a> {
             // data type; first, or with a direction, it is `logic`. It was left
             // untyped, so `b` was not sized like `a` and an import passed it to
             // C as an svLogic.
-            let inherited_type = ports
-                .last()
-                .filter(|_| explicit_direction.is_none() && !var_kw)
-                .map(|p| p.data_type.clone());
+            let inherited_type = if just_saw_default {
+                just_saw_default = false;
+                None
+            } else {
+                ports
+                    .last()
+                    .filter(|_| explicit_direction.is_none() && !var_kw)
+                    .map(|p: &FunctionPort| p.data_type.clone())
+            };
 
             // Handle `virtual interface <name>` port type (legacy form)
             // and the LRM 1800-2017 §25.9 form `virtual <iface_type>` /
@@ -1442,7 +1473,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen);
-        compact_syntax_list(ports)
+        (compact_syntax_list(ports), default_args_pos)
     }
 
     pub(super) fn parse_package_item(&mut self) -> Option<PackageItem> {
