@@ -1839,7 +1839,7 @@ fn elaborate_class_in_scope(
                     properties.insert(
                         decl.name.name.clone(),
                         Signal {
-                            is_const: false,
+                            is_const: p.qualifiers.contains(&ClassQualifier::Const),
                             name: decl.name.name.clone().into(),
                             width,
                             is_signed,

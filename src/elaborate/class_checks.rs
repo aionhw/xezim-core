@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn method_is_final(m: &crate::ast::decl::ClassMethod) -> bool {
-    method_specifier(m) == Some(crate::ast::decl::MethodSpecifier::Final)
+    method_specifier(m).is_some_and(|s| s.is_final())
 }
 
 fn method_specifier(
@@ -16,28 +16,32 @@ fn method_specifier(
     }
 }
 
+fn method_is_virtual(m: &crate::ast::decl::ClassMethod) -> bool {
+    m.qualifiers.contains(&ClassQualifier::Virtual)
+        || matches!(m.kind, ClassMethodKind::PureVirtual(_))
+}
+
 /// IEEE 1800-2023 §8.20.5 enforcement for the `:extends` and `:initial`
 /// method-override markers (the `:final` rule lives in
 /// `validate_final_method_overrides` above).
 ///
-/// - `:extends foo` — `foo` MUST be defined in some ancestor.
+/// - `:extends foo` — `foo` MUST be defined as a virtual method in some ancestor.
 /// - `:initial foo` — `foo` must NOT be defined in any ancestor.
 ///
 /// These markers exist precisely to catch refactor-induced silent shadowing
 /// or accidental redeclaration; without enforcement they are visual noise.
 pub(super) fn validate_method_override_markers(elab: &ElaboratedModule) -> Result<(), String> {
-    use crate::ast::decl::MethodSpecifier;
     for (cname, cdef) in &elab.classes {
         for (mname, m) in cdef.methods.iter() {
-            let spec = method_specifier(m);
-            if !matches!(
-                spec,
-                Some(MethodSpecifier::Extends) | Some(MethodSpecifier::Initial)
-            ) {
+            let Some(spec) = method_specifier(m) else {
+                continue;
+            };
+            if !spec.is_extends() && !spec.is_initial() {
                 continue;
             }
-            // Walk strict ancestors looking for a same-named method.
+            // Walk strict ancestors looking for a same-named method and whether any is virtual.
             let mut found_in_ancestor = false;
+            let mut found_virtual_in_ancestor = false;
             let mut visited: HashSet<String> = HashSet::default();
             visited.insert(cname.clone());
             let mut cur = cdef.extends.clone();
@@ -51,26 +55,32 @@ pub(super) fn validate_method_override_markers(elab: &ElaboratedModule) -> Resul
                 let Some(parent) = elab.classes.get(&parent_name) else {
                     break;
                 };
-                if parent.methods.contains_key(mname) {
+                if let Some(anc_m) = parent.methods.get(mname) {
                     found_in_ancestor = true;
-                    break;
+                    if method_is_virtual(anc_m) {
+                        found_virtual_in_ancestor = true;
+                    }
                 }
                 cur = parent.extends.clone();
             }
-            match spec {
-                Some(MethodSpecifier::Extends) if !found_in_ancestor => {
+            if spec.is_extends() {
+                if !found_in_ancestor {
                     return Err(format!(
                         "Class '{}' method '{}' is marked `:extends` but no ancestor declares it (IEEE 1800-2023 §8.20.5)",
                         cname, mname
                     ));
                 }
-                Some(MethodSpecifier::Initial) if found_in_ancestor => {
+                if !found_virtual_in_ancestor {
                     return Err(format!(
-                        "Class '{}' method '{}' is marked `:initial` but an ancestor already declares it (IEEE 1800-2023 §8.20.5)",
+                        "Class '{}' method '{}' is marked `:extends` but ancestor method is not virtual (IEEE 1800-2023 §8.20, §8.20.5)",
                         cname, mname
                     ));
                 }
-                _ => {}
+            } else if spec.is_initial() && found_in_ancestor {
+                return Err(format!(
+                    "Class '{}' method '{}' is marked `:initial` but an ancestor already declares it (IEEE 1800-2023 §8.20.5)",
+                    cname, mname
+                ));
             }
         }
     }
@@ -90,11 +100,109 @@ fn expr_is_new(expr: &Expression) -> bool {
     }
 }
 
+fn expr_explicit_new_class(expr: &Expression) -> Option<String> {
+    match &expr.kind {
+        ExprKind::MemberAccess { expr: base, member } if member.name == "new" => {
+            let mut b = base.as_ref();
+            while let ExprKind::Specialization { base: inner, .. } = &b.kind {
+                b = inner.as_ref();
+            }
+            if let ExprKind::Ident(h) = &b.kind {
+                if h.path.len() == 1 {
+                    return Some(h.path[0].name.name.clone());
+                }
+            }
+            None
+        }
+        ExprKind::Call { func, .. } => expr_explicit_new_class(func),
+        _ => None,
+    }
+}
+
+fn reject_abstract_or_iface_type(tn: &str, elab: &ElaboratedModule) -> Result<(), String> {
+    let base = tn.split('#').next().unwrap_or(tn);
+    if let Some(cls) = elab.classes.get(tn).or_else(|| elab.classes.get(base)) {
+        if cls.is_interface {
+            return Err(format!("Cannot instantiate interface class '{}'", tn));
+        }
+        if cls.is_virtual || cls.has_pure_virtual {
+            return Err(format!("Cannot instantiate abstract class '{}'", tn));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_var_type_in_scope(
+    name: &str,
+    elab: &ElaboratedModule,
+    current_class: Option<&str>,
+    locals: &HashMap<String, (DataType, bool)>,
+) -> Option<String> {
+    if let Some((dt, is_arr)) = locals.get(name) {
+        if *is_arr {
+            return None;
+        }
+        if let Some(tn) = get_type_name(dt) {
+            return Some(tn);
+        }
+    }
+    if elab.dynamic_arrays.contains(name)
+        || elab.arrays.contains_key(name)
+        || elab.arrays_2d.contains_key(name)
+        || elab.arrays_nd.contains_key(name)
+        || elab.associative_arrays.contains_key(name)
+    {
+        return None;
+    }
+    if let Some(cc) = current_class {
+        let mut cur = Some(cc.to_string());
+        let mut guard = 0;
+        while let Some(cname) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some(cd) = elab.classes.get(&cname) else {
+                break;
+            };
+            if cd.queue_properties.contains_key(name)
+                || cd.queue_property_names.contains(name)
+                || cd.array_properties.contains_key(name)
+                || cd.array_nd_properties.contains_key(name)
+                || cd.assoc_properties.contains_key(name)
+                || cd.wildcard_assoc_props.contains(name)
+                || cd.prop_coll_shapes.contains_key(name)
+                || cd.static_collections.iter().any(|x| x.0 == name)
+                || cd.static_fixed_arrays.iter().any(|x| x.0 == name)
+            {
+                return None;
+            }
+            if let Some(dt) = cd.property_types.get(name) {
+                if let Some(tn) = get_type_name(dt) {
+                    if cd.typedef_unpacked_dims.contains_key(&tn) {
+                        return None;
+                    }
+                    return Some(tn);
+                }
+            }
+            cur = cd.extends.clone();
+        }
+    }
+    elab.signals
+        .get(name)
+        .and_then(|s| s.type_name.as_ref().map(|t| t.to_string()))
+}
+
 fn check_new_assignment(
     lvalue: &Expression,
     rvalue: &Expression,
     elab: &ElaboratedModule,
+    current_class: Option<&str>,
+    locals: &HashMap<String, (DataType, bool)>,
 ) -> Result<(), String> {
+    if let Some(explicit_cls) = expr_explicit_new_class(rvalue) {
+        reject_abstract_or_iface_type(&explicit_cls, elab)?;
+    }
     if !expr_is_new(rvalue) {
         return Ok(());
     }
@@ -102,58 +210,296 @@ fn check_new_assignment(
         Some(n) => n,
         None => return Ok(()),
     };
-    let type_name = elab.signals.get(&name).and_then(|s| s.type_name.clone());
-    if let Some(tn) = type_name {
-        if let Some(cls) = elab.classes.get(tn.as_str()) {
-            if cls.is_interface {
-                return Err(format!("Cannot instantiate interface class '{}'", tn));
-            }
-            if cls.is_virtual || cls.has_pure_virtual {
-                return Err(format!("Cannot instantiate abstract class '{}'", tn));
-            }
-        }
+    if let Some(tn) = resolve_var_type_in_scope(&name, elab, current_class, locals) {
+        reject_abstract_or_iface_type(&tn, elab)?;
     }
     Ok(())
 }
 
-fn walk_stmt_for_class_new(stmt: &Statement, elab: &ElaboratedModule) -> Result<(), String> {
+fn check_expr_for_abstract_new(e: &Expression, elab: &ElaboratedModule) -> Result<(), String> {
+    let mut err: Option<String> = None;
+    for_each_sub_expr(e, &mut |sub| {
+        if err.is_some() {
+            return;
+        }
+        if let Some(explicit_cls) = expr_explicit_new_class(sub) {
+            if let Err(msg) = reject_abstract_or_iface_type(&explicit_cls, elab) {
+                err = Some(msg);
+            }
+        }
+    });
+    match err {
+        Some(msg) => Err(msg),
+        None => Ok(()),
+    }
+}
+
+fn walk_stmt_for_class_new(
+    stmt: &Statement,
+    elab: &ElaboratedModule,
+    current_class: Option<&str>,
+    locals: &mut HashMap<String, (DataType, bool)>,
+) -> Result<(), String> {
     match &stmt.kind {
         StatementKind::BlockingAssign { lvalue, rvalue }
         | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
-            check_new_assignment(lvalue, rvalue, elab)?;
+            check_new_assignment(lvalue, rvalue, elab, current_class, locals)?;
+            check_expr_for_abstract_new(lvalue, elab)?;
+            check_expr_for_abstract_new(rvalue, elab)?;
+        }
+        StatementKind::VarDecl {
+            data_type,
+            declarators,
+            ..
+        } => {
+            for d in declarators {
+                let is_arr = !d.dimensions.is_empty();
+                locals.insert(d.name.name.clone(), (data_type.clone(), is_arr));
+                if let Some(init) = &d.init {
+                    check_expr_for_abstract_new(init, elab)?;
+                    if !is_arr && expr_is_new(init) {
+                        if let Some(tn) = get_type_name(data_type) {
+                            reject_abstract_or_iface_type(&tn, elab)?;
+                        }
+                    }
+                }
+            }
+        }
+        StatementKind::Expr(e) => {
+            if let ExprKind::AssignExpr { lvalue, rvalue } = &e.kind {
+                check_new_assignment(lvalue, rvalue, elab, current_class, locals)?;
+            }
+            check_expr_for_abstract_new(e, elab)?;
         }
         StatementKind::If {
+            condition,
             then_stmt,
             else_stmt,
             ..
         } => {
-            walk_stmt_for_class_new(then_stmt, elab)?;
+            check_expr_for_abstract_new(condition, elab)?;
+            walk_stmt_for_class_new(then_stmt, elab, current_class, &mut locals.clone())?;
             if let Some(eb) = else_stmt {
-                walk_stmt_for_class_new(eb, elab)?;
+                walk_stmt_for_class_new(eb, elab, current_class, &mut locals.clone())?;
             }
         }
-        StatementKind::Case { items, .. } => {
+        StatementKind::Case { expr, items, .. } => {
+            check_expr_for_abstract_new(expr, elab)?;
             for it in items {
-                walk_stmt_for_class_new(&it.stmt, elab)?;
+                walk_stmt_for_class_new(&it.stmt, elab, current_class, &mut locals.clone())?;
             }
         }
-        StatementKind::For { body, .. }
-        | StatementKind::Foreach { body, .. }
+        StatementKind::For { init, body, .. } => {
+            let mut inner = locals.clone();
+            for i in init {
+                if let crate::ast::stmt::ForInit::Assign { lvalue, rvalue } = i {
+                    check_new_assignment(lvalue, rvalue, elab, current_class, &inner)?;
+                    check_expr_for_abstract_new(rvalue, elab)?;
+                }
+            }
+            walk_stmt_for_class_new(body, elab, current_class, &mut inner)?;
+        }
+        StatementKind::Foreach { body, .. }
         | StatementKind::While { body, .. }
         | StatementKind::DoWhile { body, .. }
         | StatementKind::Repeat { body, .. }
-        | StatementKind::Forever { body } => walk_stmt_for_class_new(body, elab)?,
+        | StatementKind::Forever { body } => {
+            walk_stmt_for_class_new(body, elab, current_class, &mut locals.clone())?;
+        }
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+            let mut inner = locals.clone();
             for s in stmts {
-                walk_stmt_for_class_new(s, elab)?;
+                walk_stmt_for_class_new(s, elab, current_class, &mut inner)?;
             }
         }
         StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
-            walk_stmt_for_class_new(stmt, elab)?
+            walk_stmt_for_class_new(stmt, elab, current_class, &mut locals.clone())?;
+        }
+        StatementKind::Return(Some(e)) => {
+            check_expr_for_abstract_new(e, elab)?;
         }
         _ => {}
     }
     Ok(())
+}
+
+fn resolve_typedef_alias<'a>(
+    mut dt: &'a DataType,
+    elab: &'a ElaboratedModule,
+    sub_cls: &ElaboratedClass,
+    anc_cls: &ElaboratedClass,
+) -> Option<&'a DataType> {
+    let mut hops = 0;
+    loop {
+        match dt {
+            DataType::TypeReference { name, dimensions, .. } => {
+                if name.has_scope() || !dimensions.is_empty() {
+                    return Some(dt);
+                }
+                let tname = name.name.name.as_str();
+                if sub_cls.type_param_names.iter().any(|p| p == tname)
+                    || anc_cls.type_param_names.iter().any(|p| p == tname)
+                {
+                    return None;
+                }
+                if elab.classes.contains_key(tname) {
+                    return Some(dt);
+                }
+                if let Some(next) = elab.typedef_types.get(tname) {
+                    hops += 1;
+                    if hops > 8 {
+                        return None;
+                    }
+                    dt = next;
+                    continue;
+                }
+                return None;
+            }
+            _ => return Some(dt),
+        }
+    }
+}
+
+fn normalized_atom_signing(
+    kind: crate::ast::types::IntegerAtomType,
+    signing: Option<crate::ast::types::Signing>,
+) -> bool {
+    use crate::ast::types::{IntegerAtomType, Signing};
+    match signing {
+        Some(Signing::Signed) => true,
+        Some(Signing::Unsigned) => false,
+        None => !matches!(kind, IntegerAtomType::Time),
+    }
+}
+
+fn const_packed_dim_width(dim: &crate::ast::types::PackedDimension) -> Option<i64> {
+    use crate::ast::expr::{NumberBase, NumberLiteral};
+    use crate::ast::types::PackedDimension;
+    let (l, r) = match dim {
+        PackedDimension::Range { left, right, .. } => (left, right),
+        _ => return None,
+    };
+    let li = match &l.kind {
+        ExprKind::Number(NumberLiteral::Integer {
+            base: NumberBase::Decimal,
+            value,
+            ..
+        }) => value.parse::<i64>().ok()?,
+        _ => return None,
+    };
+    let ri = match &r.kind {
+        ExprKind::Number(NumberLiteral::Integer {
+            base: NumberBase::Decimal,
+            value,
+            ..
+        }) => value.parse::<i64>().ok()?,
+        _ => return None,
+    };
+    Some((li - ri).abs() + 1)
+}
+
+fn types_compatible_for_override(
+    elab: &ElaboratedModule,
+    sub_dt: &DataType,
+    anc_dt: &DataType,
+    sub_cls: &ElaboratedClass,
+    anc_cls: &ElaboratedClass,
+    allow_covariant_class: bool,
+) -> bool {
+    let Some(s_dt) = resolve_typedef_alias(sub_dt, elab, sub_cls, anc_cls) else {
+        return true;
+    };
+    let Some(a_dt) = resolve_typedef_alias(anc_dt, elab, sub_cls, anc_cls) else {
+        return true;
+    };
+    use crate::ast::types::Signing;
+    match (s_dt, a_dt) {
+        (DataType::Implicit { .. }, _) | (_, DataType::Implicit { .. }) => true,
+        (DataType::Void(_), DataType::Void(_)) => true,
+        (DataType::Void(_), _) | (_, DataType::Void(_)) => false,
+        (DataType::Real { kind: k1, .. }, DataType::Real { kind: k2, .. }) => k1 == k2,
+        (DataType::Real { .. }, _) | (_, DataType::Real { .. }) => false,
+        (DataType::Simple { kind: k1, .. }, DataType::Simple { kind: k2, .. }) => k1 == k2,
+        (DataType::Simple { .. }, _) | (_, DataType::Simple { .. }) => false,
+        (
+            DataType::IntegerAtom {
+                kind: k1,
+                signing: s1,
+                ..
+            },
+            DataType::IntegerAtom {
+                kind: k2,
+                signing: s2,
+                ..
+            },
+        ) => k1 == k2 && normalized_atom_signing(*k1, *s1) == normalized_atom_signing(*k2, *s2),
+        (
+            DataType::IntegerVector {
+                kind: k1,
+                signing: s1,
+                dimensions: d1,
+                ..
+            },
+            DataType::IntegerVector {
+                kind: k2,
+                signing: s2,
+                dimensions: d2,
+                ..
+            },
+        ) => {
+            let sg1 = matches!(s1, Some(Signing::Signed));
+            let sg2 = matches!(s2, Some(Signing::Signed));
+            if k1 != k2 || sg1 != sg2 || d1.len() != d2.len() {
+                return false;
+            }
+            for (p1, p2) in d1.iter().zip(d2.iter()) {
+                if let (Some(w1), Some(w2)) =
+                    (const_packed_dim_width(p1), const_packed_dim_width(p2))
+                {
+                    if w1 != w2 {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        (
+            DataType::TypeReference {
+                name: n1,
+                dimensions: d1,
+                ..
+            },
+            DataType::TypeReference {
+                name: n2,
+                dimensions: d2,
+                ..
+            },
+        ) => {
+            if n1.has_scope() || n2.has_scope() || !d1.is_empty() || !d2.is_empty() {
+                return true;
+            }
+            let c1 = n1.name.name.as_str();
+            let c2 = n2.name.name.as_str();
+            if !elab.classes.contains_key(c1) || !elab.classes.contains_key(c2) {
+                return true;
+            }
+            if allow_covariant_class {
+                super::member_visibility::class_is_or_extends(elab, c1, c2)
+            } else {
+                c1 == c2
+            }
+        }
+        (DataType::IntegerAtom { .. }, _)
+        | (_, DataType::IntegerAtom { .. })
+        | (DataType::IntegerVector { .. }, _)
+        | (_, DataType::IntegerVector { .. }) => false,
+        (DataType::Struct(_), DataType::Struct(_)) | (DataType::Enum(_), DataType::Enum(_)) => true,
+        (DataType::Struct(_), _)
+        | (_, DataType::Struct(_))
+        | (DataType::Enum(_), _)
+        | (_, DataType::Enum(_)) => false,
+        _ => true,
+    }
 }
 
 /// Typedef names declared OUTSIDE any class — in a module/interface/program
@@ -310,12 +656,353 @@ pub(super) fn validate_class_usage(
             }
         }
     }
+    // §8.19: `static const` class properties must be initialized at declaration.
+    for cls in elab.classes.values() {
+        for (pname, sig) in &cls.properties {
+            if sig.is_const
+                && cls.static_properties.contains(pname)
+                && cls.property_types.contains_key(pname)
+                && !cls.param_defaults.iter().any(|(n, _)| n == pname)
+                && !cls.property_inits.contains_key(pname)
+            {
+                return Err(format!(
+                    "Static const property '{}::{}' must be initialized at declaration (IEEE 1800-2023 §8.19)",
+                    cls.name, pname
+                ));
+            }
+        }
+    }
+
+    // §8.17 Note 1: a subclass cannot extend a class whose nearest superclass
+    // constructor is `local` (unless the subclass is lexically nested inside it).
+    for cls in elab.classes.values() {
+        let mut cur = cls.extends.clone();
+        let mut guard = 0;
+        while let Some(anc_name) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some(anc) = elab.classes.get(&anc_name) else {
+                break;
+            };
+            if let Some(ctor) = anc.methods.get("new") {
+                if ctor.qualifiers.contains(&ClassQualifier::Local)
+                    && !super::member_visibility::class_is_nested_inside(elab, &cls.name, &anc_name)
+                {
+                    return Err(format!(
+                        "Class '{}' cannot extend class '{}' whose constructor is `local` (IEEE 1800-2023 §8.17)",
+                        cls.name, anc_name
+                    ));
+                }
+                break;
+            }
+            cur = anc.extends.clone();
+        }
+    }
+
+    // §8.20: virtual method override signature compatibility.
+    for cls in elab.classes.values() {
+        for (mname, m) in cls.methods.iter() {
+            if mname == "new" {
+                continue;
+            }
+            let mut nearest_anc: Option<(&ElaboratedClass, &crate::ast::decl::ClassMethod)> = None;
+            let mut any_virtual = false;
+            let mut cur = cls.extends.as_deref();
+            let mut guard = 0;
+            while let Some(anc_name) = cur {
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+                let Some(anc) = elab.classes.get(anc_name) else {
+                    break;
+                };
+                if let Some(am) = anc.methods.get(mname) {
+                    if nearest_anc.is_none() {
+                        nearest_anc = Some((anc, am));
+                    }
+                    if method_is_virtual(am) {
+                        any_virtual = true;
+                        break;
+                    }
+                }
+                cur = anc.extends.as_deref();
+            }
+            let Some((anc_cls, anc_m)) = nearest_anc else {
+                continue;
+            };
+            if !any_virtual {
+                continue;
+            }
+            match (&m.kind, &anc_m.kind) {
+                (
+                    ClassMethodKind::Function(sf)
+                    | ClassMethodKind::PureVirtual(sf)
+                    | ClassMethodKind::Extern(sf),
+                    ClassMethodKind::Function(af)
+                    | ClassMethodKind::PureVirtual(af)
+                    | ClassMethodKind::Extern(af),
+                ) => {
+                    if sf.ports.len() != af.ports.len() {
+                        return Err(format!(
+                            "Virtual method override '{}::{}' port count ({}) does not match '{}::{}' ({}) (IEEE 1800-2023 §8.20)",
+                            cls.name,
+                            mname,
+                            sf.ports.len(),
+                            anc_cls.name,
+                            mname,
+                            af.ports.len()
+                        ));
+                    }
+                    if !types_compatible_for_override(
+                        elab,
+                        &sf.return_type,
+                        &af.return_type,
+                        cls,
+                        anc_cls,
+                        true,
+                    ) {
+                        return Err(format!(
+                            "Virtual method override '{}::{}' return type is incompatible with '{}::{}' (IEEE 1800-2023 §8.20)",
+                            cls.name, mname, anc_cls.name, mname
+                        ));
+                    }
+                    for (sp, ap) in sf.ports.iter().zip(af.ports.iter()) {
+                        if sp.direction != ap.direction {
+                            return Err(format!(
+                                "Virtual method override '{}::{}' argument '{}' direction differs from '{}::{}' (IEEE 1800-2023 §8.20)",
+                                cls.name, mname, sp.name.name, anc_cls.name, mname
+                            ));
+                        }
+                        if !sp.name.name.is_empty()
+                            && !ap.name.name.is_empty()
+                            && !sp.name.name.starts_with("__arg")
+                            && !ap.name.name.starts_with("__arg")
+                            && sp.name.name != ap.name.name
+                        {
+                            return Err(format!(
+                                "Virtual method override '{}::{}' argument name '{}' differs from '{}::{}' formal '{}' (IEEE 1800-2023 §8.20)",
+                                cls.name, mname, sp.name.name, anc_cls.name, mname, ap.name.name
+                            ));
+                        }
+                        if !types_compatible_for_override(
+                            elab,
+                            &sp.data_type,
+                            &ap.data_type,
+                            cls,
+                            anc_cls,
+                            false,
+                        ) {
+                            return Err(format!(
+                                "Virtual method override '{}::{}' argument '{}' type is incompatible with '{}::{}' (IEEE 1800-2023 §8.20)",
+                                cls.name, mname, sp.name.name, anc_cls.name, mname
+                            ));
+                        }
+                    }
+                }
+                (ClassMethodKind::Task(st), ClassMethodKind::Task(at)) => {
+                    if st.ports.len() != at.ports.len() {
+                        return Err(format!(
+                            "Virtual task override '{}::{}' port count ({}) does not match '{}::{}' ({}) (IEEE 1800-2023 §8.20)",
+                            cls.name,
+                            mname,
+                            st.ports.len(),
+                            anc_cls.name,
+                            mname,
+                            at.ports.len()
+                        ));
+                    }
+                    for (sp, ap) in st.ports.iter().zip(at.ports.iter()) {
+                        if sp.direction != ap.direction {
+                            return Err(format!(
+                                "Virtual task override '{}::{}' argument '{}' direction differs from '{}::{}' (IEEE 1800-2023 §8.20)",
+                                cls.name, mname, sp.name.name, anc_cls.name, mname
+                            ));
+                        }
+                        if !sp.name.name.is_empty()
+                            && !ap.name.name.is_empty()
+                            && !sp.name.name.starts_with("__arg")
+                            && !ap.name.name.starts_with("__arg")
+                            && sp.name.name != ap.name.name
+                        {
+                            return Err(format!(
+                                "Virtual task override '{}::{}' argument name '{}' differs from '{}::{}' formal '{}' (IEEE 1800-2023 §8.20)",
+                                cls.name, mname, sp.name.name, anc_cls.name, mname, ap.name.name
+                            ));
+                        }
+                        if !types_compatible_for_override(
+                            elab,
+                            &sp.data_type,
+                            &ap.data_type,
+                            cls,
+                            anc_cls,
+                            false,
+                        ) {
+                            return Err(format!(
+                                "Virtual task override '{}::{}' argument '{}' type is incompatible with '{}::{}' (IEEE 1800-2023 §8.20)",
+                                cls.name, mname, sp.name.name, anc_cls.name, mname
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "Virtual method override '{}::{}' mismatches function/task kind of '{}::{}' (IEEE 1800-2023 §8.20)",
+                        cls.name, mname, anc_cls.name, mname
+                    ));
+                }
+            }
+        }
+    }
+
+    // §8.21: non-virtual, non-interface classes must implement all inherited
+    // `pure virtual` methods (from `extends` and `implements`).
+    for cls in elab.classes.values() {
+        if cls.is_virtual || cls.is_interface {
+            continue;
+        }
+        let mut pure_methods: Vec<String> = Vec::new();
+        let mut seen_pure: HashSet<String> = HashSet::default();
+        let mut collect_pure = |c: &ElaboratedClass| {
+            for (mname, m) in c.methods.iter() {
+                if matches!(m.kind, ClassMethodKind::PureVirtual(_))
+                    && seen_pure.insert(mname.clone())
+                {
+                    pure_methods.push(mname.clone());
+                }
+            }
+        };
+        collect_pure(cls);
+        let mut queue: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::default();
+        visited.insert(cls.name.clone());
+        if let Some(ext) = &cls.extends {
+            queue.push(ext.clone());
+        }
+        for imp in &cls.implements {
+            queue.push(imp.clone());
+        }
+        let mut guard = 0;
+        while let Some(cname) = queue.pop() {
+            guard += 1;
+            if guard > 128 || !visited.insert(cname.clone()) {
+                continue;
+            }
+            let base = cname.split('#').next().unwrap_or(&cname);
+            let Some(c) = elab.classes.get(&cname).or_else(|| elab.classes.get(base)) else {
+                continue;
+            };
+            collect_pure(c);
+            if let Some(ext) = &c.extends {
+                queue.push(ext.clone());
+            }
+            for imp in &c.implements {
+                queue.push(imp.clone());
+            }
+        }
+        for mname in pure_methods {
+            let mut implemented = false;
+            let mut cur = Some(cls.name.as_str());
+            let mut guard = 0;
+            while let Some(cname) = cur {
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+                let base = cname.split('#').next().unwrap_or(cname);
+                let Some(c) = elab.classes.get(cname).or_else(|| elab.classes.get(base)) else {
+                    break;
+                };
+                if let Some(m) = c.methods.get(&mname) {
+                    if !matches!(m.kind, ClassMethodKind::PureVirtual(_)) {
+                        implemented = true;
+                    }
+                    break;
+                }
+                cur = c.extends.as_deref();
+            }
+            if !implemented {
+                return Err(format!(
+                    "Concrete class '{}' does not implement pure virtual method '{}' (IEEE 1800-2023 §8.21)",
+                    cls.name, mname
+                ));
+            }
+        }
+    }
+
     // §8.21/§8.26.5: reject instantiating an abstract or interface class.
     for ib in &elab.initial_blocks {
-        walk_stmt_for_class_new(&ib.stmt, elab)?;
+        let mut locals = HashMap::default();
+        walk_stmt_for_class_new(&ib.stmt, elab, None, &mut locals)?;
     }
     for ab in &elab.always_blocks {
-        walk_stmt_for_class_new(&ab.stmt, elab)?;
+        let mut locals = HashMap::default();
+        walk_stmt_for_class_new(&ab.stmt, elab, None, &mut locals)?;
+    }
+    for p in &elab.pending_initial {
+        let mut locals = HashMap::default();
+        walk_stmt_for_class_new(&p.source, elab, None, &mut locals)?;
+    }
+    for p in &elab.pending_always {
+        let mut locals = HashMap::default();
+        walk_stmt_for_class_new(&p.source, elab, None, &mut locals)?;
+    }
+    for f in elab.functions.values() {
+        let mut locals = HashMap::default();
+        for p in &f.ports {
+            locals.insert(
+                p.name.name.clone(),
+                (p.data_type.clone(), !p.dimensions.is_empty()),
+            );
+        }
+        for s in &f.items {
+            walk_stmt_for_class_new(s, elab, None, &mut locals)?;
+        }
+    }
+    for t in elab.tasks.values() {
+        let mut locals = HashMap::default();
+        for p in &t.ports {
+            locals.insert(
+                p.name.name.clone(),
+                (p.data_type.clone(), !p.dimensions.is_empty()),
+            );
+        }
+        for s in &t.items {
+            walk_stmt_for_class_new(s, elab, None, &mut locals)?;
+        }
+    }
+    for cls in elab.classes.values() {
+        for m in cls.methods.values() {
+            match &m.kind {
+                ClassMethodKind::Function(f) => {
+                    let mut locals = HashMap::default();
+                    for p in &f.ports {
+                        locals.insert(
+                            p.name.name.clone(),
+                            (p.data_type.clone(), !p.dimensions.is_empty()),
+                        );
+                    }
+                    for s in &f.items {
+                        walk_stmt_for_class_new(s, elab, Some(&cls.name), &mut locals)?;
+                    }
+                }
+                ClassMethodKind::Task(t) => {
+                    let mut locals = HashMap::default();
+                    for p in &t.ports {
+                        locals.insert(
+                            p.name.name.clone(),
+                            (p.data_type.clone(), !p.dimensions.is_empty()),
+                        );
+                    }
+                    for s in &t.items {
+                        walk_stmt_for_class_new(s, elab, Some(&cls.name), &mut locals)?;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // §8.26.3: typedefs declared in an interface class are NOT inherited by

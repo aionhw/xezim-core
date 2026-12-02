@@ -1919,16 +1919,35 @@ pub enum ClassQualifier {
 }
 
 /// IEEE 1800-2023 §8.20.5: colon-prefixed method specifier on
-/// `function` / `task`. Three variants:
-/// - `:final`   — locks the method against further override.
-/// - `:extends` — explicit override marker (must be overriding).
-/// - `:initial` — explicit non-override marker (must not be overriding).
+/// `function` / `task`. Five valid variants (up to one `:final` plus one of
+/// `:extends` / `:initial`):
+/// - `:final`            — locks the method against further override.
+/// - `:extends`          — explicit override marker (must be overriding).
+/// - `:initial`          — explicit non-override marker (must not be overriding).
+/// - `:final :extends`   — overrides a virtual method and locks against further override.
+/// - `:final :initial`   — initial virtual method locked against any override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MethodSpecifier {
     Final,
     Extends,
     Initial,
+    FinalExtends,
+    FinalInitial,
+}
+
+impl MethodSpecifier {
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Final | Self::FinalExtends | Self::FinalInitial)
+    }
+
+    pub fn is_extends(self) -> bool {
+        matches!(self, Self::Extends | Self::FinalExtends)
+    }
+
+    pub fn is_initial(self) -> bool {
+        matches!(self, Self::Initial | Self::FinalInitial)
+    }
 }
 
 #[derive(Debug, Clone)]
