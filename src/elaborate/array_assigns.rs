@@ -1049,6 +1049,16 @@ pub(super) fn expanded_array_assign_parts(
     if elab.is_bulk_array_copy_candidate(driver) {
         return None;
     }
+    element_array_assign_parts(driver, elab)
+}
+
+/// [`expanded_array_assign_parts`] for a copy the bulk path would otherwise
+/// take whole: a driver of a resolved nettype array contributes one value per
+/// element (§6.6.7, §7.6), whatever its right-hand side.
+pub(super) fn element_array_assign_parts(
+    driver: &ContinuousAssignment,
+    elab: &ElaboratedModule,
+) -> Option<Vec<ContinuousAssignment>> {
     let (lhs, rhs, delay) = (driver.lhs_expr(), driver.rhs_expr(), driver.delay());
     let mut parts = elab
         .whole_array_driver_parts(&lhs, &rhs, delay, &elab.unpacked_decl_dims)
