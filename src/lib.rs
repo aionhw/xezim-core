@@ -335,7 +335,14 @@ pub use value::Value;
 ///         aionhw/xezim#1725); drops the `Void` placeholder of a forward class declaration from
 ///         the type tables (§6.18, aionhw/xezim#1722); keeps the adopted `-v`/`-y` library files
 ///         and their texts in the elaborated design (§37.17, aionhw/xezim#1723).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7b";
+/// \x7c scales time literals and time reads in every statement and expression of package,
+///         compilation-unit and class subroutines, in the initializers of their declarations
+///         and in argument defaults (§3.14.2.3, §5.8, aionhw/xezim#1689); splits a whole-array
+///         copy that drives a resolved nettype array into one driver per element (§6.6.7, §7.6,
+///         aionhw/xezim#1655); keeps the generate scope of a final procedure and gives a path
+///         through a procedure's block label in a generate block the block's scope (§9.2.3,
+///         §9.3.4, §27.6, aionhw/xezim#1651).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7c";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
