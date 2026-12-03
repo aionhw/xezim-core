@@ -870,10 +870,13 @@ impl<'a> Design<'a> {
                     }
             )
         };
+        // IEEE 1801 §6.49: a retention element may name a single variable
+        // (`-elements {inst/var}`); that variable keeps its value while the
+        // rest of the instance is corrupted.
         let push = |name: &str, out: &mut Vec<String>| {
             if !inputs.iter().any(|i| i == name) {
                 let full = Self::child_path(prefix, name);
-                if !out.contains(&full) {
+                if !skip.contains(&full) && !out.contains(&full) {
                     out.push(full);
                 }
             }
