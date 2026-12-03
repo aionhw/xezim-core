@@ -1472,7 +1472,7 @@ fn generate(
     let mut pkg = String::new();
     pkg.push_str("package UPF;\n");
     pkg.push_str(
-        "  function automatic int upf_apply(string path, bit on, real v);\n    case (path)\n",
+        "  function automatic int upf_apply(string path, bit on, real v, string fname);\n    case (path)\n",
     );
     for n in &nets {
         let s = sup(n);
@@ -1485,10 +1485,20 @@ fn generate(
             s = s
         ));
     }
-    pkg.push_str("      default: begin $display(\"[UPF] Time: %0t, unknown supply '%s'\", $time, path); return 0; end\n    endcase\n    return 1;\n  endfunction\n");
-    pkg.push_str("  function automatic int supply_on(string path, real value = 1.0);\n    $display(\"[UPF] Time: %0t, Supply ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return upf_apply(path, 1'b1, value);\n  endfunction\n");
-    pkg.push_str("  function automatic int supply_partial_on(string path, real value = 1.0);\n    $display(\"[UPF] Time: %0t, Supply PARTIAL_ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return upf_apply(path, 1'b1, value);\n  endfunction\n");
-    pkg.push_str("  function automatic int supply_off(string path);\n    $display(\"[UPF] Time: %0t, Supply OFF applied on '%s'\", $time, path);\n    return upf_apply(path, 1'b0, 0.0);\n  endfunction\n");
+    // IEEE 1801 Annex G: a supply function returns 0 when it fails. A path
+    // that names no supply net is a testbench mistake that leaves the power
+    // state unchanged, so report it as an error rather than a log line.
+    let known = nets
+        .iter()
+        .map(|n| sv_str(n).replace('%', "%%"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    pkg.push_str(&format!(
+        "      default: begin $error(\"[UPF] Time: %0t, %s: no supply net is named '%s'; the power state is unchanged. Supply nets: {known}\", $time, fname, path); return 0; end\n    endcase\n    return 1;\n  endfunction\n"
+    ));
+    pkg.push_str("  function automatic int supply_on(string path, real value = 1.0);\n    if (!upf_apply(path, 1'b1, value, \"supply_on\")) return 0;\n    $display(\"[UPF] Time: %0t, Supply ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return 1;\n  endfunction\n");
+    pkg.push_str("  function automatic int supply_partial_on(string path, real value = 1.0);\n    if (!upf_apply(path, 1'b1, value, \"supply_partial_on\")) return 0;\n    $display(\"[UPF] Time: %0t, Supply PARTIAL_ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return 1;\n  endfunction\n");
+    pkg.push_str("  function automatic int supply_off(string path);\n    if (!upf_apply(path, 1'b0, 0.0, \"supply_off\")) return 0;\n    $display(\"[UPF] Time: %0t, Supply OFF applied on '%s'\", $time, path);\n    return 1;\n  endfunction\n");
     pkg.push_str("  function automatic int get_supply_on_state(string path);\n    case (path)\n");
     for n in &nets {
         pkg.push_str(&format!(
