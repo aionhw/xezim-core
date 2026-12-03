@@ -983,6 +983,15 @@ impl<'a> Design<'a> {
 // Generation
 // ---------------------------------------------------------------------------
 
+/// The instance segments of a scope-relative UPF path. The scope instance
+/// itself (`-elements {.}`) is the empty path and has no segments.
+fn rel_segs(rel: &str) -> Vec<String> {
+    rel.split('/')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 fn mangle(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
@@ -1262,10 +1271,7 @@ fn generate(
                     Some((inst, port)) => targets.push((inst.to_string(), port.to_string())),
                     None => {
                         // whole element: all its outputs
-                        if let Some(m) = design.module_at(
-                            scope_mod,
-                            &e.split('/').map(String::from).collect::<Vec<_>>(),
-                        ) {
+                        if let Some(m) = design.module_at(scope_mod, &rel_segs(e)) {
                             for p in Design::output_ports(m) {
                                 targets.push((e.clone(), p));
                             }
@@ -1283,10 +1289,7 @@ fn generate(
                 continue;
             }
             for e in &dom.elements {
-                if let Some(m) = design.module_at(
-                    scope_mod,
-                    &e.split('/').map(String::from).collect::<Vec<_>>(),
-                ) {
+                if let Some(m) = design.module_at(scope_mod, &rel_segs(e)) {
                     for p in Design::output_ports(m) {
                         targets.push((e.clone(), p));
                     }
@@ -1298,14 +1301,25 @@ fn generate(
             if covered.contains(&key) {
                 continue;
             }
-            let segs: Vec<String> = inst_rel.split('/').map(String::from).collect();
+            // IEEE 1801 §6.11: `-elements {.}` names the scope instance
+            // itself (an empty relative path), whose parent is above the
+            // scope; resolve every target from the top along its full path.
+            let segs: Vec<String> = scope_path
+                .iter()
+                .cloned()
+                .chain(rel_segs(&inst_rel))
+                .collect();
             let Some((leaf, parent_segs)) = segs.split_last() else {
+                warnings.push(format!(
+                    "isolation strategy '{}': port '{}' of the design top has no parent net; not simulated",
+                    iso.name, port
+                ));
                 continue;
             };
-            let Some(parent_mod) = design.module_at(scope_mod, parent_segs) else {
+            let Some(parent_mod) = design.module_at(top, parent_segs) else {
                 continue;
             };
-            let Some(sub_mod) = design.module_at(scope_mod, &segs) else {
+            let Some(sub_mod) = design.module_at(top, &segs) else {
                 continue;
             };
             let Some((_, _, hi)) = Design::instances(parent_mod)
@@ -1318,16 +1332,22 @@ fn generate(
                 warnings.push(format!("isolation strategy '{}': port '{}/{}' actual is not a plain net; not simulated", iso.name, inst_rel, port));
                 continue;
             };
-            let parent_rel = if parent_segs.is_empty() {
-                actual.clone()
-            } else {
-                format!("{}/{}", parent_segs.join("/"), actual)
-            };
+            let parent = parent_segs
+                .iter()
+                .map(String::as_str)
+                .chain([actual.as_str()])
+                .collect::<Vec<_>>()
+                .join(".");
+            let port_rel = rel_segs(&inst_rel)
+                .into_iter()
+                .chain([port.clone()])
+                .collect::<Vec<_>>()
+                .join("/");
             covered.push(key);
             iso_ports.push(IsoPort {
                 strategy: iso.name.clone(),
-                port_path: slash_path(&format!("{}/{}", inst_rel, port)),
-                parent: hier(&parent_rel),
+                port_path: slash_path(&port_rel),
+                parent,
                 clamp: clamp.clone(),
                 signal: sig_h.clone(),
                 active,
