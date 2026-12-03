@@ -2658,7 +2658,7 @@ impl Preprocessor {
         if !source.contains('`') {
             return source.to_string();
         }
-        let mut result = self.expand_macros_once(source);
+        let mut result = self.expand_macros_once(source, true);
         // Recursively expand up to 128 times to handle deeply nested macros.
         // C906's aq_idu_cfig.h chains 25+ DIS_VEC_* defines (DIS_VEC_WIDTH →
         // DIS_VEC_FUNC → DIS_VEC_EU → … → DIS_VEC_SRC1_DATA), each requiring
@@ -2670,7 +2670,7 @@ impl Preprocessor {
             if !result.contains('`') {
                 break;
             }
-            let next = self.expand_macros_once(&result);
+            let next = self.expand_macros_once(&result, false);
             if next == result {
                 break;
             }
@@ -2798,7 +2798,9 @@ impl Preprocessor {
         })
     }
 
-    fn expand_macros_once(&self, line: &str) -> String {
+    /// One expansion pass over `line`. `source_text` is set for the first
+    /// pass, whose text is the logical source line as written.
+    fn expand_macros_once(&self, line: &str, source_text: bool) -> String {
         let line_pasted;
         let line: &str = if line.contains("``") {
             line_pasted = self.apply_token_pasting(line);
@@ -2935,8 +2937,16 @@ impl Preprocessor {
                     }
                     result.push('\"');
                 } else if macro_name == "__LINE__" {
-                    // IEEE 1800-2023 §22.13.
-                    result.push_str(&self.current_line.to_string());
+                    // IEEE 1800-2023 §22.13: the physical line. A logical
+                    // line joins several (a macro's actual arguments, a
+                    // continued string); in the source text of the first
+                    // pass count the joined line ends before this one.
+                    let joined = if source_text {
+                        bytes[..start].iter().filter(|&&b| b == b'\n').count() as u32
+                    } else {
+                        0
+                    };
+                    result.push_str(&(self.current_line + joined).to_string());
                 } else if let Some(def) = self.defines.get(macro_name) {
                     // eprintln!("[PP] expanding macro '{}'", macro_name);
                     // §22.5.1/§5.3: white space, newlines and comments may
