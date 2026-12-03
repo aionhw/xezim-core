@@ -1,5 +1,43 @@
 use super::*;
 
+use crate::ast::decl::ClassMethodKind;
+use crate::ast::expr::Expression;
+
+/// §8.24: "A default argument value specified in the prototype may be
+/// omitted in the out-of-block declaration." When linking an out-of-block
+/// method body, carry the extern/pure prototype's per-port default
+/// expressions over to any port in the definition that omits it. Ports are
+/// matched by name (ANSI header).
+fn merge_extern_defaults(proto: &ClassMethodKind, def: &mut ClassMethodKind) {
+    let proto_ports = match proto {
+        ClassMethodKind::Function(f) | ClassMethodKind::Extern(f) | ClassMethodKind::PureVirtual(f) => {
+            Some(&f.ports)
+        }
+        ClassMethodKind::Task(_) => None,
+    };
+    let def_ports = match def {
+        ClassMethodKind::Function(f) | ClassMethodKind::Extern(f) | ClassMethodKind::PureVirtual(f) => {
+            Some(&mut f.ports)
+        }
+        ClassMethodKind::Task(_) => None,
+    };
+    let (Some(proto_ports), Some(def_ports)) = (proto_ports, def_ports) else {
+        return;
+    };
+    // Build a map from prototype port name -> its default.
+    let proto_defaults: std::collections::HashMap<&str, &Option<Box<Expression>>> = proto_ports
+        .iter()
+        .map(|p| (p.name.name.as_str(), &p.default))
+        .collect();
+    for port in def_ports.iter_mut() {
+        if port.default.is_none()
+            && let Some(Some(proto_default)) = proto_defaults.get(port.name.name.as_str())
+        {
+            port.default = Some(proto_default.clone());
+        }
+    }
+}
+
 /// LRM §6.20.3 / §8.4: any signal whose declared `type_name` resolves to a
 /// known class default-initialises to 0 (the null handle) rather than X.
 /// Without this, untouched class handle declarations read as X, defeating
@@ -65,7 +103,13 @@ pub fn link_extern_methods(elab: &mut ElaboratedModule, definitions: &HashMap<St
             let cls = std::sync::Arc::make_mut(&mut linked);
             let methods = std::sync::Arc::make_mut(&mut cls.methods);
             if let Some(existing) = methods.get_mut(&method_name) {
-                existing.kind = kind.clone();
+                // §8.24: a default argument value specified in the `extern`
+                // prototype may be omitted in the out-of-block declaration;
+                // the prototype's default still applies. Carry each omitted
+                // default over before overwriting the prototype.
+                let mut kind = kind.clone();
+                merge_extern_defaults(&existing.kind, &mut kind);
+                existing.kind = kind;
             } else {
                 methods.insert(
                     method_name.clone(),
