@@ -193,7 +193,17 @@ fn specialized_class_scope_width_at(
     let cls = elab.classes.get(cls_name)?;
     // Bind the `#(...)` args: positional ones in `param_order` (type and
     // value params interleaved, §6.20.2), named ones by name (§8.25).
-    let defaults = class_default_values(cls, &HashMap::default());
+    // §6.20.2: an argument is a constant expression, which may name a
+    // constant of the design (a localparam, a header parameter, a package
+    // or `$unit` constant). Those are read from the design's own parameter
+    // table, under the class's names: a process that loaded the design
+    // from the cache or an artifact never filled the evaluator's fallback
+    // table, and a module-body declaration is sized before it is filled.
+    let defaults = class_default_values(cls, &HashMap::default(), &elab.parameters);
+    let arg_env = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: &defaults,
+    };
     let mut overrides: HashMap<String, Value> = HashMap::default();
     for (i, arg) in type_args.iter().enumerate() {
         match &arg.kind {
@@ -201,14 +211,14 @@ fn specialized_class_scope_width_at(
                 if let Some(e) = expr
                     && !cls.type_param_names.iter().any(|t| t == &pn.name)
                 {
-                    overrides.insert(pn.name.clone(), eval_const_expr_val(e, &defaults));
+                    overrides.insert(pn.name.clone(), eval_const_expr_val_env(e, &arg_env));
                 }
             }
             _ => {
                 if let Some(pn) = cls.param_order.get(i)
                     && !cls.type_param_names.iter().any(|t| t == pn)
                 {
-                    overrides.insert(pn.clone(), eval_const_expr_val(arg, &defaults));
+                    overrides.insert(pn.clone(), eval_const_expr_val_env(arg, &arg_env));
                 }
             }
         }
@@ -233,10 +243,14 @@ fn specialized_class_scope_width_at(
             .position(|p| p == &tn.name.name)
             .and_then(|i| type_args.get(i))
     {
-        let params = class_default_values(cls, &overrides);
+        let params = class_default_values(cls, &overrides, &elab.parameters);
+        let env = ParamEnv::Overlay {
+            base: &elab.parameters,
+            top: &params,
+        };
         let w = match &arg.kind {
             ExprKind::TypeLiteral(dt) => {
-                Some(resolve_type_width(dt, Some(&params), Some(&elab.typedefs)))
+                Some(resolve_type_width_env(dt, Some(&env), Some(&elab.typedefs)))
             }
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                 let n = h.path[0].name.name.as_str();
@@ -254,10 +268,12 @@ fn specialized_class_scope_width_at(
 /// The value parameters and body constants of `cls` in declaration order:
 /// an entry of `bound` as given, any other from its default evaluated
 /// under the ones before it (so a body `localparam N = W * 2` follows a
-/// bound `W`).
+/// bound `W`) and then the design's constants in `design` (a default
+/// `W = PX + 2` that names a module localparam, §6.20.2).
 fn class_default_values(
     cls: &ElaboratedClass,
     bound: &HashMap<String, Value>,
+    design: &HashMap<String, Value>,
 ) -> HashMap<String, Value> {
     let mut params: HashMap<String, Value> = bound.clone();
     for (pn, init) in &cls.param_defaults {
@@ -265,7 +281,13 @@ fn class_default_values(
             continue;
         }
         if let Some(init) = init {
-            let v = eval_const_expr_val(init, &params);
+            let v = eval_const_expr_val_env(
+                init,
+                &ParamEnv::Overlay {
+                    base: design,
+                    top: &params,
+                },
+            );
             params.insert(pn.clone(), v);
         }
     }
@@ -286,7 +308,7 @@ pub fn class_scope_typedef_width(
 ) -> Option<u32> {
     let mut cls = elab.classes.get(cls_name)?;
     let mut cur = cls_name.to_string();
-    let mut params = class_default_values(cls, bound);
+    let mut params = class_default_values(cls, bound, &elab.parameters);
     for n in nested {
         // A nested class another class also nests goes by its qualified
         // spelling; a reference may already carry it.
@@ -300,7 +322,7 @@ pub fn class_scope_typedef_width(
                 (k.contains("::") || c.enclosing.as_deref().is_none_or(|e| e == cur))
                     .then_some((k.to_string(), c))
             })?;
-        params = class_default_values(sub, &params);
+        params = class_default_values(sub, &params, &elab.parameters);
         cls = sub;
         cur = key;
     }
@@ -314,7 +336,12 @@ pub fn class_scope_typedef_width(
         let first = qualified.next()?;
         qualified.next().is_none().then_some(first.1)
     })?;
-    let w = resolve_type_width(target, Some(&params), Some(&elab.typedefs));
+    // A dimension may name a design constant too (`[W+PX-1:0]`).
+    let env = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: &params,
+    };
+    let w = resolve_type_width_env(target, Some(&env), Some(&elab.typedefs));
     Some(w.max(1))
 }
 
