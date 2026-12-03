@@ -1705,6 +1705,63 @@ set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
         );
     }
 
+    const RET_DESIGN: &str = "
+module ret_reg(input logic clk, input logic [3:0] d, output logic [3:0] q);
+  logic [3:0] r; logic [7:0] w;
+  always_ff @(posedge clk) begin r <= d; w <= 8'hff; end
+  assign q = r;
+endmodule
+module dut(input logic clk, input logic [3:0] d, output logic [3:0] q);
+  ret_reg u_ret(.clk(clk), .d(d), .q(q));
+endmodule
+module tb;
+  logic clk = 0; logic [3:0] d = 0, q;
+  dut u(.clk(clk), .d(d), .q(q));
+endmodule
+";
+
+    fn ret_upf(elements: &str) -> String {
+        format!(
+            "
+set_design_top dut
+create_power_domain PD_SW -elements {{u_ret}}
+create_supply_net VDD_SW -domain PD_SW
+create_supply_net VSS -domain PD_SW
+set_domain_supply_net PD_SW -primary_power_net VDD_SW -primary_ground_net VSS
+set_retention ret0 -domain PD_SW -elements {{{elements}}}
+"
+        )
+    }
+
+    /// IEEE 1801 §6.49: a retention element naming one variable exempts that
+    /// variable from corruption; its siblings are still corrupted. The
+    /// variable used to be reported as exempt and corrupted anyway.
+    #[test]
+    fn retention_of_one_variable_exempts_only_that_variable() {
+        let glue = glue_for(RET_DESIGN, "tb", &ret_upf("u_ret/r"), Some("/tb/u"));
+        assert!(!glue.items.contains("force u.u_ret.r = 'x;"), "{}", glue.items);
+        assert!(glue.items.contains("force u.u_ret.w = 'x;"), "{}", glue.items);
+        assert!(glue.items.contains("force u.u_ret.q = 'x;"), "{}", glue.items);
+        assert!(
+            glue.report.iter().any(|r| r.contains("retention exempt: u.u_ret.r")),
+            "{:?}",
+            glue.report
+        );
+    }
+
+    /// Guard: retention of the whole instance exempts all of it.
+    #[test]
+    fn retention_of_an_instance_exempts_all_of_it() {
+        let glue = glue_for(RET_DESIGN, "tb", &ret_upf("u_ret"), Some("/tb/u"));
+        for name in ["r", "w", "q"] {
+            assert!(
+                !glue.items.contains(&format!("force u.u_ret.{name} = 'x;")),
+                "{}",
+                glue.items
+            );
+        }
+    }
+
     /// The root module given as the scope explicitly (`--upf-top /top`).
     #[test]
     fn root_scope_from_upf_top_override() {
