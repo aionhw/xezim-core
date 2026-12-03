@@ -24,9 +24,11 @@
 //! * `set_retention` (§6.49): the retention elements are exempt from
 //!   corruption (their value survives power-down).
 //! * `set_level_shifter`, `add_port_state`, `create_pst`, `add_pst_state`,
-//!   `add_power_state`, supply sets: parsed and reported, no simulation
-//!   effect (level shifters are functionally transparent; PST analysis is a
-//!   static check).
+//!   `add_power_state`: parsed and reported, no simulation effect (level
+//!   shifters are functionally transparent; PST analysis is a static check).
+//! * `create_supply_set -function {power|ground <net>}`: a domain created
+//!   with `-supply {primary <set>}` takes the set's nets as its primary
+//!   supplies.
 //! * `load_upf` (relative to the including file), `set_design_top`,
 //!   `set_scope`, `set`/`$var`, `puts`, comments, brace lists, backslash
 //!   continuations.
@@ -278,6 +280,10 @@ struct Domain {
     elements: Vec<String>,
     power: Option<String>,
     ground: Option<String>,
+    /// IEEE 1801 `create_power_domain -supply {primary <set>}`: the set
+    /// whose power and ground functions are the domain's primary supplies
+    /// when `set_domain_supply_net` does not name them.
+    primary_set: Option<String>,
     #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     scope: String,
     #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
@@ -339,7 +345,21 @@ struct Model {
     level_shifters: Vec<(String, String)>,
     port_states: Vec<(String, Vec<(String, String)>)>,
     psts: Vec<Pst>,
+    /// `create_supply_set -function {power|ground <net>}`: per set,
+    /// its power and ground nets.
+    supply_sets: HashMap<String, (Option<String>, Option<String>)>,
     warnings: Vec<String>,
+}
+
+/// The values of every `-<opt>` in `words` (an option may repeat, as
+/// `-function` and `-supply` do; `parse_args` keeps only the last).
+fn opt_values<'w>(words: &'w [String], opt: &str) -> Vec<&'w str> {
+    let flag = format!("-{opt}");
+    words
+        .windows(2)
+        .filter(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+        .collect()
 }
 
 impl Model {
@@ -437,11 +457,19 @@ fn parse_upf_file(
                 if a.flags.iter().any(|f| f == "include_scope") {
                     elements.push(model.scope.clone());
                 }
+                // `-supply {primary <set>}`; other supply handles
+                // (`-supply {extra ...}`) carry no primary supplies.
+                let primary_set = opt_values(&words[1..], "supply")
+                    .into_iter()
+                    .map(list)
+                    .find(|l| l.first().map(String::as_str) == Some("primary"))
+                    .and_then(|l| l.get(1).map(|s| model.scoped(s)));
                 model.domains.push(Domain {
                     name: name.clone(),
                     elements,
                     power: None,
                     ground: None,
+                    primary_set,
                     scope: model.scope.clone(),
                     file: file_label.clone(),
                 });
@@ -481,8 +509,26 @@ fn parse_upf_file(
                     )),
                 }
             }
-            "create_supply_set"
-            | "associate_supply_set"
+            "create_supply_set" => {
+                // IEEE 1801 `create_supply_set -function {power <net>}` and
+                // `{ground <net>}`. Naming the set again (`-update`) adds to
+                // the functions it already has.
+                let set = model.scoped(&name);
+                let mut fns = model.supply_sets.get(&set).cloned().unwrap_or_default();
+                for f in opt_values(&words[1..], "function") {
+                    let l = list(f);
+                    match (l.first().map(String::as_str), l.get(1)) {
+                        (Some("power"), Some(net)) => fns.0 = Some(model.scoped(net)),
+                        (Some("ground"), Some(net)) => fns.1 = Some(model.scoped(net)),
+                        _ => model.warnings.push(format!(
+                            "create_supply_set {name}: function {{{}}} not simulated",
+                            l.join(" ")
+                        )),
+                    }
+                }
+                model.supply_sets.insert(set, fns);
+            }
+            "associate_supply_set"
             | "add_power_state"
             | "set_port_attributes"
             | "set_design_attributes"
@@ -1373,7 +1419,13 @@ fn generate(
 
     // Power domains: state, corruption, messages.
     for dom in &model.domains {
-        let (Some(pw), Some(gd)) = (&dom.power, &dom.ground) else {
+        let set = dom
+            .primary_set
+            .as_ref()
+            .and_then(|s| model.supply_sets.get(s));
+        let pw = dom.power.as_ref().or(set.and_then(|s| s.0.as_ref()));
+        let gd = dom.ground.as_ref().or(set.and_then(|s| s.1.as_ref()));
+        let (Some(pw), Some(gd)) = (pw, gd) else {
             report.push(format!(
                 "power domain {}: no primary supplies (always on)",
                 dom.name
