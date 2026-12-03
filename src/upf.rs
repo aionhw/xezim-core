@@ -1754,6 +1754,57 @@ set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
         );
     }
 
+    const SET_UPF: &str = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_supply_set SS_SW -function {power VDD_SW} -function {ground VSS}
+create_power_domain PD_SW -elements {u_b} -supply {primary SS_SW}
+";
+
+    /// IEEE 1801 `create_supply_set`: a domain whose primary supply is a
+    /// supply set takes the set's power and ground nets. It used to be
+    /// reported as having no primary supplies and was never powered down.
+    #[test]
+    fn a_primary_supply_set_gives_the_domain_its_supplies() {
+        let glue = glue_for(DESIGN, "top", SET_UPF, None);
+        assert!(
+            glue.items.contains("wire upf_pd__PD_SW = upf__VDD_SW & upf__VSS;"),
+            "{}",
+            glue.items
+        );
+        assert!(glue.items.contains("force u_b.q = 'x;"), "{}", glue.items);
+        assert!(
+            !glue.report.iter().any(|r| r.contains("no primary supplies")),
+            "{:?}",
+            glue.report
+        );
+    }
+
+    /// Guard: `set_domain_supply_net` still names the supplies, ahead of a
+    /// primary set, and a set with no ground function leaves the domain
+    /// always on as before.
+    #[test]
+    fn domain_supply_nets_take_precedence_over_the_set() {
+        let upf = format!(
+            "{SET_UPF}set_domain_supply_net PD_SW -primary_power_net VDD -primary_ground_net VSS\n"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.items.contains("wire upf_pd__PD_SW = upf__VDD & upf__VSS;"),
+            "{}",
+            glue.items
+        );
+        let partial = SET_UPF.replace(" -function {ground VSS}", "");
+        let glue = glue_for(DESIGN, "top", &partial, None);
+        assert!(
+            glue.report.iter().any(|r| r.contains("PD_SW: no primary supplies")),
+            "{:?}",
+            glue.report
+        );
+    }
+
     /// The root module given as the scope explicitly (`--upf-top /top`).
     #[test]
     fn root_scope_from_upf_top_override() {
