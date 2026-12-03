@@ -984,10 +984,12 @@ pub(super) fn process_import(
                                     {
                                         // §26.3: a SCOPED `P::T` prefers the qualified key so
                                         // a module-local `typedef ... T` cannot capture it.
-                                        let scoped_w = specialized_class_scope_width(name, &elab)
-                                            .or_else(|| {
-                                                lookup_scoped_type(name, &elab.typedefs).copied()
-                                            });
+                                        let scoped_w =
+                                            specialized_class_scope_width_in_design(name, &elab)
+                                                .or_else(|| {
+                                                    lookup_scoped_type(name, &elab.typedefs)
+                                                        .copied()
+                                                });
                                         scoped_w
                                             .or_else(|| elab.typedefs.get(&name.name.name).copied())
                                             .unwrap_or_else(|| {
@@ -1390,10 +1392,12 @@ pub(super) fn process_import(
                                     {
                                         // §26.3: a SCOPED `P::T` prefers the qualified key so
                                         // a module-local `typedef ... T` cannot capture it.
-                                        let scoped_w = specialized_class_scope_width(name, &elab)
-                                            .or_else(|| {
-                                                lookup_scoped_type(name, &elab.typedefs).copied()
-                                            });
+                                        let scoped_w =
+                                            specialized_class_scope_width_in_design(name, &elab)
+                                                .or_else(|| {
+                                                    lookup_scoped_type(name, &elab.typedefs)
+                                                        .copied()
+                                                });
                                         scoped_w
                                             .or_else(|| elab.typedefs.get(&name.name.name).copied())
                                             .unwrap_or_else(|| {

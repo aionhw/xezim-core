@@ -183,17 +183,80 @@ fn class_alias_width(
 /// The prefix may also be a typedef of a specialization (`typedef
 /// VecGen#(6) g_t;` ... `g_t::vec_t`, §6.18): it is followed to the
 /// specialization it names.
+///
+/// The arguments are read in the class's own names first, then in the
+/// design's: the order of a reference written in a class method, whose
+/// naming scope is the executing class.
 pub fn specialized_class_scope_width(
     name: &crate::ast::types::TypeName,
     elab: &ElaboratedModule,
 ) -> Option<u32> {
-    specialized_class_scope_width_at(name, elab, 0)
+    specialized_class_scope_width_at(name, elab, None, 0)
 }
 
-/// `specialized_class_scope_width` after `depth` rewrites of the name.
+/// §8.25, §6.20.2, §23.10: [`specialized_class_scope_width`] for a
+/// reference written in the scope whose constants `scope` holds (a module,
+/// an instance with its own parameters, a package). The `#(...)` arguments
+/// are constant expressions of that scope, so its names are read first: an
+/// instance's `box#(Q)` reads that instance's `Q`, and a module constant
+/// named like a class parameter (`box#(W)` with a module `W`) is the
+/// module's, not the class's default.
+pub fn specialized_class_scope_width_in(
+    name: &crate::ast::types::TypeName,
+    elab: &ElaboratedModule,
+    scope: &dyn ParamLookup,
+) -> Option<u32> {
+    specialized_class_scope_width_at(name, elab, Some(scope), 0)
+}
+
+/// [`specialized_class_scope_width_in`] for a reference written in the
+/// design's own scope (the top module, a package, `$unit`), whose
+/// constants are the design's parameter table.
+pub fn specialized_class_scope_width_in_design(
+    name: &crate::ast::types::TypeName,
+    elab: &ElaboratedModule,
+) -> Option<u32> {
+    specialized_class_scope_width_in(name, elab, &elab.parameters)
+}
+
+/// Two lookups asked in turn, neither copied: `first` answers for every
+/// name it holds, `second` for the rest.
+struct ChainedParams<'a> {
+    first: &'a dyn ParamLookup,
+    second: &'a dyn ParamLookup,
+}
+
+impl ParamLookup for ChainedParams<'_> {
+    fn get(&self, key: &str) -> Option<&Value> {
+        self.first.get(key).or_else(|| self.second.get(key))
+    }
+    fn contains_key(&self, key: &str) -> bool {
+        self.first.contains_key(key) || self.second.contains_key(key)
+    }
+    fn keys(&self) -> crate::hasher::HashSet<&str> {
+        let mut set = self.second.keys();
+        set.extend(self.first.keys());
+        set
+    }
+    fn rows(&self) -> Vec<(&str, &Value)> {
+        let mut out = self.first.rows();
+        let seen: crate::hasher::HashSet<&str> = out.iter().map(|(k, _)| *k).collect();
+        out.extend(
+            self.second
+                .rows()
+                .into_iter()
+                .filter(|(k, _)| !seen.contains(k)),
+        );
+        out
+    }
+}
+
+/// `specialized_class_scope_width` after `depth` rewrites of the name, with
+/// the arguments read in `scope` first when one is given.
 fn specialized_class_scope_width_at(
     name: &crate::ast::types::TypeName,
     elab: &ElaboratedModule,
+    scope: Option<&dyn ParamLookup>,
     depth: u32,
 ) -> Option<u32> {
     // §8.25.1, §6.20.3: a typedef naming a member of a type parameter
@@ -209,7 +272,7 @@ fn specialized_class_scope_width_at(
                 .then(|| class_scope_types::through_alias(name))
                 .flatten()
         })
-        && let Some(w) = specialized_class_scope_width_at(&alt, elab, depth + 1)
+        && let Some(w) = specialized_class_scope_width_at(&alt, elab, scope, depth + 1)
             .or_else(|| lookup_scoped_type(&alt, &elab.typedefs).copied())
     {
         return Some(w);
@@ -244,9 +307,20 @@ fn specialized_class_scope_width_at(
     // from the cache or an artifact never filled the evaluator's fallback
     // table, and a module-body declaration is sized before it is filled.
     let defaults = class_default_values(cls, &HashMap::default(), &elab.parameters);
-    let arg_env = ParamEnv::Overlay {
+    let class_first = ParamEnv::Overlay {
         base: &elab.parameters,
         top: &defaults,
+    };
+    let chained;
+    let arg_env: &dyn ParamLookup = match scope {
+        Some(first) => {
+            chained = ChainedParams {
+                first,
+                second: &class_first,
+            };
+            &chained
+        }
+        None => &class_first,
     };
     let mut overrides: HashMap<String, Value> = HashMap::default();
     for (i, arg) in type_args.iter().enumerate() {
