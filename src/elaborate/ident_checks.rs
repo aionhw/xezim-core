@@ -380,6 +380,11 @@ fn illegal_builtin_net_type(
             Some(bt) => illegal_builtin_net_type(bt, net_type, false, elab, visited, depth + 1),
         },
         DataType::Struct(su) => {
+            // §6.7.1: a TAGGED packed union's `void A;` member is a legal
+            // empty-tag variant, not a net of type void — skip it when
+            // recursing into members (a plain struct/union `void` member
+            // stays illegal below).
+            let is_tagged_union = matches!(su.kind, StructUnionKind::Union) && su.tagged;
             for m in &su.members {
                 for d in &m.declarators {
                     let eff = struct_member_dims(
@@ -400,6 +405,9 @@ fn illegal_builtin_net_type(
                             d.name.name
                         ));
                     }
+                }
+                if is_tagged_union && matches!(m.data_type, DataType::Void(_)) {
+                    continue;
                 }
                 if let Some(bad) =
                     illegal_builtin_net_type(&m.data_type, net_type, false, elab, visited, depth + 1)
