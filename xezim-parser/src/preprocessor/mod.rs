@@ -1214,17 +1214,31 @@ impl Preprocessor {
         // several lines (§22.5.1): those lines belong to the define even
         // without a `\`, and so do the body lines after them (#656).
         let mut open_formals: Option<String> = None;
+        // §5.9: the string literal the previous line left open; its later
+        // lines are string text and pass through unchanged.
+        let mut open_string = OpenString::No;
         for (ln, line) in source.lines().enumerate() {
             let ln = ln as u32;
+            if open_string != OpenString::No {
+                open_string = Self::string_open_after(line, open_string);
+                out.push_str(line);
+                out.push('\n');
+                pos.push((ln, 0));
+                continue;
+            }
             // A line with no backtick outside a `define body passes through
             // unchanged (the last branch below), with no need to trim it.
             if !in_define_cont && !line.as_bytes().contains(&b'`') {
+                open_string = Self::continued_string(line);
                 out.push_str(line);
                 out.push('\n');
                 pos.push((ln, 0));
                 continue;
             }
             let trimmed = fast_trim_start(line);
+            if !in_define_cont && !directive_word(trimmed, "`define") {
+                open_string = Self::continued_string(line);
+            }
             if in_define_cont || directive_word(trimmed, "`define") {
                 let text = match open_formals.take() {
                     Some(mut t) => {
@@ -1426,7 +1440,9 @@ impl Preprocessor {
             // macro: it is emitted as written. This is the path below for
             // such a line, minus the directive tests (all of which need a
             // leading backtick) and the copies macro expansion would make.
-            if !line.as_bytes().contains(&b'`') {
+            // A string it leaves open for the next line takes the path below,
+            // which joins the string's lines.
+            if !line.as_bytes().contains(&b'`') && Self::continued_string(line) == OpenString::No {
                 if !ifdef_stack.iter().all(|s| s.active) {
                     output.push('\n');
                     continue;
@@ -1450,6 +1466,8 @@ impl Preprocessor {
 
                 // For the directive, we want to strip the \ and the newline
                 let mut clean_line = String::new();
+                // The body's string literal left open by a continued line.
+                let mut body_string = OpenString::No;
                 let mut current = line.to_string();
                 // §22.5.1 / §5.2: the formal argument list may span lines
                 // (`\`define M(a,` then `b) body`): white space includes
@@ -1472,7 +1490,15 @@ impl Preprocessor {
                     // But if comment has \, it's tricky. Let's assume clean source after strip_comments.
                     if let Some(pos) = text.trim_end().rfind('\\') {
                         if text[pos + 1..].chars().all(|c| c.is_ascii_whitespace()) {
-                            clean_line.push_str(&text[..pos]);
+                            // §5.9: inside a string literal of the body the
+                            // backslash escapes the line end, so the string
+                            // ignores both. Keep the pair for the literal to
+                            // drop; elsewhere §22.5.1 keeps only the newline.
+                            if body_string != OpenString::No || text.contains('"') {
+                                body_string = Self::string_open_after(&text[..=pos], body_string);
+                            }
+                            let in_string = body_string != OpenString::No;
+                            clean_line.push_str(&text[..pos + usize::from(in_string)]);
                             if let Some((next_li, next)) = lines.next() {
                                 // Preserve the line break between continuation
                                 // lines of a multi-line `define body. Without
@@ -1998,21 +2024,39 @@ impl Preprocessor {
             // name is joined with the following ones like an open paren.
             // Carry the balance across physical lines. Rescanning the entire
             // prefix on each append made a long macro argument quadratic.
-            let has_macro = logical_line.contains('`')
-                && Self::has_macro_outside_string(&logical_line);
+            let mut has_macro =
+                logical_line.contains('`') && Self::has_macro_outside_string(&logical_line);
             let mut paren_depth = 0;
             let mut in_string = false;
             if has_macro {
                 Self::scan_paren_balance(&logical_line, &mut paren_depth, &mut in_string);
             }
-            while has_macro
-                && (paren_depth > 0 || self.ends_with_parameterized_macro(&logical_line))
+            // §5.9, §22.5.1: a string literal continued onto the next line
+            // (an escaped line end, or an open triple-quoted string) is one
+            // token, and no macro expands inside it; join its lines so the
+            // expansion below sees where the string ends. Only a line ending
+            // in a backslash or holding `"""` can continue one.
+            let mut open_string = Self::continued_string(line);
+            while (has_macro
+                && (paren_depth > 0 || self.ends_with_parameterized_macro(&logical_line)))
+                || open_string != OpenString::No
             {
                 if let Some((lj, next)) = lines.next() {
+                    open_string = Self::string_open_after(next, open_string);
                     Self::scan_paren_balance(next, &mut paren_depth, &mut in_string);
                     logical_line.push('\n');
                     logical_line.push_str(next);
                     joined.push(lj);
+                    // A macro use after the continued string closes: its
+                    // argument list may go on to later lines too.
+                    if !has_macro
+                        && next.contains('`')
+                        && Self::has_macro_outside_string(&logical_line)
+                    {
+                        has_macro = true;
+                        (paren_depth, in_string) = (0, false);
+                        Self::scan_paren_balance(&logical_line, &mut paren_depth, &mut in_string);
+                    }
                 } else {
                     break;
                 }
@@ -3066,6 +3110,16 @@ impl Preprocessor {
     }
 }
 
+/// A string literal that a source line leaves open for the next one (§5.9).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenString {
+    No,
+    /// A quoted string whose line end is escaped.
+    Quoted,
+    /// A triple-quoted string (IEEE 1800-2023).
+    Triple,
+}
+
 /// The `` `" ... `" `` region open in one `expand_macros_once` pass
 /// (§22.5.1). `start` is the offset in the pass's output of the `"` its
 /// opening delimiter was written as, and `escapes` the offsets of the `\"`
@@ -3424,6 +3478,67 @@ impl Preprocessor {
         false
     }
 
+    /// §5.9: the string literal `line` leaves open for the next line. Only
+    /// a line ending in a backslash or holding `"""` can leave one, so other
+    /// lines cost two byte tests.
+    fn continued_string(line: &str) -> OpenString {
+        let bytes = line.as_bytes();
+        let tail = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        if tail.ends_with(b"\\")
+            || (crate::is_sv2023() && bytes.contains(&b'"') && line.contains("\"\"\""))
+        {
+            Self::string_open_after(line, OpenString::No)
+        } else {
+            OpenString::No
+        }
+    }
+
+    /// §5.9: the string literal still open after `text`, which starts with
+    /// `open` (the state the previous line left). A quoted string stays open
+    /// only when its last character is a backslash escaping the line end (a
+    /// raw line end closes it); a triple-quoted string (IEEE 1800-2023) stays
+    /// open until its `"""`. A stringify delimiter (`` `" ``) opens nothing.
+    fn string_open_after(text: &str, mut open: OpenString) -> OpenString {
+        let bytes = text.as_bytes();
+        let triple = crate::is_sv2023();
+        // A backslash at `i` escapes the line end: nothing but an optional
+        // carriage return follows it.
+        let escapes_line_end = |i: usize| bytes.len() - i == 1 || &bytes[i + 1..] == b"\r";
+        let mut i = 0;
+        while i < bytes.len() {
+            match (open, bytes[i]) {
+                (OpenString::Quoted | OpenString::Triple, b'\\') => {
+                    if escapes_line_end(i) {
+                        return open;
+                    }
+                    i += 2;
+                    continue;
+                }
+                (OpenString::Triple, b'"') if bytes[i..].starts_with(b"\"\"\"") => {
+                    open = OpenString::No;
+                    i += 3;
+                    continue;
+                }
+                (OpenString::Quoted, b'"' | b'\n') => open = OpenString::No,
+                (OpenString::No, b'"') if i == 0 || bytes[i - 1] != b'`' => {
+                    if triple && bytes[i..].starts_with(b"\"\"\"") {
+                        open = OpenString::Triple;
+                        i += 3;
+                        continue;
+                    }
+                    open = OpenString::Quoted;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if open == OpenString::Triple {
+            open
+        } else {
+            OpenString::No
+        }
+    }
+
     // Each chunk starts after an inserted newline, so quote escaping cannot
     // carry across the boundary; the string and parenthesis states do.
     fn scan_paren_balance(line: &str, depth: &mut i32, in_string: &mut bool) {
@@ -3450,7 +3565,17 @@ impl Preprocessor {
         if !text.contains('`') {
             return false;
         }
+        // §5.9: a line that starts inside a continued string literal holds
+        // string text, not a directive.
+        let mut open = OpenString::No;
         text.lines().any(|line| {
+            let inside = open != OpenString::No;
+            if inside || line.ends_with('\\') || line.contains('"') {
+                open = Self::string_open_after(line, open);
+            }
+            if inside {
+                return false;
+            }
             matches!(
                 fast_trim_start(line),
                 trimmed if directive_word(trimmed, "`ifdef")
