@@ -55,6 +55,12 @@ thread_local! {
     static EXTERNAL_TYPE_KEYS: std::cell::RefCell<Vec<String>> = const {
         std::cell::RefCell::new(Vec::new())
     };
+    /// The primary pass's collision info and unit frame, captured BEFORE its
+    /// rewrite renamed the declarations. Library adoption replays it on the
+    /// adopted definitions (`prepare_adopted_qualification`); recomputing from
+    /// the rewritten primary AST would see no collisions left.
+    static PRIMARY_QUAL: std::cell::RefCell<Option<(std::rc::Rc<Info>, Frame)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn external_type_key(bound: Bound) -> Option<String> {
@@ -756,7 +762,7 @@ fn mangle(pkg: &str, name: &str) -> String {
 }
 
 /// One lexical scope's names, innermost last on the walker's stack.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Frame {
     /// Set on a package's own frame: its declarations resolve to `pkg::name`.
     pkg: Option<String>,
@@ -872,11 +878,14 @@ pub fn stamp_automatic_subroutines(descs: &mut [Description]) {
 pub fn qualify_colliding_package_types(descs: &mut [Description]) -> Result<(), String> {
     QUALIFIED_MEMBERS.with(|m| m.borrow_mut().clear());
     EXTERNAL_TYPE_KEYS.with(|keys| keys.borrow_mut().clear());
+    PRIMARY_QUAL.with(|c| *c.borrow_mut() = None);
 
     let unit = unit_frame(descs);
     let Some(info) = collect(descs, &unit) else {
         return Ok(());
     };
+    let info = std::rc::Rc::new(info);
+    PRIMARY_QUAL.with(|c| *c.borrow_mut() = Some((std::rc::Rc::clone(&info), unit.clone())));
 
     QUALIFIED_MEMBERS.with(|m| {
         m.borrow_mut()
@@ -897,6 +906,73 @@ pub fn qualify_colliding_package_types(descs: &mut [Description]) -> Result<(), 
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// §26.3 (#300): qualification state for definitions adopted from `-v`/`-y`
+/// library files. The primary pass (`qualify_colliding_package_types`) runs
+/// before library resolution, so an adopted definition's bare reference to a
+/// name two packages declare would keep its bare spelling and resolve against
+/// the design-wide hoisted type table — the last package hoisted wins, or the
+/// lookup fails and a port silently takes a 32-bit fallback. The collision
+/// info is the one the primary pass computed, captured before its rewrite, so
+/// both passes mangle a colliding name identically.
+pub struct AdoptedQualification {
+    info: std::rc::Rc<Info>,
+    unit: Frame,
+}
+
+/// The primary pass's captured collision info, for the definitions adopted
+/// from `-v`/`-y` library files after it ran. `None` when the primary design
+/// declared no packages, classes or unit types — nothing an adopted definition
+/// could collide with. The info is the PRE-rewrite one: the primary pass
+/// already renamed the colliding declarations, so recomputing from the current
+/// AST would find no collisions left.
+pub fn prepare_adopted_qualification() -> Option<AdoptedQualification> {
+    PRIMARY_QUAL
+        .with(|c| c.borrow().clone())
+        .map(|(info, unit)| AdoptedQualification { info, unit })
+}
+
+/// Give one adopted library definition the same `pkg::name` spellings the
+/// primary pass gave the explicit sources, BEFORE `scope_tree::adopt` builds
+/// its scope tree and bind rewrites from the declaration names. The
+/// thread-local key tables are appended to, never cleared: the primary pass's
+/// `EXTERNAL_TYPE_KEYS` indices stay valid.
+pub fn qualify_adopted_definition(
+    q: &AdoptedQualification,
+    def: &mut crate::SourceDefinition,
+) -> Result<(), String> {
+    use crate::SourceDefinition as D;
+    use std::rc::Rc;
+    let mut d = match def {
+        D::Module(m) => Description::Module(Rc::unwrap_or_clone(m.clone())),
+        D::Interface(i) => Description::Interface(Rc::unwrap_or_clone(i.clone())),
+        D::Program(p) => Description::Program(Rc::unwrap_or_clone(p.clone())),
+        D::Class(c) => Description::Class(Rc::unwrap_or_clone(c.clone())),
+        D::Typedef(t) => Description::TypedefDecl(Rc::unwrap_or_clone(t.clone())),
+        D::Package(_) | D::Udp(_) => return Ok(()),
+    };
+    let mut rw = Rw {
+        info: &q.info,
+        frames: vec![q.unit.clone()],
+        external_keys: HashMap::default(),
+        errors: Vec::new(),
+        in_const: 0,
+        inline_depth: 0,
+    };
+    rw.description(&mut d);
+    if let Some(e) = rw.errors.into_iter().next() {
+        return Err(e);
+    }
+    *def = match d {
+        Description::Module(m) => D::Module(Rc::new(m)),
+        Description::Interface(i) => D::Interface(Rc::new(i)),
+        Description::Program(p) => D::Program(Rc::new(p)),
+        Description::Class(c) => D::Class(Rc::new(c)),
+        Description::TypedefDecl(t) => D::Typedef(Rc::new(t)),
+        _ => return Ok(()),
+    };
+    Ok(())
 }
 
 /// Gather lexical type declarations and imports.

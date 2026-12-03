@@ -5697,6 +5697,9 @@ fn resolve_library_modules(
     let mut adopted_from_v = 0usize;
     let mut adopted: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut full_scan_done = false;
+    // §26.3 (#300): adopted definitions need the primary design's colliding-name
+    // qualification before `scope_tree::adopt` reads their declaration names.
+    let adopted_qual = pkg_scope::prepare_adopted_qualification();
     while let Some(name) = work.pop() {
         if known.contains(&name) || definitions.contains_key(&name) {
             continue;
@@ -5786,6 +5789,9 @@ fn resolve_library_modules(
                 }
             }
             let mut def = def.clone();
+            if let Some(q) = &adopted_qual {
+                pkg_scope::qualify_adopted_definition(q, &mut def)?;
+            }
             scope_tree::adopt(&mut def);
             definitions.insert(name.clone(), def);
             adopted.insert(name.clone());
@@ -5917,7 +5923,11 @@ fn resolve_library_modules(
             definitions.get(&name),
             Some(SourceDefinition::Typedef(e)) if e.forward);
         if replace_forward {
-            definitions.insert(name, SourceDefinition::Typedef(t));
+            let mut def = SourceDefinition::Typedef(t);
+            if let Some(q) = &adopted_qual {
+                pkg_scope::qualify_adopted_definition(q, &mut def)?;
+            }
+            definitions.insert(name, def);
         }
     }
     // Publish only the files an adopted definition came from.
