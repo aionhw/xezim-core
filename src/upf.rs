@@ -1722,6 +1722,68 @@ set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
         );
     }
 
+    const ISO_DESIGN: &str = "
+module core(input logic clk, input logic iso, input logic [3:0] d, output logic [3:0] q, output logic v);
+  always @(posedge clk) begin q <= d; v <= 1'b1; end
+endmodule
+module tb;
+  logic clk = 0, iso = 0; logic [3:0] d = 4'h5; logic [3:0] q; logic v;
+  core dut(.clk(clk), .iso(iso), .d(d), .q(q), .v(v));
+endmodule
+";
+
+    const ISO_UPF: &str = "
+set_design_top core
+create_power_domain PD -elements {.}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+
+    /// IEEE 1801 §6.41, §6.11: isolation on a domain whose elements are the
+    /// scope instance (`{.}`) clamps that instance's outputs at their nets in
+    /// the parent, which is above the scope. The empty element path used to
+    /// resolve to no module, so no port was isolated.
+    #[test]
+    fn isolation_on_the_scope_instance_clamps_its_outputs() {
+        let glue = glue_for(ISO_DESIGN, "tb", ISO_UPF, Some("/tb/dut"));
+        for want in [
+            "always @(dut.iso) begin",
+            "force q = '0;",
+            "force v = '0;",
+            "on port '/tb/dut/q'",
+            "release q;",
+        ] {
+            assert!(
+                glue.items.contains(want),
+                "missing `{want}`:\n{}",
+                glue.items
+            );
+        }
+        let text = format!(
+            "{}\nmodule __upf_glue;\n{}endmodule\n",
+            glue.package, glue.items
+        );
+        assert!(
+            crate::sv_parser::parse(&text).errors.is_empty(),
+            "glue does not parse:\n{text}"
+        );
+    }
+
+    /// The scope instance is the design top: its outputs have no parent net,
+    /// which is reported instead of being skipped silently.
+    #[test]
+    fn isolation_on_the_design_top_reports_no_parent() {
+        let glue = glue_for(ISO_DESIGN, "core", ISO_UPF, None);
+        assert!(!glue.items.contains("force q = '0;"), "{}", glue.items);
+        assert!(
+            glue.report.iter().any(|r| r.contains("port 'q' of the design top has no parent net")),
+            "{:?}",
+            glue.report
+        );
+    }
+
     /// The root module given as the scope explicitly (`--upf-top /top`).
     #[test]
     fn root_scope_from_upf_top_override() {
