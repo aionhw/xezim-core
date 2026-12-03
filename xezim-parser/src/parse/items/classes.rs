@@ -42,6 +42,11 @@ impl<'a> Parser<'a> {
         let params = self.parse_parameter_port_list();
         let mut bases = Vec::new();
         let mut unscoped_bases: Vec<Identifier> = Vec::new();
+        // Additional interface-class `extends` bases beyond the first, folded
+        // into `implements` so the existing multi-interface machinery
+        // (cast/is_a, constant/method inheritance) reaches them. Only legal
+        // on interface classes; a regular class extends a single class.
+        let mut ext_extra: Vec<Identifier> = Vec::new();
         let extends = if self.eat(TokenKind::KwExtends).is_some() {
             let ext_start = self.current_span().start;
             // §8.13: the base class may be package/class-scoped —
@@ -106,6 +111,13 @@ impl<'a> Parser<'a> {
                 if !scoped {
                     unscoped_bases.push(other.clone());
                 }
+                if is_iface {
+                    // §8.26: extend MULTIPLE interface classes. The first
+                    // base stays the AST `extends`; the rest become
+                    // additional implemented interfaces so every one is
+                    // reachable for cast, constant and method inheritance.
+                    ext_extra.push(other.clone());
+                }
                 let at = self.pos;
                 if self.at(TokenKind::Hash) || self.at(TokenKind::LParen) {
                     let _ = self.parse_param_args();
@@ -167,6 +179,9 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        // §8.26: merge multi-`extends` extra interface bases in so the
+        // interface class satisfies every extended interface.
+        implements.extend(ext_extra);
         self.expect(TokenKind::Semicolon);
         // Push the class name onto the parser's class-context stack so
         // `type(this)` references resolve to this class (§6.20.2.1).
