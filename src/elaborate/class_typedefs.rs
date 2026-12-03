@@ -93,7 +93,10 @@ fn walk_class_typedefs(
                 let dt = sized.as_ref().unwrap_or(&td.data_type);
                 for pfx in prefixes {
                     let key = format!("{}::{}", pfx, td.name.name);
-                    let w = resolve_type_width(dt, Some(params), Some(&elab.typedefs));
+                    let w =
+                        class_alias_width(c, item, dt, pfx, params, elab).unwrap_or_else(|| {
+                            resolve_type_width(dt, Some(params), Some(&elab.typedefs))
+                        });
                     typedefs_insert_traced(
                         &mut elab.typedefs,
                         "insert:class_scope_alias",
@@ -128,6 +131,47 @@ fn walk_class_typedefs(
             _ => {}
         }
     }
+}
+
+/// §6.18: the default specialization's width of a class typedef whose type
+/// names another typedef of the class declared before it (`typedef item_t
+/// alias_t;`): the `pfx::item_t` entry registered for it, times the packed
+/// dimensions written on the reference. The bare `item_t` of the
+/// design-wide table was sized with no class parameter in scope.
+fn class_alias_width(
+    c: &ClassDeclaration,
+    alias: &ClassItem,
+    dt: &DataType,
+    pfx: &str,
+    params: &HashMap<String, Value>,
+    elab: &ElaboratedModule,
+) -> Option<u32> {
+    let DataType::TypeReference {
+        name,
+        dimensions,
+        type_args,
+        ..
+    } = dt
+    else {
+        return None;
+    };
+    if !name.scopes.is_empty() || !type_args.is_empty() {
+        return None;
+    }
+    let leaf = name.name.name.as_str();
+    let declared = c
+        .items
+        .iter()
+        .take_while(|it| !std::ptr::eq(*it, alias))
+        .any(|it| {
+            matches!(it, ClassItem::Typedef(td) if td.name.name == leaf && td.dimensions.is_empty())
+        });
+    if !declared {
+        return None;
+    }
+    let base = *elab.typedefs.get(&format!("{pfx}::{leaf}"))?;
+    let dims = packed_dims_width(dimensions, params)?;
+    u32::try_from(u64::from(base).saturating_mul(dims)).ok()
 }
 
 /// §8.25.1: the width of a `Cls#(args)::td` (or `pkg::Cls#(args)::td`)
@@ -341,8 +385,68 @@ pub fn class_scope_typedef_width(
         base: &elab.parameters,
         top: &params,
     };
-    let w = resolve_type_width_env(target, Some(&env), Some(&elab.typedefs));
-    Some(w.max(1))
+    Some(class_typedef_target_width(cls, target, &env, elab).max(1))
+}
+
+/// §6.18, §8.25: the width of a class typedef's `target` under `env`. A
+/// target that names another typedef of the same class (`typedef item_t
+/// alias_t;`, `typedef item_t [1:0] pair_t;`) stands for that typedef
+/// under the same parameter values, so the reference is followed through
+/// the class's own typedefs, its packed dimensions multiplied in. The
+/// design-wide table holds one width per bare name, sized with no class
+/// parameter in scope, so it cannot answer for a specialization.
+fn class_typedef_target_width<P: ParamLookup>(
+    cls: &ElaboratedClass,
+    target: &DataType,
+    env: &P,
+    elab: &ElaboratedModule,
+) -> u32 {
+    let mut cur = target;
+    let mut mul: u64 = 1;
+    for _ in 0..8 {
+        let DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            ..
+        } = cur
+        else {
+            break;
+        };
+        let leaf = name.name.name.as_str();
+        // A type parameter, a typedef with unpacked dimensions or a name
+        // the class does not declare keeps the resolver's answer.
+        let Some(next) = (name.scopes.is_empty()
+            && type_args.is_empty()
+            && !cls.type_param_names.iter().any(|t| t == leaf)
+            && !cls.typedef_unpacked_dims.contains_key(leaf))
+        .then(|| cls.typedef_targets.get(leaf))
+        .flatten() else {
+            break;
+        };
+        let Some(dims) = packed_dims_width(dimensions, env) else {
+            break;
+        };
+        mul = mul.saturating_mul(dims);
+        cur = next;
+    }
+    let w = u64::from(resolve_type_width_env(cur, Some(env), Some(&elab.typedefs)));
+    u32::try_from(w.saturating_mul(mul)).unwrap_or(u32::MAX)
+}
+
+/// The number of elements of packed dimensions `dims` (1 for none); None
+/// when a bound is not a constant.
+fn packed_dims_width<P: ParamLookup>(dims: &[PackedDimension], env: &P) -> Option<u64> {
+    let mut total: u64 = 1;
+    for d in dims {
+        let PackedDimension::Range { left, right, .. } = d else {
+            return None;
+        };
+        let l = const_eval_i64_with_params_env(left, Some(env))?;
+        let r = const_eval_i64_with_params_env(right, Some(env))?;
+        total = total.saturating_mul(l.abs_diff(r).saturating_add(1));
+    }
+    Some(total)
 }
 
 /// §6.18/§8.25.1: the class and `#(...)` args a typedef names when it
