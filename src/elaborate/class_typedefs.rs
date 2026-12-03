@@ -58,6 +58,17 @@ pub fn register_class_scoped_typedef_aliases(
     sync_typedefs_tls(&elab.typedefs);
 }
 
+/// §6.18: `typedef class C;` in a class body, resolved by the class `C`
+/// nested in the same class. It names that class, which is registered
+/// itself, so it adds no class-scope typedef: a `Void` placeholder there
+/// would hide the class from every typedef-chain walk (aionhw/xezim#1722).
+pub fn forward_nested_class_typedef(c: &ClassDeclaration, td: &TypedefDeclaration) -> bool {
+    matches!(td.data_type, DataType::Void(_))
+        && c.items
+            .iter()
+            .any(|it| matches!(it, ClassItem::Class(inner) if inner.name.name == td.name.name))
+}
+
 /// Recursive worker for [`register_class_scoped_typedef_aliases`]: a
 /// class's own typedefs under every prefix, then its NESTED classes under
 /// the extended chain (§8.23 `pkg::Outer::Inner::td`).
@@ -80,7 +91,7 @@ fn walk_class_typedefs(
     }
     for item in &c.items {
         match item {
-            ClassItem::Typedef(td) => {
+            ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
                 // A class with value parameters re-sizes per specialization;
                 // fold only its design-wide scoped constants.
                 let fold_class = !class_has_value_params(c);

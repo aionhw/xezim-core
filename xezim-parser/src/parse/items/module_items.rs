@@ -355,6 +355,7 @@ impl<'a> Parser<'a> {
                     stmt,
                     span: self.span_from(start),
                     gen_scope: String::new(),
+                    label_decls: Vec::new(),
                 })))
             }
             TokenKind::KwInitial => {
@@ -364,6 +365,7 @@ impl<'a> Parser<'a> {
                     stmt: st,
                     span: self.span_from(start),
                     gen_scope: String::new(),
+                    label_decls: Vec::new(),
                 })))
             }
             TokenKind::KwFinal => {
@@ -372,6 +374,8 @@ impl<'a> Parser<'a> {
                 Some(ModuleItem::FinalConstruct(Box::new(FinalConstruct {
                     stmt: st,
                     span: self.span_from(start),
+                    gen_scope: String::new(),
+                    label_decls: Vec::new(),
                 })))
             }
             // §10.11 `alias a = b [= c ...];` — carried whole; elaboration

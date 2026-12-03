@@ -323,6 +323,7 @@ impl Serialize for ElaboratedModule {
             source_orig_lines,
             source_line_maps: _,
             default_automatic: _,
+            adopted_libs,
         } = self;
 
         let mut st = serializer.serialize_struct("ElaboratedModule", 122)?;
@@ -493,6 +494,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("source_files", source_files)?;
         st.serialize_field("src_file_of_module", src_file_of_module)?;
         st.serialize_field("source_orig_lines", source_orig_lines)?;
+        st.serialize_field("adopted_libs", adopted_libs)?;
         st.end()
     }
 }

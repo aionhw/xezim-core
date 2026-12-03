@@ -745,14 +745,10 @@ pub(super) fn eval_param_init(
         return string_param_value(init, params);
     }
     // §6.12.2: an integral value converts to a real parameter whole; fitting
-    // it to 64 bits first dropped the high bits of a wider value.
-    if is_type_real_resolved(dt, typedef_types) {
-        let v = eval_const_expr_val(init, params);
-        return if v.is_real {
-            v
-        } else {
-            Value::from_f64(v.to_f64())
-        };
+    // it to 64 bits first dropped the high bits of a wider value. §6.12: a
+    // `shortreal` parameter holds the binary32 rounding of its value.
+    if let Some(kind) = real_kind_resolved(dt, typedef_types) {
+        return conform_to_real_kind(&eval_const_expr_val(init, params), kind);
     }
     let typed = !matches!(dt, DataType::Implicit { dimensions, .. } if dimensions.is_empty());
     let mut v = if typed
@@ -974,7 +970,12 @@ pub(super) fn resolve_param_decl_value(
     };
 
     if is_real {
-        val = Value::from_f64(val.to_f64());
+        // §6.12, §6.20.2: an override of a `shortreal` parameter rounds as
+        // its default does.
+        val = match real_kind_resolved(data_type, &elab.typedef_types) {
+            Some(kind) => conform_to_real_kind(&val, kind),
+            None => Value::from_f64(val.to_f64()),
+        };
     } else if val.is_real && width > 0 && !is_implicit && !is_string_data_type(data_type) {
         val = real_to_integral(val.to_f64(), width);
         val.is_signed = signed;
@@ -998,7 +999,7 @@ pub(super) fn resolve_param_decl_value(
 /// defaults and body typedefs, which the global tables do not hold. `None`
 /// for a local name used with extra packed dimensions (`T [1:0] P`), which
 /// callers leave alone.
-fn bind_local_type<'a>(
+pub(super) fn bind_local_type<'a>(
     dt: &'a DataType,
     local: &'a HashMap<String, DataType>,
 ) -> Option<&'a DataType> {

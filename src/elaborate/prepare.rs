@@ -649,8 +649,18 @@ pub(super) fn prepare_root_module_items<'a>(
             ModuleItem::TaskDeclaration(td) => {
                 local_names.insert(td.name.name.name.clone());
             }
-            ModuleItem::AlwaysConstruct(ac) => collect_block_labels(&ac.stmt, &mut local_names),
-            ModuleItem::InitialConstruct(ic) => collect_block_labels(&ic.stmt, &mut local_names),
+            ModuleItem::AlwaysConstruct(ac) => {
+                collect_block_labels(&ac.stmt, &mut local_names);
+                scoped_process_labels(&ac.stmt, &ac.gen_scope, &mut local_names);
+            }
+            ModuleItem::InitialConstruct(ic) => {
+                collect_block_labels(&ic.stmt, &mut local_names);
+                scoped_process_labels(&ic.stmt, &ic.gen_scope, &mut local_names);
+            }
+            ModuleItem::FinalConstruct(fc) => {
+                collect_block_labels(&fc.stmt, &mut local_names);
+                scoped_process_labels(&fc.stmt, &fc.gen_scope, &mut local_names);
+            }
             ModuleItem::PropertyDeclaration(pd) => {
                 local_names.insert(pd.name.name.clone());
             }
@@ -946,8 +956,18 @@ pub(super) fn prepare_module_items(
             // §23.6: a named block of a process is a scope of this module:
             // `blk.v` names the block's variable in THIS instance, so it takes
             // the instance prefix like a child instance's name.
-            ModuleItem::AlwaysConstruct(ac) => collect_block_labels(&ac.stmt, &mut local_names),
-            ModuleItem::InitialConstruct(ic) => collect_block_labels(&ic.stmt, &mut local_names),
+            ModuleItem::AlwaysConstruct(ac) => {
+                collect_block_labels(&ac.stmt, &mut local_names);
+                scoped_process_labels(&ac.stmt, &ac.gen_scope, &mut local_names);
+            }
+            ModuleItem::InitialConstruct(ic) => {
+                collect_block_labels(&ic.stmt, &mut local_names);
+                scoped_process_labels(&ic.stmt, &ic.gen_scope, &mut local_names);
+            }
+            ModuleItem::FinalConstruct(fc) => {
+                collect_block_labels(&fc.stmt, &mut local_names);
+                scoped_process_labels(&fc.stmt, &fc.gen_scope, &mut local_names);
+            }
             // Named properties / sequences are registered per instance.
             ModuleItem::PropertyDeclaration(pd) => {
                 local_names.insert(pd.name.name.clone());
@@ -1664,4 +1684,20 @@ mod prepared_process_ownership_tests {
                 .all(|s| matches!(s.kind, StatementKind::SeqBlock { .. }))
         );
     }
+}
+
+/// §9.3.4, §27.6: a procedure's label in a generate block is a name of the
+/// block, so a path through it carries the block's scope (`g[0].blk`, see
+/// `visit_process_labels`); the instance's names include that spelling.
+fn scoped_process_labels(
+    stmt: &Statement,
+    gen_scope: &str,
+    out: &mut std::collections::HashSet<String>,
+) {
+    if gen_scope.is_empty() {
+        return;
+    }
+    crate::scope_tree::for_each_block_label(stmt, &mut |l| {
+        out.insert(format!("{gen_scope}.{}", l.name));
+    });
 }

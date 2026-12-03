@@ -62,6 +62,7 @@ pub fn elaborate_module_with_defs(
     // Process top-level typedefs and other global definitions from all_defs
     // Set below once the `$unit` typedefs are known; never another design's.
     CONST_FN_UNIT_TYPES.with(|c| *c.borrow_mut() = None);
+    reset_outer_typedefs();
     if let Some(defs) = all_defs {
         // §6.18: typedefs must be processed in DEPENDENCY order. A struct
         // typedef's width is resolved from the width map built by the
@@ -561,6 +562,7 @@ pub fn elaborate_module_with_defs(
                     // by the struct-aware elaborator) resolves, and so a
                     // function reading `Cfg.VLEN` is still a constant
                     // function.
+                    let signs = struct_member_signs(data_type, &fields, &elab.typedef_types);
                     register_struct_param_members(
                         |k, v| {
                             elab.set_param(line!(), k, v);
@@ -568,6 +570,7 @@ pub fn elaborate_module_with_defs(
                         &assign.name.name,
                         &val,
                         &fields,
+                        &signs,
                     );
                     elab.packed_struct_fields
                         .entry(assign.name.name.clone())
@@ -586,6 +589,7 @@ pub fn elaborate_module_with_defs(
                     let spec_res =
                         resolve_specialized_class_data_type(dt, &elab.parameters, &elab);
                     let eff_dt = spec_res.as_ref().map_or(dt, |r| &r.data_type);
+                    note_outer_typedef(&elab, &a.name.name, true);
                     let w = spec_res.as_ref().map(|r| r.width).unwrap_or_else(|| {
                         resolve_type_width(dt, Some(&elab.parameters), Some(&elab.typedefs))
                     });
@@ -1423,7 +1427,7 @@ pub fn elaborate_module_with_defs(
     // Consumed on first encounter so a GENUINE duplicate declaration still errors.
     let mut preseed_dup_exempt: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    {
+    let preseed_decls = {
         let mut decls: Vec<(&str, &DataType, &Expression)> = Vec::new();
         for item in module.items() {
             let (ModuleItem::ParameterDeclaration(pd) | ModuleItem::LocalparamDeclaration(pd)) =
@@ -1467,47 +1471,14 @@ pub fn elaborate_module_with_defs(
                 }
             }
         }
-        for _ in 0..8 {
-            let mut changed = false;
-            for (name, data_type, init) in &decls {
-                let base_width =
-                    resolve_type_width(data_type, Some(&elab.parameters), Some(&elab.typedefs));
-                let base_is_real = is_type_real_resolved(data_type, &elab.typedef_types);
-                let res = resolve_param_decl_value(
-                    &mut elab,
-                    data_type,
-                    Some(init),
-                    None,
-                    None,
-                    base_width,
-                    is_type_signed(data_type),
-                    base_is_real,
-                    ParamDeclPolicy {
-                        unresolved_call: UnresolvedCallPolicy::ContinueOriginal,
-                        promote_implicit_real: false,
-                        narrow_implicit_string_lit: false,
-                        force_signed_on_override: false,
-                        eval_packed_aggregate: false,
-                        require_known_idents: true,
-                        signed_from_pkg_helper: false,
-                    },
-                );
-                if res.skipped || res.val.is_real {
-                    continue; // unresolved ident or real param keeps the walk's handling
-                }
-                let v = res.val;
-                if elab.parameters.get(*name) != Some(&v) {
-                    elab.set_param(line!(), (*name).to_string(), v);
-                    preseeded_params.insert((*name).to_string());
-                    preseed_dup_exempt.insert((*name).to_string());
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-    }
+        preseed_param_fixpoint(
+            &mut elab,
+            &decls,
+            &mut preseeded_params,
+            &mut preseed_dup_exempt,
+        );
+        decls
+    };
 
     // §6.18: a FORWARD typedef (`typedef T;`) may be completed LATER in the
     // module, with declarations using the name in between (`typedef T; T x;
@@ -1626,6 +1597,25 @@ pub fn elaborate_module_with_defs(
                 }
             }
         }
+    }
+    // §6.20.2: the pre-seed ran before these typedefs existed, so a
+    // parameter typed by one (`typedef logic signed [63:0] s64_t; localparam
+    // s64_t M = -1;`) was seeded at the 32-bit unsigned default, the walk
+    // keeps a seeded value, and every parameter computed from it read
+    // 4294967295. Seed again now that the integral typedefs resolve.
+    if preseed_decls.iter().any(|(_, dt, _)| {
+        matches!(dt, DataType::TypeReference { .. })
+            && matches!(
+                resolve_typedef_chain(dt, &elab.typedef_types),
+                DataType::IntegerVector { .. } | DataType::IntegerAtom { .. }
+            )
+    }) {
+        preseed_param_fixpoint(
+            &mut elab,
+            &preseed_decls,
+            &mut preseeded_params,
+            &mut preseed_dup_exempt,
+        );
     }
 
     // §6.21: subroutines default to the enclosing scope's lifetime.
@@ -4097,6 +4087,7 @@ pub fn elaborate_module_with_defs(
                             let spec_res =
                                 resolve_specialized_class_data_type(dt, &elab.parameters, &elab);
                             let eff_dt = spec_res.as_ref().map_or(dt, |r| &r.data_type);
+                            note_outer_typedef(&elab, &a.name.name, true);
                             let w = spec_res.as_ref().map(|r| r.width).unwrap_or_else(|| {
                                 resolve_type_width(
                                     dt,
@@ -4405,14 +4396,30 @@ pub fn elaborate_module_with_defs(
                             }
                         }
 
+                        if !elab.parameters.contains_key(&assign.name.name) {
+                            elab.set_param(line!(), assign.name.name.clone(), val.clone());
+                        }
                         if let Some(fields) = struct_fields {
                             tls_register_struct_layout(&assign.name.name, &fields);
+                            // §6.20.2, §7.2.1: `P.member` is a constant of the
+                            // member's own type, as for a header parameter; a
+                            // slice of `P` read a signed member as unsigned.
+                            if let Some(whole) = elab.parameters.get(&assign.name.name).cloned() {
+                                let signs =
+                                    struct_member_signs(data_type, &fields, &elab.typedef_types);
+                                register_struct_param_members(
+                                    |k, v| {
+                                        elab.set_param(line!(), k, v);
+                                    },
+                                    &assign.name.name,
+                                    &whole,
+                                    &fields,
+                                    &signs,
+                                );
+                            }
                             elab.packed_struct_fields
                                 .entry(assign.name.name.clone())
                                 .or_insert(fields);
-                        }
-                        if !elab.parameters.contains_key(&assign.name.name) {
-                            elab.set_param(line!(), assign.name.name.clone(), val.clone());
                         }
 
                         // Also add as a signal so it can be read in expressions
@@ -4879,13 +4886,15 @@ pub fn elaborate_module_with_defs(
                             .to_string(),
                     );
                 }
+                // §9.2.3, §27.6: a final procedure of a generate block runs
+                // in the block's scope, as an initial procedure does.
                 let mut stmt = fc.stmt.clone();
                 if elab.default_automatic {
                     stmt_rewrite::stamp_automatic_var_decls(&mut stmt);
                 }
                 elab.final_blocks.push(InitialBlock {
                     stmt,
-                    scope: String::new(),
+                    scope: fc.gen_scope.clone(),
                 });
             }
             ModuleItem::GenerateRegion(gr) => {
@@ -5490,4 +5499,56 @@ pub fn elaborate_module_with_defs(
 
     check_packed_widths()?;
     Ok(elab)
+}
+
+/// §6.20: resolve the module's own parameter declarations to a fixpoint (at
+/// most eight passes), recording each name whose seeded value changed.
+fn preseed_param_fixpoint(
+    elab: &mut ElaboratedModule,
+    decls: &[(&str, &DataType, &Expression)],
+    preseeded_params: &mut std::collections::HashSet<String>,
+    preseed_dup_exempt: &mut std::collections::HashSet<String>,
+) {
+    for _ in 0..8 {
+        let mut changed = false;
+        for (name, data_type, init) in decls {
+            let base_width =
+                resolve_type_width(data_type, Some(&elab.parameters), Some(&elab.typedefs));
+            let base_is_real = is_type_real_resolved(data_type, &elab.typedef_types);
+            // §6.20.2: a typedef'd signed type gives the parameter its sign.
+            let base_signed = is_type_signed_resolved(data_type, &elab.typedef_types);
+            let res = resolve_param_decl_value(
+                elab,
+                data_type,
+                Some(init),
+                None,
+                None,
+                base_width,
+                base_signed,
+                base_is_real,
+                ParamDeclPolicy {
+                    unresolved_call: UnresolvedCallPolicy::ContinueOriginal,
+                    promote_implicit_real: false,
+                    narrow_implicit_string_lit: false,
+                    force_signed_on_override: false,
+                    eval_packed_aggregate: false,
+                    require_known_idents: true,
+                    signed_from_pkg_helper: false,
+                },
+            );
+            if res.skipped || res.val.is_real {
+                continue; // unresolved ident or real param keeps the walk's handling
+            }
+            let v = res.val;
+            if elab.parameters.get(*name) != Some(&v) {
+                elab.set_param(line!(), (*name).to_string(), v);
+                preseeded_params.insert((*name).to_string());
+                preseed_dup_exempt.insert((*name).to_string());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }

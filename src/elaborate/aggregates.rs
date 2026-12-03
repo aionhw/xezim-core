@@ -957,6 +957,34 @@ pub(crate) fn packed_struct_field_layout_env(
     flatten_struct_fields(dt, params, typedefs, typedef_types)
 }
 
+/// §7.2.1, §7.4.1: for each flattened member path (`a`, `a.b`) of the
+/// struct type `dt`, in `fields` order, whether its own declared type is
+/// signed. A packed-array element pseudo-field (`dw[1]`) reads unsigned.
+pub fn struct_member_signs(
+    dt: &DataType,
+    fields: &[(String, u32, u32)],
+    typedef_types: &HashMap<String, DataType>,
+) -> Vec<bool> {
+    let signed = |path: &str| {
+        let mut cur = dt;
+        for seg in path.split('.') {
+            let DataType::Struct(su) = resolve_typedef_chain(cur, typedef_types) else {
+                return false;
+            };
+            let Some(member) = su
+                .members
+                .iter()
+                .find(|m| m.declarators.iter().any(|d| d.name.name == seg))
+            else {
+                return false;
+            };
+            cur = &member.data_type;
+        }
+        is_type_signed_resolved(cur, typedef_types)
+    };
+    fields.iter().map(|(path, _, _)| signed(path)).collect()
+}
+
 /// Recursively flatten nested struct/union members so multi-segment paths
 /// like `u.s.a` resolve via a single `packed_struct_fields` lookup. A member
 /// that is a packed array of packed structs expands into per-element

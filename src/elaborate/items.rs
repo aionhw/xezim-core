@@ -1260,13 +1260,15 @@ pub(super) fn elaborate_items(
                             .to_string(),
                     );
                 }
+                // §9.2.3, §27.6: a final procedure of a generate block runs
+                // in the block's scope, as an initial procedure does.
                 let mut stmt = fc.stmt.clone();
                 if elab.default_automatic {
                     stmt_rewrite::stamp_automatic_var_decls(&mut stmt);
                 }
                 elab.final_blocks.push(InitialBlock {
                     stmt,
-                    scope: String::new(),
+                    scope: fc.gen_scope.clone(),
                 });
             }
             ModuleItem::ModuleInstantiation(inst) => {

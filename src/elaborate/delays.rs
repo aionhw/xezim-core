@@ -131,63 +131,101 @@ pub fn rewrite_scope_time_semantics(
     }
 }
 
-/// Same rewrite over a whole class declaration (methods + nested classes).
+/// Same rewrite over a whole class declaration: its methods (bodies and
+/// argument defaults), the initializers of its properties, its parameters
+/// and the parameter values it passes to its base class, and nested classes
+/// (§3.14.2.3, §5.8, #1689).
 pub fn rewrite_class_time_semantics(
     c: &mut crate::ast::decl::ClassDeclaration,
     unit_exp: i32,
     prec_exp: i32,
     tick_s: f64,
 ) {
-    use crate::ast::decl::{ClassItem, ClassMethodKind};
+    use crate::ast::decl::{ClassItem, ClassMethodKind, ParamValue};
+    for pd in c.params.iter_mut() {
+        scope_time_param_decl(pd, unit_exp, prec_exp);
+    }
+    if let Some(ext) = c.extends.as_mut() {
+        for v in ext.args.iter_mut() {
+            if let ParamValue::Expr(e) = v {
+                scope_time_expr(e, unit_exp, prec_exp);
+            }
+        }
+    }
     for item in &mut c.items {
         match item {
             ClassItem::Method(m) => match &mut m.kind {
                 ClassMethodKind::Function(fd)
                 | ClassMethodKind::PureVirtual(fd)
                 | ClassMethodKind::Extern(fd) => {
+                    scope_time_port_defaults(&mut fd.ports, unit_exp, prec_exp);
                     rewrite_scope_time_semantics(&mut fd.items, unit_exp, prec_exp, tick_s)
                 }
                 ClassMethodKind::Task(td) => {
+                    scope_time_port_defaults(&mut td.ports, unit_exp, prec_exp);
                     rewrite_scope_time_semantics(&mut td.items, unit_exp, prec_exp, tick_s)
                 }
             },
+            ClassItem::Property(prop) => {
+                for d in prop.declarators.iter_mut() {
+                    if let Some(init) = d.init.as_mut() {
+                        scope_time_expr(init, unit_exp, prec_exp);
+                    }
+                }
+            }
+            ClassItem::Parameter(pd) => scope_time_param_decl(pd, unit_exp, prec_exp),
             ClassItem::Class(nc) => rewrite_class_time_semantics(nc, unit_exp, prec_exp, tick_s),
             _ => {}
         }
     }
 }
 
-fn scope_time_stmt(stmt: &mut Statement, u: i32, p: i32) {
-    // Expression fields first, then recurse into sub-statements.
-    match &mut stmt.kind {
-        StatementKind::TimingControl { stmt, .. } => scope_time_stmt(stmt, u, p),
-        StatementKind::BlockingAssign { rvalue, .. }
-        | StatementKind::NonblockingAssign { rvalue, .. } => scope_time_expr(rvalue, u, p),
-        StatementKind::Return(Some(e)) => scope_time_expr(e, u, p),
-        StatementKind::VarDecl { declarators, .. }
-        | StatementKind::ParamDecl { declarators, .. } => {
-            for d in declarators.iter_mut() {
-                if let Some(init) = d.init.as_mut() {
-                    scope_time_expr(init, u, p);
-                }
-            }
+/// §13.5.3: an argument default is evaluated in the scope that declares the
+/// subroutine, so its time literals and time reads use that scope's unit.
+pub fn scope_time_port_defaults(
+    ports: &mut [crate::ast::decl::FunctionPort],
+    unit_exp: i32,
+    prec_exp: i32,
+) {
+    for port in ports.iter_mut() {
+        if let Some(d) = port.default.as_mut() {
+            scope_time_expr(d, unit_exp, prec_exp);
         }
-        StatementKind::Expr(e) => scope_time_expr(e, u, p),
+    }
+}
+
+/// §5.8 over a compilation-unit or package variable declaration.
+pub fn scope_time_data_decl(
+    dd: &mut crate::ast::decl::DataDeclaration,
+    unit_exp: i32,
+    prec_exp: i32,
+) {
+    for d in dd.declarators.iter_mut() {
+        if let Some(e) = d.init.as_mut() {
+            scope_time_expr(e, unit_exp, prec_exp);
+        }
+    }
+}
+
+/// Every statement nested directly in `stmt`, for the walkers below that
+/// rewrite a subroutine body: a statement kind they skipped kept the
+/// caller's time unit (#1689).
+fn for_each_child_stmt_mut(stmt: &mut Statement, f: &mut dyn FnMut(&mut Statement)) {
+    match &mut stmt.kind {
+        StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => f(stmt),
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
             for s in stmts.iter_mut() {
-                scope_time_stmt(s, u, p);
+                f(s);
             }
         }
         StatementKind::If {
-            condition,
             then_stmt,
             else_stmt,
             ..
         } => {
-            scope_time_expr(condition, u, p);
-            scope_time_stmt(then_stmt, u, p);
+            f(then_stmt);
             if let Some(e) = else_stmt {
-                scope_time_stmt(e, u, p);
+                f(e);
             }
         }
         StatementKind::For { body, .. }
@@ -195,19 +233,121 @@ fn scope_time_stmt(stmt: &mut Statement, u: i32, p: i32) {
         | StatementKind::While { body, .. }
         | StatementKind::DoWhile { body, .. }
         | StatementKind::Repeat { body, .. }
-        | StatementKind::Forever { body, .. } => scope_time_stmt(body, u, p),
-        StatementKind::Wait { stmt, .. } => scope_time_stmt(stmt, u, p),
+        | StatementKind::Forever { body, .. }
+        | StatementKind::ForeverTail { body }
+        | StatementKind::RsAction { body } => f(body),
+        StatementKind::ForeachTail(t) => f(&mut t.body),
         StatementKind::Case { items, .. } => {
             for it in items.iter_mut() {
-                scope_time_stmt(&mut it.stmt, u, p);
+                f(&mut it.stmt);
+            }
+        }
+        StatementKind::RandCase { items } => {
+            for (_, s) in items.iter_mut() {
+                f(s);
+            }
+        }
+        StatementKind::Assertion(a) => {
+            if let Some(s) = a.action.as_mut() {
+                f(s);
+            }
+            if let Some(s) = a.else_action.as_mut() {
+                f(s);
+            }
+        }
+        StatementKind::WaitOrder { pass, fail, .. } => {
+            if let Some(s) = pass.as_mut() {
+                f(s);
+            }
+            if let Some(s) = fail.as_mut() {
+                f(s);
             }
         }
         _ => {}
     }
 }
 
+fn scope_time_stmt(stmt: &mut Statement, u: i32, p: i32) {
+    // Expression fields first, then the nested statements.
+    let ex = &mut |e: &mut Expression| scope_time_expr(e, u, p);
+    match &mut stmt.kind {
+        StatementKind::BlockingAssign { lvalue, rvalue }
+        | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
+            ex(lvalue);
+            ex(rvalue);
+        }
+        StatementKind::Return(Some(e)) | StatementKind::Expr(e) => ex(e),
+        StatementKind::VarDecl { declarators, .. }
+        | StatementKind::ParamDecl { declarators, .. } => {
+            for d in declarators.iter_mut() {
+                if let Some(init) = d.init.as_mut() {
+                    ex(init);
+                }
+            }
+        }
+        StatementKind::If { condition, .. }
+        | StatementKind::While { condition, .. }
+        | StatementKind::DoWhile { condition, .. }
+        | StatementKind::Wait { condition, .. } => ex(condition),
+        StatementKind::Repeat { count, .. } => ex(count),
+        StatementKind::Foreach { array, .. } => ex(array),
+        StatementKind::For {
+            init,
+            condition,
+            step,
+            ..
+        } => {
+            for i in init.iter_mut() {
+                match i {
+                    ForInit::VarDecl { init, .. } => ex(init),
+                    ForInit::Assign { lvalue, rvalue } => {
+                        ex(lvalue);
+                        ex(rvalue);
+                    }
+                }
+            }
+            if let Some(c) = condition.as_mut() {
+                ex(c);
+            }
+            for e in step.iter_mut() {
+                ex(e);
+            }
+        }
+        StatementKind::Case { expr, items, .. } => {
+            ex(expr);
+            for it in items.iter_mut() {
+                for pat in it.patterns.iter_mut() {
+                    ex(pat);
+                }
+                if let Some(g) = it.guard.as_mut() {
+                    ex(g);
+                }
+            }
+        }
+        StatementKind::RandCase { items } => {
+            for (w, _) in items.iter_mut() {
+                ex(w);
+            }
+        }
+        // An immediate assertion's expression runs here; a concurrent one
+        // is a property sampled by its own clocking.
+        StatementKind::Assertion(a) if !a.is_property => ex(&mut a.expr),
+        StatementKind::ProceduralContinuous(pc) => match pc {
+            ProceduralContinuous::Assign { lvalue, rvalue }
+            | ProceduralContinuous::Force { lvalue, rvalue } => {
+                ex(lvalue);
+                ex(rvalue);
+            }
+            ProceduralContinuous::Deassign(e) | ProceduralContinuous::Release(e) => ex(e),
+        },
+        _ => {}
+    }
+    for_each_child_stmt_mut(stmt, &mut |s| scope_time_stmt(s, u, p));
+}
+
 fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
     use crate::ast::expr::NumberLiteral;
+    let ex = &mut |e: &mut Expression| scope_time_expr(e, u, p);
     match &mut e.kind {
         // VALUE-position time literal: absolute seconds, scaled to the
         // scope's unit rounded at its precision (§5.8).
@@ -227,43 +367,109 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
                     ExprKind::Number(NumberLiteral::Real(u as f64)),
                     e.span,
                 ));
-            } else {
-                for a in args.iter_mut() {
-                    scope_time_expr(a, u, p);
-                }
+            } else if !unevaluated_operand_call(name) {
+                args.iter_mut().for_each(ex);
             }
         }
-        ExprKind::Binary { left, right, .. } => {
-            scope_time_expr(left, u, p);
-            scope_time_expr(right, u, p);
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range(left, right)
+        | ExprKind::AssignExpr {
+            lvalue: left,
+            rvalue: right,
+        } => {
+            ex(left);
+            ex(right);
         }
-        ExprKind::Unary { operand, .. } => scope_time_expr(operand, u, p),
-        ExprKind::Paren(inner) => scope_time_expr(inner, u, p),
+        ExprKind::Unary { operand: x, .. }
+        | ExprKind::Paren(x)
+        | ExprKind::MemberAccess { expr: x, .. }
+        | ExprKind::Matches { expr: x, .. }
+        | ExprKind::ShallowCopy { source: x }
+        | ExprKind::TypedPattern { pattern: x, .. } => ex(x),
+        ExprKind::NamedArg { expr: Some(x), .. } | ExprKind::Tagged { inner: Some(x), .. } => ex(x),
         ExprKind::Conditional {
             condition,
             then_expr,
             else_expr,
         } => {
-            scope_time_expr(condition, u, p);
-            scope_time_expr(then_expr, u, p);
-            scope_time_expr(else_expr, u, p);
+            ex(condition);
+            ex(then_expr);
+            ex(else_expr);
         }
-        ExprKind::Call { args, .. } => {
-            for a in args.iter_mut() {
-                scope_time_expr(a, u, p);
+        ExprKind::Call { func, args } => {
+            ex(func);
+            args.iter_mut().for_each(ex);
+        }
+        ExprKind::Concatenation(parts) => parts.iter_mut().for_each(ex),
+        ExprKind::Replication { count, exprs } => {
+            ex(count);
+            exprs.iter_mut().for_each(ex);
+        }
+        ExprKind::AssignmentPattern(items) => {
+            for it in items.iter_mut() {
+                match it {
+                    AssignmentPatternItem::Keyed(k, v) => {
+                        ex(k);
+                        ex(v);
+                    }
+                    AssignmentPatternItem::Ordered(v)
+                    | AssignmentPatternItem::Named(_, v)
+                    | AssignmentPatternItem::Typed(_, v)
+                    | AssignmentPatternItem::Default(v) => ex(v),
+                }
             }
         }
-        ExprKind::Concatenation(parts) => {
-            for a in parts.iter_mut() {
-                scope_time_expr(a, u, p);
-            }
+        ExprKind::Inside { expr, ranges } => {
+            ex(expr);
+            ranges.iter_mut().for_each(ex);
         }
         ExprKind::Index { expr, index } => {
-            scope_time_expr(expr, u, p);
-            scope_time_expr(index, u, p);
+            ex(expr);
+            ex(index);
+        }
+        ExprKind::RangeSelect {
+            expr, left, right, ..
+        } => {
+            ex(expr);
+            ex(left);
+            ex(right);
+        }
+        ExprKind::WithClause { expr, filter } => {
+            ex(expr);
+            ex(filter);
+        }
+        ExprKind::RandomizeWith { call, .. } => ex(call),
+        ExprKind::StreamOp {
+            slice_size, exprs, ..
+        } => {
+            if let Some(s) = slice_size.as_mut() {
+                ex(s);
+            }
+            exprs.iter_mut().for_each(ex);
         }
         _ => {}
     }
+}
+
+/// §20.6.1, §20.6.2: a system function that looks only at the type of its
+/// operand does not evaluate it, so a `$time` there stays `$time` (its type
+/// is `time`, not that of the rewritten read).
+fn unevaluated_operand_call(name: &str) -> bool {
+    matches!(
+        name,
+        "$typename"
+            | "$__xz_scoped_typename"
+            | "$bits"
+            | "$isunbounded"
+            | "$left"
+            | "$right"
+            | "$low"
+            | "$high"
+            | "$increment"
+            | "$size"
+            | "$dimensions"
+            | "$unpacked_dimensions"
+    )
 }
 
 thread_local! {
@@ -499,7 +705,9 @@ pub fn scope_time_param_decl(
     }
 }
 
-/// `rewrite_scope_time_semantics` over a package's subroutines and classes.
+/// `rewrite_scope_time_semantics` over a package's subroutines (bodies and
+/// argument defaults) and classes, and §5.8 over the initializers of its
+/// variables and parameters (#1689).
 pub fn rewrite_package_time_semantics(
     items: &mut [crate::ast::decl::PackageItem],
     unit_exp: i32,
@@ -511,11 +719,15 @@ pub fn rewrite_package_time_semantics(
         match item {
             PackageItem::Class(cd) => rewrite_class_time_semantics(cd, unit_exp, prec_exp, tick_s),
             PackageItem::Task(td) => {
+                scope_time_port_defaults(&mut td.ports, unit_exp, prec_exp);
                 rewrite_scope_time_semantics(&mut td.items, unit_exp, prec_exp, tick_s)
             }
             PackageItem::Function(f) => {
+                scope_time_port_defaults(&mut f.ports, unit_exp, prec_exp);
                 rewrite_scope_time_semantics(&mut f.items, unit_exp, prec_exp, tick_s)
             }
+            PackageItem::Data(dd) => scope_time_data_decl(dd, unit_exp, prec_exp),
+            PackageItem::Parameter(pd) => scope_time_param_decl(pd, unit_exp, prec_exp),
             _ => {}
         }
     }
@@ -895,53 +1107,22 @@ fn rewrite_intra_marker_delay(e: &mut Expression, unit_s: f64, prec_s: f64, tick
 
 fn rewrite_stmt_delays(stmt: &mut Statement, unit_s: f64, prec_s: f64, tick_s: f64) {
     match &mut stmt.kind {
-        StatementKind::TimingControl { control, stmt } => {
-            if let TimingControl::Delay(d) = control {
-                rewrite_delay_expr(d, unit_s, prec_s, tick_s);
-            }
-            rewrite_stmt_delays(stmt, unit_s, prec_s, tick_s);
-        }
+        StatementKind::TimingControl {
+            control: TimingControl::Delay(d),
+            ..
+        } => rewrite_delay_expr(d, unit_s, prec_s, tick_s),
         StatementKind::BlockingAssign { rvalue, .. } => {
             rewrite_intra_marker_delay(rvalue, unit_s, prec_s, tick_s);
         }
-        StatementKind::NonblockingAssign {
-            delay: Some(d),
-            rvalue,
-            ..
-        } => {
-            rewrite_delay_expr(d, unit_s, prec_s, tick_s);
+        StatementKind::NonblockingAssign { delay, rvalue, .. } => {
+            if let Some(d) = delay {
+                rewrite_delay_expr(d, unit_s, prec_s, tick_s);
+            }
             rewrite_intra_marker_delay(rvalue, unit_s, prec_s, tick_s);
-        }
-        StatementKind::NonblockingAssign { rvalue, .. } => {
-            rewrite_intra_marker_delay(rvalue, unit_s, prec_s, tick_s);
-        }
-        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-            for s in stmts.iter_mut() {
-                rewrite_stmt_delays(s, unit_s, prec_s, tick_s);
-            }
-        }
-        StatementKind::If {
-            then_stmt,
-            else_stmt,
-            ..
-        } => {
-            rewrite_stmt_delays(then_stmt, unit_s, prec_s, tick_s);
-            if let Some(e) = else_stmt {
-                rewrite_stmt_delays(e, unit_s, prec_s, tick_s);
-            }
-        }
-        StatementKind::For { body, .. }
-        | StatementKind::Foreach { body, .. }
-        | StatementKind::While { body, .. }
-        | StatementKind::DoWhile { body, .. }
-        | StatementKind::Repeat { body, .. }
-        | StatementKind::Forever { body, .. } => rewrite_stmt_delays(body, unit_s, prec_s, tick_s),
-        StatementKind::Wait { stmt, .. } => rewrite_stmt_delays(stmt, unit_s, prec_s, tick_s),
-        StatementKind::Case { items, .. } => {
-            for it in items.iter_mut() {
-                rewrite_stmt_delays(&mut it.stmt, unit_s, prec_s, tick_s);
-            }
         }
         _ => {}
     }
+    for_each_child_stmt_mut(stmt, &mut |s| {
+        rewrite_stmt_delays(s, unit_s, prec_s, tick_s)
+    });
 }

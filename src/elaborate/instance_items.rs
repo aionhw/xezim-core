@@ -57,6 +57,16 @@ pub(super) fn inline_instantiation_items(
             if assignments.iter().any(|a| !a.dimensions.is_empty())));
     let nonlexical_params: std::cell::OnceCell<HashMap<String, Value>> = std::cell::OnceCell::new();
     let wildcard_interfaces = std::cell::OnceCell::new();
+    // The type names this scope declares: its typedefs and type parameters
+    // (see `hide_local_typedefs`).
+    let mut parent_scope_types = std::borrow::Cow::Borrowed(parent_local_typedefs);
+    for p_decl in source_def.params_and_body_types() {
+        if let ParameterKind::Type { assignments } = &p_decl.kind {
+            parent_scope_types
+                .to_mut()
+                .extend(assignments.iter().map(|a| a.name.name.clone()));
+        }
+    }
     for item in items {
         let item_floor = *items_end;
         *items_end = (*items_end).max(match item {
@@ -997,8 +1007,10 @@ pub(super) fn inline_instantiation_items(
                                         {
                                             if assignments.iter().any(|a| a.name.name == name.name)
                                             {
-                                                if is_type_real_resolved(data_type, &elab.typedef_types) {
-                                                    val = Value::from_f64(val.to_f64());
+                                                if let Some(r) =
+                                                    conform_to_real_type(data_type, &elab.typedef_types, &val)
+                                                {
+                                                    val = r;
                                                 } else if matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty())
                                                     && val.is_real
                                                 {
@@ -1127,8 +1139,10 @@ pub(super) fn inline_instantiation_items(
                                                 val.to_u64().unwrap_or(0)
                                             );
                                         }
-                                        if is_type_real_resolved(data_type, &elab.typedef_types) {
-                                            val = Value::from_f64(val.to_f64());
+                                        if let Some(r) =
+                                            conform_to_real_type(data_type, &elab.typedef_types, &val)
+                                        {
+                                            val = r;
                                         } else if matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty())
                                             && val.is_real
                                         {
@@ -1301,8 +1315,23 @@ pub(super) fn inline_instantiation_items(
                         (name, shape, dims, width)
                     })
                     .collect();
+                // §3.12.1, §23.2: the instance's body resolves a bare type
+                // name in its own definition's scope, so the instantiating
+                // module's typedefs and type parameters give way to the outer
+                // ones (`$unit`) for the duration of the instance, beneath the
+                // instance's own bindings installed below. A nested module
+                // (§23.4) sees its enclosing module's types, so it keeps them.
+                // The actuals above were resolved in the instantiating scope.
+                let hidden_parent_typedefs = if matches!(sub_mod, Definition::Module(m)
+                    if m.lexical_parent.is_some())
+                {
+                    Vec::new()
+                } else {
+                    hide_local_typedefs(elab, &parent_scope_types)
+                };
                 let mut type_overrides = Vec::with_capacity(actuals.len());
                 for (tp_name, resolved_dt, dims, w) in actuals {
+                    note_outer_typedef(elab, &tp_name, false);
                     saved_type_binds.push((
                         tp_name.clone(),
                         elab.typedefs.get(&tp_name).copied(),
@@ -1500,8 +1529,15 @@ pub(super) fn inline_instantiation_items(
                                                         };
                                                     let mut val =
                                                         eval_const_expr_val(init, local_map);
-                                                    if is_type_real_resolved(data_type, &elab_ro.typedef_types) {
-                                                        val = Value::from_f64(val.to_f64());
+                                                    // A body typedef is read
+                                                    // from `local_types`.
+                                                    if let Some(r) = conform_to_real_type(
+                                                        bind_local_type(data_type, local_types)
+                                                            .unwrap_or(data_type),
+                                                        &elab_ro.typedef_types,
+                                                        &val,
+                                                    ) {
+                                                        val = r;
                                                     } else if let DataType::Implicit {
                                                         signing,
                                                         dimensions,
@@ -1991,15 +2027,19 @@ pub(super) fn inline_instantiation_items(
                                                         )
                                                         .to_dec_string(),
                                                     };
-                                                    let val_v = eval_init_for_target(
+                                                    let real = real_kind_resolved(
+                                                        data_type,
+                                                        &elab.typedef_types,
+                                                    );
+                                                    let mut val_v = eval_init_for_target(
                                                         v,
                                                         &sub_local_params,
                                                         elem_w,
-                                                        is_type_real_resolved(
-                                                            data_type,
-                                                            &elab.typedef_types,
-                                                        ),
+                                                        real.is_some(),
                                                     );
+                                                    if let Some(kind) = real {
+                                                        val_v = conform_to_real_kind(&val_v, kind);
+                                                    }
                                                     let sname =
                                                         format!("{}[{}]", arr_full, key_str);
                                                     signals_insert_traced(
@@ -2072,8 +2112,10 @@ pub(super) fn inline_instantiation_items(
                                         init
                                     };
                                     let mut val = eval_const_expr_val(init_eval, &sub_local_params);
-                                    if is_type_real_resolved(data_type, &elab.typedef_types) {
-                                        val = Value::from_f64(val.to_f64());
+                                    if let Some(r) =
+                                        conform_to_real_type(data_type, &elab.typedef_types, &val)
+                                    {
+                                        val = r;
                                     } else if matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty())
                                         && val.is_real
                                     {
@@ -2142,6 +2184,13 @@ pub(super) fn inline_instantiation_items(
                                         val = pv;
                                     }
                                     sub_local_params.insert(assign.name.name.clone(), val);
+                                    register_struct_member_constants(
+                                        &mut sub_local_params,
+                                        &assign.name.name,
+                                        data_type,
+                                        &elab.typedefs,
+                                        &elab.typedef_types,
+                                    );
                                 }
                             } else if assign.dimensions.is_empty() {
                                 // §7.2.1: an OVERRIDDEN parameter skips the
@@ -2186,6 +2235,13 @@ pub(super) fn inline_instantiation_items(
                                         scoped_eval_params,
                                         t,
                                     ))
+                                } else if let Some(r) =
+                                    conform_to_real_type(data_type, &elab.typedef_types, cur)
+                                {
+                                    // §6.12: a `shortreal` formal holds the
+                                    // binary32 rounding of a `#(…)` or
+                                    // defparam value.
+                                    Some(r)
                                 } else if let Some(s) = no_range_signing.filter(|_| !cur.is_real) {
                                     let mut v = cur.clone();
                                     v.is_signed = s;
@@ -2196,6 +2252,13 @@ pub(super) fn inline_instantiation_items(
                                 if let Some(v) = conv {
                                     sub_local_params.insert(assign.name.name.clone(), v);
                                 }
+                                register_struct_member_constants(
+                                    &mut sub_local_params,
+                                    &assign.name.name,
+                                    data_type,
+                                    &elab.typedefs,
+                                    &elab.typedef_types,
+                                );
                             }
                         }
                     }
@@ -2250,6 +2313,10 @@ pub(super) fn inline_instantiation_items(
                                 scoped_eval_params,
                                 t,
                             );
+                            sub_local_params.insert(a.name.name.clone(), v);
+                        } else if let Some(v) =
+                            conform_to_real_type(data_type, &elab.typedef_types, cur)
+                        {
                             sub_local_params.insert(a.name.name.clone(), v);
                         } else if let DataType::Implicit {
                             signing: Some(s),
@@ -2693,8 +2760,12 @@ pub(super) fn inline_instantiation_items(
                 // register the field layout under the SCOPED name so runtime
                 // member selects (`C.a` inside the instance → "c0.C" + field
                 // slice) resolve; without it they read x.
-                let mut struct_member_entries: Vec<(String, Value, Vec<(String, u32, u32)>)> =
-                    Vec::new();
+                let mut struct_member_entries: Vec<(
+                    String,
+                    Value,
+                    Vec<(String, u32, u32)>,
+                    Vec<bool>,
+                )> = Vec::new();
                 for p_decl in
                     sub_mod
                         .params()
@@ -2738,6 +2809,11 @@ pub(super) fn inline_instantiation_items(
                             &elab.typedef_types,
                         ) {
                             if !fields.is_empty() {
+                                let signs = struct_member_signs(
+                                    inlined.as_ref().unwrap_or(data_type),
+                                    &fields,
+                                    &elab.typedef_types,
+                                );
                                 for assign in assignments {
                                     let scoped = cat2(&inst_prefix, &assign.name.name);
                                     // §6.20.2: each member is a constant of
@@ -2756,11 +2832,13 @@ pub(super) fn inline_instantiation_items(
                                             &scoped,
                                             &val,
                                             &fields,
+                                            &signs,
                                         );
                                         struct_member_entries.push((
                                             assign.name.name.clone(),
                                             val,
                                             fields.clone(),
+                                            signs.clone(),
                                         ));
                                     }
                                     elab.packed_struct_fields.insert(scoped, fields.clone());
@@ -2770,7 +2848,7 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                 }
-                for (name, val, fields) in struct_member_entries {
+                for (name, val, fields, signs) in struct_member_entries {
                     register_struct_param_members(
                         |k, v| {
                             params_insert_traced(&mut sub_merged_params, line!(), k, v);
@@ -2778,6 +2856,7 @@ pub(super) fn inline_instantiation_items(
                         &name,
                         &val,
                         &fields,
+                        &signs,
                     );
                 }
                 let mut inst_flat_cache = FlattenStructCache::default();
@@ -2811,6 +2890,7 @@ pub(super) fn inline_instantiation_items(
                                 Some(&sub_merged_params),
                                 Some(&elab.typedefs),
                             );
+                            note_outer_typedef(elab, &a.name.name, false);
                             saved_type_binds.push((
                                 a.name.name.clone(),
                                 elab.typedefs.get(&a.name.name).copied(),
@@ -3420,6 +3500,7 @@ pub(super) fn inline_instantiation_items(
                                 .entry(td.name.name.clone())
                                 .or_insert(inst_members);
                             // Prior-or-keep restore — see the non-enum twin below.
+                            note_outer_typedef(elab, &td.name.name, false);
                             saved_type_binds.push((
                                 td.name.name.clone(),
                                 elab.typedefs.get(&td.name.name).copied(),
@@ -3476,6 +3557,31 @@ pub(super) fn inline_instantiation_items(
                                 },
                                 |r| r.width,
                             );
+                            // The BARE key must hold this module's local
+                            // typedef only for the DURATION of this instance's
+                            // inlining (its own body and children resolve it),
+                            // then restore: leaving it permanently clobbered
+                            // the $unit/global entry, so a LATER module with
+                            // no local `t` sized its `t v;` from whichever
+                            // instance inlined last (order-dependent 64 vs 16).
+                            // Same save/restore rail the type-parameter
+                            // overrides use.
+                            // The TYPE slot is prior-or-KEEP: the saved value
+                            // is what the slot held before this instance — or,
+                            // for the FIRST instance, this instance's own type
+                            // — so the restore hands post-inlining consumers
+                            // (the struct-member machinery reads the bare slot
+                            // AFTER inlining; removing it broke every
+                            // struct-typed member) the same first-declared
+                            // fallback as before, while the overwrite below
+                            // makes the slot context-correct DURING inlining.
+                            // With first-wins (`entry().or_insert`) here, a
+                            // second differently-parameterized instance
+                            // resolved its `#(.T(rec_t))` overrides and its
+                            // own member writes through the FIRST instance's
+                            // baked layout — 39-bit field offsets in a 68-bit
+                            // struct, order-dependent on instance order.
+                            note_outer_typedef(elab, &td.name.name, false);
                             saved_type_binds.push((
                                 td.name.name.clone(),
                                 elab.typedefs.get(&td.name.name).copied(),
@@ -5487,6 +5593,12 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
 
+                // §23.3.2: the connections below read the instantiating
+                // scope's types (an actual's declared type); the instance's
+                // own view is reinstalled after them.
+                let shown_parent_typedefs =
+                    show_local_typedefs(elab, &hidden_parent_typedefs, &sub_typedef_names_all);
+
                 // §10.11: an `alias` statement in the child's body names ONE
                 // physical net. The operands are the child's OWN port and net
                 // names, so they carry the instance prefix (`u.p`, `u.q`);
@@ -6570,6 +6682,7 @@ pub(super) fn inline_instantiation_items(
                 // the duplicated port-map entries (on c910: ~10.8M -> ~1.2M),
                 // the dominant elaboration memory cost. `local_names` was already
                 // Rc-shared across sibling instances.
+                restore_local_typedefs(elab, shown_parent_typedefs);
                 // Per-instance type-parameter bindings for statement
                 // substitution — see `RewriteCtx::type_binds`.
                 let mut pend_type_binds: HashMap<String, DataType> = HashMap::default();
@@ -6596,6 +6709,26 @@ pub(super) fn inline_instantiation_items(
                                 lsdd_data_type(&mut resolved, &sub_merged_params);
                                 pend_type_binds.insert(a.name.name.clone(), resolved);
                             }
+                        }
+                    }
+                }
+                // §3.12.1, §23.2: a name the top module's own type shadows
+                // names the outer (`$unit`) type in this instance's
+                // statements too, which are resolved after inlining against
+                // the bare tables that keep the top module's entry. A nested
+                // module (§23.4) sees the top module's type, and a package
+                // import may supply the name, so neither is bound here.
+                if !matches!(sub_mod, Definition::Module(m) if m.lexical_parent.is_some())
+                    && !prepared_sub
+                        .effective_items
+                        .iter()
+                        .any(|it| matches!(it, ModuleItem::ImportDeclaration(_)))
+                {
+                    for (name, dt) in top_shadowed_outer_types() {
+                        if !sub_typedef_names_all.contains(&name)
+                            && definition_mentions(&sub_mod, &name)
+                        {
+                            pend_type_binds.entry(name).or_insert(dt);
                         }
                     }
                 }
@@ -7500,10 +7633,16 @@ pub(super) fn inline_instantiation_items(
                             &pend_ctx.local_names,
                             &pend_ctx.interface_map,
                         );
-                        elab.final_blocks.push(InitialBlock {
-                            stmt,
-                            scope: pend_ctx.prefix.trim_end_matches('.').to_string(),
-                        });
+                        // §27.6: inside a generate block, the block's scope
+                        // follows the instance path.
+                        let mut scope = pend_ctx.prefix.trim_end_matches('.').to_string();
+                        if !fc.gen_scope.is_empty() {
+                            if !scope.is_empty() {
+                                scope.push('.');
+                            }
+                            scope.push_str(&fc.gen_scope);
+                        }
+                        elab.final_blocks.push(InitialBlock { stmt, scope });
                     }
                 }
                 clear_type_bind_tls();
@@ -7706,8 +7845,41 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                 }
+                restore_local_typedefs(elab, hidden_parent_typedefs);
             }
         }
     }
     Ok(())
+}
+
+/// §6.20.2, §7.2.1: the `name.member` constants of a struct-typed parameter
+/// of an instance being bound, each with its member's own signedness, so a
+/// later parameter of the same instance (`localparam int N = H.c < 0;`) reads
+/// the member instead of an unsigned slice of `name`.
+fn register_struct_member_constants(
+    params: &mut HashMap<String, Value>,
+    name: &str,
+    data_type: &DataType,
+    typedefs: &HashMap<String, u32>,
+    typedef_types: &HashMap<String, DataType>,
+) {
+    let Some(fields) = flatten_struct_fields(data_type, params, typedefs, typedef_types) else {
+        return;
+    };
+    if fields.is_empty() {
+        return;
+    }
+    let Some(whole) = params.get(name).cloned() else {
+        return;
+    };
+    let signs = struct_member_signs(data_type, &fields, typedef_types);
+    register_struct_param_members(
+        |k, v| {
+            params.insert(k, v);
+        },
+        name,
+        &whole,
+        &fields,
+        &signs,
+    );
 }

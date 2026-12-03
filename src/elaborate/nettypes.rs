@@ -991,9 +991,12 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
             }) {
                 let ca = pca.materialize(&elab.parameters);
                 // §6.6.7, §7.6: undelayed whole-array drivers contribute one
-                // value per element. The resolver keys and port merges are
-                // already per element. Delayed array drivers need separate
-                // staging for each element and retain their existing path.
+                // value per element — a copy from another unpacked array
+                // (`assign o = r;`) too, which the bulk-copy lowering would
+                // keep whole on the container key. The resolver keys and port
+                // merges are already per element. Delayed array drivers need
+                // separate staging for each element and retain their
+                // existing path.
                 let is_resolved_array = net.as_deref().is_some_and(|n| {
                     elab.arrays.contains_key(n)
                         && net_resolver.get(n).is_some_and(|r| !r.is_empty())
@@ -1003,7 +1006,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                     && ca.delay_exprs().is_none()
                     && ca.delay_fall().is_none()
                     && ca.delay_off().is_none()
-                    && let Some(parts) = expanded_array_assign_parts(&ca, elab)
+                    && let Some(parts) = element_array_assign_parts(&ca, elab)
                     && parts.iter().all(|part| {
                         driver_net(elab, &part.lhs_expr(), ca.origin().map_or("", |(_, scope)| scope.as_ref()))
                             .is_some_and(|n| net_resolver.contains_key(&n))

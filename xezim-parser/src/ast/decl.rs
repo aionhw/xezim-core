@@ -1306,6 +1306,11 @@ pub struct AlwaysConstruct {
     /// §21.2.1.7: generate block scope prefix for %m hierarchy.
     #[cfg_attr(feature = "serde", serde(default))]
     pub gen_scope: String,
+    /// §9.3.4, §27.6: the declarations of the block labels the procedure
+    /// declares in its enclosing scope (`for_each_block_label`), from the
+    /// binder.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub label_decls: Vec<super::binding::Bound>,
 }
 
 #[derive(Debug, Clone)]
@@ -1316,6 +1321,11 @@ pub struct InitialConstruct {
     /// §21.2.1.7: generate block scope prefix for %m hierarchy.
     #[cfg_attr(feature = "serde", serde(default))]
     pub gen_scope: String,
+    /// §9.3.4, §27.6: the declarations of the block labels the procedure
+    /// declares in its enclosing scope (`for_each_block_label`), from the
+    /// binder.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub label_decls: Vec<super::binding::Bound>,
 }
 
 #[derive(Debug, Clone)]
@@ -1323,6 +1333,15 @@ pub struct InitialConstruct {
 pub struct FinalConstruct {
     pub stmt: Statement,
     pub span: Span,
+    /// §21.2.1.7, §27.6: generate block scope prefix, as for an initial
+    /// procedure.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub gen_scope: String,
+    /// §9.3.4, §27.6: the declarations of the block labels the procedure
+    /// declares in its enclosing scope (`for_each_block_label`), from the
+    /// binder.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub label_decls: Vec<super::binding::Bound>,
 }
 
 #[derive(Debug, Clone)]

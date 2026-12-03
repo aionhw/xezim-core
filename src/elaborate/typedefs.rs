@@ -456,9 +456,257 @@ thread_local! {
 /// own when an un-imported package also declared one, and `EEW8` read the
 /// package's value.
 pub(super) fn process_local_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
+    note_outer_typedef(elab, &td.name.name, true);
     let prev = LOCAL_TYPEDEF.with(|c| c.replace(true));
     process_typedef(td, elab);
     LOCAL_TYPEDEF.with(|c| c.set(prev));
+}
+
+/// One bare typedef name's entries in the typedef tables.
+#[derive(Clone)]
+pub(super) struct TypedefSlot {
+    width: Option<u32>,
+    dt: Option<DataType>,
+    elem_width: Option<u32>,
+    unpacked: Option<Vec<UnpackedDimension>>,
+    enum_members: Option<Vec<(String, u64)>>,
+    shape: TypedefShapeSave,
+    /// Recorded for a typedef or type parameter of the top module, whose bare
+    /// entries are never restored.
+    top: bool,
+}
+
+thread_local! {
+    /// §3.12.1, §6.18, §23.2: what the bare typedef tables held for a name
+    /// before the first module-local typedef of that name replaced it. The
+    /// bare entry holds the declaring module's own type while that module
+    /// (top) or instance is elaborated, and its other module instances are
+    /// inlined meanwhile; they see this outer type instead (see
+    /// `hide_local_typedefs`).
+    static OUTER_TYPEDEF_SLOTS: std::cell::RefCell<HashMap<String, TypedefSlot>> =
+        std::cell::RefCell::new(HashMap::default());
+    /// Per definition name, the JSON text of what its statements are made
+    /// from, for `definition_mentions`.
+    static DEFINITION_TEXT: std::cell::RefCell<HashMap<String, Option<Rc<String>>>> =
+        std::cell::RefCell::new(HashMap::default());
+}
+
+/// Forget the outer typedef entries of a previous design.
+pub(super) fn reset_outer_typedefs() {
+    OUTER_TYPEDEF_SLOTS.with(|c| c.borrow_mut().clear());
+    DEFINITION_TEXT.with(|c| c.borrow_mut().clear());
+}
+
+/// Whether the statements of `def` may spell the identifier `name`: its
+/// items other than declarations, and the initializers of its variable
+/// declarations (a conservative test: any string of that syntax equal to
+/// `name`). Declarations themselves are elaborated with the instance's own
+/// type entries (`hide_local_typedefs`). Only consulted for the names of
+/// `top_shadowed_outer_types`, so an instance whose statements never name
+/// them keeps an empty type-binding table.
+pub(super) fn definition_mentions(def: &Definition, name: &str) -> bool {
+    let text = DEFINITION_TEXT.with(|c| {
+        if let Some(t) = c.borrow().get(def.name()) {
+            return t.clone();
+        }
+        let behavior: Vec<&ModuleItem> = def
+            .items()
+            .iter()
+            .filter(|it| {
+                !matches!(
+                    it,
+                    ModuleItem::PortDeclaration(_)
+                        | ModuleItem::NetDeclaration(_)
+                        | ModuleItem::DataDeclaration(_)
+                        | ModuleItem::ParameterDeclaration(_)
+                        | ModuleItem::LocalparamDeclaration(_)
+                        | ModuleItem::TypedefDeclaration(_)
+                        | ModuleItem::GenvarDeclaration(_)
+                )
+            })
+            .collect();
+        let inits: Vec<&Expression> = def
+            .items()
+            .iter()
+            .filter_map(|it| match it {
+                ModuleItem::DataDeclaration(dd) => Some(dd),
+                _ => None,
+            })
+            .flat_map(|dd| dd.declarators.iter().filter_map(|d| d.init.as_deref()))
+            .collect();
+        let t = serde_json::to_string(&(behavior, inits)).ok().map(Rc::new);
+        c.borrow_mut().insert(def.name().to_string(), t.clone());
+        t
+    });
+    // Unserializable: assume it does.
+    text.is_none_or(|t| t.contains(&format!("\"{name}\"")))
+}
+
+fn typedef_slot(elab: &ElaboratedModule, name: &str) -> TypedefSlot {
+    TypedefSlot {
+        width: elab.typedefs.get(name).copied(),
+        dt: elab.typedef_types.get(name).cloned(),
+        elem_width: elab.typedef_elem_widths.get(name).copied(),
+        unpacked: elab.typedef_unpacked_dims.get(name).cloned(),
+        enum_members: elab.enum_members.get(name).cloned(),
+        shape: tls_typedef_shape(name),
+        top: false,
+    }
+}
+
+fn install_typedef_slot(elab: &mut ElaboratedModule, name: &str, slot: TypedefSlot) {
+    match slot.width {
+        Some(w) => {
+            elab.typedefs.insert_if_changed(name.to_string(), w);
+        }
+        None => {
+            elab.typedefs.remove(name);
+        }
+    }
+    match slot.dt {
+        Some(dt) => {
+            elab.typedef_types.insert(name.to_string(), dt);
+        }
+        None => {
+            elab.typedef_types.remove(name);
+        }
+    }
+    match slot.elem_width {
+        Some(w) => {
+            elab.typedef_elem_widths.insert(name.to_string(), w);
+        }
+        None => {
+            elab.typedef_elem_widths.remove(name);
+        }
+    }
+    match slot.unpacked {
+        Some(d) => {
+            elab.typedef_unpacked_dims.insert(name.to_string(), d);
+        }
+        None => {
+            elab.typedef_unpacked_dims.remove(name);
+        }
+    }
+    match slot.enum_members {
+        Some(m) => {
+            elab.enum_members.insert(name.to_string(), m);
+        }
+        None => {
+            elab.enum_members.remove(name);
+        }
+    }
+    tls_restore_typedef_shape(name, slot.shape);
+}
+
+/// Record the outer entries of `name` before a module-local typedef (`top`:
+/// one of the top module) replaces its bare entries; the first module-local
+/// declaration of a name records it.
+pub(super) fn note_outer_typedef(elab: &ElaboratedModule, name: &str, top: bool) {
+    OUTER_TYPEDEF_SLOTS.with(|c| {
+        if !c.borrow().contains_key(name) {
+            let mut slot = typedef_slot(elab, name);
+            slot.top = top;
+            c.borrow_mut().insert(name.to_string(), slot);
+        }
+    });
+}
+
+/// §3.12.1, §23.2: the outer types of the names the top module's own
+/// typedefs and type parameters shadow. The top module's entries stay in the
+/// bare tables after elaboration, so an instance's statements, which are
+/// resolved after it, bind these names to their outer types instead (see
+/// `RewriteCtx::type_binds`). Only a type that names no other typedef is
+/// given; any other name keeps resolving through the bare tables.
+pub(super) fn top_shadowed_outer_types() -> Vec<(String, DataType)> {
+    OUTER_TYPEDEF_SLOTS.with(|c| {
+        let mut v: Vec<(String, DataType)> = c
+            .borrow()
+            .iter()
+            .filter(|(_, s)| s.top)
+            .filter_map(|(n, s)| {
+                let dt = s.dt.as_ref()?;
+                matches!(
+                    dt,
+                    DataType::IntegerAtom { .. }
+                        | DataType::IntegerVector { .. }
+                        | DataType::Real { .. }
+                        | DataType::Simple { .. }
+                        | DataType::Struct(_)
+                        | DataType::Enum(_)
+                )
+                .then(|| (n.clone(), dt.clone()))
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    })
+}
+
+/// §3.12.1, §23.2: a module instance resolves a bare type name in its own
+/// definition's scope (and `$unit`), not in the instantiating module's. Put
+/// the outer entries of the instantiating scope's typedef names back while
+/// the instance is inlined; returns the scope's own entries for
+/// `restore_local_typedefs`.
+pub(super) fn hide_local_typedefs(
+    elab: &mut ElaboratedModule,
+    names: &std::collections::HashSet<String>,
+) -> Vec<(String, TypedefSlot)> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let outer: Vec<(String, TypedefSlot)> = OUTER_TYPEDEF_SLOTS.with(|c| {
+        let c = c.borrow();
+        let mut v: Vec<_> = names
+            .iter()
+            .filter_map(|n| c.get(n).map(|s| (n.clone(), s.clone())))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    });
+    let mut saved = Vec::with_capacity(outer.len());
+    for (name, slot) in outer {
+        saved.push((name.clone(), typedef_slot(elab, &name)));
+        install_typedef_slot(elab, &name, slot);
+    }
+    if !saved.is_empty() {
+        sync_typedefs_tls(&elab.typedefs);
+    }
+    saved
+}
+
+/// §23.3.2: a port connection is an expression of the instantiating scope.
+/// While the instance's connections are processed, put back that scope's own
+/// entries saved by `hide_local_typedefs` for the names the instance does not
+/// declare itself (`own`); returns the outer entries, which
+/// `restore_local_typedefs` reinstalls.
+pub(super) fn show_local_typedefs(
+    elab: &mut ElaboratedModule,
+    hidden: &[(String, TypedefSlot)],
+    own: &std::collections::HashSet<String>,
+) -> Vec<(String, TypedefSlot)> {
+    let mut outer = Vec::new();
+    for (name, slot) in hidden.iter().filter(|(n, _)| !own.contains(n)) {
+        outer.push((name.clone(), typedef_slot(elab, name)));
+        install_typedef_slot(elab, name, slot.clone());
+    }
+    if !outer.is_empty() {
+        sync_typedefs_tls(&elab.typedefs);
+    }
+    outer
+}
+
+/// Undo `hide_local_typedefs` or `show_local_typedefs`.
+pub(super) fn restore_local_typedefs(
+    elab: &mut ElaboratedModule,
+    saved: Vec<(String, TypedefSlot)>,
+) {
+    if saved.is_empty() {
+        return;
+    }
+    for (name, slot) in saved.into_iter().rev() {
+        install_typedef_slot(elab, &name, slot);
+    }
+    sync_typedefs_tls(&elab.typedefs);
 }
 
 /// §26.3, §3.12.1, §6.19: the bare-name entries of the `$unit` enum members
@@ -528,6 +776,34 @@ pub(super) fn enum_member_names(
         .into_iter()
         .map(|(name, _)| name)
         .collect()
+}
+
+/// §6.18: `typedef class C;` registers a `Void` placeholder under `C` (and
+/// `P::C` in a package) so that the declarations between it and the class
+/// definition elaborate; the definition itself never replaces it. Once the
+/// design is elaborated, drop each placeholder that names a class, so a
+/// forward-declared class is the same type as one declared once: its
+/// typedef chain ends at the class reference, as every class's does
+/// (aionhw/xezim#1722).
+pub fn drop_forward_class_placeholders(elab: &mut ElaboratedModule) {
+    let names_class = |name: &str| {
+        elab.classes.contains_key(name)
+            || name
+                .rsplit_once("::")
+                .is_some_and(|(_, base)| elab.classes.contains_key(base))
+    };
+    let names: Vec<String> = elab
+        .typedef_types
+        .iter()
+        .filter(|(name, dt)| matches!(dt, DataType::Void(_)) && names_class(name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in names {
+        elab.typedef_types.remove(&name);
+        if elab.typedefs.get(&name) == Some(&0) {
+            elab.typedefs.remove(&name);
+        }
+    }
 }
 
 pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {

@@ -708,11 +708,17 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     }
                 } else {
                     let storage = declared_storage(data_type, geom, elab)?;
+                    // §6.12, §6.20.2: a `shortreal` constant holds the
+                    // binary32 rounding of its value.
+                    let real = real_kind_resolved(data_type, &elab.typedef_types);
                     for d in declarators {
-                        let v = match &d.init {
+                        let mut v = match &d.init {
                             Some(e) => eval_for_storage(e, &storage, locals, elab, depth)?,
                             None => storage.clone(),
                         };
+                        if let Some(kind) = real {
+                            v = conform_to_real_kind(&v, kind);
+                        }
                         locals.insert(d.name.name.clone(), v);
                     }
                 }

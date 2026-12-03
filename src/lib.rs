@@ -327,7 +327,23 @@ pub use value::Value;
 ///         `assoc_key_struct_types` and their class counterparts, `CollShape::queue_bounds`,
 ///         `TypeQueryDims::is_string`, mixed fixed and dynamic array shapes and bulk array-copy
 ///         continuous assignments (§7.4–§7.11, aionhw/xezim#1661–#1664).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x79";
+/// \x7d (merged #1638) additionally groups sequence repetitions, `?:`, `->` and `<->` by
+///         A.2.10 and keeps `dist` sequence operands as `inside` (§16.9.2, §16.14.2,
+///         aionhw/xezim#1692); rounds `shortreal` parameter values to binary32 and resolves an
+///         instance's bare type names outside the instantiating module's types (§6.12, §6.20.2,
+///         §23.2, aionhw/xezim#1687); invalidates elaborated constants affected by integral powers
+///         (negative and wide exponents, base-typed results), typedef-typed parameters and the
+///         signedness of struct-parameter member constants (§6.20.2, §7.2.1, §11.4.3, §11.8.1,
+///         aionhw/xezim#1725); drops the `Void` placeholder of a forward class declaration from
+///         the type tables (§6.18, aionhw/xezim#1722); keeps the adopted `-v`/`-y` library files
+///         and their texts in the elaborated design (§37.17, aionhw/xezim#1723); scales time
+///         literals and time reads in every statement and expression of package, compilation-unit
+///         and class subroutines (§3.14.2.3, §5.8, §8, §9, aionhw/xezim#1689); splits a whole-array
+///         copy that drives a resolved nettype array into one driver per element (§6.6.7, §7.6,
+///         aionhw/xezim#1655); and keeps the generate scope of a final procedure with a path
+///         through a procedure's block label in a generate block (§9.2.3, §9.3.4, §27.6,
+///         aionhw/xezim#1651).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7d";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -1109,6 +1125,55 @@ pub fn adopted_lib_files() -> Vec<(std::path::PathBuf, Vec<String>)> {
         .lock()
         .map(|v| v.clone())
         .unwrap_or_default()
+}
+
+/// One adopted library file as `ElaboratedModule::adopted_libs` keeps it:
+/// the `adopted_lib_files` entry and the `preprocess_adopted_lib` text.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AdoptedLib {
+    /// The file's path, as text (a path that is not UTF-8 is kept lossily
+    /// rather than failing the artifact write).
+    pub path: String,
+    pub modules: Vec<String>,
+    pub text: Option<std::sync::Arc<str>>,
+}
+
+/// The adopted-library record of the last elaboration with its texts, in
+/// adoption order. The texts are shared, not copied.
+fn adopted_lib_records() -> Vec<AdoptedLib> {
+    let files = adopted_lib_files();
+    let texts = adopted_lib_texts_cell().lock().ok();
+    files
+        .into_iter()
+        .map(|(path, modules)| {
+            let text = texts.as_ref().and_then(|t| t.get(&path).cloned().flatten());
+            AdoptedLib {
+                path: path.to_string_lossy().into_owned(),
+                modules,
+                text,
+            }
+        })
+        .collect()
+}
+
+/// Make `libs` the adopted-library record, as if the elaboration that
+/// produced them had just run: a design loaded from the design cache then
+/// answers `adopted_lib_files` and `preprocess_adopted_lib` as the run that
+/// elaborated it did (aionhw/xezim#1723).
+pub fn restore_adopted_libs(libs: &[AdoptedLib]) {
+    clear_adopted_libs();
+    if let Ok(mut v) = adopted_lib_files_cell().lock() {
+        v.extend(
+            libs.iter()
+                .map(|l| (std::path::PathBuf::from(&l.path), l.modules.clone())),
+        );
+    }
+    if let Ok(mut t) = adopted_lib_texts_cell().lock() {
+        t.extend(
+            libs.iter()
+                .map(|l| (std::path::PathBuf::from(&l.path), l.text.clone())),
+        );
+    }
 }
 
 /// The text each adopted library file's definitions were parsed from, as
@@ -1921,6 +1986,7 @@ fn parse_and_elaborate_multi_traced(
             .unwrap_or_default(),
     };
     elab.source_orig_lines.extend(extra_orig_lines);
+    elab.adopted_libs = adopted_lib_records();
     Ok((defs, elab))
 }
 
@@ -2808,11 +2874,13 @@ fn parse_and_elaborate(
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Function(mut f)) => {
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
+                elaborate::scope_time_port_defaults(&mut f.ports, u, p);
                 elaborate::rewrite_scope_time_semantics(&mut f.items, u, p, tick_s);
                 top_level_functions.push(*f);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Task(mut t)) => {
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
+                elaborate::scope_time_port_defaults(&mut t.ports, u, p);
                 elaborate::rewrite_scope_time_semantics(&mut t.items, u, p, tick_s);
                 top_level_tasks.push(*t);
             }
@@ -2831,10 +2899,16 @@ fn parse_and_elaborate(
             ast::Description::PackageItem(ast::decl::PackageItem::DPIExport(e)) => {
                 top_level_dpi_exports.push(*e);
             }
-            ast::Description::PackageItem(ast::decl::PackageItem::Parameter(p)) => {
-                top_level_params.push(p);
+            // §3.14.2.3, §5.8: compilation-unit declarations are in the
+            // compilation unit's time unit, like its subroutines (#1689).
+            ast::Description::PackageItem(ast::decl::PackageItem::Parameter(mut pd)) => {
+                let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
+                elaborate::scope_time_param_decl(&mut pd, u, p);
+                top_level_params.push(pd);
             }
-            ast::Description::PackageItem(ast::decl::PackageItem::Data(d)) => {
+            ast::Description::PackageItem(ast::decl::PackageItem::Data(mut d)) => {
+                let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
+                elaborate::scope_time_data_decl(&mut d, u, p);
                 top_level_vars.push(d);
             }
             // §6.7 / §10.3.1: keep net kind, strengths, delays and continuous
@@ -4435,6 +4509,8 @@ fn parse_and_elaborate(
             }
         }
     }
+    // Every class is registered now (the hoists above included).
+    elaborate::drop_forward_class_placeholders(&mut elab);
     // Instance-scoped class handles (an interface's `proxy` handle) are only
     // known after inlining; the root pass above never saw them.
     elaborate::null_init_class_handles(&mut elab);

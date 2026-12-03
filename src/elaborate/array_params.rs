@@ -227,10 +227,11 @@ fn elements_with_outer(
             // §6.20.2: the whole-array transport stores real elements as
             // IEEE 754 bits. Restore their type after slicing, without a
             // numeric integer-to-real conversion.
-            if is_type_real_resolved(data_type, &elab.typedef_types) {
-                Value::from_f64(f64::from_bits(v.raw_bits().0))
-            } else {
-                v
+            match real_kind_resolved(data_type, &elab.typedef_types) {
+                Some(kind) => {
+                    conform_to_real_kind(&Value::from_f64(f64::from_bits(v.raw_bits().0)), kind)
+                }
+                None => v,
             }
         } else {
             let item = item?;
@@ -286,7 +287,11 @@ fn elements_with_outer(
             .map(|v| v.resize(elem_w))
             .unwrap_or_else(|| eval_init_for_width(item, init_params, elem_w))
         };
-        if !value.is_real {
+        // §6.12, §6.20.2: an element of a real array is the element type's
+        // value, so a `shortreal` element holds the binary32 rounding.
+        if let Some(r) = conform_to_real_type(data_type, &elab.typedef_types, &value) {
+            value = r;
+        } else if !value.is_real {
             value.is_signed = is_type_signed_resolved(data_type, &elab.typedef_types);
             if is_type_two_state_resolved(data_type, &elab.typedef_types) {
                 value = value.to_two_state();

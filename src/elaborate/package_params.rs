@@ -384,6 +384,7 @@ pub(super) fn hoist_package_struct_params(
                             let bare = assign.name.name.clone();
                             let dotted = format!("{}.{}", p.name.name, bare);
                             let qualified = format!("{}::{}", p.name.name, bare);
+                            let signs = struct_member_signs(dt, &fields, &elab.typedef_types);
                             for key in [&dotted, &qualified] {
                                 tls_register_struct_layout(key, &fields);
                                 elab.packed_struct_fields
@@ -396,6 +397,7 @@ pub(super) fn hoist_package_struct_params(
                                     key,
                                     &v,
                                     &fields,
+                                    &signs,
                                 );
                                 register_struct_member_elem_widths(
                                     key,
