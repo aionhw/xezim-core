@@ -565,24 +565,53 @@ impl Preprocessor {
         }
     }
 
-    /// §34.2, §34.5.3: recognize a leading `protect begin_protected` pair
-    /// that opens a decryption envelope.
+    /// §34.2, §34.5.3: does a `protect begin_protected` pragma open a
+    /// decryption envelope?
     fn protect_envelope_opens(args: &str) -> bool {
-        let mut it = args.split_whitespace();
-        if it.next() != Some("protect") {
-            return false;
-        }
-        it.next() == Some("begin_protected")
+        Self::protect_has_keyword(args, "begin_protected")
     }
 
-    /// §34.2, §34.5.4: recognize a leading `protect end_protected` pair
-    /// that closes a decryption envelope.
+    /// §34.2, §34.5.4: does a `protect end_protected` pragma close a
+    /// decryption envelope?
     fn protect_envelope_closes(args: &str) -> bool {
-        let mut it = args.split_whitespace();
-        if it.next() != Some("protect") {
+        Self::protect_has_keyword(args, "end_protected")
+    }
+
+    /// Whether the `protect` pragma `args` holds the pragma keyword `keyword`
+    /// (§22.11, §34.3): its expressions are separated by commas outside
+    /// strings and parentheses (`encoding = (enctype = "base64", ...)`), and
+    /// each starts with its keyword (`data_method = "aes128-cbc",
+    /// begin_protected`).
+    fn protect_has_keyword(args: &str, keyword: &str) -> bool {
+        let Some(rest) = args.strip_prefix("protect") else {
+            return false;
+        };
+        if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
             return false;
         }
-        it.next() == Some("end_protected")
+        let bytes = rest.as_bytes();
+        let (mut depth, mut in_string, mut start) = (0usize, false, 0usize);
+        let starts_with_keyword = |expr: &str| {
+            expr.trim_start()
+                .split(|c: char| c.is_ascii_whitespace() || c == '=')
+                .next()
+                == Some(keyword)
+        };
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'"' if i == 0 || bytes[i - 1] != b'\\' => in_string = !in_string,
+                b'(' if !in_string => depth += 1,
+                b')' if !in_string => depth = depth.saturating_sub(1),
+                b',' if !in_string && depth == 0 => {
+                    if starts_with_keyword(&rest[start..i]) {
+                        return true;
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        starts_with_keyword(&rest[start..])
     }
 
     /// Whether a `` `define `` line opens a formal argument list (a `(` right
