@@ -5301,6 +5301,11 @@ fn resolve_library_modules(
     // in a test that never mentions them.
     let mut lib: crate::hasher::HashMap<String, SourceDefinition> = Default::default();
     let mut lib_typedefs: Vec<Rc<ast::decl::TypedefDeclaration>> = Vec::new();
+    // §3.12.1, §26.3: the compilation-unit imports of a library file that
+    // precede each of its definitions, for the colliding-name qualification
+    // of an adopted definition.
+    let mut lib_imports: crate::hasher::HashMap<String, Vec<ast::decl::ImportDeclaration>> =
+        Default::default();
     let mut scanned_paths: Vec<std::path::PathBuf> = Vec::new();
     let mut parse_issue_files: Vec<std::path::PathBuf> = Vec::new();
     let mut lib_origins: crate::hasher::HashMap<String, (std::path::PathBuf, bool, &'static str)> =
@@ -5325,6 +5330,7 @@ fn resolve_library_modules(
         lib_cli: &LibraryCli,
         lib: &mut crate::hasher::HashMap<String, SourceDefinition>,
         lib_typedefs: &mut Vec<Rc<ast::decl::TypedefDeclaration>>,
+        lib_imports: &mut crate::hasher::HashMap<String, Vec<ast::decl::ImportDeclaration>>,
         scanned_paths: &mut Vec<std::path::PathBuf>,
         parse_issue_files: &mut Vec<std::path::PathBuf>,
         lib_origins: &mut crate::hasher::HashMap<String, (std::path::PathBuf, bool, &'static str)>,
@@ -5525,8 +5531,25 @@ fn resolve_library_modules(
         };
         elaborate::lower_verilog_2005_initializers(Some(&path), &mut result.source.descriptions);
         let mut defined: Vec<String> = Vec::new();
+        let mut unit_imports: Vec<ast::decl::ImportDeclaration> = Vec::new();
         for desc in result.source.descriptions {
+            let name = match &desc {
+                ast::Description::Module(m) => Some(&m.name.name),
+                ast::Description::Interface(i) => Some(&i.name.name),
+                ast::Description::Program(p) => Some(&p.name.name),
+                _ => None,
+            };
+            if let Some(name) = name
+                && !unit_imports.is_empty()
+                && !lib.contains_key(name)
+            {
+                lib_imports.insert(name.clone(), unit_imports.clone());
+            }
             match desc {
+                ast::Description::ImportDecl(imp)
+                | ast::Description::PackageItem(ast::decl::PackageItem::Import(imp)) => {
+                    unit_imports.push(imp);
+                }
                 ast::Description::Module(mut m) => {
                     let name = m.name.name.clone();
                     if !lib.contains_key(&name) {
@@ -5622,6 +5645,7 @@ fn resolve_library_modules(
             lib_cli,
             &mut lib,
             &mut lib_typedefs,
+            &mut lib_imports,
             &mut scanned_paths,
             &mut parse_issue_files,
             &mut lib_origins,
@@ -5727,6 +5751,7 @@ fn resolve_library_modules(
                     lib_cli,
                     &mut lib,
                     &mut lib_typedefs,
+                    &mut lib_imports,
                     &mut scanned_paths,
                     &mut parse_issue_files,
                     &mut lib_origins,
@@ -5746,6 +5771,7 @@ fn resolve_library_modules(
                         lib_cli,
                         &mut lib,
                         &mut lib_typedefs,
+                        &mut lib_imports,
                         &mut scanned_paths,
                         &mut parse_issue_files,
                         &mut lib_origins,
@@ -5778,19 +5804,26 @@ fn resolve_library_modules(
             instantiations(def, &mut more);
             let mut more: Vec<String> = more.into_iter().collect();
             more.sort_unstable_by(|a, b| b.cmp(a));
+            // §3.12.1: the library file's own compilation unit, as written.
+            let mut lib_unit = None;
             if let Some(&file) = lib_sources.def_file.get(&name) {
                 let unit = library_unit_name(file);
-                if let Some(decl @ SourceDefinition::Package(_)) = lib.get(&unit)
-                    && adopted.insert(unit.clone())
-                {
-                    let mut decl = decl.clone();
-                    scope_tree::adopt(&mut decl);
-                    definitions.insert(unit, decl);
+                if let Some(decl @ SourceDefinition::Package(p)) = lib.get(&unit) {
+                    lib_unit = Some(&**p);
+                    if adopted.insert(unit.clone()) {
+                        let mut decl = decl.clone();
+                        if let Some(q) = &adopted_qual {
+                            pkg_scope::qualify_adopted_definition(q, &mut decl, None, &[])?;
+                        }
+                        scope_tree::adopt(&mut decl);
+                        definitions.insert(unit, decl);
+                    }
                 }
             }
             let mut def = def.clone();
             if let Some(q) = &adopted_qual {
-                pkg_scope::qualify_adopted_definition(q, &mut def)?;
+                let imports = lib_imports.get(&name).map_or(&[][..], Vec::as_slice);
+                pkg_scope::qualify_adopted_definition(q, &mut def, lib_unit, imports)?;
             }
             scope_tree::adopt(&mut def);
             definitions.insert(name.clone(), def);
@@ -5908,6 +5941,7 @@ fn resolve_library_modules(
                 lib_cli,
                 &mut lib,
                 &mut lib_typedefs,
+                &mut lib_imports,
                 &mut scanned_paths,
                 &mut parse_issue_files,
                 &mut lib_origins,
@@ -5925,7 +5959,7 @@ fn resolve_library_modules(
         if replace_forward {
             let mut def = SourceDefinition::Typedef(t);
             if let Some(q) = &adopted_qual {
-                pkg_scope::qualify_adopted_definition(q, &mut def)?;
+                pkg_scope::qualify_adopted_definition(q, &mut def, None, &[])?;
             }
             definitions.insert(name, def);
         }
