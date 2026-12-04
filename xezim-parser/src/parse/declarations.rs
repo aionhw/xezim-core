@@ -258,6 +258,24 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_typedef_declaration(&mut self) -> TypedefDeclaration {
         let start = self.current_span().start;
         self.expect(TokenKind::KwTypedef);
+        // §8.26.4 (p.212): a forward typedef for an interface class uses the
+        // `typedef interface class Name;` form (not bare `typedef class`).
+        // It is still a forward CLASS typedef — the name resolves to the
+        // `interface class` declared later, so reuse the forward-class branch.
+        if self.at(TokenKind::KwInterface) && self.peek_kind() == TokenKind::KwClass {
+            self.bump();
+            self.bump();
+            let name = self.parse_identifier();
+            self.expect(TokenKind::Semicolon);
+            return TypedefDeclaration {
+                data_type: DataType::Void(self.span_from(start)), // forward class placeholder
+                name,
+                dimensions: Vec::new(),
+                span: self.span_from(start),
+                forward: false, // forward INTERFACE CLASS — resolved via a class decl
+                decl: Default::default(),
+            };
+        }
         if self.eat(TokenKind::KwClass).is_some() {
             let name = self.parse_identifier();
             self.expect(TokenKind::Semicolon);

@@ -4518,6 +4518,30 @@ fn parse_and_elaborate(
     // initialization (#721).
     elab.decl_sites = crate::shared_names::SharedNameMap::default();
     elab.seen_instance_paths = crate::hasher::HashSet::default();
+
+    // §6.18/§8.26.4: a forward CLASS typedef (`typedef class Name;` /
+    // `typedef interface class Name;`) must resolve to a real class.
+    // `drop_forward_class_placeholders` just cleared the placeholder for every
+    // defined class, so one still missing from `elab.classes` (and whose Void
+    // placeholder remains) is a genuine unresolved forward — diagnose it. See
+    // `#1713` item 20 (§8.26.4).
+    for name in &elab.forward_class_names {
+        let resolved = elab.classes.contains_key(name)
+            || name
+                .rsplit_once("::")
+                .is_some_and(|(_, base)| elab.classes.contains_key(base));
+        if !resolved
+            && elab
+                .typedef_types
+                .get(name)
+                .is_some_and(|dt| matches!(dt, crate::ast::types::DataType::Void(_)))
+        {
+            return Err(format!(
+                "Forward class typedef '{}' never resolves to a declared class (IEEE 1800-2017 §6.18, §8.26.4)",
+                name
+            ));
+        }
+    }
     if std::env::var("XEZIM_ELAB_STATS").is_ok() {
         eprintln!(
             "[elab-stats] always_blocks={} initial_blocks={} cont_assigns={} pending_always={} pending_initial={} pending_cont_assign={} signals={} parameters={} arrays={} arrays_2d={} arrays_nd={} packed_struct_fields={}",

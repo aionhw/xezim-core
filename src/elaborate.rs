@@ -3338,6 +3338,11 @@ pub struct ElaboratedModule {
     /// scope; elaboration errors on any that stay unresolved.
     #[serde(default)]
     pub forward_typedef_names: HashSet<String>,
+    /// §6.18/§8.26.4: names declared by a forward CLASS typedef
+    /// (`typedef class Name;` or `typedef interface class Name;`). Each must
+    /// resolve to a real class; elaboration errors on any that stay undefined.
+    #[serde(default)]
+    pub forward_class_names: HashSet<String>,
     /// §15.5: names declared as named `event` variables. An `always @(e)` on a
     /// named event is edge-triggered (woken by `->e`), not a level-sensitive
     /// combinational block — the simulator uses this set to route it correctly.
@@ -3773,6 +3778,7 @@ impl ElaboratedModule {
             net_delays: HashMap::default(),
             const_decl_inits: HashSet::default(),
             forward_typedef_names: HashSet::default(),
+            forward_class_names: HashSet::default(),
             events: HashSet::default(),
             port_aliases: Default::default(),
             interface_port_aliases: HashMap::default(),

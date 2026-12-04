@@ -303,6 +303,7 @@ impl Serialize for ElaboratedModule {
             net_delays: _,
             const_decl_inits,
             forward_typedef_names,
+            forward_class_names,
             events,
             port_aliases,
             tri_select_pulls: _,
@@ -476,6 +477,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("z_init_signals", z_init_signals)?;
         st.serialize_field("const_decl_inits", const_decl_inits)?;
         st.serialize_field("forward_typedef_names", forward_typedef_names)?;
+        st.serialize_field("forward_class_names", forward_class_names)?;
         st.serialize_field("events", events)?;
         st.serialize_field("port_aliases", port_aliases)?;
         st.serialize_field("interface_port_aliases", interface_port_aliases)?;
