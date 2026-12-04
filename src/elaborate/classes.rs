@@ -56,12 +56,38 @@ pub(super) struct ClassConstDecl {
     /// base, positional, evaluated in THIS class's parameter environment
     /// (`extends Base#(Q + 1)` reads the derived `Q`).
     extends_args: Vec<(Option<String>, Option<Expression>)>,
+    /// §6.18, §20.6.2: the class's typedefs as written, so
+    /// `$bits(C#(args)::td)` in a constant expression can size `td` under
+    /// that specialization's constants.
+    typedefs: HashMap<String, DataType>,
+    /// The typedefs declared with unpacked dimensions.
+    typedef_unpacked: HashSet<String>,
+    /// The type parameters (a typedef naming one is not sized here).
+    type_params: Vec<String>,
+}
+
+impl ClassTypedefScope for ClassConstDecl {
+    fn typedef_exact(&self, key: &str) -> Option<(&str, &DataType)> {
+        self.typedefs.get_key_value(key).map(|(k, t)| (k.as_str(), t))
+    }
+    fn typedef_entries(&self) -> Vec<(&str, &DataType)> {
+        self.typedefs.iter().map(|(k, t)| (k.as_str(), t)).collect()
+    }
+    fn typedef_has_unpacked(&self, key: &str) -> bool {
+        self.typedef_unpacked.contains(key)
+    }
+    fn is_type_param(&self, name: &str) -> bool {
+        self.type_params.iter().any(|t| t == name)
+    }
 }
 
 fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
     let mut header_order = Vec::new();
     let mut values = Vec::new();
     let mut real_kinds = HashMap::default();
+    let mut typedefs = HashMap::default();
+    let mut typedef_unpacked = HashSet::default();
+    let mut type_params = Vec::new();
     for p in &c.params {
         match &p.kind {
             ParameterKind::Data {
@@ -78,6 +104,17 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
             }
             ParameterKind::Type { assignments } => {
                 header_order.extend(assignments.iter().map(|a| a.name.name.clone()));
+                type_params.extend(assignments.iter().map(|a| a.name.name.clone()));
+            }
+        }
+    }
+    for item in &c.items {
+        if let ClassItem::Typedef(td) = item
+            && !forward_nested_class_typedef(c, td)
+        {
+            typedefs.insert(td.name.name.clone(), td.data_type.clone());
+            if !td.dimensions.is_empty() {
+                typedef_unpacked.insert(td.name.name.clone());
             }
         }
     }
@@ -115,7 +152,48 @@ fn class_const_decl(c: &ClassDeclaration) -> ClassConstDecl {
                     .collect()
             })
             .unwrap_or_default(),
+        typedefs,
+        typedef_unpacked,
+        type_params,
     }
+}
+
+/// §20.6.2, §8.25: `$bits(C#(args)::td)` in a constant expression: the
+/// typedef `td` of class `C` sized under the constants of that
+/// specialization (the arguments read in `params`). The evaluator's typedef
+/// table holds the default specialization's `C::td` only. None when `base`
+/// is no specialization of a registered class or the typedef cannot be
+/// written out.
+pub(super) fn class_spec_typedef_bits<P: ParamLookup>(
+    base: &Expression,
+    leaf: &str,
+    params: Option<&P>,
+) -> Option<i64> {
+    let ExprKind::Specialization {
+        base: inner,
+        type_args_text,
+    } = &base.kind
+    else {
+        return None;
+    };
+    let cls = match &inner.kind {
+        ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+            h.path.last()?.name.name.as_str()
+        }
+        ExprKind::MemberAccess { member, .. } => member.name.as_str(),
+        _ => return None,
+    };
+    let decl = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(cls).cloned())?;
+    let args = parse_spec_args(type_args_text);
+    let mut env: HashMap<String, Value> = params
+        .map(|p| p.to_hashmap().into_owned())
+        .unwrap_or_default();
+    let mut consts = Vec::new();
+    class_spec_consts(cls, &args, &env, 0, &mut consts)?;
+    env.extend(consts);
+    let dt = specialize_class_typedef(&*decl, leaf, &env)?;
+    let w = typedefs_snapshot(|td| resolve_type_width_env(&dt, Some(&env), td));
+    (w > 0).then_some(i64::from(w))
 }
 
 /// §6.12, §6.20.2: the real type a scalar class constant is declared with.

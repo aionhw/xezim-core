@@ -626,47 +626,86 @@ fn specialized_class_scope_type_at(
         cls = sub;
         cur = key;
     }
-    let (key, target) = class_typedef_target(cls, &name.name.name)?;
-    // A typedef with unpacked dimensions (`typedef item_t alias_u [2];`)
-    // is an array, not the type written out here.
-    if cls.typedef_unpacked_dims.contains_key(key)
-        || cls.typedef_unpacked_dims.contains_key(&name.name.name)
-    {
-        return None;
-    }
     let env = ParamEnv::Overlay {
         base: &elab.parameters,
         top: &params,
     };
-    specialize_class_type(cls, target, &env, 0)
+    specialize_class_typedef(&**cls, &name.name.name, &env)
+}
+
+/// The typedef `leaf` of `cls` written out under `env` (see
+/// [`specialize_class_type`]). None for a typedef with unpacked dimensions
+/// (`typedef item_t alias_u [2];`), which is an array, not the type
+/// written out here.
+pub(super) fn specialize_class_typedef(
+    cls: &dyn ClassTypedefScope,
+    leaf: &str,
+    env: &dyn ParamLookup,
+) -> Option<DataType> {
+    let (key, target) = class_typedef_target(cls, leaf)?;
+    if cls.typedef_has_unpacked(key) || cls.typedef_has_unpacked(leaf) {
+        return None;
+    }
+    specialize_class_type(cls, target, env, 0)
+}
+
+/// The typedefs a class declares, as [`specialize_class_type`] reads them:
+/// from an elaborated class, or from the declarations a constant
+/// expression outside the class can reach (`$bits(box#(PX)::item_t)`).
+pub(super) trait ClassTypedefScope {
+    /// The typedef registered under exactly `key`.
+    fn typedef_exact(&self, key: &str) -> Option<(&str, &DataType)>;
+    /// Every typedef, for a lookup by leaf name.
+    fn typedef_entries(&self) -> Vec<(&str, &DataType)>;
+    /// Whether the typedef `key` has unpacked dimensions.
+    fn typedef_has_unpacked(&self, key: &str) -> bool;
+    /// Whether `name` is a type parameter of the class.
+    fn is_type_param(&self, name: &str) -> bool;
+}
+
+impl ClassTypedefScope for ElaboratedClass {
+    fn typedef_exact(&self, key: &str) -> Option<(&str, &DataType)> {
+        self.typedef_targets
+            .get_key_value(key)
+            .map(|(k, t)| (k.as_str(), t))
+    }
+    fn typedef_entries(&self) -> Vec<(&str, &DataType)> {
+        self.typedef_targets
+            .iter()
+            .map(|(k, t)| (k.as_str(), t))
+            .collect()
+    }
+    fn typedef_has_unpacked(&self, key: &str) -> bool {
+        self.typedef_unpacked_dims.contains_key(key)
+    }
+    fn is_type_param(&self, name: &str) -> bool {
+        self.type_param_names.iter().any(|t| t == name)
+    }
 }
 
 /// The key and type of the typedef `leaf` of `cls`. A typedef name several
 /// classes declare goes by its class-qualified spelling (`box::item_t`),
 /// as in [`class_scope_typedef_width`].
-fn class_typedef_target<'a>(
-    cls: &'a ElaboratedClass,
+pub(super) fn class_typedef_target<'a>(
+    cls: &'a dyn ClassTypedefScope,
     leaf: &str,
 ) -> Option<(&'a str, &'a DataType)> {
-    if let Some((k, t)) = cls.typedef_targets.get_key_value(leaf) {
-        return Some((k.as_str(), t));
+    if let Some(found) = cls.typedef_exact(leaf) {
+        return Some(found);
     }
-    let mut qualified = cls
-        .typedef_targets
-        .iter()
+    let entries = cls.typedef_entries();
+    let mut qualified = entries
+        .into_iter()
         .filter(|(k, _)| k.rsplit_once("::").is_some_and(|(_, l)| l == leaf));
     let first = qualified.next()?;
-    qualified
-        .next()
-        .is_none()
-        .then_some((first.0.as_str(), first.1))
+    qualified.next().is_none().then_some(first)
 }
 
 /// `dt`, written in class `cls`, with its packed dimensions folded under
 /// `env` and its references to the class's own typedefs replaced by their
 /// types (see [`specialized_class_scope_type`]).
-fn specialize_class_type(
-    cls: &ElaboratedClass,
+pub(super) fn specialize_class_type(
+    cls: &dyn ClassTypedefScope,
     dt: &DataType,
     env: &dyn ParamLookup,
     depth: u32,
@@ -737,7 +776,7 @@ fn specialize_class_type(
                 return None;
             }
             let leaf = name.name.name.as_str();
-            if cls.type_param_names.iter().any(|t| t == leaf) {
+            if cls.is_type_param(leaf) {
                 return None;
             }
             let dims = fold_dims_env(dimensions, env)?;
@@ -746,14 +785,10 @@ fn specialize_class_type(
             let own = if name.scopes.is_empty() {
                 class_typedef_target(cls, leaf)
             } else {
-                cls.typedef_targets
-                    .get_key_value(&name.qualified())
-                    .map(|(k, t)| (k.as_str(), t))
+                cls.typedef_exact(&name.qualified())
             };
             if let Some((key, next)) = own {
-                if cls.typedef_unpacked_dims.contains_key(key)
-                    || cls.typedef_unpacked_dims.contains_key(leaf)
-                {
+                if cls.typedef_has_unpacked(key) || cls.typedef_has_unpacked(leaf) {
                     return None;
                 }
                 // An enum keeps its name (§6.19: each enum is its own type)

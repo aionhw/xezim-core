@@ -1070,6 +1070,13 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                 _ => None,
                             })
                     }
+                    // §20.6.2, §8.25: `$bits(cls#(args)::td)` sizes the
+                    // typedef under that specialization's constants.
+                    ExprKind::MemberAccess { expr: base, member }
+                        if matches!(base.kind, ExprKind::Specialization { .. }) =>
+                    {
+                        class_spec_typedef_bits(base, &member.name, params)
+                    }
                     // §8.23: `$bits(pkg::cls::td)` — a `::`-chained scope
                     // NESTS member accesses; the one-level arm below only
                     // sees `pkg::td`. Resolve the FULL chain key against
