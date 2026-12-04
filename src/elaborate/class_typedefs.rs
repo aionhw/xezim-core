@@ -811,10 +811,13 @@ fn same_packed_dims(a: &DataType, b: &DataType) -> bool {
 
 /// Whether a type written out by [`specialized_decl_type_in`] stands in
 /// for the declared reference: a packed struct or union, the shape whose
-/// member layout follows the specialization. Any other type keeps its
+/// member layout follows the specialization, or a vector (§7.4.1: packed
+/// dimensions written on the declaration, `box#(PX)::vec_t [3:0] v;`, make
+/// it an array of the specialization's vector). Any other type keeps its
 /// declared reference.
 pub fn packed_specialized_type(dt: &DataType) -> bool {
     matches!(dt, DataType::Struct(su) if su.packed && !su.tagged)
+        || matches!(dt, DataType::IntegerVector { .. })
 }
 
 /// Packed dimensions `dims` folded to literal bounds under `env`; None when
