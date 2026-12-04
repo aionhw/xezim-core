@@ -342,7 +342,21 @@ pub use value::Value;
 ///         aionhw/xezim#1655); keeps the generate scope of a final procedure and gives a path
 ///         through a procedure's block label in a generate block the block's scope (§9.2.3,
 ///         §9.3.4, §27.6, aionhw/xezim#1651).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7c";
+/// \x7d sizes a type named through a class specialization with the design's constants and the
+///         naming instance's parameters as its arguments (§6.20.2, §8.25, §23.10,
+///         aionhw/xezim#1755, aionhw/xezim#1769), a class typedef that names another typedef of
+///         the class as that typedef (§6.18, aionhw/xezim#1768), and a typedef and class
+///         property named through a specialization as that specialization's typedef (§6.18,
+///         §8.25, aionhw/xezim#1770); drops an escaped line end in a string literal and keeps the
+///         later lines of a continued string out of macro expansion (§5.9, §22.5.1,
+///         aionhw/xezim#1741), gives `` `__LINE__ `` on a joined line its own line (§22.13), and
+///         keeps plaintext `pragma protect begin`/`end` regions and comma-separated
+///         `begin_protected`/`end_protected` keywords (§34.2, §34.3, aionhw/xezim#1742);
+///         qualifies the colliding package type names of definitions adopted from `-y`/`-v`
+///         library files, under their file's unit-scope imports (§3.12.1, §26.3, #325,
+///         aionhw/xezim#1779), and accepts a plain value assigned to a whole packed enum array
+///         (§7.4.1, §6.19.3, aionhw/xezim#1775).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7d";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
