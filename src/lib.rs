@@ -5323,7 +5323,14 @@ fn resolve_library_modules(
     // `typedef word word_darray[];`) that then fail the §6.18 base-type check
     // in a test that never mentions them.
     let mut lib: crate::hasher::HashMap<String, SourceDefinition> = Default::default();
-    let mut lib_typedefs: Vec<Rc<ast::decl::TypedefDeclaration>> = Vec::new();
+    // A library file's typedefs, each with its file and the compilation-unit
+    // imports that precede it there (§3.12.1, §26.3).
+    #[allow(clippy::type_complexity)]
+    let mut lib_typedefs: Vec<(
+        Rc<ast::decl::TypedefDeclaration>,
+        u32,
+        Vec<ast::decl::ImportDeclaration>,
+    )> = Vec::new();
     // §3.12.1, §26.3: the compilation-unit imports of a library file that
     // precede each of its definitions, for the colliding-name qualification
     // of an adopted definition.
@@ -5352,7 +5359,11 @@ fn resolve_library_modules(
         lib_macros: &mut LibraryMacros,
         lib_cli: &LibraryCli,
         lib: &mut crate::hasher::HashMap<String, SourceDefinition>,
-        lib_typedefs: &mut Vec<Rc<ast::decl::TypedefDeclaration>>,
+        lib_typedefs: &mut Vec<(
+            Rc<ast::decl::TypedefDeclaration>,
+            u32,
+            Vec<ast::decl::ImportDeclaration>,
+        )>,
         lib_imports: &mut crate::hasher::HashMap<String, Vec<ast::decl::ImportDeclaration>>,
         scanned_paths: &mut Vec<std::path::PathBuf>,
         parse_issue_files: &mut Vec<std::path::PathBuf>,
@@ -5555,6 +5566,7 @@ fn resolve_library_modules(
         elaborate::lower_verilog_2005_initializers(Some(&path), &mut result.source.descriptions);
         let mut defined: Vec<String> = Vec::new();
         let mut unit_imports: Vec<ast::decl::ImportDeclaration> = Vec::new();
+        let mut has_typedef = false;
         for desc in result.source.descriptions {
             let name = match &desc {
                 ast::Description::Module(m) => Some(&m.name.name),
@@ -5609,7 +5621,8 @@ fn resolve_library_modules(
                 // forward typedef, class or package is never pulled from a
                 // library dir (that is the scope-poisoning we avoid).
                 ast::Description::TypedefDecl(t) if !t.forward => {
-                    lib_typedefs.push(Rc::new(t));
+                    lib_typedefs.push((Rc::new(t), file_index, unit_imports.clone()));
+                    has_typedef = true;
                 }
                 // A library file supplies definitions to unresolved
                 // instantiations only; its packages are not compiled. Keep
@@ -5640,7 +5653,7 @@ fn resolve_library_modules(
                 _ => {}
             }
         }
-        if !defined.is_empty() {
+        if !defined.is_empty() || has_typedef {
             if let Some(package) = unit_package {
                 let name = package.name.name.clone();
                 lib.insert(name.clone(), SourceDefinition::Package(Rc::new(package)));
@@ -5974,15 +5987,37 @@ fn resolve_library_modules(
             );
         }
     }
-    for t in lib_typedefs {
+    // `definitions` holds only adopted definitions here: the forward
+    // typedefs to fill are the primary design's (`forward_types`). The first
+    // library typedef of a name fills it, in the meaning it has in its own
+    // file: its file's compilation unit is adopted with it, and it is
+    // qualified with the unit-scope imports that precede it there (§3.12.1,
+    // §26.3).
+    for (t, file, imports) in lib_typedefs {
         let name = t.name.name.clone();
-        let replace_forward = matches!(
-            definitions.get(&name),
-            Some(SourceDefinition::Typedef(e)) if e.forward);
+        let replace_forward = forward_types.contains(&name)
+            && match definitions.get(&name) {
+                None => true,
+                Some(SourceDefinition::Typedef(e)) => e.forward,
+                Some(_) => false,
+            };
         if replace_forward {
+            let unit = library_unit_name(file);
+            let mut lib_unit = None;
+            if let Some(decl @ SourceDefinition::Package(p)) = lib.get(&unit) {
+                lib_unit = Some(&**p);
+                if adopted.insert(unit.clone()) {
+                    let mut decl = decl.clone();
+                    if let Some(q) = &adopted_qual {
+                        pkg_scope::qualify_adopted_definition(q, &mut decl, None, &[])?;
+                    }
+                    scope_tree::adopt(&mut decl);
+                    definitions.insert(unit, decl);
+                }
+            }
             let mut def = SourceDefinition::Typedef(t);
             if let Some(q) = &adopted_qual {
-                pkg_scope::qualify_adopted_definition(q, &mut def, None, &[])?;
+                pkg_scope::qualify_adopted_definition(q, &mut def, lib_unit, &imports)?;
             }
             definitions.insert(name, def);
         }
