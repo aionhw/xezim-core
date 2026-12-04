@@ -394,6 +394,17 @@ fn specialization_binding<'a>(
             })?,
         };
     let cls = elab.classes.get(cls_name)?;
+    let overrides = bind_spec_args(cls, type_args, elab, scope);
+    Some((cls_name, type_args, nested, overrides))
+}
+
+/// The value parameters the `#(...)` arguments `type_args` bind in `cls`.
+fn bind_spec_args(
+    cls: &ElaboratedClass,
+    type_args: &[Expression],
+    elab: &ElaboratedModule,
+    scope: Option<&dyn ParamLookup>,
+) -> HashMap<String, Value> {
     // Bind the `#(...)` args: positional ones in `param_order` (type and
     // value params interleaved, §6.20.2), named ones by name (§8.25).
     // §6.20.2: an argument is a constant expression, which may name a
@@ -437,7 +448,45 @@ fn specialization_binding<'a>(
             }
         }
     }
-    Some((cls_name, type_args, nested, overrides))
+    overrides
+}
+
+/// §8.25, §23.10: [`specialized_decl_type_in`] for a reference to `cls`, a
+/// class the naming module declares itself (`box#(Q)::item_t m;` in a module
+/// that declares `box`). An instance's own classes are registered after its
+/// data declarations, and a same-named class elsewhere must not answer for
+/// it. `class_name` is the name the reference spells the class with.
+pub fn specialized_decl_type_of_class(
+    dt: &DataType,
+    class_name: &str,
+    cls: &ElaboratedClass,
+    elab: &ElaboratedModule,
+    scope: &dyn ParamLookup,
+) -> Option<DataType> {
+    let DataType::TypeReference {
+        name,
+        dimensions,
+        type_args,
+        ..
+    } = dt
+    else {
+        return None;
+    };
+    let [link] = name.scopes.as_slice() else {
+        return None;
+    };
+    if !type_args.is_empty() || link.type_args.is_empty() || link.name.name != class_name {
+        return None;
+    }
+    let overrides = bind_spec_args(cls, &link.type_args, elab, Some(scope));
+    let params = class_default_values(cls, &overrides, &elab.parameters);
+    let env = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: &params,
+    };
+    let inner = specialize_class_typedef(cls, &name.name.name, &env)?;
+    let dims = fold_dims_env(dimensions, scope)?;
+    with_outer_packed_dims(inner, dims)
 }
 
 /// The value parameters and body constants of `cls` in declaration order:

@@ -4176,8 +4176,15 @@ pub(super) fn inline_instantiation_items(
                                     base: &elab.parameters,
                                     top: &sub_merged_params,
                                 };
-                                specialized_decl_type_in(&dd.data_type, elab, &scope)
-                                    .filter(packed_specialized_type)
+                                own_class_decl_type(
+                                    &dd.data_type,
+                                    &prepared_sub.effective_items,
+                                    &inst_prefix,
+                                    elab,
+                                    &scope,
+                                )
+                                .or_else(|| specialized_decl_type_in(&dd.data_type, elab, &scope))
+                                .filter(packed_specialized_type)
                             };
                             let dd_spec;
                             let dd = match spec_dt {
@@ -7774,4 +7781,35 @@ fn register_struct_member_constants(
         &fields,
         &signs,
     );
+}
+
+/// §8.25, §23.10: the type a data declaration of an instance names through a
+/// specialization of a class the instantiated module declares itself
+/// (`box#(Q)::item_t m;` beside `class box`). The instance's classes are
+/// registered after its data declarations, so the class is elaborated here
+/// under the instance's name; a same-named class of another scope does not
+/// answer for it. None for any other type.
+fn own_class_decl_type(
+    dt: &DataType,
+    items: &[ModuleItem],
+    inst_prefix: &str,
+    elab: &ElaboratedModule,
+    scope: &dyn ParamLookup,
+) -> Option<DataType> {
+    let DataType::TypeReference { name, .. } = dt else {
+        return None;
+    };
+    let [link] = name.scopes.as_slice() else {
+        return None;
+    };
+    if link.type_args.is_empty() {
+        return None;
+    }
+    let cd = items.iter().find_map(|item| match item {
+        ModuleItem::ClassDeclaration(cd) if cd.name.name == link.name.name => Some(cd),
+        _ => None,
+    })?;
+    let scoped = module_class_scope::class(cd, inst_prefix, &HashMap::default());
+    let cls = elaborate_class_with_params(&scoped, Some(&elab.parameters));
+    specialized_decl_type_of_class(dt, &link.name.name, &cls, elab, scope)
 }
