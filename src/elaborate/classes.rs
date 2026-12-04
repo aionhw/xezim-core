@@ -2261,3 +2261,134 @@ fn elaborate_class_in_scope(
         array_prop_decl_dims,
     }
 }
+
+/// §6.18, §8.25, §8.25.1: a class property declared with a type named
+/// through a specialization (`box#(PX)::item_t prop;`) is as wide as that
+/// specialization's typedef. A class is elaborated as it is registered,
+/// with no table of the classes around it, so such a property took the
+/// table's `box::item_t` entry: the default specialization's width. Once
+/// every class is registered, each class (shared copies once) has every such
+/// property re-sized with the arguments read in the design's scope; a
+/// changed class replaces every entry that shared it. A class with type
+/// parameters, an associative, multi-dimensional or collection-of-collections
+/// property, and a property whose arguments name a parameter of its own
+/// class (its width depends on the object's specialization) keep their width.
+pub fn size_specialized_scope_properties(elab: &mut ElaboratedModule) {
+    let mut names: Vec<String> = elab.classes.keys().cloned().collect();
+    names.sort_unstable();
+    let mut done: HashMap<usize, Option<std::sync::Arc<ElaboratedClass>>> = HashMap::default();
+    for name in names {
+        let Some(cls) = elab.classes.get(&name).cloned() else {
+            continue;
+        };
+        let key = std::sync::Arc::as_ptr(&cls) as usize;
+        let resized = match done.get(&key) {
+            Some(r) => r.clone(),
+            None => {
+                let r = resize_specialized_scope_properties(&cls, elab).map(std::sync::Arc::new);
+                done.insert(key, r.clone());
+                r
+            }
+        };
+        if let Some(r) = resized {
+            elab.classes.insert(name, r);
+        }
+    }
+}
+
+/// [`size_specialized_scope_properties`] for one class: the class with its
+/// re-sized properties, or None when none changes.
+fn resize_specialized_scope_properties(
+    cls: &ElaboratedClass,
+    elab: &ElaboratedModule,
+) -> Option<ElaboratedClass> {
+    if !cls.type_param_names.is_empty() {
+        return None;
+    }
+    let own: HashSet<String> = cls.param_defaults.iter().map(|(p, _)| p.clone()).collect();
+    let mut out: Option<ElaboratedClass> = None;
+    for pname in &cls.property_order {
+        let Some(DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            ..
+        }) = cls.property_types.get(pname)
+        else {
+            continue;
+        };
+        if !type_args.is_empty()
+            || !name.scopes.iter().any(|s| !s.type_args.is_empty())
+            || cls.assoc_properties.contains_key(pname)
+            || cls.array_nd_properties.contains_key(pname)
+            || cls.array_of_coll_properties.contains_key(pname)
+            || cls.param_sized_props.contains_key(pname)
+            || name
+                .scopes
+                .iter()
+                .flat_map(|s| s.type_args.iter())
+                .any(|a| expr_names_any(a, &own))
+        {
+            continue;
+        }
+        let Some(sig) = cls.properties.get(pname) else {
+            continue;
+        };
+        let Some(w) = specialized_class_scope_width_in_design(name, elab).filter(|&w| w > 0) else {
+            continue;
+        };
+        // Packed dimensions written on the declaration (`box#(PX)::item_t
+        // [1:0] pair;`) multiply the element.
+        let mut total = u64::from(w);
+        let mut sized = true;
+        for d in dimensions {
+            let PackedDimension::Range { left, right, .. } = d else {
+                sized = false;
+                break;
+            };
+            let (Some(l), Some(r)) = (
+                const_eval_i64_with_params_env(left, Some(&elab.parameters)),
+                const_eval_i64_with_params_env(right, Some(&elab.parameters)),
+            ) else {
+                sized = false;
+                break;
+            };
+            total = total.saturating_mul(l.abs_diff(r).saturating_add(1));
+        }
+        let Some(w) = sized.then(|| u32::try_from(total).ok()).flatten() else {
+            continue;
+        };
+        let array = cls.array_properties.get(pname).copied();
+        let queue = cls.queue_properties.get(pname).copied();
+        let elem = array.map(|a| a.2).or(queue.map(|q| q.0));
+        let same = match elem {
+            Some(ew) => ew == w,
+            None => sig.width == w,
+        };
+        if same {
+            continue;
+        }
+        let c = out.get_or_insert_with(|| cls.clone());
+        if let Some((lo, hi, _)) = array {
+            c.array_properties.insert(pname.clone(), (lo, hi, w));
+        }
+        if let Some((_, cap)) = queue {
+            c.queue_properties.insert(pname.clone(), (w, cap));
+        }
+        // The scalar's own storage (an array's or queue's carrier keeps the
+        // element width it was given, as at registration).
+        if let Some(s) = c.properties.get_mut(pname)
+            && (elem.is_none() || s.width == elem.unwrap_or(0))
+        {
+            let mut v = if s.value.has_xz() {
+                Value::new(w)
+            } else {
+                Value::zero(w)
+            };
+            v.is_signed = s.is_signed;
+            s.width = w;
+            s.value = v.into();
+        }
+    }
+    out
+}

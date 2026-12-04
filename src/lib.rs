@@ -4510,6 +4510,9 @@ fn parse_and_elaborate(
     }
     // Every class is registered now (the hoists above included).
     elaborate::drop_forward_class_placeholders(&mut elab);
+    // §8.25: a property typed through a specialization, sized now that every
+    // class it may name is registered.
+    elaborate::size_specialized_scope_properties(&mut elab);
     // Instance-scoped class handles (an interface's `proxy` handle) are only
     // known after inlining; the root pass above never saw them.
     elaborate::null_init_class_handles(&mut elab);
