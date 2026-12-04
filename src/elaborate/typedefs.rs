@@ -446,6 +446,53 @@ thread_local! {
     /// True while `process_local_typedef` registers a typedef that the scope
     /// being elaborated declares itself.
     static LOCAL_TYPEDEF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True while `process_class_body_typedef` registers a typedef that a
+    /// class body declares.
+    static CLASS_BODY_TYPEDEF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `process_typedef` for a typedef a class body declares. The arguments of a
+/// specialization written there are the class's own constants, which the
+/// design's table does not hold, so such a typedef keeps the class-scope
+/// sizing (`specialized_typedef_width` does not apply).
+pub(super) fn process_class_body_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
+    let prev = CLASS_BODY_TYPEDEF.with(|c| c.replace(true));
+    process_typedef(td, elab);
+    CLASS_BODY_TYPEDEF.with(|c| c.set(prev));
+}
+
+/// §6.18, §8.25, §8.25.1: the width of a typedef at module, package or
+/// `$unit` scope whose type is named through a specialization (`typedef
+/// box#(PX)::item_t t9;`): that specialization's typedef, its arguments read
+/// in the design's scope, times packed dimensions written on the reference.
+/// The table's `box::item_t` entry is the default specialization's. None
+/// for any other type, and in a class body.
+fn specialized_typedef_width(dt: &DataType, elab: &ElaboratedModule) -> Option<u32> {
+    let DataType::TypeReference {
+        name,
+        dimensions,
+        type_args,
+        ..
+    } = dt
+    else {
+        return None;
+    };
+    if !type_args.is_empty()
+        || !name.scopes.iter().any(|s| !s.type_args.is_empty())
+        || CLASS_BODY_TYPEDEF.with(|c| c.get())
+    {
+        return None;
+    }
+    let mut total = u64::from(specialized_class_scope_width_in_design(name, elab)?);
+    for d in dimensions {
+        let PackedDimension::Range { left, right, .. } = d else {
+            return None;
+        };
+        let l = const_eval_i64_with_params_env(left, Some(&elab.parameters))?;
+        let r = const_eval_i64_with_params_env(right, Some(&elab.parameters))?;
+        total = total.saturating_mul(l.abs_diff(r).saturating_add(1));
+    }
+    u32::try_from(total).ok()
 }
 
 /// `process_typedef` for a typedef the elaborated scope declares itself. Its
@@ -984,7 +1031,9 @@ pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
         {
             // preserve the resolved typedef — placeholder Void, no override
         } else {
-            let w = resolve_type_width(eff_dt, Some(&elab.parameters), Some(&elab.typedefs));
+            let w = specialized_typedef_width(eff_dt, elab).unwrap_or_else(|| {
+                resolve_type_width(eff_dt, Some(&elab.parameters), Some(&elab.typedefs))
+            });
             typedefs_insert_traced(
                 &mut elab.typedefs,
                 "insert:process_typedef",
