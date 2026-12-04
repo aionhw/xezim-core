@@ -536,27 +536,27 @@ impl<'a> SdfParser<'a> {
         }
     }
 
+    /// An SDF path with its escapes removed and its divider written as `.`.
+    /// In SDF a backslash escapes the next character (IEEE 1497), so
+    /// `u\.mem\[0\]` names the escaped identifier `\u.mem[0] ` of a
+    /// flattened netlist, whichever divider the file declares.
     fn read_path(&mut self) -> String {
         let token = self.read_token();
-        if self.divider == '.' {
-            token
-        } else {
-            let mut escaped = false;
-            token
-                .chars()
-                .filter_map(|c| {
-                    if escaped {
-                        escaped = false;
-                        Some(c)
-                    } else if c == '\\' {
-                        escaped = true;
-                        None
-                    } else {
-                        Some(if c == self.divider { '.' } else { c })
-                    }
-                })
-                .collect()
-        }
+        let mut escaped = false;
+        token
+            .chars()
+            .filter_map(|c| {
+                if escaped {
+                    escaped = false;
+                    Some(c)
+                } else if c == '\\' {
+                    escaped = true;
+                    None
+                } else {
+                    Some(if c == self.divider { '.' } else { c })
+                }
+            })
+            .collect()
     }
 
     fn read_iopath_condition(&mut self) -> Result<String, String> {
