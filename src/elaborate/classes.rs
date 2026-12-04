@@ -1168,6 +1168,7 @@ fn elaborate_class_in_scope(
     let mut assoc_key_struct_props: HashMap<String, DataType> = HashMap::default();
     let mut static_assoc_key_struct_props: HashMap<String, DataType> = HashMap::default();
     let mut static_fixed_arrays: Vec<(String, i64, i64, u32)> = Vec::new();
+    let mut static_nd_arrays: HashMap<String, (Vec<(i64, i64)>, u32)> = HashMap::default();
     let mut property_inits: HashMap<String, crate::ast::expr::Expression> = HashMap::default();
     let mut constraints = HashMap::default();
     // Class-local typedefs carrying unpacked dimensions
@@ -1486,6 +1487,38 @@ fn elaborate_class_in_scope(
                                 }
                             }
                             _ => {}
+                        }
+                        // §7.4.5: the match above sized the store from the
+                        // first dimension only, so `static int S[2][2]` was
+                        // two 32-bit cells and `S[1][0]` a bit select of one.
+                        // Record the full constant shape of a multi-
+                        // dimensional fixed array.
+                        if static_fixed_arrays.len() != count_before && effective_dims.len() >= 2 {
+                            let shape: Option<Vec<(i64, i64)>> = effective_dims
+                                .iter()
+                                .map(|dm| match dm {
+                                    UnpackedDimension::Range { left, right, .. } => {
+                                        match (
+                                            const_eval_i64_with_params(left, fixed_params),
+                                            const_eval_i64_with_params(right, fixed_params),
+                                        ) {
+                                            (Some(l), Some(r)) => Some((l.min(r), l.max(r))),
+                                            _ => None,
+                                        }
+                                    }
+                                    UnpackedDimension::Expression { expr, .. } => {
+                                        match const_eval_i64_with_params(expr, fixed_params) {
+                                            Some(n) if n > 0 => Some((0, n - 1)),
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if let Some(shape) = shape {
+                                static_nd_arrays
+                                    .insert(decl.name.name.clone(), (shape, width.max(1)));
+                            }
                         }
                         if spec_fixed && static_fixed_arrays.len() != count_before {
                             param_sized_props
@@ -2329,6 +2362,7 @@ fn elaborate_class_in_scope(
         assoc_key_struct_props,
         static_assoc_key_struct_props,
         static_fixed_arrays,
+        static_nd_arrays,
         array_properties,
         param_sized_props,
         array_nd_properties,

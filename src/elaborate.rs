@@ -2616,6 +2616,15 @@ pub struct ElaboratedClass {
     /// a queue/assoc store is unsized, a fixed array is not.
     #[serde(default)]
     pub static_fixed_arrays: Vec<(String, i64, i64, u32)>,
+    /// §7.4.5, §8.9: a MULTI-dimensional fixed-size `static` array member
+    /// whose every dimension has constant bounds (`static int S[2][2]`):
+    /// name -> (per-dimension (lo, hi) shape, element width). Its entry in
+    /// `static_fixed_arrays` keeps the first dimension (the store key and
+    /// the outer range); this map gives the full shape, so the shared store
+    /// is registered as a 2-D or N-D array of elements, as an instance
+    /// member's `array_nd_properties` is per object.
+    #[serde(default)]
+    pub static_nd_arrays: HashMap<String, (Vec<(i64, i64)>, u32)>,
     /// Fixed-size unpacked-array members with a compile-time-constant size
     /// (`rand reg_t gpr[4]`, `int m[2:0]`): name -> (lo, hi, element width).
     /// Stored per-instance as `<handle>#<member>` registered in `module.arrays`
