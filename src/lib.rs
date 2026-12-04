@@ -4473,7 +4473,7 @@ fn parse_and_elaborate(
     oom_trace::model("net delays and multi-driver nets.model", &elab, None);
     // Link `function ClassName::m(); ...` out-of-class bodies into their
     // classes — must run after inline_instantiations repopulates classes.
-    elaborate::link_extern_methods(&mut elab, &def_refs);
+    elaborate::link_extern_methods(&mut elab, &def_refs)?;
     // Multi-top hoist: a synthetic `__xezim_multi_top` wrapper flattens each
     // top-level module as a child instance (so its signals/initials are
     // namespaced and run), but the child-inline path drops module-LOCAL static
