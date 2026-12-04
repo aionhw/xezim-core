@@ -356,7 +356,12 @@ pub use value::Value;
 ///         library files, under their file's unit-scope imports (§3.12.1, §26.3, #325,
 ///         aionhw/xezim#1779), and accepts a plain value assigned to a whole packed enum array
 ///         (§7.4.1, §6.19.3, aionhw/xezim#1775).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7d";
+/// \x7e SV-2023 §22.6 parenthesized boolean `ifdef/`ifndef/`elsif expressions (#1758),
+///         §25.5.4 modport omitted-member rejection (#1759), §23.2.2.1 non-ANSI shared-net
+///         inout ports (core#316), §26.3 $unit enum vs sibling wildcard import (core#318),
+///         IEEE 1801 UPF unknown supply $error (core#326), and IEEE 1497 SDF backslash
+///         unescaping under (DIVIDER .) (core#330).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7e";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of

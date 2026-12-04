@@ -1469,10 +1469,15 @@ fn generate(
     }
 
     // UPF package: supply functions write the top module's state hierarchically.
+    let known_supplies = if nets.is_empty() {
+        "none".to_string()
+    } else {
+        nets.join(", ")
+    };
     let mut pkg = String::new();
     pkg.push_str("package UPF;\n");
     pkg.push_str(
-        "  function automatic int upf_apply(string path, bit on, real v);\n    case (path)\n",
+        "  function automatic int upf_apply(string fn_name, string path, bit on, real v);\n    case (path)\n",
     );
     for n in &nets {
         let s = sup(n);
@@ -1485,10 +1490,13 @@ fn generate(
             s = s
         ));
     }
-    pkg.push_str("      default: begin $display(\"[UPF] Time: %0t, unknown supply '%s'\", $time, path); return 0; end\n    endcase\n    return 1;\n  endfunction\n");
-    pkg.push_str("  function automatic int supply_on(string path, real value = 1.0);\n    $display(\"[UPF] Time: %0t, Supply ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return upf_apply(path, 1'b1, value);\n  endfunction\n");
-    pkg.push_str("  function automatic int supply_partial_on(string path, real value = 1.0);\n    $display(\"[UPF] Time: %0t, Supply PARTIAL_ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return upf_apply(path, 1'b1, value);\n  endfunction\n");
-    pkg.push_str("  function automatic int supply_off(string path);\n    $display(\"[UPF] Time: %0t, Supply OFF applied on '%s'\", $time, path);\n    return upf_apply(path, 1'b0, 0.0);\n  endfunction\n");
+    pkg.push_str(&format!(
+        "      default: begin $error(\"[UPF] %s: unknown supply '%s' (known supplies: {})\", fn_name, path); return 0; end\n    endcase\n    return 1;\n  endfunction\n",
+        sv_str(&known_supplies)
+    ));
+    pkg.push_str("  function automatic int supply_on(string path, real value = 1.0);\n    if (!upf_apply(\"supply_on\", path, 1'b1, value)) return 0;\n    $display(\"[UPF] Time: %0t, Supply ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return 1;\n  endfunction\n");
+    pkg.push_str("  function automatic int supply_partial_on(string path, real value = 1.0);\n    if (!upf_apply(\"supply_partial_on\", path, 1'b1, value)) return 0;\n    $display(\"[UPF] Time: %0t, Supply PARTIAL_ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return 1;\n  endfunction\n");
+    pkg.push_str("  function automatic int supply_off(string path);\n    if (!upf_apply(\"supply_off\", path, 1'b0, 0.0)) return 0;\n    $display(\"[UPF] Time: %0t, Supply OFF applied on '%s'\", $time, path);\n    return 1;\n  endfunction\n");
     pkg.push_str("  function automatic int get_supply_on_state(string path);\n    case (path)\n");
     for n in &nets {
         pkg.push_str(&format!(
@@ -1743,6 +1751,35 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
             glue.items.contains("force u_m.u_b.q = 'x;"),
             "{}",
             glue.items
+        );
+    }
+
+    /// IEEE 1801 Annex G (core#326): unknown supply paths must report `$error`
+    /// naming the function, path and known supply nets, without printing an
+    /// "applied" message.
+    #[test]
+    fn unknown_supply_emits_error_before_applied_message() {
+        let glue = glue_for(DESIGN, "top", ROOT_UPF, None);
+        assert!(
+            glue.package.contains("$error(\"[UPF] %s: unknown supply '%s' (known supplies:"),
+            "{}",
+            glue.package
+        );
+        assert!(
+            glue.package.contains("if (!upf_apply(\"supply_off\", path, 1'b0, 0.0)) return 0;"),
+            "{}",
+            glue.package
+        );
+        assert!(
+            glue.package.contains("if (!upf_apply(\"supply_on\", path, 1'b1, value)) return 0;"),
+            "{}",
+            glue.package
+        );
+        assert!(
+            glue.package
+                .contains("if (!upf_apply(\"supply_partial_on\", path, 1'b1, value)) return 0;"),
+            "{}",
+            glue.package
         );
     }
 }

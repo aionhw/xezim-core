@@ -51,3 +51,104 @@ fn interface_port_aliases_keep_element_bindings_and_name_boundaries() {
     aliases.insert("physical".into(), "u.bus".into());
     assert!(!interface_ports::resolve("u.bus.state", &aliases, "top").is_empty());
 }
+
+#[test]
+fn modport_member_access_rejects_omitted_signal_and_allows_declared_ones() {
+    let bad_read = r#"
+interface bus_if;
+  logic clk = 0;
+  logic [7:0] data;
+  modport mp (output data);
+endinterface
+module consumer(bus_if.mp b);
+  logic x;
+  assign x = b.clk;
+endmodule
+module top;
+  bus_if u_if();
+  consumer u_c(u_if.mp);
+endmodule
+"#;
+    let err = xezim_core::parse_and_elaborate_multi(
+        &[bad_read.to_string()],
+        Some("top"),
+        &[],
+        &["bad_read.sv".to_string()],
+        &[],
+    )
+    .expect_err("reading b.clk omitted from modport must fail elaboration");
+    assert!(err.contains("b.clk"), "unexpected error: {err}");
+
+    let bad_write = r#"
+interface bus_if;
+  logic clk = 0;
+  logic [7:0] data;
+  modport mp (output data);
+endinterface
+module consumer(bus_if.mp b);
+  initial b.clk = 1'b1;
+endmodule
+module top;
+  bus_if u_if();
+  consumer u_c(u_if.mp);
+endmodule
+"#;
+    let err_w = xezim_core::parse_and_elaborate_multi(
+        &[bad_write.to_string()],
+        Some("top"),
+        &[],
+        &["bad_write.sv".to_string()],
+        &[],
+    )
+    .expect_err("writing b.clk omitted from modport must fail elaboration");
+    assert!(err_w.contains("b.clk"), "unexpected error: {err_w}");
+
+    let good = r#"
+interface bus_if;
+  logic clk = 0;
+  logic [7:0] data;
+  modport mp (output data);
+endinterface
+module consumer(bus_if.mp b);
+  assign b.data = 8'h55;
+endmodule
+module top;
+  bus_if u_if();
+  consumer u_c(u_if.mp);
+endmodule
+"#;
+    xezim_core::parse_and_elaborate_multi(
+        &[good.to_string()],
+        Some("top"),
+        &[],
+        &["good.sv".to_string()],
+        &[],
+    )
+    .expect("declared modport member write must elaborate cleanly");
+
+    // §25.5.4 / §25.7: interface parameters remain readable through a modport.
+    let good_param = r#"
+interface bus_if #(parameter int W = 8);
+  logic clk = 0;
+  logic [W-1:0] data;
+  modport mp (output data);
+endinterface
+module consumer(bus_if.mp b);
+  logic [7:0] w;
+  assign w = b.W;
+  assign b.data = w;
+endmodule
+module top;
+  bus_if u_if();
+  consumer u_c(u_if.mp);
+endmodule
+"#;
+    xezim_core::parse_and_elaborate_multi(
+        &[good_param.to_string()],
+        Some("top"),
+        &[],
+        &["good_param.sv".to_string()],
+        &[],
+    )
+    .expect("reading interface parameter through modport must elaborate cleanly");
+}
