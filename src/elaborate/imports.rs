@@ -979,6 +979,18 @@ pub(super) fn process_import(
                                 .iter()
                                 .any(|decl| &decl.name.name == sym_name) =>
                         {
+                            // §7.2.1, §8.25, §26.3: a package variable of a packed type
+                            // named through a class specialization (`pbox#(P)::item_t pv;`)
+                            // is declared as the type that specialization defines, its
+                            // arguments read in the package.
+                            let dd_spec;
+                            let dd = match specialized_pkg_data_decl(dd, pkg_name, elab) {
+                                Some(d) => {
+                                    dd_spec = d;
+                                    &dd_spec
+                                }
+                                None => dd,
+                            };
                             let width = match &dd.data_type {
                                 DataType::TypeReference { name, .. } => {
                                     {
@@ -1364,6 +1376,18 @@ pub(super) fn process_import(
                             );
                         }
                         PackageItem::Data(dd) if !inline_only => {
+                            // §7.2.1, §8.25, §26.3: a package variable of a packed type
+                            // named through a class specialization (`pbox#(P)::item_t pv;`)
+                            // is declared as the type that specialization defines, its
+                            // arguments read in the package.
+                            let dd_spec;
+                            let dd = match specialized_pkg_data_decl(dd, pkg_name, elab) {
+                                Some(d) => {
+                                    dd_spec = d;
+                                    &dd_spec
+                                }
+                                None => dd,
+                            };
                             // §26.2: a package net is registered as a net, so a
                             // supply net reads its constant and a wired net
                             // resolves its drivers (#610). The bare name is the
@@ -1622,4 +1646,32 @@ pub(super) fn process_import(
         }
     }
     Ok(())
+}
+
+/// [`specialized_decl_type_in`] for a data declaration of package `pkg`:
+/// the `#(...)` arguments are constants of the package, read under their
+/// bare names. None when the type is not a packed type named through a
+/// class specialization.
+pub(super) fn specialized_pkg_data_decl(
+    dd: &DataDeclaration,
+    pkg: &str,
+    elab: &ElaboratedModule,
+) -> Option<DataDeclaration> {
+    let DataType::TypeReference { name, .. } = &dd.data_type else {
+        return None;
+    };
+    if !name.scopes.iter().any(|s| !s.type_args.is_empty()) {
+        return None;
+    }
+    let own = owner_param_overrides(pkg, &elab.parameters);
+    let scope = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: &own,
+    };
+    let data_type =
+        specialized_decl_type_in(&dd.data_type, elab, &scope).filter(packed_specialized_type)?;
+    Some(DataDeclaration {
+        data_type,
+        ..dd.clone()
+    })
 }

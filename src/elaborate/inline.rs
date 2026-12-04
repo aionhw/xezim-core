@@ -471,6 +471,18 @@ fn inline_instantiations_inner(
                         // it at time 0 (enum members are already in scope, having
                         // been processed from this same package's typedefs).
                         crate::ast::decl::PackageItem::Data(dd) => {
+                            // §7.2.1, §8.25, §26.3: a package variable of a packed type
+                            // named through a class specialization (`pbox#(P)::item_t pv;`)
+                            // is declared as the type that specialization defines, its
+                            // arguments read in the package.
+                            let dd_spec;
+                            let dd = match specialized_pkg_data_decl(dd, name, elab) {
+                                Some(d) => {
+                                    dd_spec = d;
+                                    &dd_spec
+                                }
+                                None => dd,
+                            };
                             // §26.2: a package net is registered as a net, so a
                             // supply net reads its constant and a wired net
                             // resolves its drivers (#610). The bare name is the

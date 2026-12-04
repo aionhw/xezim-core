@@ -2929,6 +2929,33 @@ pub(super) fn inline_instantiation_items(
                             if prepared_sub.interface_ports.contains(&port.name.name) {
                                 continue;
                             }
+                            // §7.2.1, §8.25, §23.2.2.3: a port of a packed
+                            // type named through a class specialization
+                            // (`input box#(Q)::item_t x`) is declared as the
+                            // type that specialization defines, its
+                            // arguments read in this instance.
+                            let spec_dt = port.data_type.as_ref().and_then(|dt| {
+                                let scope = ParamEnv::Overlay {
+                                    base: &elab.parameters,
+                                    top: &sub_merged_params,
+                                };
+                                specialized_decl_type_in(dt, elab, &scope)
+                                    .filter(packed_specialized_type)
+                            });
+                            // The declared type keys the instance's
+                            // declaration-type cache, which borrows it.
+                            let declared = port;
+                            let port_spec;
+                            let port = match spec_dt {
+                                Some(dt) => {
+                                    port_spec = crate::ast::module::AnsiPort {
+                                        data_type: Some(dt),
+                                        ..port.clone()
+                                    };
+                                    &port_spec
+                                }
+                                None => port,
+                            };
                             let width = port
                                 .data_type
                                 .as_ref()
@@ -3120,12 +3147,12 @@ pub(super) fn inline_instantiation_items(
                                     resolved_dt,
                                     DataType::Simple { kind: SimpleType::String, .. }
                                 ) {
-                                    string_ports.insert(port.name.name.as_str());
+                                    string_ports.insert(declared.name.name.as_str());
                                 }
                                 if matches!(dt, DataType::TypeReference { .. })
                                     && is_type_two_state_resolved(&resolved_dt, &elab.typedef_types)
                                 {
-                                    resolved_two_state_ports.insert(port.name.name.as_str());
+                                    resolved_two_state_ports.insert(declared.name.name.as_str());
                                 }
                                 // §6.11.2, §23.3.3.2: a 2-state formal drops
                                 // X and Z on every write, including the
@@ -3221,7 +3248,7 @@ pub(super) fn inline_instantiation_items(
                                 // A member-wise one also records its declared
                                 // type, as the root arm does: the procedural
                                 // struct copy and `%p` look it up there.
-                                if let Some(dt) = &port.data_type {
+                                if let Some(dt) = &declared.data_type {
                                     register_unpacked_aggregate(elab, &sig_name, dt);
                                     if inlined_port_member_wise(
                                         dt,
@@ -3315,7 +3342,7 @@ pub(super) fn inline_instantiation_items(
                                         .map(is_type_two_state)
                                         .unwrap_or(false),
                                 );
-                                if let Some(dt) = &port.data_type {
+                                if let Some(dt) = &declared.data_type {
                                     if matches!(
                                         port.direction,
                                         Some(PortDirection::Input | PortDirection::Inout)
