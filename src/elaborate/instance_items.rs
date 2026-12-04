@@ -6702,8 +6702,18 @@ pub(super) fn inline_instantiation_items(
                     };
                     elab.input_port_actuals.push(actual);
                 }
+                // §20.6.2, §11.4.14.1: `$bits` of a class type is the size of
+                // its object's data members, which only the simulator's class
+                // tables give; a parameter bound to a class is not folded, so
+                // `$bits(T)` reaches the run time as the class name.
                 let pend_type_bind_widths: HashMap<String, u32> = pend_type_binds
                     .iter()
+                    .filter(|(_, dt)| {
+                        !matches!(dt, DataType::TypeReference { name, dimensions, .. }
+                            if dimensions.is_empty()
+                                && name.scopes.is_empty()
+                                && elab.classes.contains_key(&name.name.name))
+                    })
                     .map(|(n, dt)| {
                         (
                             n.clone(),
