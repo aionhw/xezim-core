@@ -1493,6 +1493,29 @@ pub fn packed_full_dims_chained(
                 let base_dims = match &cur {
                     DataType::IntegerVector { dimensions, .. }
                     | DataType::Implicit { dimensions, .. } => dimensions.clone(),
+                    // §6.19, §7.4.1: an enum element is a vector of its base
+                    // type; the enum's own packed dims go outside it. An
+                    // omitted base is `int`.
+                    DataType::Enum(e) => {
+                        for d in &e.dimensions {
+                            let PackedDimension::Range { left, right, .. } = d else {
+                                return None;
+                            };
+                            let l = const_eval_i64_with_params(left, Some(params))?;
+                            let r = const_eval_i64_with_params(right, Some(params))?;
+                            out.push((l, r));
+                        }
+                        match e.base_type.as_deref().cloned() {
+                            Some(b) => {
+                                cur = b;
+                                continue;
+                            }
+                            None => {
+                                out.push((31, 0));
+                                break;
+                            }
+                        }
+                    }
                     _ => return None,
                 };
                 for d in &base_dims {
