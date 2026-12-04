@@ -126,7 +126,11 @@ pub(super) fn validate_enum_assignments(elab: &ElaboratedModule) -> Result<(), S
     type Scope = HashMap<String, Option<String>>;
     fn bind(scope: &mut Scope, name: &str, dt: &DataType, elab: &ElaboratedModule) {
         let enum_name = match dt {
-            DataType::TypeReference { name, .. } => {
+            // §7.4.1: a packed array of enums is not an enum variable; only
+            // its elements are.
+            DataType::TypeReference {
+                name, dimensions, ..
+            } if dimensions.is_empty() => {
                 let full = name.qualified();
                 if elab.enum_members.contains_key(&full) {
                     Some(full)
@@ -174,10 +178,13 @@ pub(super) fn validate_enum_assignments(elab: &ElaboratedModule) -> Result<(), S
                 let name = &h.path[0].name.name;
                 let tname = match scopes.iter().rev().find_map(|scope| scope.get(name)) {
                     Some(local) => local.as_deref(),
-                    None => elab
-                        .signals
-                        .get(name)
-                        .and_then(|sig| sig.type_name.as_deref().map(String::as_str)),
+                    None => elab.signals.get(name).and_then(|sig| {
+                        let tname = sig.type_name.as_deref().map(String::as_str)?;
+                        // §7.4.1: a packed array of the enum (`e_t [3:0] v`)
+                        // carries the enum's name but is wider than one.
+                        let w = elab.typedefs.get(tname);
+                        w.is_none_or(|w| *w == sig.width).then_some(tname)
+                    }),
                 };
                 if let Some(tname) = tname
                     && let Some(members) = elab.enum_members.get(tname)

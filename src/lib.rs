@@ -342,6 +342,20 @@ pub use value::Value;
 ///         aionhw/xezim#1655); keeps the generate scope of a final procedure and gives a path
 ///         through a procedure's block label in a generate block the block's scope (§9.2.3,
 ///         §9.3.4, §27.6, aionhw/xezim#1651).
+/// \x7d sizes a type named through a class specialization with the design's constants and the
+///         naming instance's parameters as its arguments (§6.20.2, §8.25, §23.10,
+///         aionhw/xezim#1755, aionhw/xezim#1769), a class typedef that names another typedef of
+///         the class as that typedef (§6.18, aionhw/xezim#1768), and a typedef and class
+///         property named through a specialization as that specialization's typedef (§6.18,
+///         §8.25, aionhw/xezim#1770); drops an escaped line end in a string literal and keeps the
+///         later lines of a continued string out of macro expansion (§5.9, §22.5.1,
+///         aionhw/xezim#1741), gives `` `__LINE__ `` on a joined line its own line (§22.13), and
+///         keeps plaintext `pragma protect begin`/`end` regions and comma-separated
+///         `begin_protected`/`end_protected` keywords (§34.2, §34.3, aionhw/xezim#1742);
+///         qualifies the colliding package type names of definitions adopted from `-y`/`-v`
+///         library files, under their file's unit-scope imports (§3.12.1, §26.3, #325,
+///         aionhw/xezim#1779), and accepts a plain value assigned to a whole packed enum array
+///         (§7.4.1, §6.19.3, aionhw/xezim#1775).
 pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7d";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
@@ -4510,6 +4524,9 @@ fn parse_and_elaborate(
     }
     // Every class is registered now (the hoists above included).
     elaborate::drop_forward_class_placeholders(&mut elab);
+    // §8.25: a property typed through a specialization, sized now that every
+    // class it may name is registered.
+    elaborate::size_specialized_scope_properties(&mut elab);
     // Instance-scoped class handles (an interface's `proxy` handle) are only
     // known after inlining; the root pass above never saw them.
     elaborate::null_init_class_handles(&mut elab);
@@ -5322,6 +5339,11 @@ fn resolve_library_modules(
     // in a test that never mentions them.
     let mut lib: crate::hasher::HashMap<String, SourceDefinition> = Default::default();
     let mut lib_typedefs: Vec<Rc<ast::decl::TypedefDeclaration>> = Vec::new();
+    // §3.12.1, §26.3: the compilation-unit imports of a library file that
+    // precede each of its definitions, for the colliding-name qualification
+    // of an adopted definition.
+    let mut lib_imports: crate::hasher::HashMap<String, Vec<ast::decl::ImportDeclaration>> =
+        Default::default();
     let mut scanned_paths: Vec<std::path::PathBuf> = Vec::new();
     let mut parse_issue_files: Vec<std::path::PathBuf> = Vec::new();
     let mut lib_origins: crate::hasher::HashMap<String, (std::path::PathBuf, bool, &'static str)> =
@@ -5346,6 +5368,7 @@ fn resolve_library_modules(
         lib_cli: &LibraryCli,
         lib: &mut crate::hasher::HashMap<String, SourceDefinition>,
         lib_typedefs: &mut Vec<Rc<ast::decl::TypedefDeclaration>>,
+        lib_imports: &mut crate::hasher::HashMap<String, Vec<ast::decl::ImportDeclaration>>,
         scanned_paths: &mut Vec<std::path::PathBuf>,
         parse_issue_files: &mut Vec<std::path::PathBuf>,
         lib_origins: &mut crate::hasher::HashMap<String, (std::path::PathBuf, bool, &'static str)>,
@@ -5546,8 +5569,25 @@ fn resolve_library_modules(
         };
         elaborate::lower_verilog_2005_initializers(Some(&path), &mut result.source.descriptions);
         let mut defined: Vec<String> = Vec::new();
+        let mut unit_imports: Vec<ast::decl::ImportDeclaration> = Vec::new();
         for desc in result.source.descriptions {
+            let name = match &desc {
+                ast::Description::Module(m) => Some(&m.name.name),
+                ast::Description::Interface(i) => Some(&i.name.name),
+                ast::Description::Program(p) => Some(&p.name.name),
+                _ => None,
+            };
+            if let Some(name) = name
+                && !unit_imports.is_empty()
+                && !lib.contains_key(name)
+            {
+                lib_imports.insert(name.clone(), unit_imports.clone());
+            }
             match desc {
+                ast::Description::ImportDecl(imp)
+                | ast::Description::PackageItem(ast::decl::PackageItem::Import(imp)) => {
+                    unit_imports.push(imp);
+                }
                 ast::Description::Module(mut m) => {
                     let name = m.name.name.clone();
                     if !lib.contains_key(&name) {
@@ -5643,6 +5683,7 @@ fn resolve_library_modules(
             lib_cli,
             &mut lib,
             &mut lib_typedefs,
+            &mut lib_imports,
             &mut scanned_paths,
             &mut parse_issue_files,
             &mut lib_origins,
@@ -5718,6 +5759,9 @@ fn resolve_library_modules(
     let mut adopted_from_v = 0usize;
     let mut adopted: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut full_scan_done = false;
+    // §26.3 (#300): adopted definitions need the primary design's colliding-name
+    // qualification before `scope_tree::adopt` reads their declaration names.
+    let adopted_qual = pkg_scope::prepare_adopted_qualification();
     while let Some(name) = work.pop() {
         if known.contains(&name) || definitions.contains_key(&name) {
             continue;
@@ -5745,6 +5789,7 @@ fn resolve_library_modules(
                     lib_cli,
                     &mut lib,
                     &mut lib_typedefs,
+                    &mut lib_imports,
                     &mut scanned_paths,
                     &mut parse_issue_files,
                     &mut lib_origins,
@@ -5764,6 +5809,7 @@ fn resolve_library_modules(
                         lib_cli,
                         &mut lib,
                         &mut lib_typedefs,
+                        &mut lib_imports,
                         &mut scanned_paths,
                         &mut parse_issue_files,
                         &mut lib_origins,
@@ -5796,17 +5842,27 @@ fn resolve_library_modules(
             instantiations(def, &mut more);
             let mut more: Vec<String> = more.into_iter().collect();
             more.sort_unstable_by(|a, b| b.cmp(a));
+            // §3.12.1: the library file's own compilation unit, as written.
+            let mut lib_unit = None;
             if let Some(&file) = lib_sources.def_file.get(&name) {
                 let unit = library_unit_name(file);
-                if let Some(decl @ SourceDefinition::Package(_)) = lib.get(&unit)
-                    && adopted.insert(unit.clone())
-                {
-                    let mut decl = decl.clone();
-                    scope_tree::adopt(&mut decl);
-                    definitions.insert(unit, decl);
+                if let Some(decl @ SourceDefinition::Package(p)) = lib.get(&unit) {
+                    lib_unit = Some(&**p);
+                    if adopted.insert(unit.clone()) {
+                        let mut decl = decl.clone();
+                        if let Some(q) = &adopted_qual {
+                            pkg_scope::qualify_adopted_definition(q, &mut decl, None, &[])?;
+                        }
+                        scope_tree::adopt(&mut decl);
+                        definitions.insert(unit, decl);
+                    }
                 }
             }
             let mut def = def.clone();
+            if let Some(q) = &adopted_qual {
+                let imports = lib_imports.get(&name).map_or(&[][..], Vec::as_slice);
+                pkg_scope::qualify_adopted_definition(q, &mut def, lib_unit, imports)?;
+            }
             scope_tree::adopt(&mut def);
             definitions.insert(name.clone(), def);
             adopted.insert(name.clone());
@@ -5923,6 +5979,7 @@ fn resolve_library_modules(
                 lib_cli,
                 &mut lib,
                 &mut lib_typedefs,
+                &mut lib_imports,
                 &mut scanned_paths,
                 &mut parse_issue_files,
                 &mut lib_origins,
@@ -5938,7 +5995,11 @@ fn resolve_library_modules(
             definitions.get(&name),
             Some(SourceDefinition::Typedef(e)) if e.forward);
         if replace_forward {
-            definitions.insert(name, SourceDefinition::Typedef(t));
+            let mut def = SourceDefinition::Typedef(t);
+            if let Some(q) = &adopted_qual {
+                pkg_scope::qualify_adopted_definition(q, &mut def, None, &[])?;
+            }
+            definitions.insert(name, def);
         }
     }
     // Publish only the files an adopted definition came from.

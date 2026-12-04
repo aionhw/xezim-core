@@ -93,7 +93,10 @@ fn walk_class_typedefs(
                 let dt = sized.as_ref().unwrap_or(&td.data_type);
                 for pfx in prefixes {
                     let key = format!("{}::{}", pfx, td.name.name);
-                    let w = resolve_type_width(dt, Some(params), Some(&elab.typedefs));
+                    let w =
+                        class_alias_width(c, item, dt, pfx, params, elab).unwrap_or_else(|| {
+                            resolve_type_width(dt, Some(params), Some(&elab.typedefs))
+                        });
                     typedefs_insert_traced(
                         &mut elab.typedefs,
                         "insert:class_scope_alias",
@@ -130,6 +133,47 @@ fn walk_class_typedefs(
     }
 }
 
+/// §6.18: the default specialization's width of a class typedef whose type
+/// names another typedef of the class declared before it (`typedef item_t
+/// alias_t;`): the `pfx::item_t` entry registered for it, times the packed
+/// dimensions written on the reference. The bare `item_t` of the
+/// design-wide table was sized with no class parameter in scope.
+fn class_alias_width(
+    c: &ClassDeclaration,
+    alias: &ClassItem,
+    dt: &DataType,
+    pfx: &str,
+    params: &HashMap<String, Value>,
+    elab: &ElaboratedModule,
+) -> Option<u32> {
+    let DataType::TypeReference {
+        name,
+        dimensions,
+        type_args,
+        ..
+    } = dt
+    else {
+        return None;
+    };
+    if !name.scopes.is_empty() || !type_args.is_empty() {
+        return None;
+    }
+    let leaf = name.name.name.as_str();
+    let declared = c
+        .items
+        .iter()
+        .take_while(|it| !std::ptr::eq(*it, alias))
+        .any(|it| {
+            matches!(it, ClassItem::Typedef(td) if td.name.name == leaf && td.dimensions.is_empty())
+        });
+    if !declared {
+        return None;
+    }
+    let base = *elab.typedefs.get(&format!("{pfx}::{leaf}"))?;
+    let dims = packed_dims_width(dimensions, params)?;
+    u32::try_from(u64::from(base).saturating_mul(dims)).ok()
+}
+
 /// §8.25.1: the width of a `Cls#(args)::td` (or `pkg::Cls#(args)::td`)
 /// reference — a PARAMETERIZED class used as a scope prefix. The
 /// string-keyed tables hold only the DEFAULT specialization, so the class
@@ -139,17 +183,80 @@ fn walk_class_typedefs(
 /// The prefix may also be a typedef of a specialization (`typedef
 /// VecGen#(6) g_t;` ... `g_t::vec_t`, §6.18): it is followed to the
 /// specialization it names.
+///
+/// The arguments are read in the class's own names first, then in the
+/// design's: the order of a reference written in a class method, whose
+/// naming scope is the executing class.
 pub fn specialized_class_scope_width(
     name: &crate::ast::types::TypeName,
     elab: &ElaboratedModule,
 ) -> Option<u32> {
-    specialized_class_scope_width_at(name, elab, 0)
+    specialized_class_scope_width_at(name, elab, None, 0)
 }
 
-/// `specialized_class_scope_width` after `depth` rewrites of the name.
+/// §8.25, §6.20.2, §23.10: [`specialized_class_scope_width`] for a
+/// reference written in the scope whose constants `scope` holds (a module,
+/// an instance with its own parameters, a package). The `#(...)` arguments
+/// are constant expressions of that scope, so its names are read first: an
+/// instance's `box#(Q)` reads that instance's `Q`, and a module constant
+/// named like a class parameter (`box#(W)` with a module `W`) is the
+/// module's, not the class's default.
+pub fn specialized_class_scope_width_in(
+    name: &crate::ast::types::TypeName,
+    elab: &ElaboratedModule,
+    scope: &dyn ParamLookup,
+) -> Option<u32> {
+    specialized_class_scope_width_at(name, elab, Some(scope), 0)
+}
+
+/// [`specialized_class_scope_width_in`] for a reference written in the
+/// design's own scope (the top module, a package, `$unit`), whose
+/// constants are the design's parameter table.
+pub fn specialized_class_scope_width_in_design(
+    name: &crate::ast::types::TypeName,
+    elab: &ElaboratedModule,
+) -> Option<u32> {
+    specialized_class_scope_width_in(name, elab, &elab.parameters)
+}
+
+/// Two lookups asked in turn, neither copied: `first` answers for every
+/// name it holds, `second` for the rest.
+struct ChainedParams<'a> {
+    first: &'a dyn ParamLookup,
+    second: &'a dyn ParamLookup,
+}
+
+impl ParamLookup for ChainedParams<'_> {
+    fn get(&self, key: &str) -> Option<&Value> {
+        self.first.get(key).or_else(|| self.second.get(key))
+    }
+    fn contains_key(&self, key: &str) -> bool {
+        self.first.contains_key(key) || self.second.contains_key(key)
+    }
+    fn keys(&self) -> crate::hasher::HashSet<&str> {
+        let mut set = self.second.keys();
+        set.extend(self.first.keys());
+        set
+    }
+    fn rows(&self) -> Vec<(&str, &Value)> {
+        let mut out = self.first.rows();
+        let seen: crate::hasher::HashSet<&str> = out.iter().map(|(k, _)| *k).collect();
+        out.extend(
+            self.second
+                .rows()
+                .into_iter()
+                .filter(|(k, _)| !seen.contains(k)),
+        );
+        out
+    }
+}
+
+/// `specialized_class_scope_width` after `depth` rewrites of the name, with
+/// the arguments read in `scope` first when one is given.
 fn specialized_class_scope_width_at(
     name: &crate::ast::types::TypeName,
     elab: &ElaboratedModule,
+    scope: Option<&dyn ParamLookup>,
     depth: u32,
 ) -> Option<u32> {
     // §8.25.1, §6.20.3: a typedef naming a member of a type parameter
@@ -165,7 +272,7 @@ fn specialized_class_scope_width_at(
                 .then(|| class_scope_types::through_alias(name))
                 .flatten()
         })
-        && let Some(w) = specialized_class_scope_width_at(&alt, elab, depth + 1)
+        && let Some(w) = specialized_class_scope_width_at(&alt, elab, scope, depth + 1)
             .or_else(|| lookup_scoped_type(&alt, &elab.typedefs).copied())
     {
         return Some(w);
@@ -193,7 +300,28 @@ fn specialized_class_scope_width_at(
     let cls = elab.classes.get(cls_name)?;
     // Bind the `#(...)` args: positional ones in `param_order` (type and
     // value params interleaved, §6.20.2), named ones by name (§8.25).
-    let defaults = class_default_values(cls, &HashMap::default());
+    // §6.20.2: an argument is a constant expression, which may name a
+    // constant of the design (a localparam, a header parameter, a package
+    // or `$unit` constant). Those are read from the design's own parameter
+    // table, under the class's names: a process that loaded the design
+    // from the cache or an artifact never filled the evaluator's fallback
+    // table, and a module-body declaration is sized before it is filled.
+    let defaults = class_default_values(cls, &HashMap::default(), &elab.parameters);
+    let class_first = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: &defaults,
+    };
+    let chained;
+    let arg_env: &dyn ParamLookup = match scope {
+        Some(first) => {
+            chained = ChainedParams {
+                first,
+                second: &class_first,
+            };
+            &chained
+        }
+        None => &class_first,
+    };
     let mut overrides: HashMap<String, Value> = HashMap::default();
     for (i, arg) in type_args.iter().enumerate() {
         match &arg.kind {
@@ -201,14 +329,14 @@ fn specialized_class_scope_width_at(
                 if let Some(e) = expr
                     && !cls.type_param_names.iter().any(|t| t == &pn.name)
                 {
-                    overrides.insert(pn.name.clone(), eval_const_expr_val(e, &defaults));
+                    overrides.insert(pn.name.clone(), eval_const_expr_val_env(e, &arg_env));
                 }
             }
             _ => {
                 if let Some(pn) = cls.param_order.get(i)
                     && !cls.type_param_names.iter().any(|t| t == pn)
                 {
-                    overrides.insert(pn.clone(), eval_const_expr_val(arg, &defaults));
+                    overrides.insert(pn.clone(), eval_const_expr_val_env(arg, &arg_env));
                 }
             }
         }
@@ -233,10 +361,14 @@ fn specialized_class_scope_width_at(
             .position(|p| p == &tn.name.name)
             .and_then(|i| type_args.get(i))
     {
-        let params = class_default_values(cls, &overrides);
+        let params = class_default_values(cls, &overrides, &elab.parameters);
+        let env = ParamEnv::Overlay {
+            base: &elab.parameters,
+            top: &params,
+        };
         let w = match &arg.kind {
             ExprKind::TypeLiteral(dt) => {
-                Some(resolve_type_width(dt, Some(&params), Some(&elab.typedefs)))
+                Some(resolve_type_width_env(dt, Some(&env), Some(&elab.typedefs)))
             }
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                 let n = h.path[0].name.name.as_str();
@@ -254,10 +386,12 @@ fn specialized_class_scope_width_at(
 /// The value parameters and body constants of `cls` in declaration order:
 /// an entry of `bound` as given, any other from its default evaluated
 /// under the ones before it (so a body `localparam N = W * 2` follows a
-/// bound `W`).
+/// bound `W`) and then the design's constants in `design` (a default
+/// `W = PX + 2` that names a module localparam, §6.20.2).
 fn class_default_values(
     cls: &ElaboratedClass,
     bound: &HashMap<String, Value>,
+    design: &HashMap<String, Value>,
 ) -> HashMap<String, Value> {
     let mut params: HashMap<String, Value> = bound.clone();
     for (pn, init) in &cls.param_defaults {
@@ -265,7 +399,13 @@ fn class_default_values(
             continue;
         }
         if let Some(init) = init {
-            let v = eval_const_expr_val(init, &params);
+            let v = eval_const_expr_val_env(
+                init,
+                &ParamEnv::Overlay {
+                    base: design,
+                    top: &params,
+                },
+            );
             params.insert(pn.clone(), v);
         }
     }
@@ -286,7 +426,7 @@ pub fn class_scope_typedef_width(
 ) -> Option<u32> {
     let mut cls = elab.classes.get(cls_name)?;
     let mut cur = cls_name.to_string();
-    let mut params = class_default_values(cls, bound);
+    let mut params = class_default_values(cls, bound, &elab.parameters);
     for n in nested {
         // A nested class another class also nests goes by its qualified
         // spelling; a reference may already carry it.
@@ -300,7 +440,7 @@ pub fn class_scope_typedef_width(
                 (k.contains("::") || c.enclosing.as_deref().is_none_or(|e| e == cur))
                     .then_some((k.to_string(), c))
             })?;
-        params = class_default_values(sub, &params);
+        params = class_default_values(sub, &params, &elab.parameters);
         cls = sub;
         cur = key;
     }
@@ -314,8 +454,73 @@ pub fn class_scope_typedef_width(
         let first = qualified.next()?;
         qualified.next().is_none().then_some(first.1)
     })?;
-    let w = resolve_type_width(target, Some(&params), Some(&elab.typedefs));
-    Some(w.max(1))
+    // A dimension may name a design constant too (`[W+PX-1:0]`).
+    let env = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: &params,
+    };
+    Some(class_typedef_target_width(cls, target, &env, elab).max(1))
+}
+
+/// §6.18, §8.25: the width of a class typedef's `target` under `env`. A
+/// target that names another typedef of the same class (`typedef item_t
+/// alias_t;`, `typedef item_t [1:0] pair_t;`) stands for that typedef
+/// under the same parameter values, so the reference is followed through
+/// the class's own typedefs, its packed dimensions multiplied in. The
+/// design-wide table holds one width per bare name, sized with no class
+/// parameter in scope, so it cannot answer for a specialization.
+fn class_typedef_target_width<P: ParamLookup>(
+    cls: &ElaboratedClass,
+    target: &DataType,
+    env: &P,
+    elab: &ElaboratedModule,
+) -> u32 {
+    let mut cur = target;
+    let mut mul: u64 = 1;
+    for _ in 0..8 {
+        let DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            ..
+        } = cur
+        else {
+            break;
+        };
+        let leaf = name.name.name.as_str();
+        // A type parameter, a typedef with unpacked dimensions or a name
+        // the class does not declare keeps the resolver's answer.
+        let Some(next) = (name.scopes.is_empty()
+            && type_args.is_empty()
+            && !cls.type_param_names.iter().any(|t| t == leaf)
+            && !cls.typedef_unpacked_dims.contains_key(leaf))
+        .then(|| cls.typedef_targets.get(leaf))
+        .flatten() else {
+            break;
+        };
+        let Some(dims) = packed_dims_width(dimensions, env) else {
+            break;
+        };
+        mul = mul.saturating_mul(dims);
+        cur = next;
+    }
+    let w = u64::from(resolve_type_width_env(cur, Some(env), Some(&elab.typedefs)));
+    u32::try_from(w.saturating_mul(mul)).unwrap_or(u32::MAX)
+}
+
+/// The number of elements of packed dimensions `dims` (1 for none); None
+/// when a bound is not a constant.
+fn packed_dims_width<P: ParamLookup>(dims: &[PackedDimension], env: &P) -> Option<u64> {
+    let mut total: u64 = 1;
+    for d in dims {
+        let PackedDimension::Range { left, right, .. } = d else {
+            return None;
+        };
+        let l = const_eval_i64_with_params_env(left, Some(env))?;
+        let r = const_eval_i64_with_params_env(right, Some(env))?;
+        total = total.saturating_mul(l.abs_diff(r).saturating_add(1));
+    }
+    Some(total)
 }
 
 /// §6.18/§8.25.1: the class and `#(...)` args a typedef names when it

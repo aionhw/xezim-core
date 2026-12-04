@@ -115,7 +115,7 @@ fn randsequence_parses_without_errors() {
 }
 
 // ---------------------------------------------------------------------------
-// `pragma protect` envelope skipping (§34)
+// `pragma protect` envelopes (§34)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -138,18 +138,26 @@ fn pragma_protect_envelope_is_dropped() {
 }
 
 #[test]
-fn pragma_protect_short_form_envelope_is_dropped() {
+fn pragma_protect_plaintext_envelope_is_preserved() {
+    // §34.2: begin and end mark source text for encryption.
     let src = "module m;\n\
                `pragma protect begin\n\
-                 zzzz !!! unparsable\n\
+                 initial $display(\"plaintext\");\n\
                `pragma protect end\n\
                endmodule";
     let r = parse_2023(src);
     assert!(
         r.errors.is_empty(),
-        "short-form pragma-protect envelope must not surface errors: {:?}",
+        "plaintext pragma-protect envelope must parse: {:?}",
         r.errors
     );
+    let Description::Module(module) = &r.source.descriptions[0] else {
+        panic!("expected a module");
+    };
+    assert!(matches!(
+        module.items.as_slice(),
+        [ModuleItem::InitialConstruct(_)]
+    ));
 }
 
 // ---------------------------------------------------------------------------

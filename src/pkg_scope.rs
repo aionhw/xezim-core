@@ -55,6 +55,12 @@ thread_local! {
     static EXTERNAL_TYPE_KEYS: std::cell::RefCell<Vec<String>> = const {
         std::cell::RefCell::new(Vec::new())
     };
+    /// The primary pass's collision info and unit frame, captured BEFORE its
+    /// rewrite renamed the declarations. Library adoption replays it on the
+    /// adopted definitions (`prepare_adopted_qualification`); recomputing from
+    /// the rewritten primary AST would see no collisions left.
+    static PRIMARY_QUAL: std::cell::RefCell<Option<(std::rc::Rc<Info>, Frame)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn external_type_key(bound: Bound) -> Option<String> {
@@ -756,7 +762,7 @@ fn mangle(pkg: &str, name: &str) -> String {
 }
 
 /// One lexical scope's names, innermost last on the walker's stack.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Frame {
     /// Set on a package's own frame: its declarations resolve to `pkg::name`.
     pkg: Option<String>,
@@ -872,11 +878,14 @@ pub fn stamp_automatic_subroutines(descs: &mut [Description]) {
 pub fn qualify_colliding_package_types(descs: &mut [Description]) -> Result<(), String> {
     QUALIFIED_MEMBERS.with(|m| m.borrow_mut().clear());
     EXTERNAL_TYPE_KEYS.with(|keys| keys.borrow_mut().clear());
+    PRIMARY_QUAL.with(|c| *c.borrow_mut() = None);
 
     let unit = unit_frame(descs);
     let Some(info) = collect(descs, &unit) else {
         return Ok(());
     };
+    let info = std::rc::Rc::new(info);
+    PRIMARY_QUAL.with(|c| *c.borrow_mut() = Some((std::rc::Rc::clone(&info), unit.clone())));
 
     QUALIFIED_MEMBERS.with(|m| {
         m.borrow_mut()
@@ -896,6 +905,108 @@ pub fn qualify_colliding_package_types(descs: &mut [Description]) -> Result<(), 
     match rw.errors.into_iter().next() {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// §26.3 (#300): qualification state for definitions adopted from `-v`/`-y`
+/// library files. The primary pass (`qualify_colliding_package_types`) runs
+/// before library resolution, so an adopted definition's bare reference to a
+/// name two packages declare would keep its bare spelling and resolve against
+/// the design-wide hoisted type table — the last package hoisted wins, or the
+/// lookup fails and a port silently takes a 32-bit fallback. The collision
+/// info is the one the primary pass computed, captured before its rewrite, so
+/// both passes mangle a colliding name identically.
+pub struct AdoptedQualification {
+    info: std::rc::Rc<Info>,
+    unit: Frame,
+}
+
+/// The primary pass's captured collision info, for the definitions adopted
+/// from `-v`/`-y` library files after it ran. `None` when the primary design
+/// declared no packages, classes or unit types — nothing an adopted definition
+/// could collide with. The info is the PRE-rewrite one: the primary pass
+/// already renamed the colliding declarations, so recomputing from the current
+/// AST would find no collisions left.
+pub fn prepare_adopted_qualification() -> Option<AdoptedQualification> {
+    PRIMARY_QUAL
+        .with(|c| c.borrow_mut().take())
+        .map(|(info, unit)| AdoptedQualification { info, unit })
+}
+
+/// Give one adopted library definition the same `pkg::name` spellings the
+/// primary pass gave the explicit sources, BEFORE `scope_tree::adopt` builds
+/// its scope tree and bind rewrites from the declaration names. The
+/// thread-local key tables are appended to, never cleared: the primary pass's
+/// `EXTERNAL_TYPE_KEYS` indices stay valid.
+///
+/// §3.12.1: a library file is a compilation unit of its own. Its unit-scope
+/// declarations are gathered in a package (`lib_unit`), which the definition
+/// imports; `unit_imports` are the unit-scope import declarations that precede
+/// the definition in its file. Both are visible in the definition the way
+/// `$unit` is (§26.3), so a colliding name imported at the top of a library
+/// file resolves to that package's declaration. The unit package itself is
+/// qualified as `$unit` too: its declarations keep their names.
+pub fn qualify_adopted_definition(
+    q: &AdoptedQualification,
+    def: &mut crate::SourceDefinition,
+    lib_unit: Option<&crate::ast::module::PackageDeclaration>,
+    unit_imports: &[ImportDeclaration],
+) -> Result<(), String> {
+    use crate::SourceDefinition as D;
+    use std::rc::Rc;
+    let mut unit = q.unit.clone();
+    if let D::Package(p) = def {
+        let p = Rc::make_mut(p);
+        unit_scope_names(&p.items, &mut unit);
+        let mut rw = Rw::new(&q.info, unit);
+        for it in p.items.iter_mut() {
+            if let PackageItem::Import(imp) = it {
+                rw.unit_import(imp);
+            }
+            rw.package_item(None, it);
+        }
+        return rw.finish();
+    }
+    if let Some(p) = lib_unit {
+        unit_scope_names(&p.items, &mut unit);
+    }
+    for imp in unit_imports {
+        unit.add_imports(imp);
+    }
+    let mut d = match def {
+        D::Module(m) => Description::Module(Rc::unwrap_or_clone(m.clone())),
+        D::Interface(i) => Description::Interface(Rc::unwrap_or_clone(i.clone())),
+        D::Program(p) => Description::Program(Rc::unwrap_or_clone(p.clone())),
+        D::Class(c) => Description::Class(Rc::unwrap_or_clone(c.clone())),
+        D::Typedef(t) => Description::TypedefDecl(Rc::unwrap_or_clone(t.clone())),
+        D::Package(_) | D::Udp(_) => return Ok(()),
+    };
+    let mut rw = Rw::new(&q.info, unit);
+    rw.description(&mut d);
+    rw.finish()?;
+    *def = match d {
+        Description::Module(m) => D::Module(Rc::new(m)),
+        Description::Interface(i) => D::Interface(Rc::new(i)),
+        Description::Program(p) => D::Program(Rc::new(p)),
+        Description::Class(c) => D::Class(Rc::new(c)),
+        Description::TypedefDecl(t) => D::Typedef(Rc::new(t)),
+        _ => return Ok(()),
+    };
+    Ok(())
+}
+
+/// The type and value names a library file's unit-scope declarations add to
+/// its compilation unit (as `unit_frame` gathers them for `$unit`).
+fn unit_scope_names(items: &[PackageItem], f: &mut Frame) {
+    for it in items {
+        match it {
+            PackageItem::Typedef(td) => {
+                f.types.insert(td.name.name.clone());
+                enum_members(&td.data_type, &mut f.values);
+            }
+            PackageItem::Import(_) => {}
+            pi => package_item_values(pi, &mut f.values),
+        }
     }
 }
 
@@ -1528,6 +1639,28 @@ fn plain_ident(e: &Expression) -> Option<&str> {
             Some(h.path[0].name.name.as_str())
         }
         _ => None,
+    }
+}
+
+impl<'a> Rw<'a> {
+    /// A walker for library-adopted definitions, starting in `unit`.
+    fn new(info: &'a Info, unit: Frame) -> Self {
+        Rw {
+            info,
+            frames: vec![unit],
+            external_keys: HashMap::default(),
+            errors: Vec::new(),
+            in_const: 0,
+            inline_depth: 0,
+        }
+    }
+
+    /// The first error the walk reported, if any.
+    fn finish(self) -> Result<(), String> {
+        match self.errors.into_iter().next() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 

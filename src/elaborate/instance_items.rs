@@ -3455,11 +3455,28 @@ pub(super) fn inline_instantiation_items(
                                     )
                                 });
                         } else {
-                            let w = resolve_type_width(
-                                &td.data_type,
-                                Some(&sub_merged_params),
-                                Some(&elab.typedefs),
-                            );
+                            // §8.25, §23.10: a typedef of a specialization
+                            // (`typedef box#(Q)::item_t mt;`) reads its
+                            // arguments in this instance.
+                            let scope = ParamEnv::Overlay {
+                                base: &elab.parameters,
+                                top: &sub_merged_params,
+                            };
+                            let w = match &td.data_type {
+                                DataType::TypeReference {
+                                    name, dimensions, ..
+                                } if dimensions.is_empty() && name.has_scope() => {
+                                    specialized_class_scope_width_in(name, elab, &scope)
+                                }
+                                _ => None,
+                            }
+                            .unwrap_or_else(|| {
+                                resolve_type_width(
+                                    &td.data_type,
+                                    Some(&sub_merged_params),
+                                    Some(&elab.typedefs),
+                                )
+                            });
                             // The BARE key must hold this module's local
                             // typedef only for the DURATION of this instance's
                             // inlining (its own body and children resolve it),
@@ -4439,13 +4456,28 @@ pub(super) fn inline_instantiation_items(
                                 DataType::TypeReference {
                                     name, dimensions, ..
                                 } if dimensions.is_empty() => {
-                                    elab.typedefs.get(&name.name.name).copied().unwrap_or(
-                                        resolve_type_width(
-                                            &dd.data_type,
-                                            Some(&sub_merged_params),
-                                            Some(&elab.typedefs),
-                                        ),
-                                    )
+                                    // §8.25, §23.10: `box#(Q)::item_t` reads its
+                                    // arguments in this instance, whose parameters
+                                    // are not in the design-wide table; the bare
+                                    // `item_t` there has no class parameter in
+                                    // scope.
+                                    let scope = ParamEnv::Overlay {
+                                        base: &elab.parameters,
+                                        top: &sub_merged_params,
+                                    };
+                                    name.has_scope()
+                                        .then(|| {
+                                            specialized_class_scope_width_in(name, elab, &scope)
+                                        })
+                                        .flatten()
+                                        .or_else(|| elab.typedefs.get(&name.name.name).copied())
+                                        .unwrap_or_else(|| {
+                                            resolve_type_width(
+                                                &dd.data_type,
+                                                Some(&sub_merged_params),
+                                                Some(&elab.typedefs),
+                                            )
+                                        })
                                 }
                                 _ => resolve_type_width(
                                     &dd.data_type,
