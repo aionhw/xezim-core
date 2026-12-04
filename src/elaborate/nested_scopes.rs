@@ -17,7 +17,17 @@ pub(super) fn register_nested_classes(
     c: &crate::ast::decl::ClassDeclaration,
     outer: &str,
     elab: &mut ElaboratedModule,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
+    // §8.26.1: an interface class's body may not declare nested classes.
+    let outer_base = outer.split('#').next().unwrap_or(outer);
+    if elab.classes.get(outer_base).is_some_and(|o| o.is_interface)
+        && c.items.iter().any(|i| matches!(i, ClassItem::Class(_)))
+    {
+        return Err(format!(
+            "Nested class within interface class '{}' is illegal (IEEE 1800-2023 §8.26.1)",
+            outer_base
+        ));
+    }
     let mut all_scoped: Vec<String> = Vec::new();
     for item in &c.items {
         if let ClassItem::Class(inner) = item {
@@ -40,10 +50,10 @@ pub(super) fn register_nested_classes(
             elab.classes.entry(inner.name.name.clone()).or_insert(cls);
             all_scoped.push(scoped.clone());
             // delve deeper; prepend each descendant key with its parents.
-            all_scoped.extend(register_nested_classes(inner, &scoped, elab));
+            all_scoped.extend(register_nested_classes(inner, &scoped, elab)?);
         }
     }
-    all_scoped
+    Ok(all_scoped)
 }
 
 /// §8.23/§8.25: a class nested in a parameterized class sees the enclosing

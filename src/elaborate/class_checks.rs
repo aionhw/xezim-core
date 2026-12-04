@@ -621,6 +621,67 @@ pub(super) fn validate_class_usage(
             }
         }
     }
+    // §8.26.1–§8.26.3, §8.26.7: an interface class's body is restricted to
+    // `pure virtual` method prototypes. Data properties, method bodies,
+    // constraint blocks and covergroups (which elaborate to a property of
+    // the same name, §19.3) are illegal, as are nested classes, an
+    // `implements` clause, and `extends` to a non-interface class.
+    for cls in elab.classes.values() {
+        if !cls.is_interface {
+            continue;
+        }
+        if let Some(ext) = &cls.extends {
+            let base = ext.split('#').next().unwrap_or(ext);
+            if !elab.classes.get(base).is_some_and(|p| p.is_interface) {
+                return Err(format!(
+                    "Interface class '{}' cannot extend non-interface class '{}' (IEEE 1800-2023 §8.26.2)",
+                    cls.name, ext
+                ));
+            }
+        }
+        // §8.26.2: an interface class's base list comes entirely from
+        // `extends InterfaceA, InterfaceB, ...`; a literal `implements` clause
+        // is rejected at parse time. The `implements` entries that survive here
+        // are the multi-`extends` extra bases (legal), so none must be flagged.
+        //
+        // §8.26.1: data properties (and covergroups, which elaborate to a
+        // property of the same name per §19.3) are illegal. Body
+        // `localparam`/`parameter` constants are legal and appear in
+        // `param_defaults`, so they are exempted.
+        let param_names: std::collections::HashSet<&str> =
+            cls.param_defaults.iter().map(|(n, _)| n.as_str()).collect();
+        for pname in &cls.property_order {
+            if param_names.contains(pname.as_str()) {
+                continue;
+            }
+            return Err(format!(
+                "Property '{pname}' cannot be declared in interface class '{}' (IEEE 1800-2023 §8.26.1)",
+                cls.name
+            ));
+        }
+        if !cls.constraints.is_empty() {
+            let cname = cls.constraints.keys().next().map(|s| s.as_str()).unwrap_or("constraint");
+            return Err(format!(
+                "Constraint block '{cname}' cannot be declared in interface class '{}' (IEEE 1800-2023 §8.26.1)",
+                cls.name
+            ));
+        }
+        for (mname, m) in cls.methods.iter() {
+            // A legal interface-class method is a `pure virtual` prototype:
+            // either `ClassMethodKind::PureVirtual` (a function) or a
+            // task/function declaration carrying the `pure` qualifier
+            // (e.g. `pure virtual task t();`). Anything else has a body or
+            // lacks `pure`, hence illegal.
+            let is_pure = matches!(m.kind, ClassMethodKind::PureVirtual(_))
+                || m.qualifiers.contains(&ClassQualifier::Pure);
+            if !is_pure {
+                return Err(format!(
+                    "Method '{mname}' of interface class '{}' must be pure virtual (IEEE 1800-2023 §8.26.1)",
+                    cls.name
+                ));
+            }
+        }
+    }
     // §8.26.6.1: multiple interface-class implementations that declare the same
     // method name with conflicting return types cannot be satisfied by a
     // single concrete method.

@@ -161,6 +161,20 @@ impl<'a> Parser<'a> {
         }
         let mut implements = Vec::new();
         if self.eat(TokenKind::KwImplements).is_some() {
+            // §8.26.2: an interface class's base list is a comma-separated set
+            // of interface classes via `extends`; a literal `implements` clause
+            // is illegal on an interface class (the parser folds multi-`extends`
+            // extra bases into `implements` below, so only the literal keyword
+            // reaches here).
+            if is_iface {
+                self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                    format!(
+                        "interface class '{}' may not have an implements specification (IEEE 1800-2023 §8.26.2)",
+                        name.name
+                    ),
+                    self.current_span(),
+                ));
+            }
             loop {
                 let mut iface = self.parse_identifier();
                 // §8.26: scoped interface-class name `implements pkg::Iface`.
