@@ -1034,6 +1034,15 @@ pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
             let w = specialized_typedef_width(eff_dt, elab).unwrap_or_else(|| {
                 resolve_type_width(eff_dt, Some(&elab.parameters), Some(&elab.typedefs))
             });
+            // §7.2.1, §8.25: a packed struct named through a specialization
+            // is recorded as the struct that specialization defines, so a
+            // member select through the typedef lays the members out as it
+            // does (the `box::item_t` entry is the default specialization's).
+            let spec_dt = (!CLASS_BODY_TYPEDEF.with(|c| c.get()))
+                .then(|| specialized_decl_type_in_design(eff_dt, elab))
+                .flatten()
+                .filter(packed_specialized_type);
+            let eff_dt: &DataType = spec_dt.as_ref().unwrap_or(eff_dt);
             typedefs_insert_traced(
                 &mut elab.typedefs,
                 "insert:process_typedef",

@@ -1884,6 +1884,24 @@ pub fn elaborate_module_with_defs(
                 if dd.declarators.is_empty() {
                     continue;
                 }
+                // §7.2.1, §8.25: a packed struct named through a class
+                // specialization (`box#(PX)::item_t v;`) is declared as the
+                // struct that specialization defines; the `box::item_t`
+                // table entry is the default specialization's, whose member
+                // ranges name the class's parameters.
+                let dd_spec;
+                let dd = match specialized_decl_type_in_design(&dd.data_type, &elab)
+                    .filter(packed_specialized_type)
+                {
+                    Some(data_type) => {
+                        dd_spec = DataDeclaration {
+                            data_type,
+                            ..dd.clone()
+                        };
+                        &dd_spec
+                    }
+                    None => dd,
+                };
                 // Anonymous enum on a variable decl
                 // (`enum logic { A, B } var_name;`): the typedef path
                 // registers member constants, but the bare variable form

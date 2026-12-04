@@ -314,6 +314,65 @@ fn specialized_class_scope_width_at(
     {
         return Some(w);
     }
+    let (cls_name, type_args, nested, overrides) = specialization_binding(name, elab, scope)?;
+    let cls = elab.classes.get(cls_name)?;
+    // §8.25: a typedef of one of the class's TYPE parameters
+    // (`typedef T elem_t;`) takes the type that argument binds.
+    if nested.is_empty()
+        && let Some(target) = cls.typedef_targets.get(&name.name.name)
+        && let DataType::TypeReference {
+            name: tn,
+            dimensions,
+            type_args: targs,
+            ..
+        } = target
+        && tn.scopes.is_empty()
+        && dimensions.is_empty()
+        && targs.is_empty()
+        && cls.type_param_names.iter().any(|t| t == &tn.name.name)
+        && let Some(arg) = cls
+            .param_order
+            .iter()
+            .position(|p| p == &tn.name.name)
+            .and_then(|i| type_args.get(i))
+    {
+        let params = class_default_values(cls, &overrides, &elab.parameters);
+        let env = ParamEnv::Overlay {
+            base: &elab.parameters,
+            top: &params,
+        };
+        let w = match &arg.kind {
+            ExprKind::TypeLiteral(dt) => {
+                Some(resolve_type_width_env(dt, Some(&env), Some(&elab.typedefs)))
+            }
+            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                let n = h.path[0].name.name.as_str();
+                atom_keyword_width(n).or_else(|| elab.typedefs.get(n).copied())
+            }
+            _ => None,
+        };
+        if let Some(w) = w.filter(|w| *w > 0) {
+            return Some(w);
+        }
+    }
+    class_scope_typedef_width(cls_name, &overrides, &nested, &name.name.name, elab)
+}
+
+/// The specialized class a scoped type name names, its `#(...)` arguments,
+/// the classes nested in that specialization the name goes on to name, and
+/// the value parameters the arguments bind (with `scope` read first when
+/// one is given, then the class's own names and the design's).
+#[allow(clippy::type_complexity)]
+fn specialization_binding<'a>(
+    name: &'a crate::ast::types::TypeName,
+    elab: &'a ElaboratedModule,
+    scope: Option<&dyn ParamLookup>,
+) -> Option<(
+    &'a str,
+    &'a [Expression],
+    Vec<&'a str>,
+    HashMap<String, Value>,
+)> {
     // The scope link carrying `#(...)` args names the specialized class;
     // without one, a link may be a typedef naming a specialization. The
     // links after it (and the classes the typedef nests into) name classes
@@ -378,46 +437,7 @@ fn specialized_class_scope_width_at(
             }
         }
     }
-    // §8.25: a typedef of one of the class's TYPE parameters
-    // (`typedef T elem_t;`) takes the type that argument binds.
-    if nested.is_empty()
-        && let Some(target) = cls.typedef_targets.get(&name.name.name)
-        && let DataType::TypeReference {
-            name: tn,
-            dimensions,
-            type_args: targs,
-            ..
-        } = target
-        && tn.scopes.is_empty()
-        && dimensions.is_empty()
-        && targs.is_empty()
-        && cls.type_param_names.iter().any(|t| t == &tn.name.name)
-        && let Some(arg) = cls
-            .param_order
-            .iter()
-            .position(|p| p == &tn.name.name)
-            .and_then(|i| type_args.get(i))
-    {
-        let params = class_default_values(cls, &overrides, &elab.parameters);
-        let env = ParamEnv::Overlay {
-            base: &elab.parameters,
-            top: &params,
-        };
-        let w = match &arg.kind {
-            ExprKind::TypeLiteral(dt) => {
-                Some(resolve_type_width_env(dt, Some(&env), Some(&elab.typedefs)))
-            }
-            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
-                let n = h.path[0].name.name.as_str();
-                atom_keyword_width(n).or_else(|| elab.typedefs.get(n).copied())
-            }
-            _ => None,
-        };
-        if let Some(w) = w.filter(|w| *w > 0) {
-            return Some(w);
-        }
-    }
-    class_scope_typedef_width(cls_name, &overrides, &nested, &name.name.name, elab)
+    Some((cls_name, type_args, nested, overrides))
 }
 
 /// The value parameters and body constants of `cls` in declaration order:
@@ -497,6 +517,346 @@ pub fn class_scope_typedef_width(
         top: &params,
     };
     Some(class_typedef_target_width(cls, target, &env, elab).max(1))
+}
+
+/// §6.18, §7.2.1, §8.25: the type a `Cls#(args)::td` reference stands for,
+/// written out with the specialization's values: every packed dimension
+/// that names a parameter is folded to literals, and a reference to another
+/// typedef of the class (`typedef item_t [1:0] pair_t;`) is replaced by that
+/// typedef's type. The tables hold the default specialization's type, whose
+/// struct member ranges still name the class's parameters, so a member
+/// select or a packed-array element of a specialization laid its members
+/// out at the wrong offsets. The arguments are read as for
+/// [`specialized_class_scope_width`] (the class's names first). None when
+/// the reference names no class typedef, when the type names a type
+/// parameter or a specialization of its own, or when a bound does not fold.
+pub fn specialized_class_scope_type(
+    name: &crate::ast::types::TypeName,
+    elab: &ElaboratedModule,
+) -> Option<DataType> {
+    specialized_class_scope_type_at(name, elab, None, 0)
+}
+
+/// [`specialized_class_scope_type`] for a reference written in the scope
+/// whose constants `scope` holds (read first, as in
+/// [`specialized_class_scope_width_in`]).
+pub fn specialized_class_scope_type_in(
+    name: &crate::ast::types::TypeName,
+    elab: &ElaboratedModule,
+    scope: &dyn ParamLookup,
+) -> Option<DataType> {
+    specialized_class_scope_type_at(name, elab, Some(scope), 0)
+}
+
+/// §6.18, §8.25: a declared type `dt` written through a specialization
+/// (`box#(PX)::item_t [1:0]`), with the arguments and the packed dimensions
+/// written on the reference read in `scope`, as the type it stands for (see
+/// [`specialized_class_scope_type`]). None for any other type.
+pub fn specialized_decl_type_in(
+    dt: &DataType,
+    elab: &ElaboratedModule,
+    scope: &dyn ParamLookup,
+) -> Option<DataType> {
+    specialized_decl_type_at(dt, elab, Some(scope))
+}
+
+/// [`specialized_decl_type_in`] for a declaration in a method or a process,
+/// with the arguments read as for [`specialized_class_scope_width`] and the
+/// dimensions on the reference in the design's constants.
+pub fn specialized_decl_type(dt: &DataType, elab: &ElaboratedModule) -> Option<DataType> {
+    specialized_decl_type_at(dt, elab, None)
+}
+
+fn specialized_decl_type_at(
+    dt: &DataType,
+    elab: &ElaboratedModule,
+    scope: Option<&dyn ParamLookup>,
+) -> Option<DataType> {
+    let DataType::TypeReference {
+        name,
+        dimensions,
+        type_args,
+        ..
+    } = dt
+    else {
+        return None;
+    };
+    if !type_args.is_empty() || !name.scopes.iter().any(|s| !s.type_args.is_empty()) {
+        return None;
+    }
+    let inner = specialized_class_scope_type_at(name, elab, scope, 0)?;
+    let dims = fold_dims_env(dimensions, scope.unwrap_or(&elab.parameters))?;
+    with_outer_packed_dims(inner, dims)
+}
+
+/// [`specialized_decl_type_in`] for a declaration of the design's own scope
+/// (the top module, a package, `$unit`).
+pub fn specialized_decl_type_in_design(dt: &DataType, elab: &ElaboratedModule) -> Option<DataType> {
+    specialized_decl_type_in(dt, elab, &elab.parameters)
+}
+
+fn specialized_class_scope_type_at(
+    name: &crate::ast::types::TypeName,
+    elab: &ElaboratedModule,
+    scope: Option<&dyn ParamLookup>,
+    depth: u32,
+) -> Option<DataType> {
+    if depth < 8
+        && let Some(alt) = class_scope_types::specialized(name).or_else(|| {
+            (!elab.typedefs.contains_key(&name.qualified()))
+                .then(|| class_scope_types::through_alias(name))
+                .flatten()
+        })
+        && let Some(t) = specialized_class_scope_type_at(&alt, elab, scope, depth + 1)
+    {
+        return Some(t);
+    }
+    let (cls_name, _, nested, overrides) = specialization_binding(name, elab, scope)?;
+    let mut cls = elab.classes.get(cls_name)?;
+    let mut cur = cls_name.to_string();
+    let mut params = class_default_values(cls, &overrides, &elab.parameters);
+    for n in &nested {
+        let qualified = format!("{cur}::{n}");
+        let (key, sub) = [qualified.as_str(), n].into_iter().find_map(|k| {
+            let c = elab.classes.get(k)?;
+            (k.contains("::") || c.enclosing.as_deref().is_none_or(|e| e == cur))
+                .then_some((k.to_string(), c))
+        })?;
+        params = class_default_values(sub, &params, &elab.parameters);
+        cls = sub;
+        cur = key;
+    }
+    let (key, target) = class_typedef_target(cls, &name.name.name)?;
+    // A typedef with unpacked dimensions (`typedef item_t alias_u [2];`)
+    // is an array, not the type written out here.
+    if cls.typedef_unpacked_dims.contains_key(key)
+        || cls.typedef_unpacked_dims.contains_key(&name.name.name)
+    {
+        return None;
+    }
+    let env = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: &params,
+    };
+    specialize_class_type(cls, target, &env, 0)
+}
+
+/// The key and type of the typedef `leaf` of `cls`. A typedef name several
+/// classes declare goes by its class-qualified spelling (`box::item_t`),
+/// as in [`class_scope_typedef_width`].
+fn class_typedef_target<'a>(
+    cls: &'a ElaboratedClass,
+    leaf: &str,
+) -> Option<(&'a str, &'a DataType)> {
+    if let Some((k, t)) = cls.typedef_targets.get_key_value(leaf) {
+        return Some((k.as_str(), t));
+    }
+    let mut qualified = cls
+        .typedef_targets
+        .iter()
+        .filter(|(k, _)| k.rsplit_once("::").is_some_and(|(_, l)| l == leaf));
+    let first = qualified.next()?;
+    qualified
+        .next()
+        .is_none()
+        .then_some((first.0.as_str(), first.1))
+}
+
+/// `dt`, written in class `cls`, with its packed dimensions folded under
+/// `env` and its references to the class's own typedefs replaced by their
+/// types (see [`specialized_class_scope_type`]).
+fn specialize_class_type(
+    cls: &ElaboratedClass,
+    dt: &DataType,
+    env: &dyn ParamLookup,
+    depth: u32,
+) -> Option<DataType> {
+    if depth > 16 {
+        return None;
+    }
+    match dt {
+        DataType::IntegerVector {
+            kind,
+            signing,
+            dimensions,
+            span,
+        } => Some(DataType::IntegerVector {
+            kind: *kind,
+            signing: *signing,
+            dimensions: fold_dims_env(dimensions, env)?,
+            span: *span,
+        }),
+        DataType::Implicit {
+            signing,
+            dimensions,
+            span,
+        } => Some(DataType::Implicit {
+            signing: *signing,
+            dimensions: fold_dims_env(dimensions, env)?,
+            span: *span,
+        }),
+        DataType::IntegerAtom { .. } | DataType::Real { .. } | DataType::Simple { .. } => {
+            Some(dt.clone())
+        }
+        DataType::Struct(su) => {
+            let mut out = su.clone();
+            out.dimensions = fold_dims_env(&su.dimensions, env)?;
+            for m in &mut out.members {
+                m.data_type = specialize_class_type(cls, &m.data_type, env, depth + 1)?;
+                for d in &m.declarators {
+                    // An unpacked member dimension naming a parameter is
+                    // not folded here; such a type keeps its table entry.
+                    if d.dimensions.iter().any(|u| {
+                        !matches!(u, UnpackedDimension::Expression { expr, .. }
+                            if const_eval_i64_with_params(expr, None).is_some())
+                            && !matches!(u, UnpackedDimension::Range { left, right, .. }
+                            if const_eval_i64_with_params(left, None).is_some()
+                                && const_eval_i64_with_params(right, None).is_some())
+                    }) {
+                        return None;
+                    }
+                }
+            }
+            Some(DataType::Struct(out))
+        }
+        DataType::Enum(et) => {
+            let mut out = et.clone();
+            out.dimensions = fold_dims_env(&et.dimensions, env)?;
+            if let Some(base) = &et.base_type {
+                out.base_type = Some(Box::new(specialize_class_type(cls, base, env, depth + 1)?));
+            }
+            Some(DataType::Enum(out))
+        }
+        DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            ..
+        } => {
+            if !type_args.is_empty() || name.scopes.iter().any(|s| !s.type_args.is_empty()) {
+                return None;
+            }
+            let leaf = name.name.name.as_str();
+            if cls.type_param_names.iter().any(|t| t == leaf) {
+                return None;
+            }
+            let dims = fold_dims_env(dimensions, env)?;
+            // A reference to a typedef of the class itself, by its own name
+            // or by the class-qualified spelling it was given.
+            let own = if name.scopes.is_empty() {
+                class_typedef_target(cls, leaf)
+            } else {
+                cls.typedef_targets
+                    .get_key_value(&name.qualified())
+                    .map(|(k, t)| (k.as_str(), t))
+            };
+            if let Some((key, next)) = own {
+                if cls.typedef_unpacked_dims.contains_key(key)
+                    || cls.typedef_unpacked_dims.contains_key(leaf)
+                {
+                    return None;
+                }
+                // An enum keeps its name (§6.19: each enum is its own type)
+                // unless its base type names a parameter.
+                if let DataType::Enum(et) = next
+                    && et.dimensions.is_empty()
+                    && et.base_type.as_deref().is_none_or(|b| {
+                        specialize_class_type(cls, b, env, depth + 1)
+                            .is_some_and(|f| same_packed_dims(b, &f))
+                    })
+                {
+                    let mut out = dt.clone();
+                    if let DataType::TypeReference { dimensions, .. } = &mut out {
+                        *dimensions = dims;
+                    }
+                    return Some(out);
+                }
+                let inner = specialize_class_type(cls, next, env, depth + 1)?;
+                return with_outer_packed_dims(inner, dims);
+            }
+            // A typedef of the design (or of a package) does not depend on
+            // the class's parameters.
+            let mut out = dt.clone();
+            if let DataType::TypeReference { dimensions, .. } = &mut out {
+                *dimensions = dims;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` (the same type, `b` folded) were written with
+/// literal bounds already, so folding changed nothing.
+fn same_packed_dims(a: &DataType, b: &DataType) -> bool {
+    let dims = |t: &DataType| -> Vec<(Option<i64>, Option<i64>)> {
+        let ds: &[PackedDimension] = match t {
+            DataType::IntegerVector { dimensions, .. }
+            | DataType::Implicit { dimensions, .. }
+            | DataType::TypeReference { dimensions, .. } => dimensions,
+            _ => &[],
+        };
+        ds.iter()
+            .map(|d| match d {
+                PackedDimension::Range { left, right, .. } => (
+                    const_eval_i64_with_params(left, None),
+                    const_eval_i64_with_params(right, None),
+                ),
+                _ => (None, None),
+            })
+            .collect()
+    };
+    dims(a) == dims(b)
+}
+
+/// Whether a type written out by [`specialized_decl_type_in`] stands in
+/// for the declared reference: a packed struct or union, the shape whose
+/// member layout follows the specialization. Any other type keeps its
+/// declared reference.
+pub fn packed_specialized_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Struct(su) if su.packed && !su.tagged)
+}
+
+/// Packed dimensions `dims` folded to literal bounds under `env`; None when
+/// one does not fold or is not a range.
+fn fold_dims_env(dims: &[PackedDimension], env: &dyn ParamLookup) -> Option<Vec<PackedDimension>> {
+    dims.iter()
+        .map(|d| {
+            let PackedDimension::Range { left, right, span } = d else {
+                return None;
+            };
+            let l = const_eval_i64_with_params_env(left, Some(&env))?;
+            let r = const_eval_i64_with_params_env(right, Some(&env))?;
+            Some(PackedDimension::Range {
+                left: Box::new(int_literal(l, left.span)),
+                right: Box::new(int_literal(r, right.span)),
+                span: *span,
+            })
+        })
+        .collect()
+}
+
+/// §7.4.1: type `inner` with packed dimensions `outer` written before its
+/// own (`item_t [1:0]` of a struct type is `struct packed {..} [1:0]`).
+fn with_outer_packed_dims(inner: DataType, outer: Vec<PackedDimension>) -> Option<DataType> {
+    if outer.is_empty() {
+        return Some(inner);
+    }
+    let prepend = |own: &mut Vec<PackedDimension>| {
+        let mut dims = outer.clone();
+        dims.append(own);
+        *own = dims;
+    };
+    let mut out = inner;
+    match &mut out {
+        DataType::Struct(su) if su.packed => prepend(&mut su.dimensions),
+        DataType::Enum(et) => prepend(&mut et.dimensions),
+        DataType::IntegerVector { dimensions, .. }
+        | DataType::Implicit { dimensions, .. }
+        | DataType::TypeReference { dimensions, .. } => prepend(dimensions),
+        _ => return None,
+    }
+    Some(out)
 }
 
 /// §6.18, §8.25: the width of a class typedef's `target` under `env`. A

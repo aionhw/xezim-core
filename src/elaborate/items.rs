@@ -186,6 +186,24 @@ pub(super) fn elaborate_items(
                 if dd.declarators.is_empty() {
                     continue;
                 }
+                // §7.2.1, §8.25: a packed struct named through a class
+                // specialization (`box#(PX)::item_t v;`) is declared as the
+                // struct that specialization defines; the `box::item_t`
+                // table entry is the default specialization's, whose member
+                // ranges name the class's parameters.
+                let dd_spec;
+                let dd = match specialized_decl_type_in_design(&dd.data_type, elab)
+                    .filter(packed_specialized_type)
+                {
+                    Some(data_type) => {
+                        dd_spec = DataDeclaration {
+                            data_type,
+                            ..dd.clone()
+                        };
+                        &dd_spec
+                    }
+                    None => dd,
+                };
                 check_hard_packed_union_widths(&dd.data_type, elab, dd.span)?;
                 register_anonymous_enum_members(&dd.data_type, elab);
                 // Packed multi-D (`logic [N-1:0][W-1:0] mem;`) — record the

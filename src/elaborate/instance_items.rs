@@ -4139,6 +4139,30 @@ pub(super) fn inline_instantiation_items(
                             }
                         }
                         ModuleItem::DataDeclaration(dd) => {
+                            // §7.2.1, §8.25, §23.10: a packed struct named
+                            // through a class specialization (`box#(Q)::item_t
+                            // m;`) is declared as the struct that
+                            // specialization defines, its arguments read in
+                            // this instance.
+                            let spec_dt = {
+                                let scope = ParamEnv::Overlay {
+                                    base: &elab.parameters,
+                                    top: &sub_merged_params,
+                                };
+                                specialized_decl_type_in(&dd.data_type, elab, &scope)
+                                    .filter(packed_specialized_type)
+                            };
+                            let dd_spec;
+                            let dd = match spec_dt {
+                                Some(data_type) => {
+                                    dd_spec = DataDeclaration {
+                                        data_type,
+                                        ..dd.clone()
+                                    };
+                                    &dd_spec
+                                }
+                                None => dd,
+                            };
                             // §8.25: a class variable declared in an
                             // INSTANTIATED module (`C #(int, P) o;`) keeps its
                             // specialization under its instance-scoped name,

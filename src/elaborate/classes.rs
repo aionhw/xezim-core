@@ -2358,6 +2358,22 @@ fn resize_specialized_scope_properties(
         let Some(w) = sized.then(|| u32::try_from(total).ok()).flatten() else {
             continue;
         };
+        // §7.2.1, §8.25: the declared type, written out with the
+        // specialization's values, so a member select lays the members out
+        // as the specialization does (the `box::item_t` entry is the default
+        // specialization's struct, whose ranges name `W`).
+        if let Some(dt) = cls.property_types.get(pname)
+            && let Some(st) = specialized_decl_type_in_design(dt, elab)
+            && packed_specialized_type(&st)
+        {
+            // Declared like an anonymous struct property: no type name
+            // leads back to the default specialization's table entry.
+            let c = out.get_or_insert_with(|| cls.clone());
+            c.property_types.insert(pname.clone(), st);
+            if let Some(s) = c.properties.get_mut(pname) {
+                s.type_name = None;
+            }
+        }
         let array = cls.array_properties.get(pname).copied();
         let queue = cls.queue_properties.get(pname).copied();
         let elem = array.map(|a| a.2).or(queue.map(|q| q.0));
