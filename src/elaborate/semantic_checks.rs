@@ -569,40 +569,85 @@ pub(super) fn validate_modport_writes_at_ast(
     use crate::ast::stmt::{Statement, StatementKind};
     use crate::ast::types::{DataType, PortDirection};
 
-    // (1) iface_name -> modport_name -> set of `input` member names.
-    let mut input_sets: HashMap<String, HashMap<String, HashSet<String>>> = HashMap::default();
+    #[derive(Clone)]
+    struct ModportView {
+        members: HashSet<String>,
+        inputs: HashSet<String>,
+    }
+
+    // (1) iface_name -> modport_name -> ModportView (all members + input subset).
+    let mut modport_views: HashMap<String, HashMap<String, ModportView>> = HashMap::default();
     for def in defs.values() {
         if let Definition::Interface(iface) = def {
-            let mut per_modport: HashMap<String, HashSet<String>> = HashMap::default();
+            // §25.5.4 / §25.7: interface parameters, localparams, typedefs, and
+            // enum literals cannot be listed in a modport and remain readable
+            // through every modport of the interface.
+            let mut iface_consts: HashSet<String> = HashSet::default();
+            fn add_param(out: &mut HashSet<String>, p: &crate::ast::decl::ParameterDeclaration) {
+                match &p.kind {
+                    crate::ast::decl::ParameterKind::Data { assignments, .. } => {
+                        for a in assignments {
+                            out.insert(a.name.name.clone());
+                        }
+                    }
+                    crate::ast::decl::ParameterKind::Type { assignments } => {
+                        for a in assignments {
+                            out.insert(a.name.name.clone());
+                        }
+                    }
+                }
+            }
+            for p in &iface.params {
+                add_param(&mut iface_consts, p);
+            }
+            for item in &iface.items {
+                match item {
+                    ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => {
+                        add_param(&mut iface_consts, p);
+                    }
+                    ModuleItem::TypedefDeclaration(td) => {
+                        iface_consts.insert(td.name.name.clone());
+                        if let DataType::Enum(en) = &td.data_type {
+                            for m in &en.members {
+                                iface_consts.insert(m.name.name.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut per_modport: HashMap<String, ModportView> = HashMap::default();
             for item in &iface.items {
                 if let ModuleItem::ModportDeclaration(md) = item {
                     for mp in &md.items {
-                        let mut inputs: HashSet<String> = HashSet::default();
+                        let mut members: HashSet<String> = iface_consts.clone();
+                        let mut inputs: HashSet<String> = iface_consts.clone();
                         for p in &mp.ports {
+                            members.insert(p.name.name.clone());
                             if matches!(p.direction, PortDirection::Input) {
                                 inputs.insert(p.name.name.clone());
                             }
                         }
-                        per_modport.insert(mp.name.name.clone(), inputs);
+                        per_modport.insert(mp.name.name.clone(), ModportView { members, inputs });
                     }
                 }
             }
             if !per_modport.is_empty() {
-                input_sets.insert(iface.name.name.clone(), per_modport);
+                modport_views.insert(iface.name.name.clone(), per_modport);
             }
         }
     }
-    if input_sets.is_empty() {
+    if modport_views.is_empty() {
         return Ok(()); // nothing to check
     }
 
-    // Helper: from a Module's port list, extract `(port_name, input_member_set)`
+    // Helper: from a Module's port list, extract `(port_name, ModportView)`
     // for every port that's a modport-bound interface.
     fn module_modport_ports(
         m: &ModuleDeclaration,
-        input_sets: &HashMap<String, HashMap<String, HashSet<String>>>,
-    ) -> HashMap<String, HashSet<String>> {
-        let mut out: HashMap<String, HashSet<String>> = HashMap::default();
+        modport_views: &HashMap<String, HashMap<String, ModportView>>,
+    ) -> HashMap<String, ModportView> {
+        let mut out: HashMap<String, ModportView> = HashMap::default();
         if let PortList::Ansi(ports) = &m.ports {
             for port in ports {
                 if let Some(DataType::Interface {
@@ -611,9 +656,9 @@ pub(super) fn validate_modport_writes_at_ast(
                     ..
                 }) = port.data_type.as_ref()
                 {
-                    if let Some(per_mp) = input_sets.get(&name.name) {
-                        if let Some(inputs) = per_mp.get(&mp.name) {
-                            out.insert(port.name.name.clone(), inputs.clone());
+                    if let Some(per_mp) = modport_views.get(&name.name) {
+                        if let Some(view) = per_mp.get(&mp.name) {
+                            out.insert(port.name.name.clone(), view.clone());
                         }
                     }
                 }
@@ -622,70 +667,275 @@ pub(super) fn validate_modport_writes_at_ast(
         out
     }
 
-    fn check_lvalue(
-        lv: &Expression,
-        port_inputs: &HashMap<String, HashSet<String>>,
+    fn check_member(
+        base: &str,
+        member: &str,
+        port_views: &HashMap<String, ModportView>,
         mod_name: &str,
         context: &str,
+        is_write: bool,
     ) -> Result<(), String> {
-        if let ExprKind::MemberAccess { expr, member } = &lv.kind {
-            if let ExprKind::Ident(h) = &expr.kind {
-                if h.path.len() == 1 {
-                    let base = h.path[0].name.name.as_str();
-                    if let Some(inputs) = port_inputs.get(base) {
-                        if inputs.contains(member.name.as_str()) {
-                            return Err(format!(
-                                "module '{}' {}: cannot write to modport-input member '{}.{}' (IEEE 1800-2017 §25.4)",
-                                mod_name, context, base, member.name
-                            ));
-                        }
-                    }
-                }
+        if let Some(view) = port_views.get(base) {
+            if !view.members.contains(member) {
+                return Err(format!(
+                    "module '{}' {}: member '{}.{}' is not declared in modport (IEEE 1800-2023 §25.5.4)",
+                    mod_name, context, base, member
+                ));
+            }
+            if is_write && view.inputs.contains(member) {
+                return Err(format!(
+                    "module '{}' {}: cannot write to modport-input member '{}.{}' (IEEE 1800-2017 §25.4)",
+                    mod_name, context, base, member
+                ));
             }
         }
         Ok(())
     }
 
+    fn check_lvalue(
+        lv: &Expression,
+        port_views: &HashMap<String, ModportView>,
+        mod_name: &str,
+        context: &str,
+    ) -> Result<(), String> {
+        match &lv.kind {
+            ExprKind::MemberAccess { expr, member } => {
+                if let ExprKind::Ident(h) = &expr.kind {
+                    if h.path.len() == 1 {
+                        check_member(
+                            &h.path[0].name.name,
+                            &member.name,
+                            port_views,
+                            mod_name,
+                            context,
+                            true,
+                        )?;
+                    }
+                }
+                walk_expr(expr, port_views, mod_name, context)
+            }
+            ExprKind::Ident(h) if h.path.len() >= 2 => {
+                check_member(
+                    &h.path[0].name.name,
+                    &h.path[1].name.name,
+                    port_views,
+                    mod_name,
+                    context,
+                    true,
+                )?;
+                for seg in &h.path {
+                    for sel in &seg.selects {
+                        walk_expr(sel, port_views, mod_name, context)?;
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Index { expr, index } => {
+                check_lvalue(expr, port_views, mod_name, context)?;
+                walk_expr(index, port_views, mod_name, context)
+            }
+            ExprKind::RangeSelect { expr, left, right, .. } => {
+                check_lvalue(expr, port_views, mod_name, context)?;
+                walk_expr(left, port_views, mod_name, context)?;
+                walk_expr(right, port_views, mod_name, context)
+            }
+            ExprKind::Concatenation(xs) => xs
+                .iter()
+                .try_for_each(|x| check_lvalue(x, port_views, mod_name, context)),
+            _ => walk_expr(lv, port_views, mod_name, context),
+        }
+    }
+
+    fn walk_expr(
+        e: &Expression,
+        port_views: &HashMap<String, ModportView>,
+        mod_name: &str,
+        context: &str,
+    ) -> Result<(), String> {
+        match &e.kind {
+            ExprKind::MemberAccess { expr, member } => {
+                if let ExprKind::Ident(h) = &expr.kind {
+                    if h.path.len() == 1 {
+                        check_member(
+                            &h.path[0].name.name,
+                            &member.name,
+                            port_views,
+                            mod_name,
+                            context,
+                            false,
+                        )?;
+                    }
+                }
+                walk_expr(expr, port_views, mod_name, context)
+            }
+            ExprKind::Ident(h) => {
+                if h.path.len() >= 2 {
+                    check_member(
+                        &h.path[0].name.name,
+                        &h.path[1].name.name,
+                        port_views,
+                        mod_name,
+                        context,
+                        false,
+                    )?;
+                }
+                for seg in &h.path {
+                    for sel in &seg.selects {
+                        walk_expr(sel, port_views, mod_name, context)?;
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Unary { operand, .. } | ExprKind::Paren(operand) => {
+                walk_expr(operand, port_views, mod_name, context)
+            }
+            ExprKind::Binary { left, right, .. } | ExprKind::Range(left, right) => {
+                walk_expr(left, port_views, mod_name, context)?;
+                walk_expr(right, port_views, mod_name, context)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                walk_expr(condition, port_views, mod_name, context)?;
+                walk_expr(then_expr, port_views, mod_name, context)?;
+                walk_expr(else_expr, port_views, mod_name, context)
+            }
+            ExprKind::Concatenation(v) => v
+                .iter()
+                .try_for_each(|x| walk_expr(x, port_views, mod_name, context)),
+            ExprKind::Replication { count, exprs } => {
+                walk_expr(count, port_views, mod_name, context)?;
+                exprs
+                    .iter()
+                    .try_for_each(|x| walk_expr(x, port_views, mod_name, context))
+            }
+            ExprKind::Call { func, args } => {
+                walk_expr(func, port_views, mod_name, context)?;
+                args.iter()
+                    .try_for_each(|x| walk_expr(x, port_views, mod_name, context))
+            }
+            ExprKind::SystemCall { args, .. } => args
+                .iter()
+                .try_for_each(|x| walk_expr(x, port_views, mod_name, context)),
+            ExprKind::Inside { expr, ranges } => {
+                walk_expr(expr, port_views, mod_name, context)?;
+                ranges
+                    .iter()
+                    .try_for_each(|x| walk_expr(x, port_views, mod_name, context))
+            }
+            ExprKind::Index { expr, index } => {
+                walk_expr(expr, port_views, mod_name, context)?;
+                walk_expr(index, port_views, mod_name, context)
+            }
+            ExprKind::RangeSelect { expr, left, right, .. } => {
+                walk_expr(expr, port_views, mod_name, context)?;
+                walk_expr(left, port_views, mod_name, context)?;
+                walk_expr(right, port_views, mod_name, context)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn walk_stmt(
         s: &Statement,
-        port_inputs: &HashMap<String, HashSet<String>>,
+        port_views: &HashMap<String, ModportView>,
         mod_name: &str,
     ) -> Result<(), String> {
         match &s.kind {
-            StatementKind::BlockingAssign { lvalue, .. }
-            | StatementKind::NonblockingAssign { lvalue, .. } => {
-                check_lvalue(lvalue, port_inputs, mod_name, "procedural assignment")
+            StatementKind::BlockingAssign { lvalue, rvalue }
+            | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
+                check_lvalue(lvalue, port_views, mod_name, "procedural assignment")?;
+                walk_expr(rvalue, port_views, mod_name, "procedural assignment")
+            }
+            StatementKind::Expr(e) => walk_expr(e, port_views, mod_name, "procedural statement"),
+            StatementKind::VarDecl { declarators, .. } => {
+                for d in declarators {
+                    if let Some(init) = &d.init {
+                        walk_expr(init, port_views, mod_name, "variable initializer")?;
+                    }
+                }
+                Ok(())
             }
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
                 for s in stmts {
-                    walk_stmt(s, port_inputs, mod_name)?;
+                    walk_stmt(s, port_views, mod_name)?;
                 }
                 Ok(())
             }
             StatementKind::If {
+                condition,
                 then_stmt,
                 else_stmt,
                 ..
             } => {
-                walk_stmt(then_stmt, port_inputs, mod_name)?;
+                walk_expr(condition, port_views, mod_name, "if condition")?;
+                walk_stmt(then_stmt, port_views, mod_name)?;
                 if let Some(e) = else_stmt {
-                    walk_stmt(e, port_inputs, mod_name)?;
+                    walk_stmt(e, port_views, mod_name)?;
                 }
                 Ok(())
             }
-            StatementKind::Case { items, .. } => {
+            StatementKind::Case { expr, items, .. } => {
+                walk_expr(expr, port_views, mod_name, "case expression")?;
                 for it in items {
-                    walk_stmt(&it.stmt, port_inputs, mod_name)?;
+                    walk_stmt(&it.stmt, port_views, mod_name)?;
                 }
                 Ok(())
             }
-            StatementKind::For { body, .. }
-            | StatementKind::While { body, .. }
-            | StatementKind::DoWhile { body, .. }
-            | StatementKind::Repeat { body, .. }
-            | StatementKind::Forever { body, .. }
-            | StatementKind::Foreach { body, .. } => walk_stmt(body, port_inputs, mod_name),
-            StatementKind::TimingControl { stmt, .. } => walk_stmt(stmt, port_inputs, mod_name),
+            StatementKind::For {
+                condition,
+                step,
+                body,
+                ..
+            } => {
+                if let Some(c) = condition {
+                    walk_expr(c, port_views, mod_name, "for condition")?;
+                }
+                for st in step {
+                    walk_expr(st, port_views, mod_name, "for step")?;
+                }
+                walk_stmt(body, port_views, mod_name)
+            }
+            StatementKind::While { condition, body }
+            | StatementKind::DoWhile { body, condition } => {
+                walk_expr(condition, port_views, mod_name, "loop condition")?;
+                walk_stmt(body, port_views, mod_name)
+            }
+            StatementKind::Repeat { count, body } => {
+                walk_expr(count, port_views, mod_name, "repeat count")?;
+                walk_stmt(body, port_views, mod_name)
+            }
+            StatementKind::Forever { body, .. } | StatementKind::Foreach { body, .. } => {
+                walk_stmt(body, port_views, mod_name)
+            }
+            StatementKind::TimingControl { control, stmt } => {
+                if let crate::ast::stmt::TimingControl::Event(ev) = control {
+                    match ev {
+                        crate::ast::stmt::EventControl::EventExpr(items) => {
+                            for item in items {
+                                walk_expr(&item.expr, port_views, mod_name, "event control")?;
+                                if let Some(iff) = &item.iff {
+                                    walk_expr(iff, port_views, mod_name, "event control iff")?;
+                                }
+                            }
+                        }
+                        crate::ast::stmt::EventControl::HierIdentifier(expr) => {
+                            walk_expr(expr, port_views, mod_name, "event control")?;
+                        }
+                        _ => {}
+                    }
+                }
+                walk_stmt(stmt, port_views, mod_name)
+            }
+            StatementKind::Wait { condition, stmt } => {
+                walk_expr(condition, port_views, mod_name, "wait condition")?;
+                walk_stmt(stmt, port_views, mod_name)
+            }
+            StatementKind::Return(Some(e)) => {
+                walk_expr(e, port_views, mod_name, "return expression")
+            }
             _ => Ok(()),
         }
     }
@@ -693,22 +943,36 @@ pub(super) fn validate_modport_writes_at_ast(
     // (2) Walk every module Definition.
     for def in defs.values() {
         if let Definition::Module(m) = def {
-            let port_inputs = module_modport_ports(m, &input_sets);
-            if port_inputs.is_empty() {
+            let port_views = module_modport_ports(m, &modport_views);
+            if port_views.is_empty() {
                 continue;
             }
             for item in &m.items {
                 match item {
                     ModuleItem::ContinuousAssign(ca) => {
-                        for (lhs, _rhs) in &ca.assignments {
-                            check_lvalue(lhs, &port_inputs, &m.name.name, "continuous assign")?;
+                        for (lhs, rhs) in &ca.assignments {
+                            check_lvalue(lhs, &port_views, &m.name.name, "continuous assign")?;
+                            walk_expr(rhs, &port_views, &m.name.name, "continuous assign")?;
                         }
                     }
                     ModuleItem::AlwaysConstruct(ac) => {
-                        walk_stmt(&ac.stmt, &port_inputs, &m.name.name)?;
+                        walk_stmt(&ac.stmt, &port_views, &m.name.name)?;
                     }
                     ModuleItem::InitialConstruct(ic) => {
-                        walk_stmt(&ic.stmt, &port_inputs, &m.name.name)?;
+                        walk_stmt(&ic.stmt, &port_views, &m.name.name)?;
+                    }
+                    ModuleItem::FinalConstruct(fc) => {
+                        walk_stmt(&fc.stmt, &port_views, &m.name.name)?;
+                    }
+                    ModuleItem::FunctionDeclaration(fd) => {
+                        for st in &fd.items {
+                            walk_stmt(st, &port_views, &m.name.name)?;
+                        }
+                    }
+                    ModuleItem::TaskDeclaration(td) => {
+                        for st in &td.items {
+                            walk_stmt(st, &port_views, &m.name.name)?;
+                        }
                     }
                     _ => {}
                 }
@@ -1111,6 +1375,21 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                 expr_reads_ident(func) || args.iter().any(expr_reads_ident) || true
             }
             ExprKind::MemberAccess { expr, .. } => expr_reads_ident(expr),
+            ExprKind::Inside { expr, ranges } => {
+                expr_reads_ident(expr) || ranges.iter().any(expr_reads_ident)
+            }
+            ExprKind::AssignmentPattern(items) => items.iter().any(|it| match it {
+                crate::ast::expr::AssignmentPatternItem::Ordered(e)
+                | crate::ast::expr::AssignmentPatternItem::Named(_, e)
+                | crate::ast::expr::AssignmentPatternItem::Typed(_, e)
+                | crate::ast::expr::AssignmentPatternItem::Default(e) => expr_reads_ident(e),
+                crate::ast::expr::AssignmentPatternItem::Keyed(k, v) => {
+                    expr_reads_ident(k) || expr_reads_ident(v)
+                }
+            }),
+            ExprKind::TypedPattern { pattern, .. } => expr_reads_ident(pattern),
+            ExprKind::StreamOp { exprs, .. } => exprs.iter().any(expr_reads_ident),
+            ExprKind::SystemCall { args, .. } => args.iter().any(expr_reads_ident),
             _ => false,
         }
     }
@@ -1118,6 +1397,9 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
         match &s.kind {
             StatementKind::BlockingAssign { rvalue, .. }
             | StatementKind::NonblockingAssign { rvalue, .. } => expr_reads_ident(rvalue),
+            StatementKind::VarDecl { declarators, .. } => declarators
+                .iter()
+                .any(|d| d.init.as_deref().is_some_and(expr_reads_ident)),
             StatementKind::If {
                 condition,
                 then_stmt,
@@ -1129,17 +1411,37 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                     || else_stmt.as_ref().is_some_and(|e| stmt_reads_ident(e))
             }
             StatementKind::Case { expr, items, .. } => {
-                expr_reads_ident(expr) || items.iter().any(|it| stmt_reads_ident(&it.stmt))
+                expr_reads_ident(expr)
+                    || items.iter().any(|it| {
+                        it.patterns.iter().any(expr_reads_ident) || stmt_reads_ident(&it.stmt)
+                    })
             }
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
                 stmts.iter().any(stmt_reads_ident)
             }
-            StatementKind::For { body, .. }
-            | StatementKind::While { body, .. }
-            | StatementKind::DoWhile { body, .. }
-            | StatementKind::Forever { body }
-            | StatementKind::Repeat { body, .. }
-            | StatementKind::Foreach { body, .. } => stmt_reads_ident(body),
+            StatementKind::For {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                init.iter().any(|fi| match fi {
+                    crate::ast::stmt::ForInit::VarDecl { init, .. } => expr_reads_ident(init),
+                    crate::ast::stmt::ForInit::Assign { rvalue, .. } => expr_reads_ident(rvalue),
+                }) || condition.as_ref().is_some_and(expr_reads_ident)
+                    || step.iter().any(expr_reads_ident)
+                    || stmt_reads_ident(body)
+            }
+            StatementKind::While { condition, body }
+            | StatementKind::DoWhile { body, condition } => {
+                expr_reads_ident(condition) || stmt_reads_ident(body)
+            }
+            StatementKind::Repeat { count, body } => {
+                expr_reads_ident(count) || stmt_reads_ident(body)
+            }
+            StatementKind::Forever { body } | StatementKind::Foreach { body, .. } => {
+                stmt_reads_ident(body)
+            }
             StatementKind::Expr(e) => expr_reads_ident(e),
             _ => false,
         }
@@ -1259,17 +1561,35 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                     }
                     StatementKind::SeqBlock { stmts, .. }
                         if matches!(
-                            stmts.first().map(|s| &s.kind),
+                            stmts
+                                .iter()
+                                .find(|s| !matches!(
+                                    s.kind,
+                                    StatementKind::VarDecl { .. }
+                                        | StatementKind::ParamDecl { .. }
+                                        | StatementKind::Typedef(_)
+                                ))
+                                .map(|s| &s.kind),
                             Some(StatementKind::TimingControl {
                                 control: TimingControl::Event(_),
                                 ..
                             })
                         ) =>
                     {
-                        for (i, st) in stmts.iter().enumerate() {
-                            if i == 0 {
-                                // the required leading event control — peel it,
-                                // its inner statement is the real body head.
+                        let mut peeled = false;
+                        for st in stmts.iter() {
+                            if !peeled
+                                && matches!(
+                                    st.kind,
+                                    StatementKind::VarDecl { .. }
+                                        | StatementKind::ParamDecl { .. }
+                                        | StatementKind::Typedef(_)
+                                )
+                            {
+                                continue;
+                            }
+                            if !peeled {
+                                peeled = true;
                                 if let StatementKind::TimingControl { stmt, .. } = &st.kind {
                                     walk_forbid(stmt, AlwaysKind::AlwaysFf)?;
                                 }

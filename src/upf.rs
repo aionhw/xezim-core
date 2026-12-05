@@ -276,12 +276,20 @@ fn is_option_word(w: &str) -> bool {
 struct Domain {
     name: String,
     elements: Vec<String>,
+    exclude_elements: Vec<String>,
     power: Option<String>,
     ground: Option<String>,
+    primary_supply_set: Option<String>,
     #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     scope: String,
     #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     file: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SupplySet {
+    power: Option<String>,
+    ground: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +338,7 @@ struct Model {
     design_top: Option<String>,
     scope: String,
     domains: Vec<Domain>,
+    supply_sets: HashMap<String, SupplySet>,
     nets: Vec<String>,
     ports: Vec<(String, String)>,
     net_of_port: HashMap<String, String>,
@@ -437,11 +446,34 @@ fn parse_upf_file(
                 if a.flags.iter().any(|f| f == "include_scope") {
                     elements.push(model.scope.clone());
                 }
+                let exclude_elements: Vec<String> = lst("exclude_elements")
+                    .iter()
+                    .map(|e| model.scoped(e))
+                    .collect();
+                // IEEE 1801 §6.11: `-supply {handle set_name}` may appear
+                // multiple times; capture `primary` handle's supply set.
+                let mut primary_supply_set: Option<String> = None;
+                let mut i = 1;
+                while i + 1 < words.len() {
+                    if words[i] == "-supply" {
+                        let pair = list(&words[i + 1]);
+                        if pair.first().map(|s| s.as_str()) == Some("primary")
+                            && let Some(ss) = pair.get(1)
+                        {
+                            primary_supply_set = Some(model.scoped(ss));
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
                 model.domains.push(Domain {
                     name: name.clone(),
                     elements,
+                    exclude_elements,
                     power: None,
                     ground: None,
+                    primary_supply_set,
                     scope: model.scope.clone(),
                     file: file_label.clone(),
                 });
@@ -481,9 +513,53 @@ fn parse_upf_file(
                     )),
                 }
             }
-            "create_supply_set"
-            | "associate_supply_set"
-            | "add_power_state"
+            "create_supply_set" => {
+                // IEEE 1801 §6.17: `create_supply_set <name> -function {power <net>} -function {ground <net>}`
+                // Scan raw words because `-function` repeats.
+                let ss_key = model.scoped(&name);
+                let mut power = None;
+                let mut ground = None;
+                let mut i = 1;
+                while i + 1 < words.len() {
+                    if words[i] == "-function" {
+                        let pair = list(&words[i + 1]);
+                        if let (Some(role), Some(net)) = (pair.first(), pair.get(1)) {
+                            let scoped_net = model.scoped(net);
+                            if !model.nets.contains(&scoped_net) {
+                                model.nets.push(scoped_net.clone());
+                            }
+                            match role.as_str() {
+                                "power" => power = Some(scoped_net),
+                                "ground" => ground = Some(scoped_net),
+                                _ => {}
+                            }
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let entry = model.supply_sets.entry(ss_key).or_default();
+                if let Some(p) = power {
+                    entry.power = Some(p);
+                }
+                if let Some(g) = ground {
+                    entry.ground = Some(g);
+                }
+            }
+            "associate_supply_set" => {
+                // IEEE 1801 §6.7: `associate_supply_set <supply_set> -handle <domain>.primary`
+                if let Some(handle) = a.opts.get("handle")
+                    && let Some((dom_name, slot)) = handle.rsplit_once('.')
+                    && slot == "primary"
+                {
+                    let ss_key = model.scoped(&name);
+                    if let Some(d) = model.domains.iter_mut().find(|d| d.name == dom_name) {
+                        d.primary_supply_set = Some(ss_key);
+                    }
+                }
+            }
+            "add_power_state"
             | "set_port_attributes"
             | "set_design_attributes"
             | "upf_version"
@@ -873,7 +949,9 @@ impl<'a> Design<'a> {
         let push = |name: &str, out: &mut Vec<String>| {
             if !inputs.iter().any(|i| i == name) {
                 let full = Self::child_path(prefix, name);
-                if !out.contains(&full) {
+                // IEEE 1801 §6.48: skip individual retained variables/signals as
+                // well as whole excluded instances.
+                if !skip.iter().any(|s| s == &full) && !out.contains(&full) {
                     out.push(full);
                 }
             }
@@ -1262,10 +1340,12 @@ fn generate(
                     Some((inst, port)) => targets.push((inst.to_string(), port.to_string())),
                     None => {
                         // whole element: all its outputs
-                        if let Some(m) = design.module_at(
-                            scope_mod,
-                            &e.split('/').map(String::from).collect::<Vec<_>>(),
-                        ) {
+                        let segs: Vec<String> = e
+                            .split('/')
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect();
+                        if let Some(m) = design.module_at(scope_mod, &segs) {
                             for p in Design::output_ports(m) {
                                 targets.push((e.clone(), p));
                             }
@@ -1283,10 +1363,12 @@ fn generate(
                 continue;
             }
             for e in &dom.elements {
-                if let Some(m) = design.module_at(
-                    scope_mod,
-                    &e.split('/').map(String::from).collect::<Vec<_>>(),
-                ) {
+                let segs: Vec<String> = e
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                if let Some(m) = design.module_at(scope_mod, &segs) {
                     for p in Design::output_ports(m) {
                         targets.push((e.clone(), p));
                     }
@@ -1294,18 +1376,31 @@ fn generate(
             }
         }
         for (inst_rel, port) in targets {
-            let key = format!("{}/{}", inst_rel, port);
+            let key = if inst_rel.is_empty() {
+                port.clone()
+            } else {
+                format!("{}/{}", inst_rel, port)
+            };
             if covered.contains(&key) {
                 continue;
             }
-            let segs: Vec<String> = inst_rel.split('/').map(String::from).collect();
-            let Some((leaf, parent_segs)) = segs.split_last() else {
+            // Resolve from `top` so `-elements {.}` (empty `inst_rel`) under
+            // a non-root scope (`/tb/dut`) isolates `dut`'s output ports on its
+            // parent `tb`'s nets (IEEE 1801 §6.41, core#328).
+            let mut full_segs: Vec<String> = scope_path.clone();
+            full_segs.extend(
+                inst_rel
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            );
+            let Some((leaf, parent_segs)) = full_segs.split_last() else {
                 continue;
             };
-            let Some(parent_mod) = design.module_at(scope_mod, parent_segs) else {
+            let Some(parent_mod) = design.module_at(top, parent_segs) else {
                 continue;
             };
-            let Some(sub_mod) = design.module_at(scope_mod, &segs) else {
+            let Some(sub_mod) = design.module_at(top, &full_segs) else {
                 continue;
             };
             let Some((_, _, hi)) = Design::instances(parent_mod)
@@ -1315,19 +1410,19 @@ fn generate(
                 continue;
             };
             let Some(actual) = Design::output_actual(parent_mod, hi, sub_mod, &port) else {
-                warnings.push(format!("isolation strategy '{}': port '{}/{}' actual is not a plain net; not simulated", iso.name, inst_rel, port));
+                warnings.push(format!("isolation strategy '{}': port '{}' actual is not a plain net; not simulated", iso.name, key));
                 continue;
             };
-            let parent_rel = if parent_segs.is_empty() {
-                actual.clone()
+            let parent_hier = if parent_segs.is_empty() {
+                actual
             } else {
-                format!("{}/{}", parent_segs.join("/"), actual)
+                format!("{}.{}", parent_segs.join("."), actual)
             };
-            covered.push(key);
+            covered.push(key.clone());
             iso_ports.push(IsoPort {
                 strategy: iso.name.clone(),
-                port_path: slash_path(&format!("{}/{}", inst_rel, port)),
-                parent: hier(&parent_rel),
+                port_path: slash_path(&key),
+                parent: parent_hier,
                 clamp: clamp.clone(),
                 signal: sig_h.clone(),
                 active,
@@ -1373,7 +1468,15 @@ fn generate(
 
     // Power domains: state, corruption, messages.
     for dom in &model.domains {
-        let (Some(pw), Some(gd)) = (&dom.power, &dom.ground) else {
+        let ss = dom.primary_supply_set.as_deref().and_then(|k| {
+            model
+                .supply_sets
+                .get(k)
+                .or_else(|| k.rsplit_once('/').and_then(|(_, b)| model.supply_sets.get(b)))
+        });
+        let dom_pw = dom.power.as_ref().or_else(|| ss.and_then(|s| s.power.as_ref()));
+        let dom_gd = dom.ground.as_ref().or_else(|| ss.and_then(|s| s.ground.as_ref()));
+        let (Some(pw), Some(gd)) = (dom_pw, dom_gd) else {
             report.push(format!(
                 "power domain {}: no primary supplies (always on)",
                 dom.name
@@ -1382,6 +1485,13 @@ fn generate(
         };
         let pd = format!("upf_pd__{}", mangle(&dom.name));
         items.push_str(&format!("  wire {} = {} & {};\n", pd, sup(pw), sup(gd)));
+        let mut dom_skip = retained.clone();
+        for ex in &dom.exclude_elements {
+            let ex_h = hier(ex);
+            if !dom_skip.contains(&ex_h) {
+                dom_skip.push(ex_h);
+            }
+        }
         let mut targets: Vec<String> = Vec::new();
         for e in &dom.elements {
             let segs: Vec<String> = e
@@ -1393,7 +1503,7 @@ fn generate(
             match design.module_at(scope_mod, &segs) {
                 Some(m) => {
                     let prefix = hier(e);
-                    design.corruptible(m, &prefix, &retained, &mut targets, 0);
+                    design.corruptible(m, &prefix, &dom_skip, &mut targets, 0);
                 }
                 None => warnings.push(format!(
                     "power domain '{}': element '{}' not found",
@@ -1469,10 +1579,15 @@ fn generate(
     }
 
     // UPF package: supply functions write the top module's state hierarchically.
+    let known_supplies = if nets.is_empty() {
+        "none".to_string()
+    } else {
+        nets.join(", ")
+    };
     let mut pkg = String::new();
     pkg.push_str("package UPF;\n");
     pkg.push_str(
-        "  function automatic int upf_apply(string path, bit on, real v);\n    case (path)\n",
+        "  function automatic int upf_apply(string fn_name, string path, bit on, real v);\n    case (path)\n",
     );
     for n in &nets {
         let s = sup(n);
@@ -1485,10 +1600,13 @@ fn generate(
             s = s
         ));
     }
-    pkg.push_str("      default: begin $display(\"[UPF] Time: %0t, unknown supply '%s'\", $time, path); return 0; end\n    endcase\n    return 1;\n  endfunction\n");
-    pkg.push_str("  function automatic int supply_on(string path, real value = 1.0);\n    $display(\"[UPF] Time: %0t, Supply ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return upf_apply(path, 1'b1, value);\n  endfunction\n");
-    pkg.push_str("  function automatic int supply_partial_on(string path, real value = 1.0);\n    $display(\"[UPF] Time: %0t, Supply PARTIAL_ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return upf_apply(path, 1'b1, value);\n  endfunction\n");
-    pkg.push_str("  function automatic int supply_off(string path);\n    $display(\"[UPF] Time: %0t, Supply OFF applied on '%s'\", $time, path);\n    return upf_apply(path, 1'b0, 0.0);\n  endfunction\n");
+    pkg.push_str(&format!(
+        "      default: begin $error(\"[UPF] %s: unknown supply '%s' (known supplies: {})\", fn_name, path); return 0; end\n    endcase\n    return 1;\n  endfunction\n",
+        sv_str(&known_supplies)
+    ));
+    pkg.push_str("  function automatic int supply_on(string path, real value = 1.0);\n    if (!upf_apply(\"supply_on\", path, 1'b1, value)) return 0;\n    $display(\"[UPF] Time: %0t, Supply ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return 1;\n  endfunction\n");
+    pkg.push_str("  function automatic int supply_partial_on(string path, real value = 1.0);\n    if (!upf_apply(\"supply_partial_on\", path, 1'b1, value)) return 0;\n    $display(\"[UPF] Time: %0t, Supply PARTIAL_ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return 1;\n  endfunction\n");
+    pkg.push_str("  function automatic int supply_off(string path);\n    if (!upf_apply(\"supply_off\", path, 1'b0, 0.0)) return 0;\n    $display(\"[UPF] Time: %0t, Supply OFF applied on '%s'\", $time, path);\n    return 1;\n  endfunction\n");
     pkg.push_str("  function automatic int get_supply_on_state(string path);\n    case (path)\n");
     for n in &nets {
         pkg.push_str(&format!(
@@ -1743,6 +1861,176 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
             glue.items.contains("force u_m.u_b.q = 'x;"),
             "{}",
             glue.items
+        );
+    }
+
+    /// IEEE 1801 Annex G (core#326): unknown supply paths must report `$error`
+    /// naming the function, path and known supply nets, without printing an
+    /// "applied" message.
+    #[test]
+    fn unknown_supply_emits_error_before_applied_message() {
+        let glue = glue_for(DESIGN, "top", ROOT_UPF, None);
+        assert!(
+            glue.package.contains("$error(\"[UPF] %s: unknown supply '%s' (known supplies:"),
+            "{}",
+            glue.package
+        );
+        assert!(
+            glue.package.contains("if (!upf_apply(\"supply_off\", path, 1'b0, 0.0)) return 0;"),
+            "{}",
+            glue.package
+        );
+        assert!(
+            glue.package.contains("if (!upf_apply(\"supply_on\", path, 1'b1, value)) return 0;"),
+            "{}",
+            glue.package
+        );
+        assert!(
+            glue.package
+                .contains("if (!upf_apply(\"supply_partial_on\", path, 1'b1, value)) return 0;"),
+            "{}",
+            glue.package
+        );
+    }
+
+    /// IEEE 1801 §6.17, §6.11 (core#327): `create_supply_set` + `create_power_domain
+    /// -supply {primary SS}` + `-exclude_elements` binds primary supplies and
+    /// excludes named sub-instances from the parent domain's corruption set.
+    #[test]
+    fn supply_set_primary_and_exclude_elements_drive_domain_corruption() {
+        let design = "
+module blk(input logic clk, input logic [3:0] d, output logic [3:0] q);
+  always @(posedge clk) q <= d;
+endmodule
+module top;
+  logic clk = 0; logic [3:0] d = 4'h5; logic [3:0] qa, qs;
+  blk u_aon(.clk(clk), .d(d), .q(qa));
+  blk u_sw (.clk(clk), .d(d), .q(qs));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_supply_port VDD -direction in
+create_supply_port VSS -direction in
+create_supply_port VDD_SW -direction in
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+connect_supply_net VDD_SW -ports {VDD_SW}
+create_supply_set SS_AON -function {power VDD} -function {ground VSS}
+create_supply_set SS_SW  -function {power VDD_SW} -function {ground VSS}
+create_power_domain PD_AON -elements {.} -exclude_elements {u_sw} -supply {primary SS_AON}
+create_power_domain PD_SW  -elements {u_sw} -supply {primary SS_SW}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            !glue.report.iter().any(|r| r.contains("no primary supplies")),
+            "domains must bind primary supplies from supply sets: {:?}",
+            glue.report
+        );
+        assert!(
+            glue.items.contains("wire upf_pd__PD_SW = upf__VDD_SW & upf__VSS;"),
+            "{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force u_sw.q = 'x;"),
+            "{}",
+            glue.items
+        );
+        // u_sw must be excluded from PD_AON's corruption block.
+        let aon_report = glue
+            .report
+            .iter()
+            .find(|r| r.starts_with("power domain PD_AON:"))
+            .expect("PD_AON report");
+        assert!(aon_report.contains("power VDD, ground VSS"), "{aon_report}");
+    }
+
+    /// IEEE 1801 §6.41 (core#328): `set_isolation -applies_to outputs` on a
+    /// domain created with `-elements {.}` isolates the scope instance's output
+    /// ports onto its parent's nets.
+    #[test]
+    fn root_dot_domain_isolation_clamps_scope_outputs() {
+        let design = "
+module core(input logic clk, input logic iso, input logic [3:0] d, output logic [3:0] q, output logic v);
+  always @(posedge clk) begin q <= d; v <= 1'b1; end
+endmodule
+module tb;
+  logic clk = 0, iso = 0; logic [3:0] d = 4'h5; logic [3:0] q; logic v;
+  core dut(.clk(clk), .iso(iso), .d(d), .q(q), .v(v));
+endmodule
+";
+        let upf = "
+set_design_top core
+create_power_domain PD -elements {.}
+create_supply_port VDD -domain PD -direction in
+create_supply_net VDD -domain PD
+connect_supply_net VDD -ports {VDD}
+create_supply_port VSS -domain PD -direction in
+create_supply_net VSS -domain PD
+connect_supply_net VSS -ports {VSS}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_for(design, "tb", upf, Some("/tb/dut"));
+        for want in [
+            "force q = '0;",
+            "force v = '0;",
+            "Isolation enabled (strategy iso0) on port '/tb/dut/q', clamp 0",
+            "Isolation enabled (strategy iso0) on port '/tb/dut/v', clamp 0",
+        ] {
+            assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
+        }
+    }
+
+    /// IEEE 1801 §6.48 (core#329): a leaf variable named by `set_retention
+    /// -elements {u_ret/r}` is excluded from corruption while siblings are not.
+    #[test]
+    fn retention_exempts_individual_leaf_variable() {
+        let design = "
+module ret_reg(input logic clk, input logic we, input logic [3:0] d, output logic [3:0] q);
+  logic [3:0] r; logic [7:0] w;
+  always_ff @(posedge clk) begin if (we) r <= d; w <= 8'hff; end
+  assign q = r;
+endmodule
+module dut(input logic clk, input logic we, input logic [3:0] d, output logic [3:0] q);
+  ret_reg u_ret(.clk(clk), .we(we), .d(d), .q(q));
+endmodule
+module tb;
+  logic clk = 0, we = 0; logic [3:0] d = 0, q;
+  dut u(.clk(clk), .we(we), .d(d), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top dut
+create_power_domain PD_SW -elements {u_ret}
+create_supply_net VDD_SW -domain PD_SW
+create_supply_net VSS -domain PD_SW
+set_domain_supply_net PD_SW -primary_power_net VDD_SW -primary_ground_net VSS
+set_retention ret0 -domain PD_SW -elements {u_ret/r}
+";
+        let glue = glue_for(design, "tb", upf, Some("/tb/u"));
+        assert!(
+            !glue.items.contains("force u.u_ret.r = 'x;"),
+            "retained leaf r must not be corrupted:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force u.u_ret.w = 'x;"),
+            "sibling w must still be corrupted:\n{}",
+            glue.items
+        );
+        let sw_report = glue
+            .report
+            .iter()
+            .find(|r| r.starts_with("power domain PD_SW:"))
+            .expect("PD_SW report");
+        assert!(
+            sw_report.contains("2 corruptible signals, retention exempt: u.u_ret.r"),
+            "{sw_report}"
         );
     }
 }

@@ -46,16 +46,18 @@ impl<'a> Parser<'a> {
             if stmt_starter {
                 let label = self.parse_identifier();
                 self.expect(TokenKind::Colon);
-                let inner = self.parse_statement();
-                // `begin`/`fork` host their own name (`begin : L`), so leave
-                // them to that path. A prefix label on a loop/case/if has no
-                // host node, so wrap the statement in a named block. This makes
-                // `disable <label>` (§9.6.2 / §12.7) resume AFTER the labelled
-                // statement — e.g. a labelled loop exits and control continues
-                // past it, instead of the whole process terminating.
-                if matches!(after_colon, TokenKind::KwBegin | TokenKind::KwFork) {
-                    return inner;
+                // §9.3.5: a statement label before `begin` or `fork` names
+                // that block (and is validated against any trailing end label),
+                // and cannot be combined with a `: block_name` on the same
+                // `begin`/`fork`. A prefix label on any other statement wraps
+                // it in a named SeqBlock so `disable <label>` resumes after it.
+                if after_colon == TokenKind::KwBegin {
+                    return self.parse_seq_block_with_label(Some(label));
                 }
+                if after_colon == TokenKind::KwFork {
+                    return self.parse_par_block_with_label(Some(label));
+                }
+                let inner = self.parse_statement();
                 let span = self.span_from(start);
                 return Statement::new(
                     StatementKind::SeqBlock {
@@ -95,31 +97,66 @@ impl<'a> Parser<'a> {
                 let is_local = self.at(TokenKind::KwLocalparam);
                 let decl = self.parse_parameter_decl_stmt();
                 let span = self.span_from(start);
-                if let crate::ast::decl::ParameterKind::Data {
-                    data_type,
-                    assignments,
-                } = decl.kind
-                {
-                    let declarators: Vec<VarDeclarator> = assignments
-                        .into_iter()
-                        .map(|a| VarDeclarator {
-                            decl: crate::ast::binding::Bound::UNSET,
-                            name: a.name,
-                            dimensions: a.dimensions,
-                            init: a.init.map(Box::new),
-                            span: a.span,
-                        })
-                        .collect();
-                    return Statement::new(
-                        StatementKind::ParamDecl {
-                            is_local,
-                            data_type,
-                            declarators,
-                        },
-                        span,
-                    );
+                match decl.kind {
+                    crate::ast::decl::ParameterKind::Data {
+                        data_type,
+                        assignments,
+                    } => {
+                        let declarators: Vec<VarDeclarator> = assignments
+                            .into_iter()
+                            .map(|a| VarDeclarator {
+                                decl: crate::ast::binding::Bound::UNSET,
+                                name: a.name,
+                                dimensions: a.dimensions,
+                                init: a.init.map(Box::new),
+                                span: a.span,
+                            })
+                            .collect();
+                        return Statement::new(
+                            StatementKind::ParamDecl {
+                                is_local,
+                                data_type,
+                                declarators,
+                            },
+                            span,
+                        );
+                    }
+                    crate::ast::decl::ParameterKind::Type { assignments } => {
+                        let mut tds: Vec<Statement> = assignments
+                            .into_iter()
+                            .filter_map(|a| {
+                                let dt = a.init?;
+                                Some(Statement::new(
+                                    StatementKind::Typedef(Box::new(
+                                        crate::ast::decl::TypedefDeclaration {
+                                            data_type: dt,
+                                            name: a.name,
+                                            dimensions: Vec::new(),
+                                            span: a.span,
+                                            forward: false,
+                                            forward_kind:
+                                                crate::ast::decl::ForwardTypedefKind::None,
+                                            iface_selects: Vec::new(),
+                                            decl: crate::ast::binding::Bound::UNSET,
+                                        },
+                                    )),
+                                    a.span,
+                                ))
+                            })
+                            .collect();
+                        return match tds.len() {
+                            0 => Statement::new(StatementKind::Null, span),
+                            1 => tds.pop().unwrap(),
+                            _ => Statement::new(
+                                StatementKind::SeqBlock {
+                                    name: None,
+                                    stmts: tds.into(),
+                                },
+                                span,
+                            ),
+                        };
+                    }
                 }
-                return Statement::new(StatementKind::Null, span);
             }
             TokenKind::KwRandcase => self.parse_randcase(),
             TokenKind::KwRandsequence => self.parse_randsequence(),
@@ -1194,14 +1231,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_seq_block(&mut self) -> Statement {
+        self.parse_seq_block_with_label(None)
+    }
+
+    fn parse_seq_block_with_label(&mut self, prefix_label: Option<crate::ast::Identifier>) -> Statement {
         let start = self.current_span().start;
-        let prefixed = self.after_block_label();
         self.expect(TokenKind::KwBegin);
-        let name = if self.eat(TokenKind::Colon).is_some() {
+        let block_name = if self.eat(TokenKind::Colon).is_some() {
             Some(self.parse_identifier())
         } else {
             None
         };
+        if let (Some(_), Some(bn)) = (&prefix_label, &block_name) {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                format!(
+                    "statement label and block name '{}' cannot both be specified on the same begin block (IEEE 1800-2023 §9.3.5)",
+                    bn.name
+                ),
+                bn.span,
+            ));
+        }
+        let name = block_name.or(prefix_label);
         let mut stmts = Vec::new();
         self.push_let_scope();
         while !self.at(TokenKind::KwEnd) && !self.at(TokenKind::Eof) {
@@ -1216,9 +1266,7 @@ impl<'a> Parser<'a> {
                 let _ = self.parse_block_end_label_checked(&n.name);
             }
             None => {
-                if let Some(l) = self.parse_end_label()
-                    && !prefixed
-                {
+                if let Some(l) = self.parse_end_label() {
                     self.unnamed_block_end_label(&l);
                 }
             }
@@ -1233,14 +1281,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_par_block(&mut self) -> Statement {
+        self.parse_par_block_with_label(None)
+    }
+
+    fn parse_par_block_with_label(&mut self, prefix_label: Option<crate::ast::Identifier>) -> Statement {
         let start = self.current_span().start;
-        let prefixed = self.after_block_label();
         self.expect(TokenKind::KwFork);
-        let name = if self.eat(TokenKind::Colon).is_some() {
+        let block_name = if self.eat(TokenKind::Colon).is_some() {
             Some(self.parse_identifier())
         } else {
             None
         };
+        if let (Some(_), Some(bn)) = (&prefix_label, &block_name) {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                format!(
+                    "statement label and block name '{}' cannot both be specified on the same fork block (IEEE 1800-2023 §9.3.5)",
+                    bn.name
+                ),
+                bn.span,
+            ));
+        }
+        let name = block_name.or(prefix_label);
         let mut stmts = Vec::new();
         self.push_let_scope();
         while !self.at_any(&[
@@ -1273,9 +1334,7 @@ impl<'a> Parser<'a> {
                 let _ = self.parse_block_end_label_checked(&n.name);
             }
             None => {
-                if let Some(l) = self.parse_end_label()
-                    && !prefixed
-                {
+                if let Some(l) = self.parse_end_label() {
                     self.unnamed_block_end_label(&l);
                 }
             }

@@ -777,7 +777,7 @@ pub(super) fn inline_instantiation_items(
                     sub_mod.items(),
                     &inst_prefix,
                     &mut port_map,
-                    &mut elab.alias_groups,
+                    elab,
                 );
                 // Short-circuit: gated_clk_cell is a passthrough whose body is
                 // `assign clk_out = clk_in;` plus dead enable logic. Inlining
@@ -1398,7 +1398,27 @@ pub(super) fn inline_instantiation_items(
                                         for assign in assignments {
                                             // §6.20.2: seed each typed element
                                             // before folding dependent body constants.
-                                            if !assign.dimensions.is_empty() {
+                                            let td_dims = if assign.dimensions.is_empty() {
+                                                typedef_array_dims(data_type, elab_ro).or_else(|| {
+                                                    // §6.20.2: the body typedef may not be bound
+                                                    // yet in this seed pass — read its declaration.
+                                                    let DataType::TypeReference { name, .. } = data_type else {
+                                                        return None;
+                                                    };
+                                                    effective_items.iter().map(|c| &**c).find_map(|item| {
+                                                        let ModuleItem::TypedefDeclaration(td) = item else {
+                                                            return None;
+                                                        };
+                                                        (td.name.name == name.name.name && !td.dimensions.is_empty()).then(|| {
+                                                            normalize_unpacked_dims_env(&td.dimensions, local_map, &elab_ro.typedef_types)
+                                                        })
+                                                    })
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            if !assign.dimensions.is_empty() || td_dims.is_some() {
+                                                let dims = td_dims.as_deref().unwrap_or(&assign.dimensions);
                                                 let override_expr =
                                                     ovr_exprs.get(&assign.name.name);
                                                 let init = override_expr.or(assign.init.as_ref());
@@ -1443,7 +1463,7 @@ pub(super) fn inline_instantiation_items(
                                                 if let Some(values) = array_params::elements(
                                                     elab_ro,
                                                     &assign.name.name,
-                                                    &assign.dimensions,
+                                                    dims,
                                                     init,
                                                     packed,
                                                     elem_dt,
@@ -1821,9 +1841,13 @@ pub(super) fn inline_instantiation_items(
                     .collect();
                 let mut prev_local_types =
                     Some(CONST_FN_LOCAL_TYPES.with(|c| c.replace(Some(header_types))));
+                let mut prev_local_dims = Some(CONST_FN_LOCAL_DIMS.with(|c| c.replace(None)));
                 let _local_types = scopeguard_lite(move || {
                     if let Some(prev) = prev_local_types.take() {
                         CONST_FN_LOCAL_TYPES.with(|c| *c.borrow_mut() = prev);
+                    }
+                    if let Some(prev) = prev_local_dims.take() {
+                        CONST_FN_LOCAL_DIMS.with(|c| *c.borrow_mut() = prev);
                     }
                 });
                 // Its own functions, not the `$unit` ones injected into it.
@@ -1959,7 +1983,13 @@ pub(super) fn inline_instantiation_items(
                             // parameter is OVERRIDDEN: the override arrives as a single
                             // packed value, so without slicing it here no element ever
                             // gets a value and `A[i]` reads 0.
-                            if !assign.dimensions.is_empty() {
+                            let td_dims = if assign.dimensions.is_empty() {
+                                typedef_array_dims(data_type, elab)
+                            } else {
+                                None
+                            };
+                            if !assign.dimensions.is_empty() || td_dims.is_some() {
+                                let dims = td_dims.as_deref().unwrap_or(&assign.dimensions);
                                 // The initializer of an override is evaluated in the
                                 // parent; a default uses preceding header parameters.
                                 let actual = ovr_exprs.get(&assign.name.name);
@@ -1973,7 +2003,7 @@ pub(super) fn inline_instantiation_items(
                                     &sub_local_params
                                 };
                                 if let Some(array) = array_params::compute(
-                                    elab, &inst_prefix, &assign.name.name, &assign.dimensions,
+                                    elab, &inst_prefix, &assign.name.name, dims,
                                     init, override_val, data_type, &sub_local_params, init_params,
                                 ) {
                                     array.bind_local(&assign.name.name, &mut sub_local_params);
@@ -2519,6 +2549,8 @@ pub(super) fn inline_instantiation_items(
                     if !body_declares {
                         break;
                     }
+                    let mut local_dims: HashMap<String, Vec<crate::ast::types::UnpackedDimension>> =
+                        HashMap::default();
                     for it in body_items.iter().map(|c| &**c) {
                         if let ModuleItem::TypedefDeclaration(td) = it {
                             let resolved_dt = if let Some(res) =
@@ -2542,6 +2574,9 @@ pub(super) fn inline_instantiation_items(
                                 td.data_type.clone()
                             };
                             local_types.insert(td.name.name.clone(), resolved_dt);
+                            if !td.dimensions.is_empty() {
+                                local_dims.insert(td.name.name.clone(), td.dimensions.clone());
+                            }
                         }
                     }
                     // 2. Parameters from module items
@@ -2551,6 +2586,7 @@ pub(super) fn inline_instantiation_items(
                     let mut fn_types = local_types.clone();
                     fn_types.extend(type_overrides.iter().cloned());
                     CONST_FN_LOCAL_TYPES.with(|c| *c.borrow_mut() = Some(fn_types));
+                    CONST_FN_LOCAL_DIMS.with(|c| *c.borrow_mut() = Some(local_dims));
                     add_params_from_items(
                         sub_mod.items(),
                         &mut sub_local_params,
@@ -2626,9 +2662,27 @@ pub(super) fn inline_instantiation_items(
                         continue;
                     };
                     for assign in assignments {
-                        if assign.dimensions.is_empty() {
+                        let td_dims = if assign.dimensions.is_empty() {
+                            typedef_array_dims(data_type, elab).or_else(|| {
+                                let DataType::TypeReference { name, .. } = data_type else {
+                                    return None;
+                                };
+                                sub_mod.items().iter().find_map(|item| {
+                                    let ModuleItem::TypedefDeclaration(td) = item else {
+                                        return None;
+                                    };
+                                    (td.name.name == name.name.name && !td.dimensions.is_empty()).then(|| {
+                                        normalize_unpacked_dims_env(&td.dimensions, &sub_local_params, &elab.typedef_types)
+                                    })
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        if assign.dimensions.is_empty() && td_dims.is_none() {
                             continue;
                         }
+                        let dims = td_dims.as_deref().unwrap_or(&assign.dimensions);
                         let snapshot = sub_local_params.clone();
                         let override_expr = ovr_exprs.get(&assign.name.name);
                         let init = override_expr.or(assign.init.as_ref());
@@ -2649,7 +2703,7 @@ pub(super) fn inline_instantiation_items(
                             elab,
                             &inst_prefix,
                             &assign.name.name,
-                            &assign.dimensions,
+                            dims,
                             init,
                             packed,
                             inlined.as_ref().unwrap_or(data_type),

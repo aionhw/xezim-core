@@ -75,3 +75,103 @@ fn a_conditional_in_a_define_body_is_not_split() {
         norm(&out)
     );
 }
+
+#[test]
+fn sv2023_ifdef_boolean_expressions() {
+    let src = "\
+`define A
+module top;
+  initial begin
+`ifdef (A)
+    keep_paren_a();
+`endif
+`ifdef (!B)
+    keep_not_b();
+`endif
+`ifdef (A && !B)
+    keep_and_not();
+`else
+    drop_else();
+`endif
+`ifdef(A && !B)
+    keep_no_space();
+`endif
+`ifdef (A || B)
+    keep_or();
+`endif
+`ifndef (A && B)
+    keep_ifndef_expr();
+`endif
+`ifdef (A && B)
+    drop_if();
+`elsif (B -> A)
+    keep_elsif_implies();
+`endif
+`ifdef (A <-> !B)
+    keep_equiv();
+`endif
+`ifdef ((B || A) && !(B || C))
+    keep_nested();
+`endif
+`ifdef (A || B && C)
+    keep_prec();
+`endif
+`ifdef (A && !B) // trailing comment
+    keep_trailing_comment();
+`endif
+`ifdef (A /* inner */ && !B) /* trailing block */
+    keep_block_comment();
+`endif
+    static `ifdef (A && !B) local `endif bit x;
+  end
+endmodule
+";
+    let out = norm(&preprocess(src));
+    for expected in [
+        "keep_paren_a",
+        "keep_not_b",
+        "keep_and_not",
+        "keep_no_space",
+        "keep_or",
+        "keep_ifndef_expr",
+        "keep_elsif_implies",
+        "keep_equiv",
+        "keep_nested",
+        "keep_prec",
+        "keep_trailing_comment",
+        "keep_block_comment",
+        "static local bit x",
+    ] {
+        assert!(out.contains(expected), "missing `{expected}` in {out:?}");
+    }
+    for forbidden in ["drop_else", "drop_if", "(A && B)"] {
+        assert!(!out.contains(forbidden), "unexpected `{forbidden}` in {out:?}");
+    }
+}
+
+#[test]
+fn sv2023_ifdef_right_assoc_implies_and_invalid_exprs() {
+    // IEEE 1800-2023 §22.6 / Table 11-2: `->` is right-associative, so
+    // `A -> B -> B` == `A -> (B -> B)` == true when A is defined and B is not.
+    // Unclosed or malformed expressions safely evaluate to false.
+    let src = "\
+`define A
+`ifdef (A -> B -> B)
+keep_right_assoc();
+`endif
+`ifdef (A
+drop_unclosed();
+`endif
+`ifdef ()
+drop_empty();
+`endif
+`ifdef (A B)
+drop_trailing_garbage();
+`endif
+";
+    let out = norm(&preprocess(src));
+    assert!(out.contains("keep_right_assoc"), "got: {out:?}");
+    for forbidden in ["drop_unclosed", "drop_empty", "drop_trailing_garbage"] {
+        assert!(!out.contains(forbidden), "unexpected `{forbidden}` in {out:?}");
+    }
+}

@@ -297,6 +297,114 @@ fn directive_word(line: &str, kw: &str) -> bool {
             .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '$')
 }
 
+/// Recursive-descent evaluator for IEEE 1800-2023 §22.6 conditional directive
+/// boolean expressions: `( text_macro_expression )` with `!`, `&&`, `||`,
+/// `->`, and `<->`.
+struct CondExprParser<'a> {
+    pp: &'a Preprocessor,
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> CondExprParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.s[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        loop {
+            let trimmed = self.rest().trim_start();
+            self.pos = self.s.len() - trimmed.len();
+            if self.rest().starts_with("//") {
+                self.pos = self.s.len();
+                break;
+            }
+            if self.rest().starts_with("/*") {
+                if let Some(end) = self.rest()[2..].find("*/") {
+                    self.pos += 2 + end + 2;
+                    continue;
+                }
+                self.pos = self.s.len();
+                break;
+            }
+            break;
+        }
+    }
+
+    fn eat(&mut self, pat: &str) -> bool {
+        self.skip_ws();
+        if self.rest().starts_with(pat) {
+            self.pos += pat.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_equiv(&mut self) -> Option<bool> {
+        let lhs = self.parse_or()?;
+        if self.eat("<->") {
+            let rhs = self.parse_equiv()?;
+            Some(lhs == rhs)
+        } else if self.eat("->") {
+            let rhs = self.parse_equiv()?;
+            Some(!lhs || rhs)
+        } else {
+            Some(lhs)
+        }
+    }
+
+    fn parse_or(&mut self) -> Option<bool> {
+        let mut lhs = self.parse_and()?;
+        while self.eat("||") {
+            let rhs = self.parse_and()?;
+            lhs = lhs || rhs;
+        }
+        Some(lhs)
+    }
+
+    fn parse_and(&mut self) -> Option<bool> {
+        let mut lhs = self.parse_unary()?;
+        while self.eat("&&") {
+            let rhs = self.parse_unary()?;
+            lhs = lhs && rhs;
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<bool> {
+        if self.eat("!") {
+            Some(!self.parse_unary()?)
+        } else {
+            self.parse_primary()
+        }
+    }
+
+    fn parse_primary(&mut self) -> Option<bool> {
+        if self.eat("(") {
+            let val = self.parse_equiv()?;
+            if !self.eat(")") {
+                return None;
+            }
+            Some(val)
+        } else {
+            self.skip_ws();
+            let ident: usize = self
+                .rest()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                .map(|c| c.len_utf8())
+                .sum();
+            if ident == 0 {
+                return None;
+            }
+            let name = &self.rest()[..ident];
+            self.pos += ident;
+            Some(self.pp.is_defined(name))
+        }
+    }
+}
+
 pub(crate) const COMPILER_DIRECTIVES: &[&str] = &[
     "define",
     "undef",
@@ -1186,6 +1294,23 @@ impl Preprocessor {
         result
     }
 
+    /// IEEE 1800-2023 §22.6: evaluate a conditional directive operand—either a
+    /// single `text_macro_identifier` or a parenthesized boolean expression
+    /// `( text_macro_expression )` with `!`, `&&`, `||`, `->`, and `<->`.
+    fn eval_conditional_arg(&self, arg: &str) -> bool {
+        let s = arg.trim();
+        if s.starts_with('(') {
+            let mut p = CondExprParser { pp: self, s, pos: 0 };
+            let Some(val) = p.parse_equiv() else {
+                return false;
+            };
+            p.skip_ws();
+            return p.pos == s.len() && val;
+        }
+        let name = s.split_whitespace().next().unwrap_or(s);
+        self.is_defined(name)
+    }
+
     /// Length of a conditional-compilation directive at the start of `s`
     /// (including the backtick), and whether it takes a macro-name argument.
     /// Requires a word boundary after the keyword so `\`endiff` / `\`elsewhere`
@@ -1354,11 +1479,31 @@ impl Preprocessor {
                         if takes_name {
                             let rest = &line[j..];
                             j += rest.len() - rest.trim_start().len();
-                            j += line[j..]
-                                .chars()
-                                .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
-                                .map(|ch| ch.len_utf8())
-                                .sum::<usize>();
+                            if line[j..].starts_with('(') && !directive_word(&line[i..], "`undef")
+                            {
+                                // IEEE 1800-2023 §22.6: keep parenthesized boolean
+                                // condition attached to `ifdef/`ifndef/`elsif.
+                                let mut depth = 0usize;
+                                for ch in line[j..].chars() {
+                                    j += ch.len_utf8();
+                                    match ch {
+                                        '(' => depth += 1,
+                                        ')' => {
+                                            depth -= 1;
+                                            if depth == 0 {
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            } else {
+                                j += line[j..]
+                                    .chars()
+                                    .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+                                    .map(|ch| ch.len_utf8())
+                                    .sum::<usize>();
+                            }
                         }
                         let before = &line[seg..i];
                         if !before.trim().is_empty() {
@@ -1603,11 +1748,8 @@ impl Preprocessor {
             }
 
             if directive_word(trimmed, "`ifdef") {
-                let name = trimmed[6..].trim();
-                // Strip trailing // comments from ifdef macro name
-                let name = name.split_whitespace().next().unwrap_or(name);
                 let parent_active = ifdef_stack.iter().all(|s| s.active);
-                let active = parent_active && self.is_defined(name);
+                let active = parent_active && self.eval_conditional_arg(&trimmed[6..]);
                 ifdef_stack.push(IfdefState {
                     parent_active,
                     branch_taken: active,
@@ -1618,10 +1760,8 @@ impl Preprocessor {
             }
 
             if directive_word(trimmed, "`ifndef") {
-                let name = trimmed[7..].trim();
-                let name = name.split_whitespace().next().unwrap_or(name);
                 let parent_active = ifdef_stack.iter().all(|s| s.active);
-                let active = parent_active && !self.is_defined(name);
+                let active = parent_active && !self.eval_conditional_arg(&trimmed[7..]);
                 ifdef_stack.push(IfdefState {
                     parent_active,
                     branch_taken: active,
@@ -1632,13 +1772,11 @@ impl Preprocessor {
             }
 
             if directive_word(trimmed, "`elsif") {
-                let name = trimmed[6..].trim();
-                let name = name.split_whitespace().next().unwrap_or(name);
                 if let Some(last) = ifdef_stack.last_mut() {
                     if !last.parent_active || last.branch_taken {
                         last.active = false;
                     } else {
-                        let active = self.is_defined(name);
+                        let active = self.eval_conditional_arg(&trimmed[6..]);
                         last.active = active;
                         if active {
                             last.branch_taken = true;

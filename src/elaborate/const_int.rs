@@ -1,5 +1,134 @@
 use super::*;
 
+/// True when `e` references any identifier not resolvable in `params` (or the
+/// active package/fallback parameter tables), so constant evaluators that
+/// default missing identifiers to 0 (like `eval_const_expr_val_env` in
+/// `$clog2`) do not fold dependent expressions.
+fn expr_has_unbound_ident<P: ParamLookup>(e: &Expression, params: Option<&P>) -> bool {
+    match &e.kind {
+        ExprKind::Ident(h) => {
+            if h.path.is_empty() {
+                return false;
+            }
+            let name = h.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
+            let scoped = (h.path.len() >= 2)
+                .then(|| format!("{}::{}", h.path[h.path.len() - 2].name.name, name));
+            let dotted = (h.path.len() >= 2)
+                .then(|| const_parameter_path(e, params))
+                .flatten();
+            let found_in_params = params.is_some_and(|p| {
+                scoped.as_deref().is_some_and(|k| p.get(k).is_some())
+                    || dotted.as_deref().is_some_and(|k| p.get(k).is_some())
+                    || p.get(name).is_some()
+                    || (h.path.len() > 1 && p.get(&h.path[0].name.name).is_some())
+            });
+            if found_in_params {
+                return false;
+            }
+            let found_in_pkg = CONST_FN_PACKAGE.with(|c| {
+                let pkg = c.borrow().clone();
+                pkg.is_some_and(|pkg| {
+                    let qual = format!("{pkg}::{name}");
+                    let dot = format!("{pkg}.{name}");
+                    params.is_some_and(|p| p.get(&qual).is_some() || p.get(&dot).is_some())
+                        || param_fallback_get(&qual).is_some()
+                        || param_fallback_get(&dot).is_some()
+                })
+            });
+            if found_in_pkg || param_fallback_get(name).is_some() {
+                return false;
+            }
+            true
+        }
+        ExprKind::Paren(inner) => expr_has_unbound_ident(inner, params),
+        ExprKind::Unary { operand, .. } => expr_has_unbound_ident(operand, params),
+        ExprKind::Binary { left, right, .. } => {
+            expr_has_unbound_ident(left, params) || expr_has_unbound_ident(right, params)
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            expr_has_unbound_ident(condition, params)
+                || expr_has_unbound_ident(then_expr, params)
+                || expr_has_unbound_ident(else_expr, params)
+        }
+        ExprKind::Concatenation(parts) => parts.iter().any(|p| expr_has_unbound_ident(p, params)),
+        ExprKind::Replication { count, exprs } => {
+            expr_has_unbound_ident(count, params)
+                || exprs.iter().any(|p| expr_has_unbound_ident(p, params))
+        }
+        ExprKind::Call { func, args } => {
+            expr_has_unbound_ident(func, params)
+                || args.iter().any(|a| expr_has_unbound_ident(a, params))
+        }
+        ExprKind::SystemCall { name, args } => {
+            // §20.6.2 / §20.7: array and type query system functions take a
+            // variable, array, or type name as arg 0 (resolved via ARRAYS_TLS /
+            // DECL_VAR_TLS / typedefs, not `params`); only check any subsequent
+            // dimension expression args.
+            if matches!(
+                name.as_str(),
+                "$bits"
+                    | "$size"
+                    | "$left"
+                    | "$right"
+                    | "$high"
+                    | "$low"
+                    | "$increment"
+                    | "$dimensions"
+                    | "$unpacked_dimensions"
+            ) {
+                args.iter().skip(1).any(|a| expr_has_unbound_ident(a, params))
+            } else {
+                args.iter().any(|a| expr_has_unbound_ident(a, params))
+            }
+        }
+        ExprKind::Index { expr, index } => {
+            if expr_has_unbound_ident(index, params) {
+                return true;
+            }
+            // Array-parameter element keys (`pkg::LIM[i]`, `LIM[i]`) are stored
+            // per-element in `params` rather than under the bare base name.
+            if let Some(idx) = const_eval_i64_with_params_env(index, params) {
+                let mut keys = Vec::new();
+                const_index_base_keys(expr, params, &mut keys);
+                if keys
+                    .iter()
+                    .any(|k| params.is_some_and(|p| p.get(&format!("{k}[{idx}]")).is_some()))
+                {
+                    return false;
+                }
+            }
+            expr_has_unbound_ident(expr, params)
+        }
+        ExprKind::RangeSelect {
+            expr, left, right, ..
+        } => {
+            expr_has_unbound_ident(expr, params)
+                || expr_has_unbound_ident(left, params)
+                || expr_has_unbound_ident(right, params)
+        }
+        ExprKind::MemberAccess { expr, member } => {
+            if let ExprKind::Ident(h) = &expr.kind
+                && h.path.len() == 1
+                && h.path[0].selects.is_empty()
+                && let Some(p) = params
+            {
+                let base = &h.path[0].name.name;
+                if p.get(&format!("{base}.{}", member.name)).is_some()
+                    || p.get(&format!("{base}::{}", member.name)).is_some()
+                {
+                    return false;
+                }
+            }
+            expr_has_unbound_ident(expr, params)
+        }
+        _ => false,
+    }
+}
+
 /// The first UNPACKED dimension of a declarator as inclusive `(lo, hi)` bounds,
 /// when both ends const-evaluate. `[N]` is `0..N-1`; `[l:r]` is normalized
 /// ascending so the result matches `ElaboratedClass::array_properties`, which
@@ -163,7 +292,10 @@ pub(super) fn const_eval_user_call(
     let v = eval_const_user_function(&fd, &argv, Some(&shell.parameters), &shell, 0);
     CONST_FN_PACKAGE.with(|c| *c.borrow_mut() = prev_owner);
     CONST_FN_IN_UNIT.with(|c| c.set(prev_in_unit));
-    v
+    match v {
+        Some(ConstFnResult::Scalar(x)) => Some(x),
+        _ => None,
+    }
 }
 
 
@@ -768,6 +900,12 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
             }
             "$clog2" => {
                 let arg = args.first()?;
+                // §6.20.2 (#1767): an identifier not present in `params` (such as
+                // a sibling interface parameter `B` in `D = $clog2(B) + 2`) must
+                // leave `$clog2` unresolved instead of silently evaluating as 0.
+                if expr_has_unbound_ident(arg, params) {
+                    return None;
+                }
                 let empty = HashMap::default();
                 let value = match params {
                     Some(p) => eval_const_expr_val_env(arg, p),

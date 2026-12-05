@@ -944,7 +944,7 @@ pub fn packed_struct_field_layout(
     packed_struct_field_layout_env(dt, params, typedefs, typedef_types)
 }
 
-pub(crate) fn packed_struct_field_layout_env(
+pub fn packed_struct_field_layout_env(
     dt: &DataType,
     params: &dyn ParamLookup,
     typedefs: &HashMap<String, u32>,

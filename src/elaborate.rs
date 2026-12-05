@@ -3237,6 +3237,13 @@ pub struct ElaboratedModule {
     /// the same type.
     #[serde(default)]
     pub interface_param_defaults: HashMap<String, Vec<(String, Option<String>)>>,
+    /// §6.20.2, §25.9 (#1767): raw default expressions for each non-local
+    /// interface parameter (parallel to `interface_param_defaults`; `None` for
+    /// type parameters or parameters without a default), so the runtime can
+    /// evaluate dependent defaults (`B = A + 1`, `D = $clog2(B) + 2`) with the
+    /// earlier parameters bound when keying a `virtual interface` type.
+    #[serde(default)]
+    pub interface_param_default_exprs: HashMap<String, Vec<(String, Option<Expression>)>>,
     /// LRM §17.2: checker declarations indexed by name. Stored so an
     /// instantiation can inline the body with formal→actual port
     /// substitution (basic single-instance semantics). Populated at
@@ -3517,6 +3524,9 @@ pub struct ElaboratedModule {
     /// the elaborated net tables.
     #[serde(default)]
     pub alias_groups: Vec<Vec<String>>,
+    /// Packed port connections whose native drivers share individual bits.
+    #[serde(skip)]
+    pub(crate) selected_port_connections: Vec<(Expression, Expression)>,
     /// §10.11: the canonical name of the group every alias member belongs
     /// to — the member names ONE physical net with the canonical's, so a
     /// driver of a member counts for the canonical (the driver count and
@@ -3836,6 +3846,7 @@ impl ElaboratedModule {
             class_type_args: HashMap::default(),
             interfaces: HashSet::default(),
             interface_param_defaults: HashMap::default(),
+            interface_param_default_exprs: HashMap::default(),
             checker_decls: HashMap::default(),
             property_decls: Default::default(),
             property_params: Default::default(),
@@ -3888,6 +3899,7 @@ impl ElaboratedModule {
             elided_port_leaves: HashSet::default(),
             alias_pairs: Vec::new(),
             alias_groups: Vec::new(),
+            selected_port_connections: Vec::new(),
             alias_canon: HashMap::default(),
             net_port_merges: HashMap::default(),
             source_texts: Vec::new(),
