@@ -228,6 +228,12 @@ impl<'a> SdfParser<'a> {
         let start = self.pos;
         while self.pos < self.input.len() {
             let ch = self.input.as_bytes()[self.pos];
+            // IEEE 1497: backslash escapes the following character inside an
+            // SDF identifier (e.g. `\.`, `\[`, `\]`, `\(`, `\)`, `\/`).
+            if ch == b'\\' && self.pos + 1 < self.input.len() {
+                self.pos += 2;
+                continue;
+            }
             if ch == b' '
                 || ch == b'\t'
                 || ch == b'\n'
@@ -536,27 +542,28 @@ impl<'a> SdfParser<'a> {
         }
     }
 
+    /// Read an SDF hierarchical path or identifier, unescaping backslash
+    /// escapes (IEEE 1497) and normalizing unescaped hierarchy dividers to `.`.
     fn read_path(&mut self) -> String {
         let token = self.read_token();
-        if self.divider == '.' {
-            token
-        } else {
-            let mut escaped = false;
-            token
-                .chars()
-                .filter_map(|c| {
-                    if escaped {
-                        escaped = false;
-                        Some(c)
-                    } else if c == '\\' {
-                        escaped = true;
-                        None
-                    } else {
-                        Some(if c == self.divider { '.' } else { c })
-                    }
-                })
-                .collect()
+        if self.divider == '.' && !token.contains('\\') {
+            return token;
         }
+        let mut escaped = false;
+        token
+            .chars()
+            .filter_map(|c| {
+                if escaped {
+                    escaped = false;
+                    Some(c)
+                } else if c == '\\' {
+                    escaped = true;
+                    None
+                } else {
+                    Some(if c == self.divider { '.' } else { c })
+                }
+            })
+            .collect()
     }
 
     fn read_iopath_condition(&mut self) -> Result<String, String> {
@@ -662,7 +669,7 @@ impl<'a> SdfParser<'a> {
         self.skip_ws();
         if self.peek() != Some('(') {
             return Ok(SdfTimingPort {
-                port: self.read_token(),
+                port: self.read_path(),
                 edge: None,
                 cond: None,
             });
@@ -699,6 +706,7 @@ impl<'a> SdfParser<'a> {
                 },
             };
             let mut sub = SdfParser::new(spec);
+            sub.divider = self.divider;
             let mut p = sub.parse_timing_port()?;
             let cond = cond.trim();
             // An optional QSTRING name precedes the condition.
@@ -709,7 +717,7 @@ impl<'a> SdfParser<'a> {
             p.cond = Some(cond.to_string());
             return Ok(p);
         }
-        let port = self.read_token();
+        let port = self.read_path();
         self.expect_char(')')?;
         Ok(SdfTimingPort {
             port,
@@ -979,5 +987,40 @@ mod tests {
         assert_eq!(l[1].limits, vec![None]);
         assert_eq!(l[2].ports[0].edge.as_deref(), Some("negedge"));
         assert_eq!(l[2].limits, vec![Some(1200)]);
+    }
+
+    /// IEEE 1497 (core#330): backslash escapes in INSTANCE and INTERCONNECT
+    /// paths must be unescaped under `(DIVIDER .)` just as under `(DIVIDER /)`.
+    #[test]
+    fn test_dot_divider_unescapes_backslashes() {
+        let sdf_content = r#"
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (DESIGN "dut")
+  (DIVIDER .)
+  (TIMESCALE 1ns)
+  (CELL
+    (CELLTYPE "buf1")
+    (INSTANCE g\.u\[0\]\.b)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A X (3:3:3) (3:3:3))
+        (INTERCONNECT u1.X g\.u\[0\]\.b.A (1:1:1) (1:1:1))
+      )
+    )
+  )
+)
+"#;
+        let sdf = parse_sdf(sdf_content).unwrap();
+        assert_eq!(sdf.cells[0].instance, "g.u[0].b");
+        match &sdf.cells[0].delays[1] {
+            SdfDelay::Interconnect { source, dest, .. } => {
+                assert_eq!(source, "u1.X");
+                assert_eq!(dest, "g.u[0].b.A");
+            }
+            other => panic!("expected Interconnect, got {other:?}"),
+        }
+        let ann = annotate_sdf(&sdf, 1e-9, DelaySelect::Typ);
+        assert_eq!(ann.get_delay("g.u[0].b.X"), 3);
     }
 }

@@ -367,13 +367,58 @@ fn const_fn_member_target(target: &Expression) -> Option<(String, String)> {
     }
 }
 
+/// §7.4.2: indices (left bound first), element width and signedness of a
+/// typedef'd fixed unpacked-array type; None for scalars and non-fixed shapes.
+fn const_fn_array_shape(
+    dt: &DataType,
+    geom: &ParamEnv,
+    elab: &ElaboratedModule,
+) -> Option<(Vec<i64>, u32, bool)> {
+    let dims = typedef_array_dims(dt, elab).or_else(|| {
+        let DataType::TypeReference { name, .. } = dt else {
+            return None;
+        };
+        let d = CONST_FN_LOCAL_DIMS.with(|c| c.borrow().as_ref()?.get(&name.name.name).cloned())?;
+        Some(normalize_unpacked_dims_env(&d, geom, &elab.typedef_types))
+    })?;
+    if dims.len() != 1 {
+        return None;
+    }
+    let crate::ast::types::UnpackedDimension::Range { left, right, .. } = &dims[0] else {
+        return None;
+    };
+    let l = const_eval_i64_with_params_env(left, Some(geom))?;
+    let r = const_eval_i64_with_params_env(right, Some(geom))?;
+    let count = (l - r).abs() + 1;
+    if count > 65536 {
+        return None;
+    }
+    let step = if l <= r { 1 } else { -1 };
+    let indices: Vec<i64> = (0..count).map(|i| l + step * i).collect();
+    let inlined = inline_instance_typedefs(dt);
+    let elem = inlined.as_ref().unwrap_or_else(|| resolve_typedef_chain(dt, &elab.typedef_types));
+    let elem_w = resolve_type_width_env(elem, Some(geom), Some(&elab.typedefs));
+    if elem_w == 0 {
+        return None;
+    }
+    Some((indices, elem_w, is_type_signed(elem)))
+}
+
+/// §13.4.1: a const function's result — a scalar Value, or the elements of a
+/// typedef'd unpacked-array return in assignment-pattern order (left bound
+/// first), folded to literal expressions.
+pub(super) enum ConstFnResult {
+    Scalar(Value),
+    Array(Vec<Expression>),
+}
+
 pub(super) fn eval_const_user_function<P: ParamLookup>(
     fd: &FunctionDeclaration,
     arg_vals: &[Value],
     caller_params: Option<&P>,
     elab: &ElaboratedModule,
     depth: u32,
-) -> Option<Value> {
+) -> Option<ConstFnResult> {
     if depth > 64 {
         return None;
     }
@@ -415,6 +460,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         packed_elems.bind(&port.name.name, &port.data_type, &geom, elab);
     }
     layouts.bind(&fname, &fd.return_type, &geom, elab);
+    packed_elems.bind(&fname, &fd.return_type, &geom, elab);
     fn bind_decls(
         stmts: &[Statement],
         layouts: &mut ScopedStructLayouts,
@@ -449,21 +495,37 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     }
     bind_decls(&fd.items, &mut layouts, &mut packed_elems, geom, elab);
     // The implicit return variable (typed per the declared return type).
-    let return_type = resolve_typedef_chain(&fd.return_type, &elab.typedef_types);
+    let return_inlined = inline_instance_typedefs(&fd.return_type);
+    let return_type = return_inlined
+        .as_ref()
+        .unwrap_or_else(|| resolve_typedef_chain(&fd.return_type, &elab.typedef_types));
     let return_width = resolve_type_width_env(return_type, Some(&geom), Some(&elab.typedefs));
-    let ret_init = if is_type_real(return_type) {
-        Value::from_f64(0.0)
-    } else {
-        if return_width == 0 {
-            return None;
+    // §13.4.1 / §7.4.2: a typedef'd UNPACKED-ARRAY return models the return
+    // variable as per-element locals (`f[i]`) — the key shape
+    // register_array_param uses — so body writes, element reads and the
+    // folded pattern result share one storage.
+    let ret_array = const_fn_array_shape(&fd.return_type, &geom, elab);
+    if let Some((indices, elem_w, signed)) = &ret_array {
+        for &idx in indices {
+            let mut v = Value::zero(*elem_w);
+            v.is_signed = *signed;
+            locals.insert(format!("{fname}[{idx}]"), v);
         }
-        // §13.4.1: assignments and compound operators inside the function
-        // already operate on the declared return variable, not an unsigned int.
-        let mut value = Value::zero(return_width);
-        value.is_signed = is_type_signed(return_type);
-        value
-    };
-    locals.insert(fname.clone(), ret_init);
+    } else {
+        let ret_init = if is_type_real(return_type) {
+            Value::from_f64(0.0)
+        } else {
+            if return_width == 0 {
+                return None;
+            }
+            // §13.4.1: assignments and compound operators inside the function
+            // already operate on the declared return variable, not an unsigned int.
+            let mut value = Value::zero(return_width);
+            value.is_signed = is_type_signed(return_type);
+            value
+        };
+        locals.insert(fname.clone(), ret_init);
+    }
 
     enum Flow {
         Normal,
@@ -474,7 +536,10 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     // their declared representation across every assignment. A real target
     // converts the completed RHS; it does not turn integer division real.
     fn declared_storage(dt: &DataType, geom: ParamEnv, elab: &ElaboratedModule) -> Option<Value> {
-        let dt = resolve_typedef_chain(dt, &elab.typedef_types);
+        let inlined = inline_instance_typedefs(dt);
+        let dt = inlined
+            .as_ref()
+            .unwrap_or_else(|| resolve_typedef_chain(dt, &elab.typedef_types));
         if is_type_real(dt) {
             return Some(Value::from_f64(0.0));
         }
@@ -537,6 +602,53 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         eval_for_storage(rhs, &storage, locals, elab, depth)
     }
 
+    /// Fill unpacked-array element slots from an assignment pattern (ordered
+    /// items map left-bound first, `default` covers the rest) or by copying
+    /// another array local's slots (§10.9.1, §7.4.2).
+    fn array_fill_slots(
+        e: &Expression,
+        slots: &mut [Value],
+        indices: &[i64],
+        locals: &HashMap<String, Value>,
+        elab: &ElaboratedModule,
+        depth: u32,
+    ) -> Option<()> {
+        match &e.kind {
+            ExprKind::AssignmentPattern(items) => {
+                let mut covered = vec![false; slots.len()];
+                for it in items {
+                    match it {
+                        AssignmentPatternItem::Ordered(v) => {
+                            let pos = covered.iter().position(|c| !*c)?;
+                            let val = eval_fn_expr(v, locals, elab, depth)?;
+                            slots[pos] = store_value(val, &slots[pos]);
+                            covered[pos] = true;
+                        }
+                        AssignmentPatternItem::Default(v) => {
+                            let val = eval_fn_expr(v, locals, elab, depth)?;
+                            for (pos, c) in covered.iter_mut().enumerate() {
+                                if !*c {
+                                    slots[pos] = store_value(val.clone(), &slots[pos]);
+                                    *c = true;
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(())
+            }
+            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                let name = &h.path[0].name.name;
+                for (&idx, s) in indices.iter().zip(slots.iter_mut()) {
+                    *s = locals.get(&format!("{name}[{idx}]"))?.clone();
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
     fn assign_local(
         target: &Expression,
         rhs: Value,
@@ -557,6 +669,36 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             }
             // §7.2.1: a whole-member write `s.f = v` / `s.a.b = v` lands on the
             // member's bit range of the packed struct local.
+            // §7.4.2: an unpacked-array element write `a[i] = v` spelled as
+            // an identifier with one index select lands on the element local.
+            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.len() == 1 => {
+                let name = h.path[0].name.name.clone();
+                let idx = eval_fn_expr(&h.path[0].selects[0], locals, elab, depth)?.to_i64()?;
+                let key = format!("{name}[{idx}]");
+                if let Some(old) = locals.get(&key) {
+                    let value = store_value(rhs, old);
+                    locals.insert(key, value);
+                    return Some(());
+                }
+                if idx < 0 {
+                    return None;
+                }
+                let width = locals.get(&name)?.width;
+                if let Some((lo, ew)) = const_fn_packed_slot(&name, width, idx as u64) {
+                    let rhs = rhs.resize(ew);
+                    let value = locals.get_mut(&name)?;
+                    for bit in 0..ew {
+                        value.set_bit((lo + bit) as usize, rhs.get_bit(bit as usize));
+                    }
+                    return Some(());
+                }
+                let value = locals.get_mut(&name)?;
+                if idx as u32 >= value.width {
+                    return None;
+                }
+                value.set_bit(idx as usize, rhs.get_bit(0));
+                Some(())
+            }
             ExprKind::MemberAccess { .. } | ExprKind::Ident(_) => {
                 let (name, field) = const_fn_member_target(target)?;
                 let (off, w) = STRUCT_FIELDS_TLS.with(|c| {
@@ -585,6 +727,13 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     _ => return None,
                 };
                 let idx = eval_fn_expr(index, locals, elab, depth)?.to_i64()?;
+                // §7.4.2: unpacked-array element local / return variable.
+                let key = format!("{name}[{idx}]");
+                if let Some(old) = locals.get(&key) {
+                    let value = store_value(rhs, old);
+                    locals.insert(key, value);
+                    return Some(());
+                }
                 if idx < 0 {
                     return None;
                 }
@@ -666,6 +815,27 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 declarators,
                 ..
             } => {
+                // §7.4.2: a typedef'd unpacked-array local keeps per-element
+                // slots, the same storage as the array return variable.
+                if let Some((indices, elem_w, signed)) = const_fn_array_shape(data_type, &geom, elab) {
+                    for d in declarators {
+                        let mut slots: Vec<Value> = indices
+                            .iter()
+                            .map(|_| {
+                                let mut v = Value::zero(elem_w);
+                                v.is_signed = signed;
+                                v
+                            })
+                            .collect();
+                        if let Some(e) = &d.init {
+                            array_fill_slots(e, &mut slots, &indices, locals, elab, depth)?;
+                        }
+                        for (&idx, v) in indices.iter().zip(slots) {
+                            locals.insert(format!("{}[{}]", d.name.name, idx), v);
+                        }
+                    }
+                    return Some(Flow::Normal);
+                }
                 let storage = declared_storage(data_type, geom, elab)?;
                 for d in declarators {
                     let v = match &d.init {
@@ -925,6 +1095,24 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 }
             }
             SK::Return(e) => {
+                let ret_arr = CONST_FN_RET_ARRAY.with(|c| c.borrow().clone());
+                if let Some((indices, elem_w, signed)) = ret_arr {
+                    if let Some(e) = e {
+                        let mut slots: Vec<Value> = indices
+                            .iter()
+                            .map(|_| {
+                                let mut v = Value::zero(elem_w);
+                                v.is_signed = signed;
+                                v
+                            })
+                            .collect();
+                        array_fill_slots(e, &mut slots, &indices, locals, elab, depth)?;
+                        for (&idx, v) in indices.iter().zip(slots) {
+                            locals.insert(format!("{fname}[{idx}]"), v);
+                        }
+                    }
+                    return Some(Flow::Returned);
+                }
                 if let Some(e) = e {
                     let storage = locals.get(fname)?;
                     let v = eval_for_storage(e, storage, locals, elab, depth)?;
@@ -1124,22 +1312,36 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         Some(eval_const_expr_val_inner(e, &ParamEnv::Overlay { base: &elab.parameters, top: &*locals }, &mut types))
     }
 
+    let prev_ret_arr = CONST_FN_RET_ARRAY.with(|c| c.replace(ret_array.clone()));
     let mut fuel: u32 = 100_000;
-    for st in &fd.items {
-        match exec_stmt(st, &mut locals, &fname, geom, elab, depth, &mut fuel)? {
-            Flow::Returned => break,
-            Flow::Normal => {}
+    let ran = (|| -> Option<()> {
+        for st in &fd.items {
+            match exec_stmt(st, &mut locals, &fname, geom, elab, depth, &mut fuel)? {
+                Flow::Returned => break,
+                Flow::Normal => {}
+            }
         }
+        Some(())
+    })();
+    CONST_FN_RET_ARRAY.with(|c| *c.borrow_mut() = prev_ret_arr);
+    ran?;
+    if let Some((indices, _, _)) = &ret_array {
+        let mut items = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let v = locals.get(&format!("{fname}[{idx}]"))?;
+            items.push(const_value_literal(v, fd.name.span)?);
+        }
+        return Some(ConstFnResult::Array(items));
     }
     let v = locals.remove(&fname)?;
     // A REAL return keeps its representation — resize() reinterprets the
     // IEEE-754 bits (f_id(5) came back 0.0).
     if is_type_real(return_type) {
-        return Some(if v.is_real {
+        return Some(ConstFnResult::Scalar(if v.is_real {
             v
         } else {
             Value::from_f64(v.to_f64())
-        });
+        }));
     }
     // §13.4.1: the result takes the DECLARED return type — a
     // `function [3:0]` returning 20 yields 4, not 20. Unresolvable return
@@ -1150,7 +1352,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     }
     let mut v = v.resize(rw);
     v.is_signed = is_type_signed(return_type);
-    Some(v)
+    Some(ConstFnResult::Scalar(v))
 }
 
 /// STRICT support check: only expression shapes we KNOW
@@ -1301,6 +1503,11 @@ thread_local! {
     /// localparams are folded, so a bare cast target inside an instantiated
     /// module resolves in that instance and nowhere else.
     pub(super) static CONST_FN_LOCAL_TYPES: std::cell::RefCell<Option<HashMap<String, DataType>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The instance's own typedef UNPACKED dimensions while its body
+    /// localparams are folded — the shared table does not hold them yet.
+    pub(super) static CONST_FN_LOCAL_DIMS:
+        std::cell::RefCell<Option<HashMap<String, Vec<crate::ast::types::UnpackedDimension>>>> =
         const { std::cell::RefCell::new(None) };
     /// The functions the instance being elaborated declares itself. A
     /// constant function it calls but does not declare (a `$unit` one)
@@ -1692,7 +1899,10 @@ fn const_class_static_call<P: ParamLookup>(
             elab,
         ));
     }
-    eval_const_user_function(fd, &argv, Some(&env), elab, depth + 1)
+    match eval_const_user_function(fd, &argv, Some(&env), elab, depth + 1)? {
+        ConstFnResult::Scalar(v) => Some(v),
+        ConstFnResult::Array(_) => None,
+    }
 }
 
 /// Rewrite `expr`, replacing each call to a KNOWN simple user function with the
@@ -1798,10 +2008,15 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
     let v = eval_const_user_function(&fd, &argv, params, elab, depth);
             CONST_FN_PACKAGE.with(|c| *c.borrow_mut() = prev_owner);
             CONST_FN_IN_UNIT.with(|c| c.set(prev_in_unit));
-            let v = v?;
-            // §13.4.1: preserve the declared return width and signedness,
-            // including wide and four-state results used by another call.
-            const_value_literal(&v, expr.span)?
+            match v? {
+                ConstFnResult::Scalar(v) => const_value_literal(&v, expr.span)?,
+                ConstFnResult::Array(items) => Expression::new(
+                    ExprKind::AssignmentPattern(
+                        items.into_iter().map(AssignmentPatternItem::Ordered).collect(),
+                    ),
+                    expr.span,
+                ),
+            }
         }
         ExprKind::Binary { op, left, right } => rebuild(ExprKind::Binary {
             op: *op,

@@ -155,6 +155,17 @@ fn elements_with_outer(
         resolve_typedef_chain(data_type, &elab.typedef_types),
         DataType::Struct(_)
     );
+    // §13.4.1: an initializer calling a function that returns an unpacked
+    // array folds to the assignment pattern of its elements first, so the
+    // pattern expansion below sees literals instead of an opaque call.
+    let folded;
+    let init = match init {
+        Some(e) if expr_has_call(e) => {
+            folded = substitute_const_fn_calls(e, Some(&init_params), elab, 0);
+            folded.as_ref().or(init)
+        }
+        _ => init,
+    };
     let items = init.and_then(|e| {
         pattern_items(
             e,

@@ -984,12 +984,18 @@ pub(super) fn elaborate_items(
                         // as a module body. Without this an unpacked array got
                         // no elements, so every `A[i]` read 0, and an index of
                         // a packed array bit-selected.
-                        if !assign.dimensions.is_empty() {
+                        let td_dims = if assign.dimensions.is_empty() {
+                            typedef_array_dims(data_type, elab)
+                        } else {
+                            None
+                        };
+                        if !assign.dimensions.is_empty() || td_dims.is_some() {
+                            let dims = td_dims.as_deref().unwrap_or(&assign.dimensions);
                             if register_array_param(
                                 elab,
                                 "",
                                 &assign.name.name,
-                                &assign.dimensions,
+                                dims,
                                 assign.init.as_ref(),
                                 None,
                                 data_type,

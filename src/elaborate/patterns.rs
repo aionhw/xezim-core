@@ -54,6 +54,33 @@ pub(crate) fn normalize_unpacked_dims_env(
         .collect()
 }
 
+/// §6.20.2 / §7.4.2: unpacked dimensions carried by a typedef'd array type
+/// (`typedef int links_t [N-1:0]; localparam links_t L = '{...}`). The
+/// declarator itself has no dimensions, so the array-parameter path must
+/// resolve them from the typedef table, normalized against the scope's
+/// parameters, or the declaration falls to the scalar path and reads 0.
+pub(super) fn typedef_array_dims(
+    dt: &DataType,
+    elab: &ElaboratedModule,
+) -> Option<Vec<UnpackedDimension>> {
+    let DataType::TypeReference { name, dimensions, .. } = dt else {
+        return None;
+    };
+    if !dimensions.is_empty() {
+        return None;
+    }
+    let key = if name.scopes.is_empty() {
+        name.name.name.clone()
+    } else {
+        name.qualified()
+    };
+    let dims = elab
+        .typedef_unpacked_dims
+        .get(&key)
+        .or_else(|| elab.typedef_unpacked_dims.get(&name.name.name))?;
+    Some(normalize_unpacked_dims_env(dims, &elab.parameters, &elab.typedef_types))
+}
+
 /// Constant element indices of the first unpacked dimension.
 /// Empty for a scalar; empty for dynamic/queue/associative (size unknown here).
 /// Element count of a declarator's FIXED unpacked dimensions (§7.4.2), for
