@@ -1363,6 +1363,19 @@ fn elaborate_class_in_scope(
                                 const_eval_i64_with_params(left, None).is_none()
                                     || const_eval_i64_with_params(right, None).is_none()
                             }
+                            // §7.4.5: a multi-dimensional static array with a
+                            // bound that names a class parameter
+                            // (`static int S[N][2]`).
+                            dims if dims.len() >= 2 => dims.iter().any(|d| match d {
+                                UnpackedDimension::Expression { expr, .. } => {
+                                    const_eval_i64_with_params(expr, None).is_none()
+                                }
+                                UnpackedDimension::Range { left, right, .. } => {
+                                    const_eval_i64_with_params(left, None).is_none()
+                                        || const_eval_i64_with_params(right, None).is_none()
+                                }
+                                _ => false,
+                            }),
                             _ => false,
                         };
                         let fixed_params = if spec_fixed { class_params } else { unpacked_params };
