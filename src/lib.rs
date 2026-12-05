@@ -365,7 +365,19 @@ pub use value::Value;
 ///         dependent virtual-interface parameter defaults (§6.20.2, §25.9, #1767), Ch9
 ///         parser/elaboration checks (#1716), and constant functions returning unpacked/2D-packed
 ///         array typedefs (§13.4.3, §6.20.2, core#336).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7e";
+/// \x7f declares a packed struct or vector named through a class specialization as the type that
+///         specialization defines, in a module, instance, package, typedef, class property and
+///         port, its arguments read in the naming scope, sizes `$bits` of such a type in a
+///         constant expression under the specialization, and sizes an instance variable or
+///         non-ANSI port named through a class its own module declares by that class (§6.18,
+///         §7.2.1, §7.4.1, §8.25, §20.6.2, §23.2.2.3, §23.10, §26.3); leaves `$bits` of a module
+///         type parameter bound to a class to the run time (§20.6.2, §11.4.14.1); shapes an
+///         element of a multidimensional packed enum array by the enum's base type (§7.4.1,
+///         §6.19); fills a forward typedef from a library file's typedef under that file's
+///         compilation unit and imports (§6.18, §3.12.1, §26.3); and records the full shape of a
+///         multi-dimensional static class array, parameter-sized ones included (§7.4.5, §8.9,
+///         §8.25).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7f";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
