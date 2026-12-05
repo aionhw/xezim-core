@@ -381,7 +381,10 @@ pub use value::Value;
 ///         v0x80: multi-dimensional unpacked-array element bit/part selects, formals, casts and
 ///         whole-array parameter seeds in constant functions (§13.4.3, §6.20.2, #336) and UPF
 ///         retention force/release during power-down (IEEE 1801 §5.4, #337).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x80";
+///         v0x81: Chapter 6 data types/enums/strings/events/typedefs/UDNs/interconnect (PR #305),
+///         Chapter 8 inheritance/default ctors/visibility/virtual overrides/interface classes
+///         (PR #324) and std::weak_reference#(T) (PR #339).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x81";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
