@@ -68,7 +68,14 @@ pub(super) fn validate_inlined_bodies(
                             || name.contains('.')
                             || matches!(
                                 name,
-                                "new" | "super" | "this" | "randomize" | "std" | "process" | "null"
+                                "new"
+                                    | "super"
+                                    | "this"
+                                    | "randomize"
+                                    | "std"
+                                    | "process"
+                                    | "weak_reference"
+                                    | "null"
                             )
                             || is_builtin_type_keyword(name)
                         {
@@ -673,6 +680,7 @@ fn is_builtin_bare_name(name: &str) -> bool {
             | "null"
             | "std"
             | "process"
+            | "weak_reference"
             | "randomize"
             | "srandom"
             | "get_randstate"

@@ -854,6 +854,13 @@ pub fn drop_forward_class_placeholders(elab: &mut ElaboratedModule) {
 }
 
 pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
+    // §6.18/§8.26.4: a forward CLASS typedef (`typedef class Name;` /
+    // `typedef interface class Name;`) must resolve to a real class; track it
+    // so an unresolved one is diagnosed (the bare `typedef name;` promise is
+    // tracked separately in `forward_typedef_names`).
+    if matches!(td.data_type, DataType::Void(_)) && !td.forward {
+        elab.forward_class_names.insert(td.name.name.clone());
+    }
     // A later package may reuse a bare typedef name with scalar geometry.
     // Do not carry an earlier declaration's packed element stride into it.
     if !matches!(td.data_type, DataType::Void(_)) {

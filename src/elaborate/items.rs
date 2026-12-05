@@ -1313,7 +1313,7 @@ pub(super) fn elaborate_items(
                 let cls =
                     std::sync::Arc::new(elaborate_class_with_params(cd, Some(&elab.parameters)));
                 elab.classes.insert(cd.name.name.clone(), cls);
-                register_nested_classes(cd, &cd.name.name, elab);
+                register_nested_classes(cd, &cd.name.name, elab)?;
             }
             ModuleItem::ClockingDeclaration(cd) => {
                 // §14.12 standalone designation `default clocking <name>;`

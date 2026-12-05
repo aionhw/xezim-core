@@ -1653,9 +1653,17 @@ pub(super) fn validate_final_method_overrides(elab: &ElaboratedModule) -> Result
                 }
             }
         }
-        // Walk every strict ancestor for `:final` methods.
+        // Walk every strict ancestor for `:final` methods (with cycle guard).
+        let mut visited: HashSet<String> = HashSet::default();
+        visited.insert(cname.clone());
         let mut cur = cdef.extends.clone();
         while let Some(parent_name) = cur {
+            if !visited.insert(parent_name.clone()) {
+                return Err(format!(
+                    "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
+                    cname
+                ));
+            }
             let Some(parent) = elab.classes.get(&parent_name) else {
                 break;
             };

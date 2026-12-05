@@ -489,7 +489,7 @@ fn validate_expr_idents_as(
                 // get_randstate, set_randstate). It is never user-declared, so
                 // its use as a scope root must not be flagged undeclared.
                 if name == "new" || name.starts_with('$') || name == "super" || name == "this"
-                    || name == "std" || name == "process"
+                    || name == "std" || name == "process" || name == "weak_reference"
                 {
                     return Ok(());
                 }

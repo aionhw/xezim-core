@@ -1619,16 +1619,24 @@ pub struct FunctionDeclaration {
     /// Not consumed by elaboration — behavior-neutral.
     #[cfg_attr(feature = "serde", serde(default))]
     pub strict_body_ports: Vec<Identifier>,
-    /// IEEE 1800-2023 §8.17: `function new(default);` — the constructor
-    /// takes the argument list of its superclass constructor and forwards
-    /// it. The elaborator fills `ports` in from the base chain.
+    /// IEEE 1800-2023 §8.17: 1-based position (`pos + 1`) in `ports` where
+    /// `default` appeared in a constructor's formal list (`None` when omitted).
     #[cfg_attr(feature = "serde", serde(default))]
-    pub default_args: bool,
+    pub default_args_pos: Option<std::num::NonZeroU16>,
     /// The declaration's own id in its definition's tree (`Bound::decl`);
     /// `UNSET` when not bound. Written by the lexical binder (§23.9).
     #[cfg_attr(feature = "serde", serde(skip))]
     pub decl: super::binding::Bound,
     pub span: Span,
+}
+
+impl FunctionDeclaration {
+    /// Zero-based index in `ports` where `default` appeared in a constructor
+    /// formal list (`None` when omitted).
+    #[inline]
+    pub fn default_args_index(&self) -> Option<usize> {
+        self.default_args_pos.map(|p| (p.get() - 1) as usize)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1724,6 +1732,10 @@ pub struct ClassExtends {
     /// constructor's arguments are forwarded to the superclass constructor.
     #[cfg_attr(feature = "serde", serde(default))]
     pub default_args: bool,
+    /// Explicit constructor arguments written in `extends Base(...)` (distinguished
+    /// from `#(...)` class parameter specialization arguments).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub has_ctor_args: bool,
     /// §6.18, §8.13: the binding of an unscoped base's name (a typedef may
     /// name the class).
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -1907,16 +1919,35 @@ pub enum ClassQualifier {
 }
 
 /// IEEE 1800-2023 §8.20.5: colon-prefixed method specifier on
-/// `function` / `task`. Three variants:
-/// - `:final`   — locks the method against further override.
-/// - `:extends` — explicit override marker (must be overriding).
-/// - `:initial` — explicit non-override marker (must not be overriding).
+/// `function` / `task`. Five valid variants (up to one `:final` plus one of
+/// `:extends` / `:initial`):
+/// - `:final`            — locks the method against further override.
+/// - `:extends`          — explicit override marker (must be overriding).
+/// - `:initial`          — explicit non-override marker (must not be overriding).
+/// - `:final :extends`   — overrides a virtual method and locks against further override.
+/// - `:final :initial`   — initial virtual method locked against any override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MethodSpecifier {
     Final,
     Extends,
     Initial,
+    FinalExtends,
+    FinalInitial,
+}
+
+impl MethodSpecifier {
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Final | Self::FinalExtends | Self::FinalInitial)
+    }
+
+    pub fn is_extends(self) -> bool {
+        matches!(self, Self::Extends | Self::FinalExtends)
+    }
+
+    pub fn is_initial(self) -> bool {
+        matches!(self, Self::Initial | Self::FinalInitial)
+    }
 }
 
 #[derive(Debug, Clone)]

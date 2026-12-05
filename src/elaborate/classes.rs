@@ -224,12 +224,12 @@ fn inherited_class_consts(
     let mut guard = 0;
     while let Some(anc) = cur {
         guard += 1;
-        let Some(decl) = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(&anc).cloned()) else {
-            break;
-        };
         if guard > 64 {
             break;
         }
+        let Some(decl) = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(&anc).cloned()) else {
+            break;
+        };
         for (n, _) in &decl.values {
             if own.contains(n) || out.iter().any(|(o, _)| o == n) {
                 continue;
@@ -243,6 +243,39 @@ fn inherited_class_consts(
             }
         }
         cur = decl.extends.clone();
+    }
+    // §8.26.5: an interface class inherits the constants of every interface
+    // class it extends BEYOND the first (the extra ones folded into
+    // `implements`), as well as any it implements directly.
+    let mut extra: Vec<String> = c.implements.iter().map(|i| i.name.as_str().to_string()).collect();
+    let mut eguard = 0;
+    while let Some(iname) = extra.pop() {
+        eguard += 1;
+        if eguard > 64 {
+            break;
+        }
+        let Some(decl) = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(&iname).cloned()) else {
+            continue;
+        };
+        for (n, _) in &decl.values {
+            if own.contains(n) || out.iter().any(|(o, _)| o == n) {
+                continue;
+            }
+            if let Some(v) = params
+                .get(&format!("{}::{}", iname, n))
+                .cloned()
+                .or_else(|| param_fallback_get(&format!("{}::{}", iname, n)))
+            {
+                out.push((n.clone(), v));
+            }
+        }
+        // Follow the extra interface's own single-base extends chain too
+        // (its multi-`extends` extra bases are folded into its `implements`,
+        // which the ClassConstDecl does not carry, so transitively-rest them
+        // here — the direct single-extends path is what consts need).
+        if let Some(e) = &decl.extends {
+            extra.push(e.clone());
+        }
     }
     out
 }
@@ -273,8 +306,10 @@ pub(super) fn register_class_consts(
     }
     let decl = class_const_decl(c);
     // §8.13: a base class's constants are reachable through the derived
-    // class's scope (`der_c::B`).
-    if c.extends.is_some() {
+    // class's scope (`der_c::B`); §8.26.5: so are every extended/implemented
+    // interface class's.
+    let has_ancestors = c.extends.is_some() || !c.implements.is_empty();
+    if has_ancestors {
         for (n, v) in inherited_class_consts(c, &elab.parameters) {
             for pfx in prefixes {
                 elab.set_param(line!(), format!("{}::{}", pfx, n), v.clone());
@@ -282,7 +317,7 @@ pub(super) fn register_class_consts(
         }
     }
     if !class_binds_values(c) {
-        if c.extends.is_some() {
+        if has_ancestors {
             CLASS_CONST_DECLS_TLS.with(|m| {
                 m.borrow_mut().insert(c.name.name.clone(), Rc::new(decl));
             });
@@ -867,7 +902,9 @@ pub(super) fn class_const_scope(
 ) -> HashMap<String, Value> {
     let mut params = class_enclosing_scope(c, scope_params);
     // §8.13: inherited constants, overridden below by the class's own.
-    if c.extends.is_some() {
+    // §8.26.5: an interface class also inherits from its extra extended /
+    // implemented interface classes.
+    if c.extends.is_some() || !c.implements.is_empty() {
         for (n, v) in inherited_class_consts(c, &params) {
             params.insert(n, v);
         }
@@ -1078,7 +1115,9 @@ fn elaborate_class_in_scope(
         }
     };
     // §8.13: constants inherited from a base class size declarations too.
-    let inherited = if c.extends.is_some() {
+    // §8.26.5: an interface class also inherits from every extra extended /
+    // implemented interface class's constants.
+    let inherited = if c.extends.is_some() || !c.implements.is_empty() {
         inherited_class_consts(c, enclosing)
     } else {
         Vec::new()
@@ -1963,7 +2002,7 @@ fn elaborate_class_in_scope(
                     properties.insert(
                         decl.name.name.clone(),
                         Signal {
-                            is_const: false,
+                            is_const: p.qualifiers.contains(&ClassQualifier::Const),
                             name: decl.name.name.clone().into(),
                             width,
                             is_signed,
@@ -2290,6 +2329,11 @@ fn elaborate_class_in_scope(
             .extends
             .as_ref()
             .map(|e| e.args.iter().map(param_value_to_arg_string).collect())
+            .unwrap_or_default(),
+        extends_param_values: c
+            .extends
+            .as_ref()
+            .map(|e| e.args.clone())
             .unwrap_or_default(),
         properties,
         property_types,

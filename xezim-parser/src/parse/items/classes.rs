@@ -30,9 +30,23 @@ impl<'a> Parser<'a> {
         };
         let _lifetime = self.parse_optional_lifetime();
         let name = self.parse_identifier();
+        if is_iface && is_final {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                format!(
+                    "interface class '{}' cannot be declared ':final' (IEEE 1800-2023 §8.26, Syntax 8-3)",
+                    name.name
+                ),
+                name.span,
+            ));
+        }
         let params = self.parse_parameter_port_list();
         let mut bases = Vec::new();
         let mut unscoped_bases: Vec<Identifier> = Vec::new();
+        // Additional interface-class `extends` bases beyond the first, folded
+        // into `implements` so the existing multi-interface machinery
+        // (cast/is_a, constant/method inheritance) reaches them. Only legal
+        // on interface classes; a regular class extends a single class.
+        let mut ext_extra: Vec<Identifier> = Vec::new();
         let extends = if self.eat(TokenKind::KwExtends).is_some() {
             let ext_start = self.current_span().start;
             // §8.13: the base class may be package/class-scoped —
@@ -53,9 +67,13 @@ impl<'a> Parser<'a> {
             }
             let args_at = self.pos;
             let mut ext_default_args = false;
-            let args = if self.at(TokenKind::Hash) {
+            let mut has_ctor_args = false;
+            let mut args = if self.at(TokenKind::Hash) {
                 self.parse_param_args()
-            } else if self.at(TokenKind::LParen) {
+            } else {
+                Vec::new()
+            };
+            if self.at(TokenKind::LParen) {
                 // IEEE 1800-2023 §8.17: `extends Base(default)` forwards the
                 // subclass constructor's arguments to the superclass's.
                 if crate::is_sv2023()
@@ -66,15 +84,17 @@ impl<'a> Parser<'a> {
                     self.bump();
                     self.bump();
                     ext_default_args = true;
-                    Vec::new()
+                    has_ctor_args = true;
                 } else {
-                    self.parse_param_args()
+                    let ctor_args = self.parse_param_args();
+                    if !ctor_args.is_empty() {
+                        has_ctor_args = true;
+                    }
+                    if args.is_empty() {
+                        args = ctor_args;
+                    }
                 }
             }
-            // Support extends C(args) or C#(args)
-            else {
-                Vec::new()
-            };
             bases.push((base_name.name.clone(), self.param_args_text(args_at)));
             // §8.26: an interface class may extend MULTIPLE interface classes
             // (`extends ic1#(T), ic2#(T)`). Keep the first in the AST and
@@ -91,6 +111,13 @@ impl<'a> Parser<'a> {
                 if !scoped {
                     unscoped_bases.push(other.clone());
                 }
+                if is_iface {
+                    // §8.26: extend MULTIPLE interface classes. The first
+                    // base stays the AST `extends`; the rest become
+                    // additional implemented interfaces so every one is
+                    // reachable for cast, constant and method inheritance.
+                    ext_extra.push(other.clone());
+                }
                 let at = self.pos;
                 if self.at(TokenKind::Hash) || self.at(TokenKind::LParen) {
                     let _ = self.parse_param_args();
@@ -103,6 +130,7 @@ impl<'a> Parser<'a> {
                 span: self.span_from(ext_start),
                 scopes: base_scopes,
                 default_args: ext_default_args,
+                has_ctor_args,
                 bound: Default::default(),
             })
         } else {
@@ -133,6 +161,20 @@ impl<'a> Parser<'a> {
         }
         let mut implements = Vec::new();
         if self.eat(TokenKind::KwImplements).is_some() {
+            // §8.26.2: an interface class's base list is a comma-separated set
+            // of interface classes via `extends`; a literal `implements` clause
+            // is illegal on an interface class (the parser folds multi-`extends`
+            // extra bases into `implements` below, so only the literal keyword
+            // reaches here).
+            if is_iface {
+                self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                    format!(
+                        "interface class '{}' may not have an implements specification (IEEE 1800-2023 §8.26.2)",
+                        name.name
+                    ),
+                    self.current_span(),
+                ));
+            }
             loop {
                 let mut iface = self.parse_identifier();
                 // §8.26: scoped interface-class name `implements pkg::Iface`.
@@ -151,6 +193,9 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        // §8.26: merge multi-`extends` extra interface bases in so the
+        // interface class satisfies every extended interface.
+        implements.extend(ext_extra);
         self.expect(TokenKind::Semicolon);
         // Push the class name onto the parser's class-context stack so
         // `type(this)` references resolve to this class (§6.20.2.1).
