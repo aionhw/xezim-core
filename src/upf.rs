@@ -1486,13 +1486,29 @@ fn generate(
         let pd = format!("upf_pd__{}", mangle(&dom.name));
         items.push_str(&format!("  wire {} = {} & {};\n", pd, sup(pw), sup(gd)));
         let mut dom_skip = retained.clone();
+        let mut dom_exclude = Vec::new();
         for ex in &dom.exclude_elements {
             let ex_h = hier(ex);
             if !dom_skip.contains(&ex_h) {
-                dom_skip.push(ex_h);
+                dom_skip.push(ex_h.clone());
+            }
+            if !dom_exclude.contains(&ex_h) {
+                dom_exclude.push(ex_h);
             }
         }
+        // Only this domain's retention strategies.
+        let mine: Vec<String> = model
+            .retentions
+            .iter()
+            .filter(|r| r.domain == dom.name)
+            .flat_map(|r| {
+                r.elements
+                    .iter()
+                    .map(|e| format!("{}{}", scope_dot, e.replace('/', ".")))
+            })
+            .collect();
         let mut targets: Vec<String> = Vec::new();
+        let mut ret_targets: Vec<String> = Vec::new();
         for e in &dom.elements {
             let segs: Vec<String> = e
                 .split('/')
@@ -1504,6 +1520,26 @@ fn generate(
                 Some(m) => {
                     let prefix = hier(e);
                     design.corruptible(m, &prefix, &dom_skip, &mut targets, 0);
+                    // IEEE 1801 §6.49 (core#337): retained elements in this
+                    // domain keep their power-down value and must not accept
+                    // writes while the domain is powered down.
+                    if !mine.is_empty() {
+                        let mut all_in_dom = Vec::new();
+                        design.corruptible(m, &prefix, &dom_exclude, &mut all_in_dom, 0);
+                        for sig in all_in_dom {
+                            if !targets.contains(&sig)
+                                && mine.iter().any(|r| {
+                                    sig == *r
+                                        || (sig.len() > r.len()
+                                            && sig.starts_with(r.as_str())
+                                            && sig.as_bytes()[r.len()] == b'.')
+                                })
+                                && !ret_targets.contains(&sig)
+                            {
+                                ret_targets.push(sig);
+                            }
+                        }
+                    }
                 }
                 None => warnings.push(format!(
                     "power domain '{}': element '{}' not found",
@@ -1528,6 +1564,10 @@ fn generate(
             forces.push_str(&format!("      force {} = 'x;\n", t));
             releases.push_str(&format!("      release {};\n", t));
         }
+        for r in &ret_targets {
+            forces.push_str(&format!("      force {r} = {r};\n"));
+            releases.push_str(&format!("      release {r};\n"));
+        }
         items.push_str(&format!(
             "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else begin\n      if ($time != 0) begin\n{iso}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
             pd = pd, d = dom.name, rel = releases, frc = forces, iso = iso_checks.concat()
@@ -1539,23 +1579,10 @@ fn generate(
             pw,
             gd,
             targets.len(),
-            {
-                // Only this domain's retention strategies.
-                let mine: Vec<String> = model
-                    .retentions
-                    .iter()
-                    .filter(|r| r.domain == dom.name)
-                    .flat_map(|r| {
-                        r.elements
-                            .iter()
-                            .map(|e| format!("{}{}", scope_dot, e.replace('/', ".")))
-                    })
-                    .collect();
-                if mine.is_empty() {
-                    String::new()
-                } else {
-                    format!(", retention exempt: {}", mine.join(","))
-                }
+            if mine.is_empty() {
+                String::new()
+            } else {
+                format!(", retention exempt: {}", mine.join(","))
             }
         ));
     }
@@ -2023,6 +2050,16 @@ set_retention ret0 -domain PD_SW -elements {u_ret/r}
             "sibling w must still be corrupted:\n{}",
             glue.items
         );
+        assert!(
+            glue.items.contains("force u.u_ret.r = u.u_ret.r;"),
+            "retained leaf r must be frozen while domain is off (core#337):\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("release u.u_ret.r;"),
+            "retained leaf r must be released on power-up (core#337):\n{}",
+            glue.items
+        );
         let sw_report = glue
             .report
             .iter()
@@ -2031,6 +2068,50 @@ set_retention ret0 -domain PD_SW -elements {u_ret/r}
         assert!(
             sw_report.contains("2 corruptible signals, retention exempt: u.u_ret.r"),
             "{sw_report}"
+        );
+    }
+
+    /// IEEE 1801 §6.49 (core#337): a retained module instance freezes its
+    /// registers on power-down and releases them on power-up.
+    #[test]
+    fn retention_freezes_retained_instance_while_domain_is_off() {
+        let design = "
+module ret_reg(input logic clk, input logic we, input logic [3:0] d, output logic [3:0] q);
+  logic [3:0] r;
+  always_ff @(posedge clk) if (we) r <= d;
+  assign q = r;
+endmodule
+module dut(input logic clk, input logic we, input logic [3:0] d, output logic [3:0] q);
+  ret_reg u_ret(.clk(clk), .we(we), .d(d), .q(q));
+endmodule
+module tb;
+  logic clk = 0, we = 0; logic [3:0] d = 0, q;
+  dut u(.clk(clk), .we(we), .d(d), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top dut
+create_power_domain PD_SW -elements {u_ret}
+create_supply_net VDD_SW -domain PD_SW
+create_supply_net VSS -domain PD_SW
+set_domain_supply_net PD_SW -primary_power_net VDD_SW -primary_ground_net VSS
+set_retention ret0 -domain PD_SW -elements {u_ret}
+";
+        let glue = glue_for(design, "tb", upf, Some("/tb/u"));
+        assert!(
+            !glue.items.contains("force u.u_ret.r = 'x;"),
+            "retained r must not be corrupted:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force u.u_ret.r = u.u_ret.r;"),
+            "retained r must be frozen while off:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("release u.u_ret.r;"),
+            "retained r must be released on power-up:\n{}",
+            glue.items
         );
     }
 }
