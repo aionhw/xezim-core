@@ -1466,6 +1466,13 @@ pub(super) fn inline_instantiation_items(
                                                     local_map,
                                                     init_params,
                                                 ) {
+                                                    let whole = array_params::packed(&values);
+                                                    changed |= local_map.get(&assign.name.name)
+                                                        != Some(&whole);
+                                                    local_map.insert(
+                                                        assign.name.name.clone(),
+                                                        whole,
+                                                    );
                                                     for (name, value) in values {
                                                         changed |=
                                                             local_map.get(&name) != Some(&value);

@@ -74,6 +74,13 @@ pub(super) fn const_function_actual<P: ParamLookup>(
             eval_const_expr_val(expr, &empty)
         }
     };
+    // §7.4.2: an unpacked-array formal carries the PACKED whole of its
+    // actual (`array_params::packed` order); no integral conversion applies.
+    if port.is_some_and(|p| {
+        !p.dimensions.is_empty() || typedef_array_dims(&p.data_type, elab).is_some()
+    }) {
+        return value;
+    }
     if let Some(port) = port.filter(|p| p.dimensions.is_empty()) {
         let empty = HashMap::default();
         let snapshot = params.map(ParamLookup::to_hashmap);
@@ -367,13 +374,14 @@ fn const_fn_member_target(target: &Expression) -> Option<(String, String)> {
     }
 }
 
-/// §7.4.2: indices (left bound first), element width and signedness of a
-/// typedef'd fixed unpacked-array type; None for scalars and non-fixed shapes.
+/// §7.4.2: per-dimension index lists (left bound first, outermost first),
+/// element width and signedness of a typedef'd fixed unpacked-array type;
+/// None for scalars and non-fixed shapes.
 fn const_fn_array_shape(
     dt: &DataType,
     geom: &ParamEnv,
     elab: &ElaboratedModule,
-) -> Option<(Vec<i64>, u32, bool)> {
+) -> Option<(Vec<Vec<i64>>, u32, bool)> {
     let dims = typedef_array_dims(dt, elab).or_else(|| {
         let DataType::TypeReference { name, .. } = dt else {
             return None;
@@ -381,27 +389,65 @@ fn const_fn_array_shape(
         let d = CONST_FN_LOCAL_DIMS.with(|c| c.borrow().as_ref()?.get(&name.name.name).cloned())?;
         Some(normalize_unpacked_dims_env(&d, geom, &elab.typedef_types))
     })?;
-    if dims.len() != 1 {
+    if dims.is_empty() {
         return None;
     }
-    let crate::ast::types::UnpackedDimension::Range { left, right, .. } = &dims[0] else {
-        return None;
-    };
-    let l = const_eval_i64_with_params_env(left, Some(geom))?;
-    let r = const_eval_i64_with_params_env(right, Some(geom))?;
-    let count = (l - r).abs() + 1;
-    if count > 65536 {
-        return None;
+    let mut nd: Vec<Vec<i64>> = Vec::with_capacity(dims.len());
+    let mut total: usize = 1;
+    for d in &dims {
+        let crate::ast::types::UnpackedDimension::Range { left, right, .. } = d else {
+            return None;
+        };
+        let l = const_eval_i64_with_params_env(left, Some(geom))?;
+        let r = const_eval_i64_with_params_env(right, Some(geom))?;
+        let count = (l - r).abs() + 1;
+        total = total.checked_mul(count as usize)?;
+        if total > 65536 {
+            return None;
+        }
+        let step = if l <= r { 1 } else { -1 };
+        nd.push((0..count).map(|i| l + step * i).collect());
     }
-    let step = if l <= r { 1 } else { -1 };
-    let indices: Vec<i64> = (0..count).map(|i| l + step * i).collect();
     let inlined = inline_instance_typedefs(dt);
-    let elem = inlined.as_ref().unwrap_or_else(|| resolve_typedef_chain(dt, &elab.typedef_types));
+    let elem = inlined
+        .as_ref()
+        .unwrap_or_else(|| resolve_typedef_chain(dt, &elab.typedef_types));
     let elem_w = resolve_type_width_env(elem, Some(geom), Some(&elab.typedefs));
     if elem_w == 0 {
         return None;
     }
-    Some((indices, elem_w, is_type_signed(elem)))
+    Some((nd, elem_w, is_type_signed(elem)))
+}
+
+/// §7.4.2: every index tuple of `nd`, the OUTERMOST dimension varying
+/// slowest — the order an assignment pattern and `array_params::packed`
+/// place the elements in.
+fn const_fn_array_tuples(nd: &[Vec<i64>]) -> Vec<Vec<i64>> {
+    let mut out: Vec<Vec<i64>> = vec![Vec::new()];
+    for dim in nd {
+        let mut next = Vec::with_capacity(out.len() * dim.len());
+        for base in &out {
+            for &i in dim {
+                let mut t = base.clone();
+                t.push(i);
+                next.push(t);
+            }
+        }
+        out = next;
+    }
+    out
+}
+
+/// §7.4.2: the element local's key for index tuple `t` of `name`.
+fn const_fn_array_key(name: &str, t: &[i64]) -> String {
+    let mut k = String::with_capacity(name.len() + 8 * t.len());
+    k.push_str(name);
+    for &i in t {
+        k.push('[');
+        k.push_str(&i.to_string());
+        k.push(']');
+    }
+    k
 }
 
 /// §13.4.1: a const function's result — a scalar Value, or the elements of a
@@ -505,11 +551,11 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     // register_array_param uses — so body writes, element reads and the
     // folded pattern result share one storage.
     let ret_array = const_fn_array_shape(&fd.return_type, &geom, elab);
-    if let Some((indices, elem_w, signed)) = &ret_array {
-        for &idx in indices {
+    if let Some((nd, elem_w, signed)) = &ret_array {
+        for t in const_fn_array_tuples(nd) {
             let mut v = Value::zero(*elem_w);
             v.is_signed = *signed;
-            locals.insert(format!("{fname}[{idx}]"), v);
+            locals.insert(const_fn_array_key(&fname, &t), v);
         }
     } else {
         let ret_init = if is_type_real(return_type) {
@@ -608,7 +654,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     fn array_fill_slots(
         e: &Expression,
         slots: &mut [Value],
-        indices: &[i64],
+        tuples: &[Vec<i64>],
         locals: &HashMap<String, Value>,
         elab: &ElaboratedModule,
         depth: u32,
@@ -640,8 +686,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             }
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                 let name = &h.path[0].name.name;
-                for (&idx, s) in indices.iter().zip(slots.iter_mut()) {
-                    *s = locals.get(&format!("{name}[{idx}]"))?.clone();
+                for (t, s) in tuples.iter().zip(slots.iter_mut()) {
+                    *s = locals.get(&const_fn_array_key(name, t))?.clone();
                 }
                 Some(())
             }
@@ -656,6 +702,27 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         elab: &ElaboratedModule,
         depth: u32,
     ) -> Option<()> {
+        // §7.4.2 / §11.5.1: `a[i0]…[in]` over an unpacked-array local, the
+        // return variable or an array formal — the element local for the
+        // first `dims` indices, bit selects of that element for any further
+        // ones (`f[snk][src] = …`). Checked before the shape match below
+        // because such a target parses as EITHER an `Index` chain or an
+        // `Ident` carrying segment selects.
+        if let Some((key, bits)) = array_element_ref(target, locals, elab, depth) {
+            let mut v = locals.get(&key)?.clone();
+            if bits.is_empty() {
+                v = store_value(rhs, &v);
+            } else {
+                for (pos, &b) in bits.iter().enumerate() {
+                    if b < 0 || b as u32 >= v.width {
+                        return None;
+                    }
+                    v.set_bit(b as usize, rhs.get_bit(pos));
+                }
+            }
+            locals.insert(key, v);
+            return Some(());
+        }
         match &target.kind {
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                 let name = h.path[0].name.name.clone();
@@ -817,9 +884,10 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             } => {
                 // §7.4.2: a typedef'd unpacked-array local keeps per-element
                 // slots, the same storage as the array return variable.
-                if let Some((indices, elem_w, signed)) = const_fn_array_shape(data_type, &geom, elab) {
+                if let Some((nd, elem_w, signed)) = const_fn_array_shape(data_type, &geom, elab) {
                     for d in declarators {
-                        let mut slots: Vec<Value> = indices
+                        let tuples = const_fn_array_tuples(&nd);
+                        let mut slots: Vec<Value> = tuples
                             .iter()
                             .map(|_| {
                                 let mut v = Value::zero(elem_w);
@@ -828,11 +896,15 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             })
                             .collect();
                         if let Some(e) = &d.init {
-                            array_fill_slots(e, &mut slots, &indices, locals, elab, depth)?;
+                            array_fill_slots(e, &mut slots, &tuples, locals, elab, depth)?;
                         }
-                        for (&idx, v) in indices.iter().zip(slots) {
-                            locals.insert(format!("{}[{}]", d.name.name, idx), v);
+                        for (t, v) in tuples.iter().zip(slots) {
+                            locals.insert(const_fn_array_key(&d.name.name, t), v);
                         }
+                        CONST_FN_ARRAY_LOCALS.with(|c| {
+                            c.borrow_mut()
+                                .insert(d.name.name.clone(), (nd.clone(), elem_w, signed));
+                        });
                     }
                     return Some(Flow::Normal);
                 }
@@ -895,6 +967,78 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 Some(Flow::Normal)
             }
             SK::BlockingAssign { lvalue, rvalue } => {
+                let arr_target: Option<(String, Option<(i64, i64)>)> = match &lvalue.kind {
+                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                        let name = &h.path[0].name.name;
+                        CONST_FN_ARRAY_LOCALS
+                            .with(|c| c.borrow().contains_key(name))
+                            .then(|| (name.clone(), None))
+                    }
+                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.len() == 1 => {
+                        let name = &h.path[0].name.name;
+                        if let ExprKind::Range(left, right) = &h.path[0].selects[0].kind
+                            && CONST_FN_ARRAY_LOCALS.with(|c| c.borrow().contains_key(name))
+                        {
+                            let l = eval_fn_expr(left, locals, elab, depth)?.to_i64()?;
+                            let r = eval_fn_expr(right, locals, elab, depth)?.to_i64()?;
+                            Some((name.clone(), Some((l, r))))
+                        } else {
+                            None
+                        }
+                    }
+                    ExprKind::RangeSelect {
+                        expr,
+                        left,
+                        right,
+                        kind: crate::ast::expr::RangeKind::Constant,
+                    } => match &expr.kind {
+                        ExprKind::Ident(h)
+                            if h.path.len() == 1
+                                && h.path[0].selects.is_empty()
+                                && CONST_FN_ARRAY_LOCALS
+                                    .with(|c| c.borrow().contains_key(&h.path[0].name.name)) =>
+                        {
+                            let l = eval_fn_expr(left, locals, elab, depth)?.to_i64()?;
+                            let r = eval_fn_expr(right, locals, elab, depth)?.to_i64()?;
+                            Some((h.path[0].name.name.clone(), Some((l, r))))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((arr_name, slice_bounds)) = arr_target {
+                    let (nd, elem_w, signed) =
+                        CONST_FN_ARRAY_LOCALS.with(|c| c.borrow().get(&arr_name).cloned())?;
+                    let all = const_fn_array_tuples(&nd);
+                    let tuples: Vec<Vec<i64>> = match slice_bounds {
+                        Some((l, r)) => {
+                            let lo = l.min(r);
+                            let hi = l.max(r);
+                            all.into_iter()
+                                .filter(|t| t[0] >= lo && t[0] <= hi)
+                                .collect()
+                        }
+                        None => all,
+                    };
+                    let mut slots: Vec<Value> = tuples
+                        .iter()
+                        .map(|t| {
+                            locals
+                                .get(&const_fn_array_key(&arr_name, t))
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    let mut v = Value::zero(elem_w);
+                                    v.is_signed = signed;
+                                    v
+                                })
+                        })
+                        .collect();
+                    array_fill_slots(rvalue, &mut slots, &tuples, locals, elab, depth)?;
+                    for (t, v) in tuples.iter().zip(slots) {
+                        locals.insert(const_fn_array_key(&arr_name, t), v);
+                    }
+                    return Some(Flow::Normal);
+                }
                 let v = eval_assignment(rvalue, lvalue, locals, elab, depth)?;
                 assign_local(lvalue, v, locals, elab, depth)?;
                 Some(Flow::Normal)
@@ -1096,9 +1240,10 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             }
             SK::Return(e) => {
                 let ret_arr = CONST_FN_RET_ARRAY.with(|c| c.borrow().clone());
-                if let Some((indices, elem_w, signed)) = ret_arr {
+                if let Some((nd, elem_w, signed)) = ret_arr {
                     if let Some(e) = e {
-                        let mut slots: Vec<Value> = indices
+                        let tuples = const_fn_array_tuples(&nd);
+                        let mut slots: Vec<Value> = tuples
                             .iter()
                             .map(|_| {
                                 let mut v = Value::zero(elem_w);
@@ -1106,9 +1251,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                                 v
                             })
                             .collect();
-                        array_fill_slots(e, &mut slots, &indices, locals, elab, depth)?;
-                        for (&idx, v) in indices.iter().zip(slots) {
-                            locals.insert(format!("{fname}[{idx}]"), v);
+                        array_fill_slots(e, &mut slots, &tuples, locals, elab, depth)?;
+                        for (t, v) in tuples.iter().zip(slots) {
+                            locals.insert(const_fn_array_key(&fname, t), v);
                         }
                     }
                     return Some(Flow::Returned);
@@ -1233,6 +1378,65 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         eval_fn_expr_ctx(e, locals, elab, depth, None)
     }
 
+    /// §7.4.2 / §11.5.1: the base name and index expressions of `a[i0]…[in]`,
+    /// in source order, across both `Index` nodes and identifier-segment
+    /// selects (`f[i][j]` parses as either).
+    fn const_fn_index_chain(e: &Expression) -> Option<(String, Vec<&Expression>)> {
+        let mut idxs: Vec<&Expression> = Vec::new();
+        let mut cur = e;
+        loop {
+            match &cur.kind {
+                ExprKind::Index { expr, index } => {
+                    idxs.push(index.as_ref());
+                    cur = expr.as_ref();
+                }
+                ExprKind::Paren(inner) => cur = inner,
+                ExprKind::Ident(h) => {
+                    if h.path.len() != 1 || h.root.is_some() {
+                        return None;
+                    }
+                    for sel in h.path[0].selects.iter().rev() {
+                        idxs.push(sel);
+                    }
+                    idxs.reverse();
+                    return Some((h.path[0].name.name.clone(), idxs));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// §7.4.2 / §11.5.1: `a[i0]…[in]` over an unpacked-array local, the
+    /// return variable or an array formal: the element local's key for the
+    /// first `dims` indices, plus any further indices as bit selects of that
+    /// element. `None` when the base is not an array local or an index falls
+    /// outside its dimension.
+    fn array_element_ref(
+        e: &Expression,
+        locals: &HashMap<String, Value>,
+        elab: &ElaboratedModule,
+        depth: u32,
+    ) -> Option<(String, Vec<i64>)> {
+        let (name, idxs) = const_fn_index_chain(e)?;
+        let (nd, _, _) = CONST_FN_ARRAY_LOCALS.with(|c| c.borrow().get(&name).cloned())?;
+        if idxs.len() < nd.len() {
+            return None;
+        }
+        let mut dims = Vec::with_capacity(nd.len());
+        for (k, ie) in idxs.iter().enumerate().take(nd.len()) {
+            let v = eval_fn_expr(ie, locals, elab, depth)?.to_i64()?;
+            if !nd[k].contains(&v) {
+                return None;
+            }
+            dims.push(v);
+        }
+        let mut bits = Vec::new();
+        for ie in &idxs[nd.len()..] {
+            bits.push(eval_fn_expr(ie, locals, elab, depth)?.to_i64()?);
+        }
+        Some((const_fn_array_key(&name, &dims), bits))
+    }
+
     fn eval_fn_expr_ctx(
         e: &Expression,
         locals: &HashMap<String, Value>,
@@ -1249,14 +1453,74 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             ExprKind::SystemCall { name, .. }
                 if name == "$__xz_named_cast" || name == "$__xz_type_cast" =>
             {
-                has_cast = true
+                has_cast = true;
             }
             _ => {}
         });
-        let resolved = has_cast.then(|| resolve_const_fn_cast_targets(e, Some(&elab.parameters), elab));
+        let resolved = has_cast.then(|| {
+            resolve_const_fn_cast_targets(
+                e,
+                Some(&ParamEnv::Overlay {
+                    base: &elab.parameters,
+                    top: &*locals,
+                }),
+                elab,
+            )
+        });
         let e = resolved.as_ref().unwrap_or(e);
         if !const_fn_expr_supported(e) {
             return None;
+        }
+        // §7.4.2 / §11.5.1: an element of an unpacked-array local, the return
+        // variable or an array formal, with any further index selecting a bit
+        // of it.
+        if let Some((key, bits)) = array_element_ref(e, locals, elab, depth)
+            && let Some(v) = locals.get(&key)
+        {
+            if bits.is_empty() {
+                return Some(v.clone());
+            }
+            let mut out = Value::zero(bits.len() as u32);
+            for (pos, &b) in bits.iter().enumerate() {
+                if b < 0 || b as u32 >= v.width {
+                    return None;
+                }
+                out.set_bit(pos, v.get_bit(b as usize));
+            }
+            return Some(out);
+        }
+        // §6.20.2 / §11.5.1: a PARAMETER's seeded element locals `name[idx]`,
+        // with any further index selecting a bit of that element. Only for
+        // index CHAINS: a single `p[i]` is already resolved by the generic
+        // path from the parameter's packed whole.
+        if let Some((key, bits)) = {
+            match const_fn_index_chain(e) {
+                Some((name, idxs)) if idxs.len() >= 2 => {
+                    let first = eval_fn_expr(idxs[0], locals, elab, depth)?.to_i64()?;
+                    let key = format!("{name}[{first}]");
+                    locals.get(&key)?;
+                    let mut bits = Vec::new();
+                    for ie in &idxs[1..] {
+                        bits.push(eval_fn_expr(ie, locals, elab, depth)?.to_i64()?);
+                    }
+                    Some((key, bits))
+                }
+                _ => None,
+            }
+        }
+            && let Some(v) = locals.get(&key)
+        {
+            if bits.is_empty() {
+                return Some(v.clone());
+            }
+            let mut out = Value::zero(bits.len() as u32);
+            for (pos, &b) in bits.iter().enumerate() {
+                if b < 0 || b as u32 >= v.width {
+                    return None;
+                }
+                out.set_bit(pos, v.get_bit(b as usize));
+            }
+            return Some(out);
         }
         // §11.8.2 / §13.4: both arms determine the result type, but only
         // the selected arm runs. In particular an untaken recursive call
@@ -1313,6 +1577,43 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     }
 
     let prev_ret_arr = CONST_FN_RET_ARRAY.with(|c| c.replace(ret_array.clone()));
+    let prev_arr_locals = CONST_FN_ARRAY_LOCALS.with(|c| {
+        let mut m = HashMap::default();
+        if let Some(shape) = &ret_array {
+            m.insert(fname.clone(), shape.clone());
+        }
+        std::mem::replace(&mut *c.borrow_mut(), m)
+    });
+    // §7.4.2: an unpacked-array FORMAL binds per-element locals, sliced from
+    // the packed whole the caller passes (`array_params::packed` order: the
+    // first index tuple at the MS end).
+    for (i, port) in fd.ports.iter().enumerate() {
+        if !port.dimensions.is_empty() {
+            continue;
+        }
+        let Some((nd, elem_w, signed)) = const_fn_array_shape(&port.data_type, &geom, elab) else {
+            continue;
+        };
+        let Some(v) = arg_vals.get(i) else {
+            continue;
+        };
+        let tuples = const_fn_array_tuples(&nd);
+        let n = tuples.len();
+        if (v.width as usize) < n * elem_w as usize {
+            continue;
+        }
+        locals.remove(&port.name.name);
+        for (p, t) in tuples.iter().enumerate() {
+            let lo = (n - 1 - p) * elem_w as usize;
+            let mut e = v.range_select(lo + elem_w as usize - 1, lo);
+            e.is_signed = signed;
+            locals.insert(const_fn_array_key(&port.name.name, t), e);
+        }
+        CONST_FN_ARRAY_LOCALS.with(|c| {
+            c.borrow_mut()
+                .insert(port.name.name.clone(), (nd, elem_w, signed));
+        });
+    }
     let mut fuel: u32 = 100_000;
     let ran = (|| -> Option<()> {
         for st in &fd.items {
@@ -1324,11 +1625,13 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         Some(())
     })();
     CONST_FN_RET_ARRAY.with(|c| *c.borrow_mut() = prev_ret_arr);
+    CONST_FN_ARRAY_LOCALS.with(|c| *c.borrow_mut() = prev_arr_locals);
     ran?;
-    if let Some((indices, _, _)) = &ret_array {
-        let mut items = Vec::with_capacity(indices.len());
-        for &idx in indices {
-            let v = locals.get(&format!("{fname}[{idx}]"))?;
+    if let Some((nd, _, _)) = &ret_array {
+        let tuples = const_fn_array_tuples(nd);
+        let mut items = Vec::with_capacity(tuples.len());
+        for t in &tuples {
+            let v = locals.get(&const_fn_array_key(&fname, t))?;
             items.push(const_value_literal(v, fd.name.span)?);
         }
         return Some(ConstFnResult::Array(items));
