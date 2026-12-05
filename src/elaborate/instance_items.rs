@@ -2993,6 +2993,7 @@ pub(super) fn inline_instantiation_items(
                                 specialized_decl_type_in(dt, elab, &scope)
                                     .filter(packed_specialized_type)
                             });
+                            let declared = port;
                             let port_spec_owned;
                             let port = match spec_dt {
                                 Some(dt) => {
