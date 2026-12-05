@@ -359,8 +359,12 @@ pub use value::Value;
 /// \x7e SV-2023 §22.6 parenthesized boolean `ifdef/`ifndef/`elsif expressions (#1758),
 ///         §25.5.4 modport omitted-member rejection (#1759), §23.2.2.1 non-ANSI shared-net
 ///         inout ports (core#316), §26.3 $unit enum vs sibling wildcard import (core#318),
-///         IEEE 1801 UPF unknown supply $error (core#326), and IEEE 1497 SDF backslash
-///         unescaping under (DIVIDER .) (core#330).
+///         IEEE 1801 UPF unknown supply $error / supply sets / root-dot isolation / leaf
+///         retention exemption (core#326–#329), IEEE 1497 SDF backslash unescaping under
+///         (DIVIDER .) (core#330), `ElaboratedModule::interface_param_default_exprs` for
+///         dependent virtual-interface parameter defaults (§6.20.2, §25.9, #1767), Ch9
+///         parser/elaboration checks (#1716), and constant functions returning unpacked/2D-packed
+///         array typedefs (§13.4.3, §6.20.2, core#336).
 pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7e";
 
 /// Name of the synthetic root that instantiates every top of a multi-top

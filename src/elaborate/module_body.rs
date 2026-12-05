@@ -471,13 +471,21 @@ pub fn elaborate_module_with_defs(
                     }
                 }
                 // §6.20.2 unpacked-array parameter: `u32_t A[N] = {a, b}`.
-                if !assign.dimensions.is_empty() {
+                // A typedef'd array type carries its dimensions in the
+                // typedef, not the declarator (§7.4.2).
+                let td_dims = if assign.dimensions.is_empty() {
+                    typedef_array_dims(data_type, &elab)
+                } else {
+                    None
+                };
+                if !assign.dimensions.is_empty() || td_dims.is_some() {
+                    let dims = td_dims.as_deref().unwrap_or(&assign.dimensions);
                     let ov = param_overrides.get(&assign.name.name).cloned();
                     if register_array_param(
                         &mut elab,
                         "",
                         &assign.name.name,
-                        &assign.dimensions,
+                        dims,
                         assign.init.as_ref(),
                         ov.as_ref(),
                         data_type,
@@ -3790,12 +3798,18 @@ pub fn elaborate_module_with_defs(
                         // header pass called register_array_param, so a body
                         // decl fell to the scalar path and every element read
                         // 0. Same registration as the header site.
-                        if !assign.dimensions.is_empty() {
+                        let td_dims = if assign.dimensions.is_empty() {
+                            typedef_array_dims(data_type, &elab)
+                        } else {
+                            None
+                        };
+                        if !assign.dimensions.is_empty() || td_dims.is_some() {
+                            let dims = td_dims.as_deref().unwrap_or(&assign.dimensions);
                             if register_array_param(
                                 &mut elab,
                                 "",
                                 &assign.name.name,
-                                &assign.dimensions,
+                                dims,
                                 assign.init.as_ref(),
                                 None,
                                 data_type,
@@ -4960,6 +4974,7 @@ pub fn elaborate_module_with_defs(
                 // detects virtual-interface task formals.
                 elab.interfaces.insert(iface_name.clone());
                 let mut defaults: Vec<(String, Option<String>)> = Vec::new();
+                let mut default_exprs: Vec<(String, Option<Expression>)> = Vec::new();
                 for pd in iface.params.iter().filter(|pd| !pd.local) {
                     match &pd.kind {
                         crate::ast::decl::ParameterKind::Data { assignments, .. } => {
@@ -4970,18 +4985,24 @@ pub fn elaborate_module_with_defs(
                                     .and_then(|e| const_eval_i64_with_params(e, None))
                                     .map(|n| n.to_string());
                                 defaults.push((a.name.name.clone(), d));
+                                default_exprs.push((a.name.name.clone(), a.init.clone()));
                             }
                         }
                         crate::ast::decl::ParameterKind::Type { assignments } => {
                             for a in assignments {
                                 let d = a.init.as_ref().and_then(data_type_to_spec_fragment);
                                 defaults.push((a.name.name.clone(), d));
+                                default_exprs.push((a.name.name.clone(), None));
                             }
                         }
                     }
                 }
                 elab.interface_param_defaults
                     .insert(iface_name.clone(), defaults);
+                if default_exprs.iter().any(|(_, e)| e.is_some()) {
+                    elab.interface_param_default_exprs
+                        .insert(iface_name.clone(), default_exprs);
+                }
                 for item in &iface.items {
                     if let ModuleItem::ModportDeclaration(md) = item {
                         for mp in &md.items {

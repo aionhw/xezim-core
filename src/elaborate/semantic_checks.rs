@@ -1375,6 +1375,21 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                 expr_reads_ident(func) || args.iter().any(expr_reads_ident) || true
             }
             ExprKind::MemberAccess { expr, .. } => expr_reads_ident(expr),
+            ExprKind::Inside { expr, ranges } => {
+                expr_reads_ident(expr) || ranges.iter().any(expr_reads_ident)
+            }
+            ExprKind::AssignmentPattern(items) => items.iter().any(|it| match it {
+                crate::ast::expr::AssignmentPatternItem::Ordered(e)
+                | crate::ast::expr::AssignmentPatternItem::Named(_, e)
+                | crate::ast::expr::AssignmentPatternItem::Typed(_, e)
+                | crate::ast::expr::AssignmentPatternItem::Default(e) => expr_reads_ident(e),
+                crate::ast::expr::AssignmentPatternItem::Keyed(k, v) => {
+                    expr_reads_ident(k) || expr_reads_ident(v)
+                }
+            }),
+            ExprKind::TypedPattern { pattern, .. } => expr_reads_ident(pattern),
+            ExprKind::StreamOp { exprs, .. } => exprs.iter().any(expr_reads_ident),
+            ExprKind::SystemCall { args, .. } => args.iter().any(expr_reads_ident),
             _ => false,
         }
     }
@@ -1382,6 +1397,9 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
         match &s.kind {
             StatementKind::BlockingAssign { rvalue, .. }
             | StatementKind::NonblockingAssign { rvalue, .. } => expr_reads_ident(rvalue),
+            StatementKind::VarDecl { declarators, .. } => declarators
+                .iter()
+                .any(|d| d.init.as_deref().is_some_and(expr_reads_ident)),
             StatementKind::If {
                 condition,
                 then_stmt,
@@ -1393,17 +1411,37 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                     || else_stmt.as_ref().is_some_and(|e| stmt_reads_ident(e))
             }
             StatementKind::Case { expr, items, .. } => {
-                expr_reads_ident(expr) || items.iter().any(|it| stmt_reads_ident(&it.stmt))
+                expr_reads_ident(expr)
+                    || items.iter().any(|it| {
+                        it.patterns.iter().any(expr_reads_ident) || stmt_reads_ident(&it.stmt)
+                    })
             }
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
                 stmts.iter().any(stmt_reads_ident)
             }
-            StatementKind::For { body, .. }
-            | StatementKind::While { body, .. }
-            | StatementKind::DoWhile { body, .. }
-            | StatementKind::Forever { body }
-            | StatementKind::Repeat { body, .. }
-            | StatementKind::Foreach { body, .. } => stmt_reads_ident(body),
+            StatementKind::For {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                init.iter().any(|fi| match fi {
+                    crate::ast::stmt::ForInit::VarDecl { init, .. } => expr_reads_ident(init),
+                    crate::ast::stmt::ForInit::Assign { rvalue, .. } => expr_reads_ident(rvalue),
+                }) || condition.as_ref().is_some_and(expr_reads_ident)
+                    || step.iter().any(expr_reads_ident)
+                    || stmt_reads_ident(body)
+            }
+            StatementKind::While { condition, body }
+            | StatementKind::DoWhile { body, condition } => {
+                expr_reads_ident(condition) || stmt_reads_ident(body)
+            }
+            StatementKind::Repeat { count, body } => {
+                expr_reads_ident(count) || stmt_reads_ident(body)
+            }
+            StatementKind::Forever { body } | StatementKind::Foreach { body, .. } => {
+                stmt_reads_ident(body)
+            }
             StatementKind::Expr(e) => expr_reads_ident(e),
             _ => false,
         }
@@ -1523,17 +1561,35 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                     }
                     StatementKind::SeqBlock { stmts, .. }
                         if matches!(
-                            stmts.first().map(|s| &s.kind),
+                            stmts
+                                .iter()
+                                .find(|s| !matches!(
+                                    s.kind,
+                                    StatementKind::VarDecl { .. }
+                                        | StatementKind::ParamDecl { .. }
+                                        | StatementKind::Typedef(_)
+                                ))
+                                .map(|s| &s.kind),
                             Some(StatementKind::TimingControl {
                                 control: TimingControl::Event(_),
                                 ..
                             })
                         ) =>
                     {
-                        for (i, st) in stmts.iter().enumerate() {
-                            if i == 0 {
-                                // the required leading event control — peel it,
-                                // its inner statement is the real body head.
+                        let mut peeled = false;
+                        for st in stmts.iter() {
+                            if !peeled
+                                && matches!(
+                                    st.kind,
+                                    StatementKind::VarDecl { .. }
+                                        | StatementKind::ParamDecl { .. }
+                                        | StatementKind::Typedef(_)
+                                )
+                            {
+                                continue;
+                            }
+                            if !peeled {
+                                peeled = true;
                                 if let StatementKind::TimingControl { stmt, .. } = &st.kind {
                                     walk_forbid(stmt, AlwaysKind::AlwaysFf)?;
                                 }

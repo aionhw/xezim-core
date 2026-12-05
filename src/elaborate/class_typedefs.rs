@@ -180,6 +180,43 @@ fn class_alias_width(
 /// is walked from `elab.classes`, the `#(...)` args are bound to its
 /// `param_order`, and the typedef's target is sized under those bindings
 /// (`VecGen#(6)::vec_t` with `typedef logic [W-1:0] vec_t` → 6).
+/// §8.25, §8.25.1, §6.20.3 (#1771): parse a textual class-scoped type
+/// reference such as `box#(5)::item_t`, `box#(.W(5))::item_t`, or
+/// `pkg::box#(5)::item_t` and compute its width against `elab`.
+pub fn specialized_class_scope_width_of_text(text: &str, elab: &ElaboratedModule) -> Option<u32> {
+    let trimmed = text.trim();
+    if !trimmed.contains("::") {
+        return None;
+    }
+    let wrapped = format!("module __xz_type_probe; {trimmed} __v; endmodule");
+    let parsed = crate::sv_parser::parse(&wrapped);
+    if !parsed.errors.is_empty() {
+        return None;
+    }
+    let crate::ast::Description::Module(m) = parsed.source.descriptions.first()? else {
+        return None;
+    };
+    let crate::ast::decl::ModuleItem::DataDeclaration(dd) = m.items.first()? else {
+        return None;
+    };
+    let DataType::TypeReference {
+        name, dimensions, ..
+    } = &dd.data_type
+    else {
+        return None;
+    };
+    let mut w = specialized_class_scope_width(name, elab)?;
+    for d in dimensions {
+        let crate::ast::types::PackedDimension::Range { left, right, .. } = d else {
+            return None;
+        };
+        let l = const_eval_i64_with_params(left, Some(&elab.parameters))?;
+        let r = const_eval_i64_with_params(right, Some(&elab.parameters))?;
+        w = w.checked_mul(u32::try_from(l.abs_diff(r) + 1).ok()?)?;
+    }
+    Some(w)
+}
+
 /// The prefix may also be a typedef of a specialization (`typedef
 /// VecGen#(6) g_t;` ... `g_t::vec_t`, §6.18): it is followed to the
 /// specialization it names.

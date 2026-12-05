@@ -264,6 +264,7 @@ impl Serialize for ElaboratedModule {
             class_type_args,
             interfaces,
             interface_param_defaults,
+            interface_param_default_exprs,
             checker_decls,
             property_decls,
             property_params,
@@ -325,7 +326,7 @@ impl Serialize for ElaboratedModule {
             adopted_libs,
         } = self;
 
-        let mut st = serializer.serialize_struct("ElaboratedModule", 122)?;
+        let mut st = serializer.serialize_struct("ElaboratedModule", 123)?;
         st.serialize_field("name", name)?;
         st.serialize_field("default_net_type", default_net_type)?;
         st.serialize_field("default_net_types", default_net_types)?;
@@ -449,6 +450,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("class_type_args", class_type_args)?;
         st.serialize_field("interfaces", interfaces)?;
         st.serialize_field("interface_param_defaults", interface_param_defaults)?;
+        st.serialize_field("interface_param_default_exprs", interface_param_default_exprs)?;
         st.serialize_field("checker_decls", checker_decls)?;
         st.serialize_field("property_decls", property_decls)?;
         st.serialize_field("property_params", property_params)?;
