@@ -1774,4 +1774,83 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
             glue.items
         );
     }
+
+    /// The design and power intent of a retention test: `u_ret` in the
+    /// switched domain `PD_SW`, retained with `-elements {u_ret}`.
+    const RET_DESIGN: &str = "
+module ret_reg(input logic clk, input logic [3:0] d, output logic [3:0] q);
+  logic [3:0] r;
+  always_ff @(posedge clk) r <= d;
+  assign q = r;
+endmodule
+module top;
+  logic clk = 0; logic [3:0] d = 4'h3, q, p;
+  ret_reg u_ret(.clk(clk), .d(d), .q(q));
+  ret_reg u_oth(.clk(clk), .d(d), .q(p));
+endmodule
+";
+
+    fn ret_upf(retention: &str) -> String {
+        format!(
+            "
+set_design_top top
+create_power_domain PD_SW -elements {{u_ret u_oth}}
+create_supply_net VDD_SW -domain PD_SW
+create_supply_net VSS -domain PD_SW
+set_domain_supply_net PD_SW -primary_power_net VDD_SW -primary_ground_net VSS
+{retention}
+"
+        )
+    }
+
+    /// IEEE 1801 §6.49: a retained element keeps its value through the
+    /// power-down, and its unpowered logic takes no write while the domain is
+    /// off. Its signals are held (`force s = s;`) from power-down to
+    /// power-up; a write while off used to land in the retained register.
+    #[test]
+    fn retained_signals_are_held_while_the_domain_is_off() {
+        let glue = glue_for(
+            RET_DESIGN,
+            "top",
+            &ret_upf("set_retention ret0 -domain PD_SW -elements {u_ret}"),
+            None,
+        );
+        for want in [
+            "force u_ret.r = u_ret.r;",
+            "force u_ret.q = u_ret.q;",
+            "release u_ret.r;",
+            "force u_oth.r = 'x;",
+        ] {
+            assert!(
+                glue.items.contains(want),
+                "missing `{want}`:\n{}",
+                glue.items
+            );
+        }
+        assert!(
+            !glue.items.contains("force u_oth.r = u_oth.r;"),
+            "a signal outside the retention strategy is held:\n{}",
+            glue.items
+        );
+        let text = format!(
+            "{}\nmodule __upf_glue;\n{}endmodule\n",
+            glue.package, glue.items
+        );
+        assert!(
+            crate::sv_parser::parse(&text).errors.is_empty(),
+            "glue does not parse:\n{text}"
+        );
+    }
+
+    /// Guard: a domain with no retention strategy holds nothing.
+    #[test]
+    fn without_retention_nothing_is_held() {
+        let glue = glue_for(RET_DESIGN, "top", &ret_upf(""), None);
+        assert!(glue.items.contains("force u_ret.r = 'x;"), "{}", glue.items);
+        assert!(
+            !glue.items.contains("= u_ret.r;"),
+            "held without a retention strategy:\n{}",
+            glue.items
+        );
+    }
 }
