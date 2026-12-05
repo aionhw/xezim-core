@@ -245,7 +245,7 @@ pub fn register_class_enum_members(c: &ClassDeclaration, elab: &mut ElaboratedMo
             // bare entry: on a collision the package type keeps the slot.
             let prev_w = elab.typedefs.get(&td.name.name).copied();
             let prev_t = elab.typedef_types.get(&td.name.name).cloned();
-            process_typedef(td, elab);
+            process_class_body_typedef(td, elab);
             // §8.23: a struct member sized by the class's own constant
             // (`m[Q]`) — `process_typedef` only sees the enclosing scope.
             if class_binds_values(c)

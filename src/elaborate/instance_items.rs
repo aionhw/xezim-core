@@ -3540,6 +3540,13 @@ pub(super) fn inline_instantiation_items(
                                     )
                                 });
                         } else {
+                            // §8.25, §23.10: a typedef of a specialization
+                            // (`typedef box#(Q)::item_t mt;`) reads its
+                            // arguments in this instance.
+                            let scope = ParamEnv::Overlay {
+                                base: &elab.parameters,
+                                top: &sub_merged_params,
+                            };
                             let spec_res = resolve_specialized_class_data_type(
                                 &td.data_type,
                                 &sub_merged_params,
@@ -3547,16 +3554,22 @@ pub(super) fn inline_instantiation_items(
                             );
                             let eff_td_dt: &DataType =
                                 spec_res.as_ref().map_or(&td.data_type, |r| &r.data_type);
-                            let w = spec_res.as_ref().map_or_else(
-                                || {
-                                    resolve_type_width(
-                                        &td.data_type,
-                                        Some(&sub_merged_params),
-                                        Some(&elab.typedefs),
-                                    )
-                                },
-                                |r| r.width,
-                            );
+                            let w = match &td.data_type {
+                                DataType::TypeReference {
+                                    name, dimensions, ..
+                                } if dimensions.is_empty() && name.has_scope() => {
+                                    specialized_class_scope_width_in(name, elab, &scope)
+                                }
+                                _ => None,
+                            }
+                            .or_else(|| spec_res.as_ref().map(|r| r.width))
+                            .unwrap_or_else(|| {
+                                resolve_type_width(
+                                    &td.data_type,
+                                    Some(&sub_merged_params),
+                                    Some(&elab.typedefs),
+                                )
+                            });
                             // The BARE key must hold this module's local
                             // typedef only for the DURATION of this instance's
                             // inlining (its own body and children resolve it),
@@ -4576,32 +4589,53 @@ pub(super) fn inline_instantiation_items(
                                     }
                                 }
                             }
-                            let width = dd_spec.as_ref().map_or_else(
-                                || match &dd.data_type {
-                                    DataType::TypeReference {
-                                        name, dimensions, ..
-                                    } if dimensions.is_empty() => {
-                                        specialized_class_scope_width(name, &elab)
-                                            .or_else(|| {
-                                                lookup_scoped_type(name, &elab.typedefs).copied()
-                                            })
-                                            .or_else(|| elab.typedefs.get(&name.name.name).copied())
-                                            .unwrap_or_else(|| {
-                                                resolve_type_width(
-                                                    &dd.data_type,
-                                                    Some(&sub_merged_params),
-                                                    Some(&elab.typedefs),
-                                                )
-                                            })
-                                    }
-                                    _ => resolve_type_width(
-                                        &dd.data_type,
-                                        Some(&sub_merged_params),
-                                        Some(&elab.typedefs),
-                                    ),
-                                },
-                                |r| r.width,
-                            );
+                            let width = match &dd.data_type {
+                                // Packed dims on the reference (`some_t [1:0] g`)
+                                // multiply the typedef's width — the bare-typedef
+                                // shortcut is only valid without them. Taking it
+                                // anyway sized a two-element struct array at ONE
+                                // element, so the second element's writes were
+                                // clamped away and it read X (the top-level arms
+                                // already carry this exact guard).
+                                DataType::TypeReference {
+                                    name, dimensions, ..
+                                } if dimensions.is_empty() => {
+                                    // §8.25, §23.10: `box#(Q)::item_t` reads its
+                                    // arguments in this instance, whose parameters
+                                    // are not in the design-wide table; the bare
+                                    // `item_t` there has no class parameter in
+                                    // scope.
+                                    let scope = ParamEnv::Overlay {
+                                        base: &elab.parameters,
+                                        top: &sub_merged_params,
+                                    };
+                                    name.has_scope()
+                                        .then(|| {
+                                            specialized_class_scope_width_in(name, elab, &scope)
+                                        })
+                                        .flatten()
+                                        .or_else(|| dd_spec.as_ref().map(|r| r.width))
+                                        .or_else(|| lookup_scoped_type(name, &elab.typedefs).copied())
+                                        .or_else(|| elab.typedefs.get(&name.name.name).copied())
+                                        .unwrap_or_else(|| {
+                                            resolve_type_width(
+                                                &dd.data_type,
+                                                Some(&sub_merged_params),
+                                                Some(&elab.typedefs),
+                                            )
+                                        })
+                                }
+                                _ => dd_spec.as_ref().map_or_else(
+                                    || {
+                                        resolve_type_width(
+                                            &dd.data_type,
+                                            Some(&sub_merged_params),
+                                            Some(&elab.typedefs),
+                                        )
+                                    },
+                                    |r| r.width,
+                                ),
+                            };
                             let is_signed =
                                 is_type_signed_resolved(&dd.data_type, &elab.typedef_types);
                             // §7.4.1: packed dims that live on the TYPEDEF
