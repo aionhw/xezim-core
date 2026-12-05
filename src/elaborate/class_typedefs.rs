@@ -972,7 +972,16 @@ fn resolve_member_in_class_or_base(
                 .unwrap_or_default();
             let mut udims = td_udims;
             udims.extend(inner_udims);
-            let w = resolve_type_width(&resolved_dt, Some(&cur_vals), Some(&elab.typedefs)).max(1);
+            let caller_overlay = ParamEnv::Overlay {
+                base: &elab.parameters,
+                top: caller_params,
+            };
+            let width_env = ChainedParams {
+                first: &cur_vals,
+                second: &caller_overlay,
+            };
+            let w =
+                resolve_type_width_env(&resolved_dt, Some(&width_env), Some(&elab.typedefs)).max(1);
             let elem_w = packed_inner_elem_width(&resolved_dt, &cur_vals, &elab.typedefs);
             let signed = is_type_signed_resolved(&resolved_dt, &elab.typedef_types);
             return Some(ResolvedClassTypedef {
