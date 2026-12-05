@@ -1539,7 +1539,7 @@ pub fn elaborate_module_with_defs(
             let mut ec = elaborate_class_with_params(cd, Some(&elab.parameters));
             ec.declaring_module = Some(module.name().to_string());
             elab.classes.insert(cd.name.name.clone(), std::sync::Arc::new(ec));
-            register_nested_classes(cd, &cd.name.name, &mut elab);
+            register_nested_classes(cd, &cd.name.name, &mut elab)?;
         }
     }
     if has_local_class {
