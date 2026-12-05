@@ -377,7 +377,10 @@ pub use value::Value;
 ///         compilation unit and imports (§6.18, §3.12.1, §26.3); and records the full shape of a
 ///         multi-dimensional static class array, parameter-sized ones included (§7.4.5, §8.9,
 ///         §8.25).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x7f";
+///         v0x80: multi-dimensional unpacked-array element bit/part selects, formals, casts and
+///         whole-array parameter seeds in constant functions (§13.4.3, §6.20.2, #336) and UPF
+///         retention force/release during power-down (IEEE 1801 §5.4, #337).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x80";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
