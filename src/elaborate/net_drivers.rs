@@ -1602,8 +1602,6 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
 fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
     elab.alias_groups.clear();
     elab.alias_groups.shrink_to_fit();
-    elab.alias_canon.clear();
-    elab.alias_canon.shrink_to_fit();
     elab.net_port_merges.clear();
     elab.net_port_merges.shrink_to_fit();
     elab.struct_field_range_idents.clear();
