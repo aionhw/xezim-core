@@ -322,33 +322,34 @@ pub use value::Value;
 /// \x77 retains primitive drive strengths and distinguishes supply and unresolved nets.
 /// \x78 records member signals for bounded unpacked structure-array input and output ports
 ///         (§7.2.2, §7.4.2, §7.6, §23.2.2.3, §23.3.3.2–§23.3.3.3, §23.3.3.5).
-/// \x79 adds `wildcard_assoc_arrays`, `assoc_key_struct_types` and their class counterparts,
-///         `CollShape::queue_bounds`, `TypeQueryDims::is_string`, mixed fixed and dynamic array
-///         shapes and bulk array-copy continuous assignments (§7.4–§7.11, aionhw/xezim#1661–#1664).
-/// \x7a groups sequence repetitions, `?:`, `->` and `<->` by A.2.10 and keeps `dist` sequence
-///         operands as `inside` (§16.9.2, §16.14.2, aionhw/xezim#1692); rounds `shortreal`
-///         parameter values to binary32 and resolves an instance's bare type names outside the
-///         instantiating module's types (§6.12, §6.20.2, §23.2, aionhw/xezim#1687).
-/// \x7b invalidates elaborated constants affected by integral powers (negative and wide
-///         exponents, base-typed results), typedef-typed parameters and the signedness of
-///         struct-parameter member constants (§6.20.2, §7.2.1, §11.4.3, §11.8.1,
+/// \x79 retains Chapter 6 forward-typedef kinds, explicit `#()` spec flags, UDN resolver scopes,
+///         `interconnect` per-element types, and adds `wildcard_assoc_arrays`,
+///         `assoc_key_struct_types` and their class counterparts, `CollShape::queue_bounds`,
+///         `TypeQueryDims::is_string`, mixed fixed and dynamic array shapes and bulk array-copy
+///         continuous assignments (§7.4–§7.11, aionhw/xezim#1661–#1664).
+/// \x7d (merged #1638) additionally groups sequence repetitions, `?:`, `->` and `<->` by
+///         A.2.10 and keeps `dist` sequence operands as `inside` (§16.9.2, §16.14.2,
+///         aionhw/xezim#1692); rounds `shortreal` parameter values to binary32 and resolves an
+///         instance's bare type names outside the instantiating module's types (§6.12, §6.20.2,
+///         §23.2, aionhw/xezim#1687); invalidates elaborated constants affected by integral powers
+///         (negative and wide exponents, base-typed results), typedef-typed parameters and the
+///         signedness of struct-parameter member constants (§6.20.2, §7.2.1, §11.4.3, §11.8.1,
 ///         aionhw/xezim#1725); drops the `Void` placeholder of a forward class declaration from
 ///         the type tables (§6.18, aionhw/xezim#1722); keeps the adopted `-v`/`-y` library files
-///         and their texts in the elaborated design (§37.17, aionhw/xezim#1723).
-/// \x7c scales time literals and time reads in every statement and expression of package,
-///         compilation-unit and class subroutines, in the initializers of their declarations
-///         and in argument defaults (§3.14.2.3, §5.8, aionhw/xezim#1689); splits a whole-array
+///         and their texts in the elaborated design (§37.17, aionhw/xezim#1723); scales time
+///         literals and time reads in every statement and expression of package, compilation-unit
+///         and class subroutines (§3.14.2.3, §5.8, §8, §9, aionhw/xezim#1689); splits a whole-array
 ///         copy that drives a resolved nettype array into one driver per element (§6.6.7, §7.6,
-///         aionhw/xezim#1655); keeps the generate scope of a final procedure and gives a path
-///         through a procedure's block label in a generate block the block's scope (§9.2.3,
-///         §9.3.4, §27.6, aionhw/xezim#1651).
-/// \x7d sizes a type named through a class specialization with the design's constants and the
-///         naming instance's parameters as its arguments (§6.20.2, §8.25, §23.10,
-///         aionhw/xezim#1755, aionhw/xezim#1769), a class typedef that names another typedef of
-///         the class as that typedef (§6.18, aionhw/xezim#1768), and a typedef and class
-///         property named through a specialization as that specialization's typedef (§6.18,
-///         §8.25, aionhw/xezim#1770); drops an escaped line end in a string literal and keeps the
-///         later lines of a continued string out of macro expansion (§5.9, §22.5.1,
+///         aionhw/xezim#1655); and keeps the generate scope of a final procedure with a path
+///         through a procedure's block label in a generate block (§9.2.3, §9.3.4, §27.6,
+///         aionhw/xezim#1651); sizes a type named through a class specialization with the
+///         design's constants and the naming instance's parameters as its arguments (§6.20.2,
+///         §8.25, §23.10, aionhw/xezim#1755, aionhw/xezim#1769), a class typedef that names
+///         another typedef of the class as that typedef (§6.18, aionhw/xezim#1768), and a
+///         typedef and class property named through a specialization as that specialization's
+///         typedef
+///         (§6.18, §8.25, aionhw/xezim#1770); drops an escaped line end in a string literal and
+///         keeps the later lines of a continued string out of macro expansion (§5.9, §22.5.1,
 ///         aionhw/xezim#1741), gives `` `__LINE__ `` on a joined line its own line (§22.13), and
 ///         keeps plaintext `pragma protect begin`/`end` regions and comma-separated
 ///         `begin_protected`/`end_protected` keywords (§34.2, §34.3, aionhw/xezim#1742);
