@@ -1412,15 +1412,44 @@ fn generate(
                 sig = sig, active = active, d = dom.name, strat = strat
             ))
             .collect();
+        // IEEE 1801 §6.49 (`set_retention`): a retained element keeps its
+        // value through the power-down. Its logic is unpowered, so a write
+        // that arrives while the domain is off must not land either: hold
+        // each retained signal at its value (`force s = s;`) until power-up.
+        let mut held: Vec<String> = Vec::new();
+        for r in model.retentions.iter().filter(|r| r.domain == dom.name) {
+            for e in &r.elements {
+                let segs: Vec<String> = e
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                match design.module_at(scope_mod, &segs) {
+                    Some(m) => design.corruptible(m, &hier(e), &[], &mut held, 0),
+                    // `-elements {inst/var}`: a single variable.
+                    None => {
+                        let v = hier(e);
+                        if !held.contains(&v) {
+                            held.push(v);
+                        }
+                    }
+                }
+            }
+        }
         let mut forces = String::new();
         let mut releases = String::new();
         for t in &targets {
             forces.push_str(&format!("      force {} = 'x;\n", t));
             releases.push_str(&format!("      release {};\n", t));
         }
+        let mut holds = String::new();
+        for h in &held {
+            holds.push_str(&format!("        force {h} = {h};\n"));
+            releases.push_str(&format!("      release {};\n", h));
+        }
         items.push_str(&format!(
-            "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else begin\n      if ($time != 0) begin\n{iso}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
-            pd = pd, d = dom.name, rel = releases, frc = forces, iso = iso_checks.concat()
+            "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else begin\n      if ($time != 0) begin\n{iso}{hold}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
+            pd = pd, d = dom.name, rel = releases, frc = forces, iso = iso_checks.concat(), hold = holds
         ));
         report.push(format!(
             "power domain {}: elements [{}], power {}, ground {}, {} corruptible signals{}",
