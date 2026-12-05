@@ -1331,6 +1331,32 @@ pub fn specialized_class_scope_width_of_text(text: &str, elab: &ElaboratedModule
     Some(w)
 }
 
+/// §8.25, §8.25.1 (aionhw/xezim#1844): the type a textual class-scoped
+/// type reference such as `box#(5)::item_t` stands for (see
+/// [`specialized_class_scope_type`]), packed dimensions written after it
+/// included; the arguments and bounds are read in the design's constants.
+pub fn specialized_class_scope_type_of_text(
+    text: &str,
+    elab: &ElaboratedModule,
+) -> Option<DataType> {
+    let trimmed = text.trim();
+    if !trimmed.contains("::") || !trimmed.contains('#') {
+        return None;
+    }
+    let wrapped = format!("module __xz_type_probe; {trimmed} __v; endmodule");
+    let parsed = crate::sv_parser::parse(&wrapped);
+    if !parsed.errors.is_empty() {
+        return None;
+    }
+    let crate::ast::Description::Module(m) = parsed.source.descriptions.first()? else {
+        return None;
+    };
+    let crate::ast::decl::ModuleItem::DataDeclaration(dd) = m.items.first()? else {
+        return None;
+    };
+    specialized_decl_type(&dd.data_type, elab)
+}
+
 /// The prefix may also be a typedef of a specialization (`typedef
 /// VecGen#(6) g_t;` ... `g_t::vec_t`, §6.18): it is followed to the
 /// specialization it names.
