@@ -5454,15 +5454,45 @@ pub fn elaborate_module_with_defs(
                 let mut default_exprs: Vec<(String, Option<Expression>)> = Vec::new();
                 for pd in iface.params.iter().filter(|pd| !pd.local) {
                     match &pd.kind {
-                        crate::ast::decl::ParameterKind::Data { assignments, .. } => {
+                        crate::ast::decl::ParameterKind::Data {
+                            data_type,
+                            assignments,
+                        } => {
                             for a in assignments {
-                                let d = a
-                                    .init
-                                    .as_ref()
-                                    .and_then(|e| const_eval_i64_with_params(e, None))
-                                    .map(|n| n.to_string());
+                                // §6.20.2, aionhw/xezim#1843: a real parameter
+                                // (declared `real`, or untyped with a real
+                                // default) keeps its default as a real, and
+                                // its default expression converts to `real`
+                                // so the simulator can tell the parameter's
+                                // kind when it keys `virtual I#(...)`.
+                                let real_value =
+                                    a.init.as_ref().filter(|e| !names_any(e)).and_then(|e| {
+                                        let v = eval_const_expr_val_env(
+                                            e,
+                                            &HashMap::<String, Value>::default(),
+                                        );
+                                        (!v.has_xz()
+                                            && (v.is_real || is_real_param_type(data_type)))
+                                        .then(|| v.to_f64())
+                                    });
+                                let is_real = is_real_param_type(data_type)
+                                    || (is_untyped_param(data_type) && real_value.is_some());
+                                let (d, init) = if is_real {
+                                    (
+                                        real_value.map(|f| format!("{}", f)),
+                                        a.init.as_ref().map(|e| real_cast_expr(e.clone())),
+                                    )
+                                } else {
+                                    (
+                                        a.init
+                                            .as_ref()
+                                            .and_then(|e| const_eval_i64_with_params(e, None))
+                                            .map(|n| n.to_string()),
+                                        a.init.clone(),
+                                    )
+                                };
                                 defaults.push((a.name.name.clone(), d));
-                                default_exprs.push((a.name.name.clone(), a.init.clone()));
+                                default_exprs.push((a.name.name.clone(), init));
                             }
                         }
                         crate::ast::decl::ParameterKind::Type { assignments } => {
@@ -5582,5 +5612,57 @@ fn preseed_param_fixpoint(
         if !changed {
             break;
         }
+    }
+}
+
+/// §6.20.2: a parameter declared `real`, `shortreal` or `realtime`.
+fn is_real_param_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Real { .. })
+}
+
+/// §6.20.2: a parameter with no type, whose value takes its default's type.
+fn is_untyped_param(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Implicit {
+            signing: None,
+            dimensions,
+            ..
+        } if dimensions.is_empty()
+    )
+}
+
+/// `real'(e)`, as the parser spells the cast (§6.24.1).
+fn real_cast_expr(e: Expression) -> Expression {
+    let span = e.span;
+    let real = DataType::Real {
+        kind: crate::ast::types::RealType::Real,
+        span,
+    };
+    Expression::new(
+        ExprKind::SystemCall {
+            name: "$__xz_type_cast".to_string(),
+            args: vec![
+                Expression::new(ExprKind::TypeLiteral(Box::new(real)), span),
+                e,
+            ],
+        },
+        span,
+    )
+}
+
+/// Whether `e` reads a name (its value then depends on other parameters).
+fn names_any(e: &Expression) -> bool {
+    match &e.kind {
+        ExprKind::Number(_) | ExprKind::StringLiteral(_) | ExprKind::TypeLiteral(_) => false,
+        ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => names_any(x),
+        ExprKind::Binary { left, right, .. } => names_any(left) || names_any(right),
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => names_any(condition) || names_any(then_expr) || names_any(else_expr),
+        ExprKind::SystemCall { args, .. } => args.iter().any(names_any),
+        _ => true,
     }
 }
