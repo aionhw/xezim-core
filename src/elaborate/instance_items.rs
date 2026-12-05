@@ -3713,8 +3713,30 @@ pub(super) fn inline_instantiation_items(
                                     pd.declarators.iter().map(|d| d.name.name.as_str()),
                                 );
                             }
+                            // §7.2.1, §8.25, §23.2.2.3: a port of a packed
+                            // type named through a class specialization
+                            // (`input box#(Q)::item_t x;`, `box` this
+                            // module's own class or another) is declared as
+                            // the type that specialization defines, its
+                            // arguments read in this instance.
+                            let spec_dt = {
+                                let scope = ParamEnv::Overlay {
+                                    base: &elab.parameters,
+                                    top: &sub_local_params,
+                                };
+                                own_class_decl_type(
+                                    &pd.data_type,
+                                    &prepared_sub.effective_items,
+                                    &inst_prefix,
+                                    elab,
+                                    &scope,
+                                )
+                                .or_else(|| specialized_decl_type_in(&pd.data_type, elab, &scope))
+                                .filter(packed_specialized_type)
+                            };
+                            let pd_dt: &DataType = spec_dt.as_ref().unwrap_or(&pd.data_type);
                             let width = resolve_type_width(
-                                &pd.data_type,
+                                pd_dt,
                                 Some(&sub_local_params),
                                 Some(&elab.typedefs),
                             );
@@ -3799,14 +3821,13 @@ pub(super) fn inline_instantiation_items(
                                 // struct-port member assigns lost the
                                 // layout.
                                 if let Some(ew) = packed_inner_elem_width(
-                                    &pd.data_type,
+                                    pd_dt,
                                     &sub_local_params,
                                     &elab.typedefs,
                                 )
                                 .or_else(|| {
                                     // Dims on the TYPEDEF (`output w_t o;`).
-                                    let one =
-                                        bare_typedef_step(&pd.data_type, &elab.typedef_types)?;
+                                    let one = bare_typedef_step(pd_dt, &elab.typedef_types)?;
                                     packed_inner_elem_width(&one, &sub_local_params, &elab.typedefs)
                                 }) {
                                     elab.packed_signal_elem_widths
@@ -3818,22 +3839,20 @@ pub(super) fn inline_instantiation_items(
                                 // chains them with the typedef's, as the
                                 // ANSI arm does; unrecorded, ascending
                                 // `[0:7]` fell back to [7:0] order.
-                                if let Some(fd) =
-                                    packed_full_dims_of(&pd.data_type, &sub_local_params).or_else(
-                                        || {
-                                            packed_full_dims_chained(
-                                                &pd.data_type,
-                                                &sub_local_params,
-                                                &elab.typedef_types,
-                                            )
-                                        },
-                                    )
+                                if let Some(fd) = packed_full_dims_of(pd_dt, &sub_local_params)
+                                    .or_else(|| {
+                                        packed_full_dims_chained(
+                                            pd_dt,
+                                            &sub_local_params,
+                                            &elab.typedef_types,
+                                        )
+                                    })
                                 {
                                     elab.packed_full_dims
                                         .insert_if_absent(sig_name.clone(), || fd);
                                 }
                                 if let Some(fields) = packed_struct_field_layout(
-                                    &pd.data_type,
+                                    pd_dt,
                                     &sub_local_params,
                                     &elab.typedefs,
                                     &elab.typedef_types,
@@ -3845,7 +3864,7 @@ pub(super) fn inline_instantiation_items(
                                         let struct_w =
                                             fields.iter().map(|(_, o, w)| o + w).max().unwrap_or(0);
                                         if let Some(fd) = packed_typedef_array_dims(
-                                            &pd.data_type,
+                                            pd_dt,
                                             struct_w,
                                             &sub_local_params,
                                         ) {
@@ -3862,7 +3881,7 @@ pub(super) fn inline_instantiation_items(
                                         register_member_packed_meta(
                                             elab,
                                             &sig_name,
-                                            &pd.data_type,
+                                            pd_dt,
                                             Some(&sub_local_params),
                                         );
                                     }
@@ -3889,7 +3908,7 @@ pub(super) fn inline_instantiation_items(
                                         direction: Some(pd.direction),
                                         value: default_port_value(
                                             Some(pd.direction),
-                                            Some(&pd.data_type),
+                                            Some(pd_dt),
                                             width,
                                             port_is_real,
                                             port_decl_net_type(pd),
