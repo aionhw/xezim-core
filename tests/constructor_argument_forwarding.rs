@@ -1,9 +1,9 @@
-//! IEEE 1800-2023 §8.17: constructor argument forwarding. `function
-//! new(default);` takes the nearest base constructor's argument list and
-//! opens with `super.new` of those arguments; `extends Base(default)` opens
-//! an explicit subclass constructor the same way; `super.new(default)`
-//! expands to the constructor's formals. A class with no base and
-//! `new(default)` takes no arguments (core #74, #75).
+//! IEEE 1800-2023 §8.17: constructor argument forwarding. `extends
+//! Base(default)` hands an implicit subclass constructor's arguments to the
+//! base constructor; `function new(default);` and mixed forms such as
+//! `function new(int size, default);` / `function new(default, bit enable);`
+//! splice the nearest base constructor's argument list at `default`'s position;
+//! and `super.new(default)` expands to the forwarded superclass formals.
 
 use xezim_core::ast::decl::ClassMethodKind;
 use xezim_core::ast::expr::ExprKind;
@@ -19,20 +19,16 @@ endclass
 class Cls2 extends Base1;
   function new(default); endfunction
 endclass
-class Cls3 extends Base1(default);
-  function new(int a, int b = 9); endfunction
+class Cls3 extends Base1;
+  function new(int size, default); endfunction
 endclass
 class Cls4 extends Base1;
-  function new(int a, int b = 5); super.new(default); endfunction
-endclass
-class ClsDefFwd;
-  function new(default);
-  endfunction
+  function new(default, bit enable); super.new(default); endfunction
 endclass
 module top;
-  Cls1 c1; Cls2 c2; Cls3 c3; Cls4 c4; ClsDefFwd c5;
+  Cls1 c1; Cls2 c2; Cls3 c3; Cls4 c4;
   initial begin
-    c1 = new(1, 2); c2 = new(3); c3 = new(4); c4 = new(5, 6); c5 = new;
+    c1 = new(1, 2); c2 = new(3); c3 = new(9, 4); c4 = new(5, 6, 1'b1);
   end
 endmodule
 "#;
@@ -89,12 +85,39 @@ fn constructor_default_arguments_forward_to_the_base() {
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     // `new(default)` takes the base's `(a, b)` and forwards both.
     assert_eq!(ctor_shape(&elab, "Cls2"), (s(&["a", "b"]), Some(s(&["a", "b"]))));
-    // `extends Base(default)` forwards the explicit constructor's formals.
-    assert_eq!(ctor_shape(&elab, "Cls3"), (s(&["a", "b"]), Some(s(&["a", "b"]))));
-    // `super.new(default)` expands to the formals.
-    assert_eq!(ctor_shape(&elab, "Cls4"), (s(&["a", "b"]), Some(s(&["a", "b"]))));
-    // No base: an empty argument list and no `super.new`.
-    assert_eq!(ctor_shape(&elab, "ClsDefFwd"), (s(&[]), None));
+    // Mixed leading explicit formal + `default`.
+    assert_eq!(ctor_shape(&elab, "Cls3"), (s(&["size", "a", "b"]), Some(s(&["a", "b"]))));
+    // Mixed `default` + trailing explicit formal with `super.new(default)`.
+    assert_eq!(ctor_shape(&elab, "Cls4"), (s(&["a", "b", "enable"]), Some(s(&["a", "b"]))));
     // No constructor of its own: the implicit one forwards at run time.
     assert!(elab.classes["Cls1"].methods.get("new").is_none());
+}
+
+#[test]
+fn constructor_default_arguments_illegal_forms_rejected() {
+    xezim_core::sv_parser::set_sv2023(true);
+    let cases = [
+        (
+            "root new(default)",
+            "class R; function new(default); endfunction endclass module top; R r; endmodule",
+        ),
+        (
+            "extends Base(default) with explicit non-default new",
+            "class B; function new(int a); endfunction endclass class D extends B(default); function new(int a); endfunction endclass module top; D d; endmodule",
+        ),
+        (
+            "super.new(default) without default in new",
+            "class B; function new(int a); endfunction endclass class D extends B; function new(int a); super.new(default); endfunction endclass module top; D d; endmodule",
+        ),
+    ];
+    for (label, src) in cases {
+        let res = xezim_core::parse_and_elaborate_multi(
+            &[src.to_string()],
+            Some("top"),
+            &[],
+            &["err.sv".to_string()],
+            &[],
+        );
+        assert!(res.is_err(), "{label}: expected elaboration error under §8.17");
+    }
 }

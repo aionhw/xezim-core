@@ -7110,7 +7110,7 @@ pub(super) fn inline_instantiation_items(
                         let ec = std::sync::Arc::new(ec);
                         elab.classes.insert(scoped.name.name.clone(), ec.clone());
                         elab.classes.entry(cd.name.name.clone()).or_insert(ec);
-                        register_nested_classes(&scoped, &scoped.name.name, elab);
+                        register_nested_classes(&scoped, &scoped.name.name, elab)?;
                     }
                     // §19.3: a covergroup declared in an instantiated module or
                     // interface is a type of THAT instance, registered as

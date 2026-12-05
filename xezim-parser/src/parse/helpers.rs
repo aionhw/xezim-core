@@ -305,9 +305,11 @@ impl<'a> Parser<'a> {
     }
 
     /// IEEE 1800-2023 §8.20.5: optional `:final` / `:extends` / `:initial`
-    /// specifier on a method/class. Consumes the colon and keyword together
-    /// only when (a) SV-2023 is enabled and (b) the next two tokens form a
-    /// valid specifier; otherwise leaves the cursor untouched.
+    /// specifier(s) on a method/class (`:final :extends`, `:extends :final`,
+    /// `:final :initial`, `:initial :final` are also legal combinations).
+    /// Consumes each colon and keyword together only when (a) SV-2023 is
+    /// enabled and (b) the next two tokens form a valid specifier; otherwise
+    /// leaves the cursor untouched.
     pub(super) fn parse_optional_method_specifier(
         &mut self,
     ) -> Option<crate::ast::decl::MethodSpecifier> {
@@ -315,19 +317,47 @@ impl<'a> Parser<'a> {
         if !crate::is_sv2023() {
             return None;
         }
-        if !self.at(TokenKind::Colon) {
-            return None;
+        let mut combined: Option<MethodSpecifier> = None;
+        loop {
+            if !self.at(TokenKind::Colon) {
+                break;
+            }
+            let next = self.peek_kind();
+            let spec = match next {
+                TokenKind::KwFinal => MethodSpecifier::Final,
+                TokenKind::KwExtends => MethodSpecifier::Extends,
+                TokenKind::KwInitial => MethodSpecifier::Initial,
+                _ => break,
+            };
+            self.bump(); // ':'
+            self.bump(); // keyword
+            combined = match (combined, spec) {
+                (None, s) => Some(s),
+                (Some(MethodSpecifier::Final), MethodSpecifier::Extends)
+                | (Some(MethodSpecifier::Extends), MethodSpecifier::Final) => {
+                    Some(MethodSpecifier::FinalExtends)
+                }
+                (Some(MethodSpecifier::Final), MethodSpecifier::Initial)
+                | (Some(MethodSpecifier::Initial), MethodSpecifier::Final) => {
+                    Some(MethodSpecifier::FinalInitial)
+                }
+                (Some(prev), s) if prev == s || prev.is_final() && s == MethodSpecifier::Final => {
+                    self.error(format!(
+                        "Duplicate method specifier ':{:?}' (IEEE 1800-2023 §8.20.5)",
+                        s
+                    ));
+                    Some(prev)
+                }
+                (Some(prev), s) => {
+                    self.error(format!(
+                        "Conflicting method specifiers '{:?}' and '{:?}' (IEEE 1800-2023 §8.20.5)",
+                        prev, s
+                    ));
+                    Some(prev)
+                }
+            };
         }
-        let next = self.peek_kind();
-        let spec = match next {
-            TokenKind::KwFinal => MethodSpecifier::Final,
-            TokenKind::KwExtends => MethodSpecifier::Extends,
-            TokenKind::KwInitial => MethodSpecifier::Initial,
-            _ => return None,
-        };
-        self.bump(); // ':'
-        self.bump(); // keyword
-        Some(spec)
+        combined
     }
 
     /// Parse an optional `: <name>` end-label on a named `begin`/`fork` block

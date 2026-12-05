@@ -971,11 +971,14 @@ pub(super) fn default_value_for_type(dt: &DataType, width: u32) -> Value {
     ) {
         return Value::zero(width);
     }
-    // §8.4, §15.3, §15.4: a handle of a built-in class of package `std`
-    // (`mailbox`, `semaphore`, `process`) starts null, like a user class's.
+    // §8.4, §8.30, §15.3, §15.4: a handle of a built-in class of package `std`
+    // (`mailbox`, `semaphore`, `process`, `weak_reference`) starts null, like a user class's.
     if let DataType::TypeReference { name, .. } = dt
         && name.scopes.iter().all(|s| s.name.name == "std")
-        && matches!(name.name.name.as_str(), "mailbox" | "semaphore" | "process")
+        && matches!(
+            name.name.name.as_str(),
+            "mailbox" | "semaphore" | "process" | "weak_reference"
+        )
     {
         return Value::zero(width);
     }

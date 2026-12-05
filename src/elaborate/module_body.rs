@@ -4536,7 +4536,7 @@ pub fn elaborate_module_with_defs(
                 ec.declaring_module = Some(module.name().to_string());
                 let cls = std::sync::Arc::new(ec);
                 elab.classes.insert(cd.name.name.clone(), cls);
-                register_nested_classes(cd, &cd.name.name, &mut elab);
+                register_nested_classes(cd, &cd.name.name, &mut elab)?;
             }
             ModuleItem::LetDeclaration(ld) => {
                 elab.lets.insert(ld.name.name.clone(), ld.as_ref().clone());
