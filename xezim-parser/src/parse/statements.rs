@@ -134,6 +134,9 @@ impl<'a> Parser<'a> {
                                             dimensions: Vec::new(),
                                             span: a.span,
                                             forward: false,
+                                            forward_kind:
+                                                crate::ast::decl::ForwardTypedefKind::None,
+                                            iface_selects: Vec::new(),
                                             decl: crate::ast::binding::Bound::UNSET,
                                         },
                                     )),
