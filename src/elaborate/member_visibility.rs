@@ -16,13 +16,21 @@ fn static_base_class(
 ) -> Option<String> {
     match &e.kind {
         ExprKind::This => current_class.map(|c| c.to_string()),
+        ExprKind::Specialization { base, .. } => {
+            static_base_class(base, current_class, locals, elab)
+        }
         ExprKind::Ident(h) if h.path.len() == 1 => {
             let name = crate::sv_parser::strip_unit_scope_name(&h.path[0].name.name)
                 .unwrap_or(&h.path[0].name.name);
             resolve_name_class(name, current_class, locals, elab)
+                .or_else(|| resolve_known_class(elab, name))
         }
         ExprKind::MemberAccess { expr: base, member } => {
             let base_cls = static_base_class(base, current_class, locals, elab)?;
+            let nested = format!("{}::{}", base_cls, member.name);
+            if elab.classes.contains_key(&nested) {
+                return Some(nested);
+            }
             let cd = elab.classes.get(&base_cls)?;
             // A property of a class-typed base with a declared class type.
             let dt = cd.property_types.get(&member.name)?;
@@ -69,7 +77,7 @@ fn member_declaring_class(elab: &ElaboratedModule, start: &str, mname: &str) -> 
 }
 
 /// True if `candidate` is `base` or derives from it (walks `extends` up).
-fn class_is_or_extends(elab: &ElaboratedModule, candidate: &str, base: &str) -> bool {
+pub(super) fn class_is_or_extends(elab: &ElaboratedModule, candidate: &str, base: &str) -> bool {
     let mut cur = Some(candidate.to_string());
     let mut guard = 0;
     while let Some(c) = cur {
@@ -81,6 +89,35 @@ fn class_is_or_extends(elab: &ElaboratedModule, candidate: &str, base: &str) -> 
             return true;
         }
         cur = elab.classes.get(&c).and_then(|cd| cd.extends.clone());
+    }
+    false
+}
+
+/// True if `inner` is lexically nested inside `outer` (§8.23).
+pub(super) fn class_is_nested_inside(
+    elab: &ElaboratedModule,
+    inner: &str,
+    outer: &str,
+) -> bool {
+    let mut cur = elab
+        .classes
+        .get(inner)
+        .and_then(|cd| cd.enclosing.clone())
+        .or_else(|| inner.rsplit_once("::").map(|(p, _)| p.to_string()));
+    let mut guard = 0;
+    while let Some(enc) = cur {
+        guard += 1;
+        if guard > 32 {
+            break;
+        }
+        if enc == outer {
+            return true;
+        }
+        cur = elab
+            .classes
+            .get(&enc)
+            .and_then(|cd| cd.enclosing.clone())
+            .or_else(|| enc.rsplit_once("::").map(|(p, _)| p.to_string()));
     }
     false
 }
@@ -99,6 +136,7 @@ fn check_member_visibility(
     access_scope: Option<&str>,
     span: Span,
 ) -> Result<(), String> {
+    use crate::ast::decl::ClassQualifier;
     // We only reject accesses we can prove are on a real class's member.
     let Some(base_class) = base_class else {
         return Ok(());
@@ -110,25 +148,28 @@ fn check_member_visibility(
         return Ok(());
     };
 
-    if cd.local_properties.contains(member_name) || cd.protected_properties.contains(member_name) {
+    let method_quals = cd.methods.get(member_name).map(|m| &m.qualifiers);
+    let is_local = cd.local_properties.contains(member_name)
+        || method_quals.is_some_and(|q| q.contains(&ClassQualifier::Local));
+    let is_protected = cd.protected_properties.contains(member_name)
+        || method_quals.is_some_and(|q| q.contains(&ClassQualifier::Protected));
+
+    if is_local || is_protected {
         let allowed = match access_scope {
             None => false,
             Some(cc) => {
-                if cd.local_properties.contains(member_name) {
-                    cc == declaring
-                } else if cd.protected_properties.contains(member_name) {
+                if is_local {
+                    cc == declaring || class_is_nested_inside(elab, cc, &declaring)
+                } else if is_protected {
                     class_is_or_extends(elab, cc, &declaring)
+                        || class_is_nested_inside(elab, cc, &declaring)
                 } else {
                     false
                 }
             }
         };
         if !allowed {
-            let kw = if cd.local_properties.contains(member_name) {
-                "local"
-            } else {
-                "protected"
-            };
+            let kw = if is_local { "local" } else { "protected" };
             let loc = span_location(elab, span)
                 .map(|l| format!(" at {}", l))
                 .unwrap_or_default();
@@ -234,6 +275,79 @@ pub(super) fn collect_stmt_declared_types(
     }
 }
 
+/// Collect loop-index variable names declared inside `for (...)` initializers
+/// and `foreach (...[vars])` headers so nested-class identifier checks do not
+/// mistake a loop index for an enclosing class property.
+fn collect_stmt_loop_vars(stmt: &Statement, out: &mut HashSet<String>) {
+    match &stmt.kind {
+        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+            for s in stmts {
+                collect_stmt_loop_vars(s, out);
+            }
+        }
+        StatementKind::If {
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
+            collect_stmt_loop_vars(then_stmt, out);
+            if let Some(e) = else_stmt {
+                collect_stmt_loop_vars(e, out);
+            }
+        }
+        StatementKind::Case { items, .. } => {
+            for it in items {
+                collect_stmt_loop_vars(&it.stmt, out);
+            }
+        }
+        StatementKind::For { init, body, .. } => {
+            for i in init {
+                if let crate::ast::stmt::ForInit::VarDecl { name, .. } = i {
+                    out.insert(name.name.clone());
+                }
+            }
+            collect_stmt_loop_vars(body, out);
+        }
+        StatementKind::Foreach { vars, body, .. } => {
+            for v in vars.iter().flatten() {
+                out.insert(v.name.clone());
+            }
+            collect_stmt_loop_vars(body, out);
+        }
+        StatementKind::While { body, .. }
+        | StatementKind::DoWhile { body, .. }
+        | StatementKind::Repeat { body, .. }
+        | StatementKind::Forever { body }
+        | StatementKind::ForeverTail { body }
+        | StatementKind::RsAction { body } => collect_stmt_loop_vars(body, out),
+        StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
+            collect_stmt_loop_vars(stmt, out);
+        }
+        StatementKind::RandCase { items } => {
+            for (_, s) in items {
+                collect_stmt_loop_vars(s, out);
+            }
+        }
+        StatementKind::WaitOrder { pass, fail, .. } => {
+            if let Some(p) = pass {
+                collect_stmt_loop_vars(p, out);
+            }
+            if let Some(f) = fail {
+                collect_stmt_loop_vars(f, out);
+            }
+        }
+        StatementKind::Assertion(a) => {
+            if let Some(s) = &a.action {
+                collect_stmt_loop_vars(s, out);
+            }
+            if let Some(s) = &a.else_action {
+                collect_stmt_loop_vars(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The compiler-time member-visibility pass. Rejects `local`/`protected` member
 /// access from outside the declaring class, exactly where the reference
 /// simulators report `Illegal access to local/protected member`.
@@ -249,39 +363,48 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
 
     // --- class method bodies (access_scope = the owning class) ---
     for cd in elab.classes.values() {
-        for m in cd.methods.values() {
+        for (mname, m) in cd.methods.iter() {
+            let in_ctor = mname == "new";
             match &m.kind {
                 ClassMethodKind::Function(f) => {
                     let mut locals = HashMap::default();
+                    let mut loop_vars = HashSet::default();
                     for p in &f.ports {
                         locals.insert(p.name.name.clone(), p.data_type.clone());
                     }
                     for s in &f.items {
                         collect_stmt_declared_types(s, &mut locals);
+                        collect_stmt_loop_vars(s, &mut loop_vars);
                     }
                     for s in &f.items {
                         record(walk_stmt_member_visibility_inner(
                             s,
                             elab,
                             Some(&cd.name),
+                            in_ctor,
                             &locals,
+                            &loop_vars,
                         ));
                     }
                 }
                 ClassMethodKind::Task(t) => {
                     let mut locals = HashMap::default();
+                    let mut loop_vars = HashSet::default();
                     for p in &t.ports {
                         locals.insert(p.name.name.clone(), p.data_type.clone());
                     }
                     for s in &t.items {
                         collect_stmt_declared_types(s, &mut locals);
+                        collect_stmt_loop_vars(s, &mut loop_vars);
                     }
                     for s in &t.items {
                         record(walk_stmt_member_visibility_inner(
                             s,
                             elab,
                             Some(&cd.name),
+                            false,
                             &locals,
+                            &loop_vars,
                         ));
                     }
                 }
@@ -290,24 +413,81 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         }
     }
 
-    // --- module-level procedural and continuous-assign bodies (scope: None) ---
+    // --- module-level procedural, subroutine, and continuous-assign bodies (scope: None) ---
     // Module scope can never sit inside a class or a subclass, so any
     // `local`/`protected` access found here is illegal. `locals` is empty
     // for CROSS-block resolution; each block's own local declarations are
     // collected so class-typed block vars (the `t.events` case) resolve.
     let mod_scope: Option<&str> = None;
+    let empty_loop_vars: HashSet<String> = HashSet::default();
+    for f in elab.functions.values() {
+        let mut locals = HashMap::default();
+        let mut loop_vars = HashSet::default();
+        for p in &f.ports {
+            locals.insert(p.name.name.clone(), p.data_type.clone());
+        }
+        for s in &f.items {
+            collect_stmt_declared_types(s, &mut locals);
+            collect_stmt_loop_vars(s, &mut loop_vars);
+        }
+        for s in &f.items {
+            record(walk_stmt_member_visibility_inner(
+                s,
+                elab,
+                mod_scope,
+                false,
+                &locals,
+                &loop_vars,
+            ));
+        }
+    }
+    for t in elab.tasks.values() {
+        let mut locals = HashMap::default();
+        let mut loop_vars = HashSet::default();
+        for p in &t.ports {
+            locals.insert(p.name.name.clone(), p.data_type.clone());
+        }
+        for s in &t.items {
+            collect_stmt_declared_types(s, &mut locals);
+            collect_stmt_loop_vars(s, &mut loop_vars);
+        }
+        for s in &t.items {
+            record(walk_stmt_member_visibility_inner(
+                s,
+                elab,
+                mod_scope,
+                false,
+                &locals,
+                &loop_vars,
+            ));
+        }
+    }
     for ib in &elab.initial_blocks {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
+        let mut loop_vars = HashSet::default();
         collect_stmt_declared_types(&ib.stmt, &mut locals);
+        collect_stmt_loop_vars(&ib.stmt, &mut loop_vars);
         record(walk_stmt_member_visibility_inner(
-            &ib.stmt, elab, mod_scope, &locals,
+            &ib.stmt,
+            elab,
+            mod_scope,
+            false,
+            &locals,
+            &loop_vars,
         ));
     }
     for ab in &elab.always_blocks {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
+        let mut loop_vars = HashSet::default();
         collect_stmt_declared_types(&ab.stmt, &mut locals);
+        collect_stmt_loop_vars(&ab.stmt, &mut loop_vars);
         record(walk_stmt_member_visibility_inner(
-            &ab.stmt, elab, mod_scope, &locals,
+            &ab.stmt,
+            elab,
+            mod_scope,
+            false,
+            &locals,
+            &loop_vars,
         ));
     }
     let empty_locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
@@ -320,26 +500,42 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
             elab,
             mod_scope,
             &empty_locals,
+            &empty_loop_vars,
         ));
         record(check_assign_member_visibility(
             &f.rhs,
             elab,
             mod_scope,
             &empty_locals,
+            &empty_loop_vars,
         ));
     }
     for p in &elab.pending_initial {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
+        let mut loop_vars = HashSet::default();
         collect_stmt_declared_types(&p.source, &mut locals);
+        collect_stmt_loop_vars(&p.source, &mut loop_vars);
         record(walk_stmt_member_visibility_inner(
-            &p.source, elab, mod_scope, &locals,
+            &p.source,
+            elab,
+            mod_scope,
+            false,
+            &locals,
+            &loop_vars,
         ));
     }
     for p in &elab.pending_always {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
+        let mut loop_vars = HashSet::default();
         collect_stmt_declared_types(&p.source, &mut locals);
+        collect_stmt_loop_vars(&p.source, &mut loop_vars);
         record(walk_stmt_member_visibility_inner(
-            &p.source, elab, mod_scope, &locals,
+            &p.source,
+            elab,
+            mod_scope,
+            false,
+            &locals,
+            &loop_vars,
         ));
     }
     for p in &elab.pending_cont_assign {
@@ -348,12 +544,14 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
             elab,
             mod_scope,
             &empty_locals,
+            &empty_loop_vars,
         ));
         record(check_assign_member_visibility(
             &p.rhs_source,
             elab,
             mod_scope,
             &empty_locals,
+            &empty_loop_vars,
         ));
     }
 
@@ -369,14 +567,246 @@ fn check_assign_member_visibility(
     elab: &ElaboratedModule,
     access_scope: Option<&str>,
     locals: &HashMap<String, crate::ast::types::DataType>,
+    loop_vars: &HashSet<String>,
 ) -> Result<(), String> {
     let mut err: Option<String> = None;
     for_each_sub_expr(expr, &mut |x| {
-        check_expr_member_access(x, elab, access_scope, locals, &mut err);
+        check_expr_member_access(x, elab, access_scope, false, locals, loop_vars, &mut err);
     });
     match err {
         Some(m) => Err(m),
         None => Ok(()),
+    }
+}
+
+/// Check constructor visibility for bare `new` / `new(...)` RHS assigned to `target_cls`.
+fn check_bare_new_rhs(
+    target_cls: Option<String>,
+    rvalue: &Expression,
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    err: &mut Option<String>,
+) {
+    if err.is_some() {
+        return;
+    }
+    let is_bare_new = match &rvalue.kind {
+        ExprKind::Ident(h) => {
+            h.path.len() == 1 && h.root.is_none() && h.path[0].name.name == "new"
+        }
+        ExprKind::Call { func, .. } => matches!(
+            &func.kind,
+            ExprKind::Ident(h) if h.path.len() == 1 && h.root.is_none() && h.path[0].name.name == "new"
+        ),
+        _ => false,
+    };
+    if is_bare_new {
+        if let Err(m) =
+            check_member_visibility(elab, target_cls, "new", access_scope, rvalue.span)
+        {
+            *err = Some(m);
+        }
+    }
+}
+
+/// Reject writes to `const` class properties except single-assignment initialization
+/// of an instance constant inside its declaring class constructor (§8.19).
+fn check_const_write(
+    lvalue: &Expression,
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    in_ctor: bool,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    err: &mut Option<String>,
+) {
+    if err.is_some() {
+        return;
+    }
+    let resolved: Option<(String, String, bool)> = match &lvalue.kind {
+        ExprKind::Ident(h)
+            if h.path.len() == 1 && h.root.is_none() && h.path[0].selects.is_empty() =>
+        {
+            let name = &h.path[0].name.name;
+            if let Some(cc) = access_scope {
+                if !locals.contains_key(name) {
+                    Some((cc.to_string(), name.clone(), true))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        ExprKind::MemberAccess { expr: base, member } => {
+            static_base_class(base, access_scope, locals, elab).map(|bc| {
+                let is_this = matches!(base.kind, ExprKind::This)
+                    || matches!(
+                        &base.kind,
+                        ExprKind::Ident(h)
+                            if h.path.len() == 1
+                                && h.root.is_none()
+                                && h.path[0].name.name == "this"
+                    );
+                (bc, member.name.clone(), is_this)
+            })
+        }
+        ExprKind::Ident(h)
+            if h.path.len() >= 2
+                && h.root.is_none()
+                && h.path.last().is_some_and(|s| s.selects.is_empty()) =>
+        {
+            let mut obj_class =
+                resolve_name_class(&h.path[0].name.name, access_scope, locals, elab)
+                    .or_else(|| resolve_known_class(elab, &h.path[0].name.name));
+            for i in 1..(h.path.len() - 1) {
+                let member = &h.path[i].name.name;
+                obj_class = obj_class.and_then(|oc| {
+                    let nested = format!("{}::{}", oc, member);
+                    if elab.classes.contains_key(&nested) {
+                        return Some(nested);
+                    }
+                    elab.classes
+                        .get(&oc)
+                        .and_then(|cd| cd.property_types.get(member))
+                        .and_then(|dt| get_type_name(dt))
+                        .and_then(|tn| resolve_known_class(elab, &tn))
+                });
+                if obj_class.is_none() {
+                    break;
+                }
+            }
+            let prop = h.path.last().unwrap().name.name.clone();
+            let is_this = h.path.len() == 2 && h.path[0].name.name == "this";
+            obj_class.map(|oc| (oc, prop, is_this))
+        }
+        _ => None,
+    };
+
+    let Some((owner_class, prop_name, is_this_or_bare)) = resolved else {
+        return;
+    };
+    let Some(declaring) = member_declaring_class(elab, &owner_class, &prop_name) else {
+        return;
+    };
+    let Some(cd) = elab.classes.get(&declaring) else {
+        return;
+    };
+    if !cd.properties.get(&prop_name).is_some_and(|s| s.is_const) {
+        return;
+    }
+
+    let allowed = in_ctor
+        && access_scope == Some(declaring.as_str())
+        && is_this_or_bare
+        && cd.property_types.contains_key(&prop_name)
+        && !cd.static_properties.contains(&prop_name)
+        && !cd.property_inits.contains_key(&prop_name);
+    if !allowed {
+        let loc = span_location(elab, lvalue.span)
+            .map(|l| format!(" at {}", l))
+            .unwrap_or_default();
+        *err = Some(format!(
+            "Cannot assign to const property '{}::{}'{} (IEEE 1800-2023 §8.19)",
+            declaring, prop_name, loc
+        ));
+    }
+}
+
+/// Recursively inspect statements for constructor visibility and `const` write targets.
+fn check_stmt_ctors_and_consts(
+    stmt: &Statement,
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    in_ctor: bool,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    err: &mut Option<String>,
+) {
+    if err.is_some() {
+        return;
+    }
+    match &stmt.kind {
+        StatementKind::BlockingAssign { lvalue, rvalue }
+        | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
+            check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
+            let target_cls = static_base_class(lvalue, access_scope, locals, elab);
+            check_bare_new_rhs(target_cls, rvalue, elab, access_scope, err);
+        }
+        StatementKind::VarDecl {
+            data_type,
+            declarators,
+            ..
+        } => {
+            let target_cls = get_type_name(data_type).and_then(|tn| resolve_known_class(elab, &tn));
+            for d in declarators {
+                if let Some(init) = &d.init {
+                    check_bare_new_rhs(target_cls.clone(), init, elab, access_scope, err);
+                }
+            }
+        }
+        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+            for s in stmts {
+                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
+            }
+        }
+        StatementKind::If {
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
+            check_stmt_ctors_and_consts(then_stmt, elab, access_scope, in_ctor, locals, err);
+            if let Some(e) = else_stmt {
+                check_stmt_ctors_and_consts(e, elab, access_scope, in_ctor, locals, err);
+            }
+        }
+        StatementKind::Case { items, .. } => {
+            for it in items {
+                check_stmt_ctors_and_consts(&it.stmt, elab, access_scope, in_ctor, locals, err);
+            }
+        }
+        StatementKind::For { init, body, .. } => {
+            for i in init {
+                if let crate::ast::stmt::ForInit::Assign { lvalue, rvalue } = i {
+                    check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
+                    let target_cls = static_base_class(lvalue, access_scope, locals, elab);
+                    check_bare_new_rhs(target_cls, rvalue, elab, access_scope, err);
+                }
+            }
+            check_stmt_ctors_and_consts(body, elab, access_scope, in_ctor, locals, err);
+        }
+        StatementKind::Foreach { body, .. }
+        | StatementKind::While { body, .. }
+        | StatementKind::DoWhile { body, .. }
+        | StatementKind::Repeat { body, .. }
+        | StatementKind::Forever { body }
+        | StatementKind::ForeverTail { body }
+        | StatementKind::RsAction { body } => {
+            check_stmt_ctors_and_consts(body, elab, access_scope, in_ctor, locals, err);
+        }
+        StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
+            check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, err);
+        }
+        StatementKind::RandCase { items } => {
+            for (_, s) in items {
+                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
+            }
+        }
+        StatementKind::WaitOrder { pass, fail, .. } => {
+            if let Some(p) = pass {
+                check_stmt_ctors_and_consts(p, elab, access_scope, in_ctor, locals, err);
+            }
+            if let Some(f) = fail {
+                check_stmt_ctors_and_consts(f, elab, access_scope, in_ctor, locals, err);
+            }
+        }
+        StatementKind::Assertion(a) => {
+            if let Some(s) = &a.action {
+                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
+            }
+            if let Some(s) = &a.else_action {
+                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -386,34 +816,125 @@ fn walk_stmt_member_visibility_inner(
     stmt: &Statement,
     elab: &ElaboratedModule,
     access_scope: Option<&str>,
+    in_ctor: bool,
     locals: &HashMap<String, crate::ast::types::DataType>,
+    loop_vars: &HashSet<String>,
 ) -> Result<(), String> {
     let mut err: Option<String> = None;
-    for_each_stmt_expr(stmt, &mut |e| {
-        for_each_sub_expr(e, &mut |x| {
-            if err.is_some() {
-                return;
-            }
-            check_expr_member_access(x, elab, access_scope, locals, &mut err);
+    check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, &mut err);
+    if err.is_none() {
+        for_each_stmt_expr(stmt, &mut |e| {
+            for_each_sub_expr(e, &mut |x| {
+                if err.is_some() {
+                    return;
+                }
+                check_expr_member_access(
+                    x,
+                    elab,
+                    access_scope,
+                    in_ctor,
+                    locals,
+                    loop_vars,
+                    &mut err,
+                );
+            });
         });
-    });
+    }
     match err {
         Some(m) => Err(m),
         None => Ok(()),
     }
 }
 
+/// Reject unqualified bare identifier references inside a nested class method
+/// when they resolve to a non-static property or method of an enclosing class
+/// (§8.23).
+fn check_nested_outer_nonstatic_access(
+    name: &str,
+    span: Span,
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    loop_vars: &HashSet<String>,
+    err: &mut Option<String>,
+) {
+    if err.is_some() {
+        return;
+    }
+    let Some(cc) = access_scope else {
+        return;
+    };
+    if matches!(name, "this" | "super" | "new" | "null" | "local")
+        || locals.contains_key(name)
+        || loop_vars.contains(name)
+    {
+        return;
+    }
+    let Some(inner_cd) = elab.classes.get(cc) else {
+        return;
+    };
+    let first_outer = inner_cd
+        .enclosing
+        .clone()
+        .or_else(|| cc.rsplit_once("::").map(|(p, _)| p.to_string()));
+    if first_outer.is_none() {
+        return;
+    }
+    if inner_cd.properties.contains_key(name)
+        || inner_cd.typedef_names.iter().any(|t| t == name)
+        || member_declaring_class(elab, cc, name).is_some()
+    {
+        return;
+    }
+    let mut cur = first_outer;
+    let mut guard = 0;
+    while let Some(outer) = cur {
+        guard += 1;
+        if guard > 32 {
+            break;
+        }
+        if let Some(decl_cls) = member_declaring_class(elab, &outer, name) {
+            if let Some(outer_cd) = elab.classes.get(&decl_cls) {
+                let nonstatic_prop = outer_cd.property_types.contains_key(name)
+                    && !outer_cd.static_properties.contains(name);
+                let nonstatic_meth = name != "new"
+                    && outer_cd.methods.contains_key(name)
+                    && !outer_cd.static_methods.contains(name);
+                if nonstatic_prop || nonstatic_meth {
+                    let loc = span_location(elab, span)
+                        .map(|l| format!(" at {}", l))
+                        .unwrap_or_default();
+                    *err = Some(format!(
+                        "Illegal unqualified reference to non-static member '{}' of enclosing class '{}' from nested class '{}'{} (IEEE 1800-2023 §8.23)",
+                        name, outer, cc, loc
+                    ));
+                    return;
+                }
+            }
+        }
+        cur = elab
+            .classes
+            .get(&outer)
+            .and_then(|cd| cd.enclosing.clone())
+            .or_else(|| outer.rsplit_once("::").map(|(p, _)| p.to_string()));
+    }
+}
+
 /// Inspect one expression for any member access (an explicit
 /// `MemberAccess` node OR a hierarchical `Ident` like `a.b.c`) and reject
-/// illegal `local`/`protected` accesses on ANY segment of its chain. Errors
-/// are written into `err` (first wins).
+/// illegal `local`/`protected` accesses on ANY segment of its chain, as well
+/// as inline `const` mutations and unqualified outer non-static references
+/// from nested classes. Errors are written into `err` (first wins).
 fn check_expr_member_access(
     x: &Expression,
     elab: &ElaboratedModule,
     access_scope: Option<&str>,
+    in_ctor: bool,
     locals: &HashMap<String, crate::ast::types::DataType>,
+    loop_vars: &HashSet<String>,
     err: &mut Option<String>,
 ) {
+    use crate::ast::expr::UnaryOp;
     match &x.kind {
         ExprKind::MemberAccess { expr: base, member } => {
             let bc = static_base_class(base, access_scope, locals, elab);
@@ -425,11 +946,23 @@ fn check_expr_member_access(
                 }
             }
         }
+        ExprKind::Ident(h) if h.path.len() == 1 && h.root.is_none() => {
+            check_nested_outer_nonstatic_access(
+                &h.path[0].name.name,
+                x.span,
+                elab,
+                access_scope,
+                locals,
+                loop_vars,
+                err,
+            );
+        }
         ExprKind::Ident(h) if h.path.len() >= 2 => {
             // `a.b.c` — resolve each segment's object class, checking every
             // intermediate member too (`a.b` first, then `b.c`).
             let mut obj_class =
-                resolve_name_class(&h.path[0].name.name, access_scope, locals, elab);
+                resolve_name_class(&h.path[0].name.name, access_scope, locals, elab)
+                    .or_else(|| resolve_known_class(elab, &h.path[0].name.name));
             for i in 1..h.path.len() {
                 let member = &h.path[i].name.name;
                 if err.is_none() {
@@ -445,6 +978,10 @@ fn check_expr_member_access(
                 }
                 // advance the object's class to this member's declared class
                 obj_class = obj_class.and_then(|oc| {
+                    let nested = format!("{}::{}", oc, member);
+                    if elab.classes.contains_key(&nested) {
+                        return Some(nested);
+                    }
                     elab.classes
                         .get(&oc)
                         .and_then(|cd| cd.property_types.get(member))
@@ -456,6 +993,15 @@ fn check_expr_member_access(
                     break;
                 }
             }
+        }
+        ExprKind::AssignExpr { lvalue, .. } => {
+            check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
+        }
+        ExprKind::Unary {
+            op: UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr,
+            operand,
+        } => {
+            check_const_write(operand, elab, access_scope, in_ctor, locals, err);
         }
         _ => {}
     }

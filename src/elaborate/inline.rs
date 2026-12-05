@@ -154,7 +154,7 @@ fn inline_instantiations_inner(
                 register_class_scoped_typedef_aliases(c, None, elab);
                 let cls = elaborate_class_with_params(c, Some(&elab.parameters));
                 elab.classes.insert(name.clone(), std::sync::Arc::new(cls));
-                register_nested_classes(c, name, elab);
+                register_nested_classes(c, name, elab)?;
             }
             Definition::Covergroup(cg) => {
                 elab.covergroups.insert(name.clone(), (*cg).clone());
@@ -358,7 +358,7 @@ fn inline_instantiations_inner(
                             // Arcs, so a class-heavy package tree is not
                             // elaborated once per outer spelling (previously
                             // it was done twice, doubling every inner class).
-                            for key in register_nested_classes(c, &c.name.name, elab) {
+                            for key in register_nested_classes(c, &c.name.name, elab)? {
                                 let qualified = format!("{}::{}", name, key);
                                 if let Some(existing) = elab.classes.get(&key) {
                                     let arc = existing.clone();

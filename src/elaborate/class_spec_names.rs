@@ -75,13 +75,15 @@ pub fn data_type_to_spec_fragment(dt: &DataType) -> Option<String> {
             for d in dimensions {
                 match d {
                     crate::ast::types::PackedDimension::Range { left, right, .. } => {
-                        let lit = |e: &crate::ast::expr::Expression| match &e.kind {
-                            crate::ast::expr::ExprKind::Number(
-                                crate::ast::expr::NumberLiteral::Integer { value, .. },
-                            ) => Some(value.clone()),
-                            _ => None,
+                        // §8.25: a parametric bound (`logic [W-1:0]`) renders
+                        // symbolically (`logic[(W-1):0]`); the simulator
+                        // substitutes the enclosing class's params and folds
+                        // the range. Literal bounds render as before.
+                        let render = |e: &crate::ast::expr::Expression| {
+                            let s = expr_to_arg_string(e);
+                            (!s.contains("<unknown>")).then_some(s)
                         };
-                        let (l, r) = (lit(left)?, lit(right)?);
+                        let (l, r) = (render(left)?, render(right)?);
                         out.push_str(&format!("[{}:{}]", l, r));
                     }
                     crate::ast::types::PackedDimension::Unsized(_) => return None,
@@ -126,7 +128,11 @@ pub fn data_type_to_spec_fragment(dt: &DataType) -> Option<String> {
 /// Render the small set of expression shapes that appear as class parameter
 /// arguments: a (possibly hierarchical) identifier and an integer literal.
 pub(super) fn expr_to_arg_string(ex: &Expression) -> String {
-    use crate::ast::expr::{ExprKind, NumberLiteral};
+    expr_to_arg_string_inner(ex)
+}
+
+fn expr_to_arg_string_inner(ex: &Expression) -> String {
+    use crate::ast::expr::{BinaryOp, ExprKind, NumberBase, NumberLiteral, UnaryOp};
     match &ex.kind {
         ExprKind::Ident(h) => {
             if h.path.len() == 1 && h.root.is_none() {
@@ -145,7 +151,105 @@ pub(super) fn expr_to_arg_string(ex: &Expression) -> String {
             }
             _ => "<unknown>".to_string(),
         },
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.clone(),
+        ExprKind::Number(NumberLiteral::Integer {
+            size,
+            signed,
+            base,
+            value,
+            ..
+        }) => {
+            if size.is_none() && matches!(base, NumberBase::Decimal) {
+                return value.clone();
+            }
+            // Sized / based / signed literal: render unambiguously so the
+            // specialization key distinguishes `8'd255` from `8'hff`. Mirrors
+            // the renderer in class_array_constants.rs.
+            let radix = match base {
+                NumberBase::Binary => 'b',
+                NumberBase::Octal => 'o',
+                NumberBase::Decimal => 'd',
+                NumberBase::Hex => 'h',
+            };
+            format!(
+                "{}'{}{}{}",
+                size.map(|s| s.to_string()).unwrap_or_default(),
+                if *signed { "s" } else { "" },
+                radix,
+                value
+            )
+        }
+        ExprKind::Number(NumberLiteral::UnbasedUnsized(bit)) => format!("'{}'", bit),
+        // §8.25: a value parameter bound by an arithmetic expression in an
+        // `extends` clause (`extends Stack#(W*2)`, `extends B#(W-1)`). Render
+        // with parentheses for precedence safety; the simulator substitutes
+        // the enclosing class's params then folds the text to a constant.
+        ExprKind::Paren(inner) => format!("({})", expr_to_arg_string_inner(inner)),
+        ExprKind::Unary { op, operand } => {
+            let op = match op {
+                UnaryOp::Plus => "+",
+                UnaryOp::Minus => "-",
+                UnaryOp::BitNot => "~",
+                UnaryOp::LogNot => "!",
+                UnaryOp::BitAnd => "&",
+                UnaryOp::BitNand => "~&",
+                UnaryOp::BitOr => "|",
+                UnaryOp::BitNor => "~|",
+                UnaryOp::BitXor => "^",
+                UnaryOp::BitXnor => "~^",
+                _ => return "<unknown>".to_string(),
+            };
+            format!("({}{})", op, expr_to_arg_string_inner(operand))
+        }
+        ExprKind::Binary { op, left, right } => {
+            let op = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
+                BinaryOp::Mod => "%",
+                BinaryOp::Power => "**",
+                BinaryOp::Eq => "==",
+                BinaryOp::Neq => "!=",
+                BinaryOp::Lt => "<",
+                BinaryOp::Leq => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Geq => ">=",
+                BinaryOp::BitAnd => "&",
+                BinaryOp::BitOr => "|",
+                BinaryOp::BitXor => "^",
+                BinaryOp::LogAnd => "&&",
+                BinaryOp::LogOr => "||",
+                BinaryOp::ShiftLeft => "<<",
+                BinaryOp::ShiftRight => ">>",
+                BinaryOp::ArithShiftLeft => "<<<",
+                BinaryOp::ArithShiftRight => ">>>",
+                _ => return "<unknown>".to_string(),
+            };
+            format!(
+                "({}{}{})",
+                expr_to_arg_string_inner(left),
+                op,
+                expr_to_arg_string_inner(right)
+            )
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => format!(
+            "({}?{}:{})",
+            expr_to_arg_string_inner(condition),
+            expr_to_arg_string_inner(then_expr),
+            expr_to_arg_string_inner(else_expr)
+        ),
+        // `pkg::P`-style constant, or `C::member`: keep the qualified spelling.
+        ExprKind::MemberAccess { expr, member } => {
+            let base = expr_to_arg_string_inner(expr);
+            if base == "<unknown>" {
+                return "<unknown>".to_string();
+            }
+            format!("{}::{}", base, member.name)
+        }
         // §8.25 named argument `.NAME(value)`: keep the name, so the
         // simulator can move the value to NAME's slot in the base's list.
         ExprKind::NamedArg {
@@ -156,7 +260,7 @@ pub(super) fn expr_to_arg_string(ex: &Expression) -> String {
                 ExprKind::TypeLiteral(dt) => {
                     data_type_to_spec_fragment(dt).unwrap_or_else(|| "<unknown>".to_string())
                 }
-                _ => expr_to_arg_string(x),
+                _ => expr_to_arg_string_inner(x),
             };
             format!(".{}({})", name.name, v)
         }
