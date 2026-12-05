@@ -1559,18 +1559,19 @@ fn generate(
             ))
             .collect();
         let mut forces = String::new();
+        let mut holds = String::new();
         let mut releases = String::new();
         for t in &targets {
             forces.push_str(&format!("      force {} = 'x;\n", t));
             releases.push_str(&format!("      release {};\n", t));
         }
         for r in &ret_targets {
-            forces.push_str(&format!("      force {r} = {r};\n"));
+            holds.push_str(&format!("        force {r} = {r};\n"));
             releases.push_str(&format!("      release {r};\n"));
         }
         items.push_str(&format!(
-            "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else begin\n      if ($time != 0) begin\n{iso}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
-            pd = pd, d = dom.name, rel = releases, frc = forces, iso = iso_checks.concat()
+            "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else begin\n      if ($time != 0) begin\n{iso}{hold}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
+            pd = pd, d = dom.name, rel = releases, frc = forces, iso = iso_checks.concat(), hold = holds
         ));
         report.push(format!(
             "power domain {}: elements [{}], power {}, ground {}, {} corruptible signals{}",
