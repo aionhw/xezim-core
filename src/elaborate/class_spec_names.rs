@@ -376,6 +376,20 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
             }
             "<unknown>".to_string()
         }
+        // §8.25.1: a type named through a class specialization
+        // (`extends holder#(box#(PX)::item_t)`), spelled as written; the
+        // simulator folds the specialization's arguments.
+        ExprKind::MemberAccess {
+            expr: scope,
+            member,
+        } if matches!(scope.kind, ExprKind::Specialization { .. }) => {
+            let scope = expr_to_arg_string(scope);
+            if scope == "<unknown>" {
+                scope
+            } else {
+                format!("{}::{}", scope, member.name)
+            }
+        }
         ExprKind::StringLiteral(s) => format!("\"{}\"", s),
         _ => "<unknown>".to_string(),
     }
