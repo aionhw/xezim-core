@@ -601,6 +601,29 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
         // block declaration (§13.3, §13.4), by its binding. The function's
         // own name in the body is its result variable (`f = ...`) or a
         // recursive call, and both name the renamed function.
+        ModuleItem::DPIExport(e) => {
+            let mut e = e.clone();
+            let name = match &mut e.proto {
+                DPIProto::Function(f) => &mut f.name,
+                DPIProto::Task(t) => &mut t.name,
+            };
+            if let Some(key) = gen_renamed(name.bound, &name.name.name, |_| true) {
+                e.c_name.get_or_insert_with(|| name.name.name.clone());
+                name.name.name = key;
+            }
+            ModuleItem::DPIExport(e)
+        }
+        ModuleItem::DPIImport(di) => {
+            let mut di = di.clone();
+            let scoped = di
+                .generated_proto
+                .get_or_insert_with(|| Box::new(di.proto.clone()));
+            if let DPIProto::Function(f) = scoped.as_mut() {
+                f.return_type = gen_type(&f.return_type);
+            }
+            rename_subroutine_ports(scoped.ports_mut());
+            ModuleItem::DPIImport(di)
+        }
         ModuleItem::FunctionDeclaration(fd) => {
             let mut new_fd = fd.clone();
             gen_rename(fd.decl, &mut new_fd.name.name.name);

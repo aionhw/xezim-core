@@ -1837,7 +1837,7 @@ pub(super) fn check_module_use_before_decl(
     out
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DeclarationOrderRun {
     checked: HashSet<String>,
     unit_types: Vec<(String, DataType)>,
@@ -1901,6 +1901,11 @@ pub(crate) fn declaration_order_scope() -> DeclarationOrderGuard {
     DeclarationOrderGuard(
         DECLARATION_ORDER_RUN.with(|run| run.replace(Some(DeclarationOrderRun::default()))),
     )
+}
+pub(super) fn declaration_order_probe_scope() -> DeclarationOrderGuard {
+    // Source definitions have already been checked. The synthetic module
+    // should not add its name to that checked set.
+    DeclarationOrderGuard(DECLARATION_ORDER_RUN.with(|run| run.borrow().clone()))
 }
 pub(crate) fn declaration_order_unit_types(vars: &[DataDeclaration]) {
     DECLARATION_ORDER_RUN.with(|run| {

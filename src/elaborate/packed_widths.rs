@@ -80,18 +80,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-pub(super) struct DesignAstBlobGuard;
+pub(super) struct DesignAstBlobGuard(Option<(usize, usize, Vec<u8>)>);
 
 impl DesignAstBlobGuard {
     pub(super) fn enter() -> Self {
-        DESIGN_AST_BLOB_CACHE.with(|c| *c.borrow_mut() = None);
-        Self
+        Self(DESIGN_AST_BLOB_CACHE.take())
     }
 }
 
 impl Drop for DesignAstBlobGuard {
     fn drop(&mut self) {
-        DESIGN_AST_BLOB_CACHE.with(|c| *c.borrow_mut() = None);
+        DESIGN_AST_BLOB_CACHE.set(self.0.take());
     }
 }
 

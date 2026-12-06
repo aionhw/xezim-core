@@ -208,6 +208,49 @@ thread_local! {
         = const { std::cell::RefCell::new(None) };
 }
 
+/// Isolate mutable constant-evaluation state while probing the unit scope.
+pub(crate) fn probe_elaboration_scope() -> impl Drop {
+    fn cleared<T: Default + 'static>(
+        key: &'static std::thread::LocalKey<std::cell::RefCell<T>>,
+    ) -> impl Drop {
+        let mut prev = key.take();
+        scopeguard_lite(move || key.set(std::mem::take(&mut prev)))
+    }
+
+    let typedef_mirror = TYPEDEFS_TLS_MIRROR.replace(None);
+    let funcs_mirror = FUNCS_TLS_MIRROR.replace(None);
+    let mirrors = scopeguard_lite(move || {
+        TYPEDEFS_TLS_MIRROR.set(typedef_mirror);
+        FUNCS_TLS_MIRROR.set(funcs_mirror);
+    });
+    let tables = (
+        cleared(&TYPEDEFS_TLS),
+        cleared(&FUNCS_TLS),
+        cleared(&ARRAYS_TLS),
+        cleared(&CONST_FN_UNIT_TYPES),
+        cleared(&TYPEDEF_SHAPES_TLS),
+        cleared(&STRUCT_FIELDS_TLS),
+        cleared(&PACKED_ELEM_W_TLS),
+        cleared(&PACKED_ELEM_MSB0_TLS),
+        cleared(&PACKED_ELEM_LOW_TLS),
+        cleared(&PACKED_ELEM_INNER_TLS),
+        cleared(&STRING_PARAMS_TLS),
+        cleared(&PARAM_FALLBACK_TLS),
+        cleared(&DEF_IMPORTS_TLS),
+        cleared(&TYPEDEF_TYPES_TLS),
+        cleared(&TYPEDEF_WIDTHS_TLS),
+        cleared(&OUTER_TYPEDEF_SLOTS),
+        cleared(&DEFINITION_TEXT),
+        cleared(&DECL_SHAPES_CACHE),
+        cleared(&PACKED_WIDTH_ERROR),
+    );
+    let defaults = array_params::scope();
+    let checks = declaration_order_probe_scope();
+    scopeguard_lite(move || {
+        let _ = (&tables, &mirrors, &defaults, &checks);
+    })
+}
+
 /// Clear the package/$unit parameter and typedef snapshots the constant
 /// evaluator falls back to, at the start of an elaboration: they are
 /// thread-locals installed part-way through, so an elaboration read the

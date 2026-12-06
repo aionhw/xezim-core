@@ -7236,6 +7236,8 @@ pub(super) fn inline_instantiation_items(
                         _ => None,
                     })
                     .collect();
+                let first_export = elab.dpi_exports.len();
+                let mut unit_exports = HashSet::default();
                 for (sub_item, body_src) in prepared_sub
                     .effective_items
                     .iter()
@@ -7371,7 +7373,20 @@ pub(super) fn inline_instantiation_items(
                     // register_dpi_import treats them as no-ops), so no
                     // instance prefix applies.
                     if let ModuleItem::DPIImport(di) = sub_item {
-                        register_dpi_import(di, elab, None)?;
+                        register_scoped_dpi_import(di, elab, None, |proto, elab| {
+                            if let DPIProto::Function(f) = proto {
+                                check_dpi_result(
+                                    &f.name.name.name,
+                                    &scope_local_typeref(&f.return_type),
+                                    elab,
+                                )?;
+                            }
+                            for p in proto.ports_mut() {
+                                let dt = scope_local_typeref(&p.data_type);
+                                lower_dpi_port(p, &dt, elab, &sub_merged_params, None);
+                            }
+                            Ok(())
+                        })?;
                     }
                     // §35.5.3, §35.11: an export declared in an INSTANTIATED
                     // module names THIS instance's copy of the subroutine.
@@ -7379,6 +7394,9 @@ pub(super) fn inline_instantiation_items(
                     // runs the copy whose instance is the current DPI scope
                     // (the calling context import's, or svSetScope's).
                     if let ModuleItem::DPIExport(e) = sub_item {
+                        if e.compilation_unit {
+                            unit_exports.insert(cat2(&inst_prefix, &dpi_proto_sv_name(&e.proto)));
+                        }
                         register_instance_dpi_export(e, &inst_prefix, elab);
                     }
                     if let ModuleItem::TaskDeclaration(td) = sub_item {
@@ -7872,6 +7890,7 @@ pub(super) fn inline_instantiation_items(
                 *items_end = (*items_end).max((hi.span.start as usize).max(item_floor) + 1);
 
                 // Recurse into sub-module instantiations
+                lower_dpi_exports(elab, first_export, &unit_exports, Some(&sub_merged_params))?;
                 iprof_since("subitem_loop", __td);
                 iprof_since("per_hi_prelude", __th);
                 let __te = iprof_now();

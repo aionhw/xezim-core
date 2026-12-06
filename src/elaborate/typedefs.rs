@@ -530,11 +530,11 @@ thread_local! {
     /// (top) or instance is elaborated, and its other module instances are
     /// inlined meanwhile; they see this outer type instead (see
     /// `hide_local_typedefs`).
-    static OUTER_TYPEDEF_SLOTS: std::cell::RefCell<HashMap<String, TypedefSlot>> =
+    pub(super) static OUTER_TYPEDEF_SLOTS: std::cell::RefCell<HashMap<String, TypedefSlot>> =
         std::cell::RefCell::new(HashMap::default());
     /// Per definition name, the JSON text of what its statements are made
     /// from, for `definition_mentions`.
-    static DEFINITION_TEXT: std::cell::RefCell<HashMap<String, Option<Rc<String>>>> =
+    pub(super) static DEFINITION_TEXT: std::cell::RefCell<HashMap<String, Option<Rc<String>>>> =
         std::cell::RefCell::new(HashMap::default());
 }
 

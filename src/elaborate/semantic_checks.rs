@@ -91,11 +91,13 @@ pub(super) fn check_implicit_static_inits(
     };
 
     if relax_implicit_static() {
-        crate::log_eprintln(&format!(
-            "[xezim][warning] variable '{}' is implicitly static (§6.21); accepted because \
-             --relax-implicit-static is in effect\n{}",
-            var, where_
-        ));
+        if !crate::elab_diags_muted() {
+            crate::log_eprintln(&format!(
+                "[xezim][warning] variable '{}' is implicitly static (§6.21); accepted because \
+                 --relax-implicit-static is in effect\n{}",
+                var, where_
+            ));
+        }
         return Ok(());
     }
 

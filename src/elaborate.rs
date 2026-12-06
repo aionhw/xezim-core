@@ -131,7 +131,7 @@ pub(crate) use declaration_order::*;
 use declared_names::*;
 use defparams::*;
 pub use delays::*;
-use dpi_covergroups::*;
+pub(crate) use dpi_covergroups::*;
 pub use driver_conflicts::*;
 pub use enums::*;
 use expr_rewrite::*;
@@ -3601,6 +3601,8 @@ pub struct ElaboratedModule {
     /// record with `crate::restore_adopted_libs` and see the same library
     /// definitions as the run that elaborated it (aionhw/xezim#1723).
     pub adopted_libs: Vec<crate::AdoptedLib>,
+    /// Lowered formals for C callbacks (§35.5.6), keyed by exported SV name.
+    pub dpi_export_ports: HashMap<String, Vec<FunctionPort>>,
 }
 
 /// A `tran` / `tranif0` / `tranif1` primitive: two terminals and an optional
@@ -3923,6 +3925,7 @@ impl ElaboratedModule {
             source_orig_lines: Vec::new(),
             source_line_maps: Vec::new(),
             adopted_libs: Vec::new(),
+            dpi_export_ports: HashMap::default(),
         }
     }
 

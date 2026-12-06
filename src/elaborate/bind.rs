@@ -1133,11 +1133,11 @@ impl<'a> Binder<'a> {
                 DPIProto::Task(t) => b.formal_types(&mut t.ports),
             }),
             ModuleItem::DPIExport(e) => self.with_pos("dpi-export", |b| {
-                let n = match &e.proto {
-                    DPIProto::Function(f) => &f.name.name,
-                    DPIProto::Task(t) => &t.name.name,
+                let n = match &mut e.proto {
+                    DPIProto::Function(f) => &mut f.name,
+                    DPIProto::Task(t) => &mut t.name,
                 };
-                b.ident(n);
+                n.bound = b.ident(&n.name);
             }),
             ModuleItem::OutOfClassConstraint {
                 class_name, items, ..
