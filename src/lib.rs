@@ -384,7 +384,8 @@ pub use value::Value;
 ///         v0x81: Chapter 6 data types/enums/strings/events/typedefs/UDNs/interconnect (PR #305),
 ///         Chapter 8 inheritance/default ctors/visibility/virtual overrides/interface classes
 ///         (PR #324) and std::weak_reference#(T) (PR #339).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x81";
+///         v0x82: lowered DPI array typedef formals and `dpi_export_ports` (§6.18, §7.4.2, §35.5.6).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x82";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
