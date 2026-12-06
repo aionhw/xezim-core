@@ -6,6 +6,21 @@ thread_local! {
     /// is left as it is.
     pub(super) static PKG_FLATTEN_ONLY: std::cell::RefCell<Option<std::collections::HashSet<String>>> =
         const { std::cell::RefCell::new(None) };
+    /// Set by `substitute_bare_idents_stmt`: outer-binding renames on an empty
+    /// prefix are shadowed by inner block `VarDecl` / `ParamDecl` (§6.21, §23.9).
+    static SHADOW_EMPTY_PREFIX_PORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn with_shadow_empty_prefix_ports<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SHADOW_EMPTY_PREFIX_PORTS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SHADOW_EMPTY_PREFIX_PORTS.with(|c| c.replace(true));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// §26.3: spell every `P::m` (P a package) in a subroutine body the way the
@@ -317,7 +332,7 @@ pub(super) fn rewrite_stmt_list_scoped(
                 // An empty prefix is an explicit alpha-renaming pass:
                 // its mapping names this declaration itself, not an outer
                 // module binding that the declaration shadows.
-                if !prefix.is_empty()
+                if (!prefix.is_empty() || SHADOW_EMPTY_PREFIX_PORTS.with(|c| c.get()))
                     && cur_ports
                         .as_ref()
                         .unwrap_or(port_map)

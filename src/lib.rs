@@ -384,7 +384,8 @@ pub use value::Value;
 ///         v0x81: Chapter 6 data types/enums/strings/events/typedefs/UDNs/interconnect (PR #305),
 ///         Chapter 8 inheritance/default ctors/visibility/virtual overrides/interface classes
 ///         (PR #324) and std::weak_reference#(T) (PR #339).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x81";
+///         v0x82: lowered DPI array typedef formals and `dpi_export_ports` (§6.18, §7.4.2, §35.5.6).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x82";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -2658,6 +2659,13 @@ fn parse_and_elaborate(
     let mut top_level_params: Vec<ast::decl::ParameterDeclaration> = Vec::new();
     let mut top_level_vars: Vec<ast::decl::DataDeclaration> = Vec::new();
     let mut top_level_nets: Vec<ast::decl::NetDeclaration> = Vec::new();
+    enum UnitTypeItem {
+        Parameter(usize),
+        Variable(usize),
+        Net(usize),
+        Nettype(usize),
+    }
+    let mut unit_type_order = Vec::new();
     // §19.3 $unit-scope covergroups, injected into every module like the
     // $unit subroutines.
     let mut top_level_covergroups: Vec<ast::decl::CovergroupDeclaration> = Vec::new();
@@ -2926,16 +2934,17 @@ fn parse_and_elaborate(
                 top_level_tasks.push(*t);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Nettype(n)) => {
+                unit_type_order.push(UnitTypeItem::Nettype(top_level_nettypes.len()));
                 top_level_nettypes.push(*n);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::DPIImport(di)) => {
                 top_level_dpi_imports.push(*di);
             }
             ast::Description::DPIImport(di) => {
-                top_level_dpi_imports.push(di);
+                top_level_dpi_imports.push(*di);
             }
             ast::Description::DPIExport(e) => {
-                top_level_dpi_exports.push(e);
+                top_level_dpi_exports.push(*e);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::DPIExport(e)) => {
                 top_level_dpi_exports.push(*e);
@@ -2945,16 +2954,19 @@ fn parse_and_elaborate(
             ast::Description::PackageItem(ast::decl::PackageItem::Parameter(mut pd)) => {
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
                 elaborate::scope_time_param_decl(&mut pd, u, p);
+                unit_type_order.push(UnitTypeItem::Parameter(top_level_params.len()));
                 top_level_params.push(pd);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Data(mut d)) => {
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
                 elaborate::scope_time_data_decl(&mut d, u, p);
+                unit_type_order.push(UnitTypeItem::Variable(top_level_vars.len()));
                 top_level_vars.push(d);
             }
             // §6.7 / §10.3.1: keep net kind, strengths, delays and continuous
             // declaration assignments when hoisting compilation-unit storage.
             ast::Description::PackageItem(ast::decl::PackageItem::Net(n)) => {
+                unit_type_order.push(UnitTypeItem::Net(top_level_nets.len()));
                 top_level_nets.push(n);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Covergroup(cg)) => {
@@ -3006,34 +3018,114 @@ fn parse_and_elaborate(
     // spans are file-local and cannot identify that provenance after merging.
     elaborate::declaration_order_unit_types(&top_level_vars);
     {
-        let mut defs: crate::hasher::HashMap<_, _> = definitions
-            .iter()
-            .map(|(name, def)| {
-                let def = match def {
-                    SourceDefinition::Module(m) => elaborate::Definition::Module(m),
-                    SourceDefinition::Interface(i) => elaborate::Definition::Interface(i),
-                    SourceDefinition::Program(p) => elaborate::Definition::Program(p),
-                    SourceDefinition::Class(c) => elaborate::Definition::Class(c),
-                    SourceDefinition::Package(p) => elaborate::Definition::Package(p),
-                    SourceDefinition::Typedef(t) => elaborate::Definition::Typedef(t),
-                    SourceDefinition::Udp(u) => elaborate::Definition::Udp(u),
-                };
-                (name.clone(), def)
-            })
-            .collect();
-        // A class and a module may share a name (§3.13). Preserve the
-        // class values without replacing the module's definition-map entry.
-        for (name, class) in &class_defs {
-            defs.insert(
-                format!("$unit-class::{name}"),
-                elaborate::Definition::Class(class),
-            );
-        }
+        let mut defs = definition_refs(&definitions);
+        add_unit_classes(&mut defs, &class_defs);
         let first = top_module_name
             .or(top_module.as_deref())
             .and_then(|name| defs.get(name))
             .copied();
         elaborate::validate_module_data_declarations(first, Some(&defs), &top_level_imports)?;
+    }
+
+    for di in &mut top_level_dpi_imports {
+        di.compilation_unit = true;
+    }
+    let exports: crate::hasher::HashSet<_> = top_level_dpi_exports
+        .iter_mut()
+        .map(|e| {
+            e.compilation_unit = true;
+            elaborate::dpi_proto_sv_name(&e.proto)
+        })
+        .collect();
+    let needs_types = top_level_dpi_imports
+        .iter()
+        .any(|di| elaborate::dpi_proto_references_type(&di.proto))
+        || (!exports.is_empty()
+            && (top_level_functions.iter().any(|f| {
+                exports.contains(&f.name.name.name)
+                    && (elaborate::dpi_type_references_type(&f.return_type)
+                        || elaborate::dpi_ports_reference_type(&f.ports))
+            }) || top_level_tasks.iter().any(|t| {
+                exports.contains(&t.name.name.name) && elaborate::dpi_ports_reference_type(&t.ports)
+            })));
+    let need_unit_params = !exports.is_empty() && !top_level_params.is_empty();
+    let mut unit_dpi_dims = crate::hasher::HashMap::default();
+    let mut unit_export_ports = crate::hasher::HashMap::default();
+    let mut unit_env: Option<elaborate::ElaboratedModule> = None;
+    if needs_types || need_unit_params {
+        let _tls = elaborate::probe_elaboration_scope();
+        let _names = shared_names::probe_registry_scope();
+        with_elab_diags_muted(|| -> Result<(), String> {
+            // The DPI probe runs before the unit declarations are copied into
+            // modules. Fold a private copy using the same sizing pass.
+            let mut folded = definitions.clone();
+            fold_typedef_dimensions(&mut folded, &top_level_params);
+            let mut defs = definition_refs(&folded);
+            add_unit_classes(&mut defs, &class_defs);
+            // §6.5, §20.6.2: keep declaration order for $bits and
+            // parameterized storage types, without runtime initializers.
+            use ast::decl::ModuleItem;
+            let type_items = unit_type_order.into_iter().map(|item| match item {
+                UnitTypeItem::Parameter(i) => {
+                    ModuleItem::ParameterDeclaration(top_level_params[i].clone())
+                }
+                UnitTypeItem::Variable(i) => {
+                    let mut v = top_level_vars[i].clone();
+                    v.declarators.iter_mut().for_each(|d| d.init = None);
+                    ModuleItem::DataDeclaration(v)
+                }
+                UnitTypeItem::Net(i) => {
+                    let mut n = top_level_nets[i].clone();
+                    n.declarators.iter_mut().for_each(|d| d.init = None);
+                    ModuleItem::NetDeclaration(n)
+                }
+                UnitTypeItem::Nettype(i) => {
+                    ModuleItem::NettypeDeclaration(Box::new(top_level_nettypes[i].clone()))
+                }
+            });
+            let unit = unit_type_environment(
+                &defs,
+                type_items,
+                &top_level_functions,
+                &top_level_imports,
+                &top_level_lets,
+            )?;
+            if needs_types {
+                let unit_names = typedef_defs.keys().cloned().collect();
+                unit_dpi_dims = elaborate::fixed_unit_dpi_dims(&unit, &unit_names);
+                for di in &mut top_level_dpi_imports {
+                    elaborate::lower_dpi_proto(&mut di.proto, &unit, Some(&unit_names))?;
+                }
+                let mut lower_export_ports = |name: &String, ports: &[ast::decl::FunctionPort]| {
+                    if elaborate::dpi_ports_reference_type(ports) {
+                        let mut ports = ports.to_vec();
+                        if elaborate::lower_dpi_ports(
+                            &mut ports,
+                            &unit,
+                            &unit.parameters,
+                            Some(&unit_names),
+                        ) {
+                            unit_export_ports.insert(name.clone(), ports);
+                        }
+                    }
+                };
+                for f in &top_level_functions {
+                    if exports.contains(&f.name.name.name) {
+                        elaborate::check_dpi_result(&f.name.name.name, &f.return_type, &unit)?;
+                        lower_export_ports(&f.name.name.name, &f.ports);
+                    }
+                }
+                for t in &top_level_tasks {
+                    if exports.contains(&t.name.name.name) {
+                        lower_export_ports(&t.name.name.name, &t.ports);
+                    }
+                }
+            }
+            if need_unit_params {
+                unit_env = Some(unit);
+            }
+            Ok(())
+        })?;
     }
 
     // §13.4.3/§6.24.1: constant folding distinguishes a retained `$unit`
@@ -3262,6 +3354,7 @@ fn parse_and_elaborate(
 
     // §23.11: retain module/generate bind declarations in their lexical
     // scopes. Targets are resolved after the ordinary hierarchy is elaborated.
+    let mut shadowed_unit_exports: crate::hasher::HashSet<String> = Default::default();
     if !top_level_functions.is_empty()
         || !top_level_tasks.is_empty()
         || !top_level_nettypes.is_empty()
@@ -3313,6 +3406,33 @@ fn parse_and_elaborate(
                 }
                 _ => None,
             } {
+                let mut local_subr_exports: crate::hasher::HashSet<String> = Default::default();
+                let mut local_exports: crate::hasher::HashSet<String> = Default::default();
+                if !exports.is_empty() {
+                    for item in items.iter() {
+                        match item {
+                            ast::decl::ModuleItem::FunctionDeclaration(f)
+                                if !f.name.has_scope() && exports.contains(&f.name.name.name) =>
+                            {
+                                local_subr_exports.insert(f.name.name.name.clone());
+                                local_exports.insert(f.name.name.name.clone());
+                            }
+                            ast::decl::ModuleItem::TaskDeclaration(t)
+                                if !t.name.has_scope() && exports.contains(&t.name.name.name) =>
+                            {
+                                local_subr_exports.insert(t.name.name.name.clone());
+                                local_exports.insert(t.name.name.name.clone());
+                            }
+                            ast::decl::ModuleItem::DPIExport(e) => {
+                                let name = elaborate::dpi_proto_sv_name(&e.proto);
+                                if exports.contains(&name) {
+                                    local_exports.insert(name);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let needed_unit_subs = if retain_all {
                     None
                 } else {
@@ -3424,6 +3544,9 @@ fn parse_and_elaborate(
                     )
                 };
                 for f in top_level_functions.iter().rev() {
+                    if !f.name.has_scope() && local_subr_exports.contains(&f.name.name.name) {
+                        continue;
+                    }
                     if needed_unit_subs.as_ref().is_some_and(|needed| {
                         f.name.has_scope() || !needed.contains(&f.name.name.name)
                     }) {
@@ -3436,6 +3559,9 @@ fn parse_and_elaborate(
                     items.insert(0, ast::decl::ModuleItem::FunctionDeclaration(Box::new(f)));
                 }
                 for t in top_level_tasks.iter().rev() {
+                    if !t.name.has_scope() && local_subr_exports.contains(&t.name.name.name) {
+                        continue;
+                    }
                     if needed_unit_subs.as_ref().is_some_and(|needed| {
                         t.name.has_scope() || !needed.contains(&t.name.name.name)
                     }) {
@@ -3474,8 +3600,22 @@ fn parse_and_elaborate(
                         items.insert(0, ast::decl::ModuleItem::DPIImport(Box::new(di.clone())));
                     }
                 }
-                for e in top_level_dpi_exports.iter() {
-                    items.push(ast::decl::ModuleItem::DPIExport(Box::new(e.clone())));
+                for mut e in top_level_dpi_exports.iter().cloned() {
+                    let name = elaborate::dpi_proto_sv_name(&e.proto);
+                    // §3.12.1, §35.7: a scope's own subroutine or export of
+                    // the same SV name shadows the $unit one; do not inject
+                    // the $unit export onto an unexported local subroutine.
+                    if local_exports.contains(&name) {
+                        shadowed_unit_exports.insert(name);
+                        continue;
+                    }
+                    if let Some(ports) = unit_export_ports.get(&name) {
+                        match &mut e.proto {
+                            ast::decl::DPIProto::Function(f) => f.ports = ports.clone(),
+                            ast::decl::DPIProto::Task(t) => t.ports = ports.clone(),
+                        }
+                    }
+                    items.push(ast::decl::ModuleItem::DPIExport(Box::new(e)));
                 }
                 // A module's own property or sequence of the same name
                 // shadows the $unit one.
@@ -3735,6 +3875,39 @@ fn parse_and_elaborate(
 
     warn_unapplied_param_overrides(&param_override_hits);
 
+    // A class and a module may share a name (§3.13).
+    fn add_unit_classes<'a>(
+        defs: &mut crate::hasher::HashMap<String, elaborate::Definition<'a>>,
+        classes: &'a crate::hasher::HashMap<String, Rc<ast::decl::ClassDeclaration>>,
+    ) {
+        for (name, class) in classes {
+            defs.insert(
+                format!("$unit-class::{name}"),
+                elaborate::Definition::Class(class),
+            );
+        }
+    }
+
+    fn definition_refs(
+        definitions: &crate::hasher::HashMap<String, SourceDefinition>,
+    ) -> crate::hasher::HashMap<String, elaborate::Definition<'_>> {
+        definitions
+            .iter()
+            .map(|(k, v)| {
+                let def = match v {
+                    SourceDefinition::Module(m) => elaborate::Definition::Module(m),
+                    SourceDefinition::Interface(i) => elaborate::Definition::Interface(i),
+                    SourceDefinition::Program(p) => elaborate::Definition::Program(p),
+                    SourceDefinition::Class(c) => elaborate::Definition::Class(c),
+                    SourceDefinition::Package(p) => elaborate::Definition::Package(p),
+                    SourceDefinition::Typedef(t) => elaborate::Definition::Typedef(t),
+                    SourceDefinition::Udp(u) => elaborate::Definition::Udp(u),
+                };
+                (k.clone(), def)
+            })
+            .collect()
+    }
+
     // §6.18 + §3.12.1: a $unit typedef's DIMENSIONS are evaluated in the
     // scope where the typedef is DECLARED — the compilation unit — not where
     // the type is later used. The $unit localparams themselves are injected
@@ -3746,13 +3919,16 @@ fn parse_and_elaborate(
     // while both are still in hand. Anything that doesn't const-evaluate in
     // that environment (e.g. `pkg::W`) is left untouched for the existing
     // late resolution.
-    {
+    fn fold_typedef_dimensions(
+        definitions: &mut crate::hasher::HashMap<String, SourceDefinition>,
+        top_level_params: &[ast::decl::ParameterDeclaration],
+    ) {
         let mut unit_params: std::collections::HashMap<
             String,
             Value,
             crate::hasher::DeterministicState,
         > = Default::default();
-        for pd in &top_level_params {
+        for pd in top_level_params {
             if let ast::decl::ParameterKind::Data { assignments, .. } = &pd.kind {
                 for a in assignments {
                     if let Some(init) = &a.init {
@@ -4110,6 +4286,8 @@ fn parse_and_elaborate(
         }
     }
 
+    fold_typedef_dimensions(&mut definitions, &top_level_params);
+
     let named_top_found = top_module_name.is_some_and(|n| definitions.contains_key(n));
     if let (Some(name), true) = (top_module_name, named_top_found) {
         top_module = Some(name.to_string());
@@ -4273,7 +4451,148 @@ fn parse_and_elaborate(
         }
     }
 
+    // §3.12.1, §35.7, H.9.2: keep shadowed $unit DPI exports reachable at
+    // compilation-unit scope under `$unit::<name>` on the elaboration root so
+    // `$unit::` typedef aliases are registered, `$unit` parameters resolve
+    // independently of any shadowing top module, and the C symbol stays linked.
+    let mut shadowed_unit_fns: Vec<(String, ast::decl::FunctionDeclaration)> = Vec::new();
+    let mut shadowed_unit_tasks: Vec<(String, ast::decl::TaskDeclaration)> = Vec::new();
+    if !shadowed_unit_exports.is_empty()
+        && let Some(top_name) = top_module.as_deref()
+        && let Some((ports, params, items)) = (match definitions.get_mut(top_name) {
+            Some(SourceDefinition::Module(m)) => {
+                let m = std::rc::Rc::make_mut(m);
+                Some((&m.ports, &m.params, &mut m.items))
+            }
+            Some(SourceDefinition::Program(p)) => {
+                let p = std::rc::Rc::make_mut(p);
+                Some((&p.ports, &p.params, &mut p.items))
+            }
+            Some(SourceDefinition::Interface(i)) => {
+                let i = std::rc::Rc::make_mut(i);
+                Some((&i.ports, &i.params, &mut i.items))
+            }
+            _ => None,
+        })
+    {
+        let root_decls = design_declared_names(ports, params, items);
+        let mut body_renames: crate::hasher::HashMap<String, String> = Default::default();
+        for name in top_level_vars
+            .iter()
+            .flat_map(|d| d.declarators.iter().map(|v| &v.name.name))
+            .chain(
+                top_level_nets
+                    .iter()
+                    .flat_map(|n| n.declarators.iter().map(|v| &v.name.name)),
+            )
+        {
+            if root_decls.contains(name) {
+                body_renames.insert(name.clone(), sv_parser::unit_scope_name(name));
+            }
+        }
+        for p in &top_level_params {
+            if let ast::decl::ParameterKind::Data { assignments, .. } = &p.kind {
+                for a in assignments {
+                    body_renames.insert(
+                        a.name.name.clone(),
+                        sv_parser::unit_scope_name(&a.name.name),
+                    );
+                }
+            }
+        }
+        let rewrite_body = |stmts: &[ast::stmt::Statement],
+                            fports: &[ast::decl::FunctionPort]|
+         -> Option<Vec<ast::stmt::Statement>> {
+            if body_renames.is_empty() {
+                return None;
+            }
+            let mut map: crate::hasher::HashMap<String, String> = body_renames.clone();
+            for p in fports {
+                map.remove(&p.name.name);
+            }
+            for s in stmts {
+                match &s.kind {
+                    ast::stmt::StatementKind::VarDecl { declarators, .. }
+                    | ast::stmt::StatementKind::ParamDecl { declarators, .. } => {
+                        for d in declarators {
+                            map.remove(&d.name.name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if map.is_empty() {
+                return None;
+            }
+            let std_map = map.into_iter().collect();
+            Some(
+                stmts
+                    .iter()
+                    .map(|s| elaborate::substitute_bare_idents_stmt(s, &std_map))
+                    .collect(),
+            )
+        };
+        let mut seen: crate::hasher::HashSet<String> = Default::default();
+        for e in &top_level_dpi_exports {
+            let name = elaborate::dpi_proto_sv_name(&e.proto);
+            if !shadowed_unit_exports.contains(&name) || !seen.insert(name.clone()) {
+                continue;
+            }
+            let key = sv_parser::unit_scope_name(&name);
+            let has_body = if let Some(f) = top_level_functions
+                .iter()
+                .find(|f| !f.name.has_scope() && f.name.name.name == name)
+            {
+                let mut f = f.clone();
+                if let Some(stmts) = rewrite_body(&f.items, &f.ports) {
+                    f.items = stmts.into();
+                }
+                shadowed_unit_fns.push((key.clone(), f));
+                true
+            } else if let Some(t) = top_level_tasks
+                .iter()
+                .find(|t| !t.name.has_scope() && t.name.name.name == name)
+            {
+                let mut t = t.clone();
+                if let Some(stmts) = rewrite_body(&t.items, &t.ports) {
+                    t.items = stmts.into();
+                }
+                shadowed_unit_tasks.push((key.clone(), t));
+                true
+            } else {
+                false
+            };
+            if !has_body {
+                continue;
+            }
+            let mut export = e.clone();
+            export.compilation_unit = true;
+            if export.c_name.is_none() {
+                export.c_name = Some(name.clone());
+            }
+            match &mut export.proto {
+                ast::decl::DPIProto::Function(f) => {
+                    f.name.name.name = key;
+                    if let Some(uports) = unit_export_ports.get(&name) {
+                        f.ports = uports.clone();
+                    }
+                }
+                ast::decl::DPIProto::Task(t) => {
+                    t.name.name.name = key;
+                    if let Some(uports) = unit_export_ports.get(&name) {
+                        t.ports = uports.clone();
+                    }
+                }
+            }
+            items.push(ast::decl::ModuleItem::DPIExport(Box::new(export)));
+        }
+    }
+
     elaborate::relaxed_static::normalize(&mut definitions);
+    elaborate::relaxed_static::normalize_unit_subroutines(
+        &mut shadowed_unit_fns,
+        &mut shadowed_unit_tasks,
+    );
     let top_name = top_module.ok_or("No module found")?;
     // §3.12.1: one storage for each compilation-unit variable and net.
     unit_storage::settle(
@@ -4290,21 +4609,7 @@ fn parse_and_elaborate(
         .ok_or_else(|| format!("Module '{}' not found", top_name))?;
     let params = crate::hasher::HashMap::default();
 
-    let def_refs: crate::hasher::HashMap<String, elaborate::Definition> = definitions
-        .iter()
-        .filter_map(|(k, v)| {
-            let def = match v {
-                SourceDefinition::Module(m) => elaborate::Definition::Module(m),
-                SourceDefinition::Interface(i) => elaborate::Definition::Interface(i),
-                SourceDefinition::Program(p) => elaborate::Definition::Program(p),
-                SourceDefinition::Class(c) => elaborate::Definition::Class(c),
-                SourceDefinition::Package(p) => elaborate::Definition::Package(p),
-                SourceDefinition::Typedef(t) => elaborate::Definition::Typedef(t),
-                SourceDefinition::Udp(u) => elaborate::Definition::Udp(u),
-            };
-            Some((k.clone(), def))
-        })
-        .collect();
+    let def_refs = definition_refs(&definitions);
 
     let elab_def = match top_def {
         SourceDefinition::Module(m) => elaborate::Definition::Module(m),
@@ -4326,27 +4631,15 @@ fn parse_and_elaborate(
     let unit_bind_params = if top_level_binds.is_empty() {
         crate::hasher::HashMap::default()
     } else {
-        let mut unit = make_multi_top_wrapper(&[]);
-        unit.name.name = "__xezim_bind_unit".into();
-        unit.items.extend(
+        unit_type_environment(
+            &def_refs,
             top_level_params
                 .iter()
                 .cloned()
                 .map(ast::decl::ModuleItem::ParameterDeclaration),
-        );
-        unit.items.extend(
-            top_level_functions
-                .iter()
-                .cloned()
-                .map(|f| ast::decl::ModuleItem::FunctionDeclaration(Box::new(f))),
-        );
-        elaborate::elaborate_module_with_defs(
-            elaborate::Definition::Module(&unit),
-            &params,
-            Some(&def_refs),
+            &top_level_functions,
             &top_level_imports,
             &top_level_lets,
-            &[],
         )?
         .parameters
     };
@@ -4549,6 +4842,120 @@ fn parse_and_elaborate(
                 }
             }
         }
+    }
+    // §3.12.1, §6.18: a qualified DPI struct member must keep the
+    // unit's bound, even if the same parameter name is shadowed in top.
+    for (key, dims) in unit_dpi_dims {
+        if let Some(current) = elab.typedef_unpacked_dims.get_mut(&key) {
+            *current = dims;
+        }
+    }
+    if (!shadowed_unit_fns.is_empty() || !shadowed_unit_tasks.is_empty())
+        && let Some(unit) = unit_env.take()
+    {
+        for p in &top_level_params {
+            let ast::decl::ParameterKind::Data { assignments, .. } = &p.kind else {
+                continue;
+            };
+            for a in assignments {
+                let name = a.name.name.as_str();
+                let key = sv_parser::unit_scope_name(name);
+                if let Some(val) = unit.parameters.get(name) {
+                    elab.set_param(line!(), key.clone(), val.clone());
+                }
+                if let Some(sig) = unit.signals.get(name) {
+                    let mut sig = sig.clone();
+                    sig.name = key.clone().into();
+                    elab.signals.insert(key.clone(), sig);
+                }
+                if unit.string_signals.contains(name) {
+                    elab.string_signals.insert(key.clone());
+                }
+                if let Some(fields) = unit.packed_struct_fields.get_shared(name) {
+                    elab.packed_struct_fields
+                        .insert(key.clone(), fields.clone());
+                }
+                if let Some(dt) = unit.param_decl_types.get_shared(name) {
+                    elab.param_decl_types.insert_shared(key.clone(), dt.clone());
+                }
+                if let Some(dt) = unit.var_decl_types.get_shared(name) {
+                    elab.var_decl_types.insert_shared(key.clone(), dt.clone());
+                }
+                if let Some(dims) = unit.unpacked_decl_dims.get_shared(name) {
+                    elab.unpacked_decl_dims.insert(key.clone(), dims.clone());
+                }
+                if unit.descending_arrays.contains(name) {
+                    elab.descending_arrays.insert(key.clone());
+                }
+                if let Some(&ap) = unit.ascending_packed.get(name) {
+                    elab.ascending_packed.insert(key.clone(), ap);
+                }
+                if let Some(sm) = unit.struct_members.get_shared(name) {
+                    elab.struct_members.insert(key.clone(), sm.clone());
+                }
+                if let Some(&ew) = unit.packed_signal_elem_widths.get(name) {
+                    elab.packed_signal_elem_widths.insert(key.clone(), ew);
+                }
+                if let Some(fdims) = unit.packed_full_dims.get_shared(name) {
+                    elab.packed_full_dims.insert(key.clone(), fdims.clone());
+                }
+                let mut has_elems = false;
+                if let Some(&arr) = unit.arrays.get(name) {
+                    elab.arrays.insert(key.clone(), arr);
+                    has_elems = true;
+                }
+                if let Some(&arr2) = unit.arrays_2d.get(name) {
+                    elab.arrays_2d.insert(key.clone(), arr2);
+                    has_elems = true;
+                }
+                if let Some(arrn) = unit.arrays_nd.get(name) {
+                    elab.arrays_nd.insert(key.clone(), arrn.clone());
+                    has_elems = true;
+                }
+                if let Some(&is_assoc) = unit.associative_arrays.get(name) {
+                    elab.associative_arrays.insert(key.clone(), is_assoc);
+                    has_elems = true;
+                }
+                if has_elems {
+                    let brack_prefix = format!("{name}[");
+                    for (sk, sig) in unit.signals.iter() {
+                        if sk.starts_with(&brack_prefix) {
+                            let elem_key = format!("{key}{}", &sk[name.len()..]);
+                            let mut sig = sig.clone();
+                            sig.name = elem_key.clone().into();
+                            elab.signals.insert(elem_key, sig);
+                        }
+                    }
+                    for (pk, pv) in &unit.parameters {
+                        if pk.starts_with(&brack_prefix) {
+                            let elem_key = format!("{key}{}", &pk[name.len()..]);
+                            elab.set_param(line!(), elem_key, pv.clone());
+                        }
+                    }
+                }
+                let dot_prefix = format!("{name}.");
+                for (pk, pv) in &unit.parameters {
+                    if pk.starts_with(&dot_prefix) {
+                        let member_key = format!("{key}{}", &pk[name.len()..]);
+                        elab.set_param(line!(), member_key, pv.clone());
+                    }
+                }
+                for (sk, sig) in unit.signals.iter() {
+                    if sk.starts_with(&dot_prefix) {
+                        let member_key = format!("{key}{}", &sk[name.len()..]);
+                        let mut sig = sig.clone();
+                        sig.name = member_key.clone().into();
+                        elab.signals.insert(member_key, sig);
+                    }
+                }
+            }
+        }
+    }
+    for (key, f) in shadowed_unit_fns {
+        elab.functions.insert(key, f);
+    }
+    for (key, t) in shadowed_unit_tasks {
+        elab.tasks.insert(key, t);
     }
     // Every class is registered now (the hoists above included).
     elaborate::drop_forward_class_placeholders(&mut elab);
@@ -5229,6 +5636,34 @@ pub(crate) fn collect_instantiated_modules(
             _ => {}
         }
     }
+}
+
+/// Typed $unit parameters and typedefs, before a design definition supplies
+/// its own declarations (§3.12.1, §6.18).
+fn unit_type_environment(
+    defs: &crate::hasher::HashMap<String, elaborate::Definition>,
+    type_items: impl IntoIterator<Item = ast::decl::ModuleItem>,
+    functions: &[ast::decl::FunctionDeclaration],
+    imports: &[ast::decl::ImportDeclaration],
+    lets: &[ast::decl::LetDeclaration],
+) -> Result<ElaboratedModule, String> {
+    let mut unit = make_multi_top_wrapper(&[]);
+    unit.name.name = "__xezim_bind_unit".into();
+    unit.items.extend(type_items);
+    unit.items.extend(
+        functions
+            .iter()
+            .cloned()
+            .map(|f| ast::decl::ModuleItem::FunctionDeclaration(Box::new(f))),
+    );
+    elaborate::elaborate_module_with_defs(
+        elaborate::Definition::Module(&unit),
+        &Default::default(),
+        Some(defs),
+        imports,
+        lets,
+        &[],
+    )
 }
 
 /// Build a synthetic wrapper module that instantiates each uninstantiated

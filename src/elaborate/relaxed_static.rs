@@ -6,7 +6,10 @@ use super::{
     ElaboratedModule, StaticInitScope, collect_expr_idents, relax_implicit_static, span_location_of,
 };
 use crate::SourceDefinition;
-use crate::ast::decl::{ClassDeclaration, ClassItem, ClassMethodKind, ModuleItem, PackageItem};
+use crate::ast::decl::{
+    ClassDeclaration, ClassItem, ClassMethodKind, FunctionDeclaration, ModuleItem, PackageItem,
+    TaskDeclaration,
+};
 use crate::ast::stmt::{ForInit, Statement, StatementKind};
 use crate::ast::types::Lifetime;
 use crate::hasher::{HashMap, HashSet};
@@ -86,6 +89,35 @@ pub(crate) fn normalize(definitions: &mut HashMap<String, SourceDefinition>) {
                 class(Rc::make_mut(c), Scope::new(&source, "class", &owner));
             }
             _ => {}
+        }
+    }
+}
+
+pub(crate) fn normalize_unit_subroutines(
+    fns: &mut [(String, FunctionDeclaration)],
+    tasks: &mut [(String, TaskDeclaration)],
+) {
+    if !relax_implicit_static() {
+        return;
+    }
+    let source = ElaboratedModule::new(String::new());
+    let scope = Scope::new(&source, "compilation unit", "$unit");
+    for (_, f) in fns {
+        if is_static(f.lifetime, true) && f.name.scopes.is_empty() {
+            statements(
+                &mut f.items,
+                &HashSet::default(),
+                scope.subroutine("function", &f.name.name.name),
+            );
+        }
+    }
+    for (_, t) in tasks {
+        if is_static(t.lifetime, true) && t.name.scopes.is_empty() {
+            statements(
+                &mut t.items,
+                &HashSet::default(),
+                scope.subroutine("task", &t.name.name.name),
+            );
         }
     }
 }

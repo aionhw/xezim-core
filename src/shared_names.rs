@@ -112,6 +112,17 @@ impl Drop for RegistryScope {
     }
 }
 
+/// Give a speculative elaboration its own name index within the design.
+pub(crate) fn probe_registry_scope() -> impl Drop {
+    struct Restore(NameRegistry);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NAMES.set(std::mem::take(&mut self.0));
+        }
+    }
+    Restore(NAMES.take())
+}
+
 /// Start a temporary index, freeing it on success, early error, or panic.
 /// Nested operations reuse the outer index and leave its lifetime unchanged.
 pub(crate) fn registry_scope() -> RegistryScope {

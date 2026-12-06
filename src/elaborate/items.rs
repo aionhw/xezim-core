@@ -1722,6 +1722,7 @@ pub(super) fn elaborate_items(
                     process_import(imp, elab, defs, false)?;
                 }
             }
+            ModuleItem::DPIExport(e) => register_dpi_export(e, elab),
             ModuleItem::DPIImport(di) => {
                 register_dpi_import(di, elab, None)?;
             }

@@ -543,6 +543,12 @@ pub struct SpecifyPath {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DPIImport {
+    /// A compilation-unit prototype copied into a design definition (§3.12.1).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub compilation_unit: bool,
+    /// Generate-scope spelling used to resolve array formals (§27.6).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub generated_proto: Option<Box<DPIProto>>,
     pub property: Option<DPIProperty>,
     pub c_name: Option<String>,
     pub proto: DPIProto,
@@ -552,6 +558,9 @@ pub struct DPIImport {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DPIExport {
+    /// A compilation-unit export copied into a design definition (§3.12.1).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub compilation_unit: bool,
     pub c_name: Option<String>,
     pub proto: DPIProto,
     pub span: Span,
@@ -562,6 +571,15 @@ pub struct DPIExport {
 pub enum DPIProto {
     Function(FunctionDeclaration),
     Task(TaskDeclaration),
+}
+
+impl DPIProto {
+    pub fn ports_mut(&mut self) -> &mut [FunctionPort] {
+        match self {
+            Self::Function(f) => &mut f.ports,
+            Self::Task(t) => &mut t.ports,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

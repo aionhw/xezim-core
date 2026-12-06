@@ -327,9 +327,10 @@ impl Serialize for ElaboratedModule {
             source_line_maps: _,
             default_automatic: _,
             adopted_libs,
+            dpi_export_ports,
         } = self;
 
-        let mut st = serializer.serialize_struct("ElaboratedModule", 123)?;
+        let mut st = serializer.serialize_struct("ElaboratedModule", 124)?;
         st.serialize_field("name", name)?;
         st.serialize_field("default_net_type", default_net_type)?;
         st.serialize_field("default_net_types", default_net_types)?;
@@ -500,6 +501,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("src_file_of_module", src_file_of_module)?;
         st.serialize_field("source_orig_lines", source_orig_lines)?;
         st.serialize_field("adopted_libs", adopted_libs)?;
+        st.serialize_field("dpi_export_ports", dpi_export_ports)?;
         st.end()
     }
 }

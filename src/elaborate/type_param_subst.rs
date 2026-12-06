@@ -535,7 +535,9 @@ pub fn substitute_bare_idents_stmt(
     let port_map = bare_ident_map(map, stmt.span);
     let empty_locals: std::collections::HashSet<String> = std::collections::HashSet::new();
     let empty_iface: HashMap<String, String> = HashMap::default();
-    rewrite_stmt(stmt, "", &port_map, &empty_locals, &empty_iface)
+    super::stmt_rewrite::with_shadow_empty_prefix_ports(|| {
+        rewrite_stmt(stmt, "", &port_map, &empty_locals, &empty_iface)
+    })
 }
 
 fn bare_ident_map(

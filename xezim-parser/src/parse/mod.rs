@@ -594,14 +594,14 @@ impl<'a> Parser<'a> {
             )),
             TokenKind::KwImport => {
                 if self.peek_kind() == TokenKind::StringLiteral {
-                    Some(Description::DPIImport(self.parse_dpi_import()))
+                    Some(Description::DPIImport(Box::new(self.parse_dpi_import())))
                 } else {
                     Some(Description::ImportDecl(self.parse_import_declaration()))
                 }
             }
             TokenKind::KwExport => {
                 if self.peek_kind() == TokenKind::StringLiteral {
-                    Some(Description::DPIExport(self.parse_dpi_export()))
+                    Some(Description::DPIExport(Box::new(self.parse_dpi_export())))
                 } else {
                     self.bump();
                     while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) {

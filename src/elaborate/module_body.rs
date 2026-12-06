@@ -255,11 +255,41 @@ pub fn elaborate_module_with_defs(
         // was processed BEFORE any package existed, fell back to 32 bits for
         // that member, and was never revisited. `process_typedef` recomputes
         // and overwrites, so correct entries are unchanged and stale ones heal.
-        for td in ordered_typedefs(defs) {
+        // A named aggregate element on a unit DPI port keeps its unit key
+        // when the top declares a different struct or enum (§3.12.1).
+        // Unit declarations can be retained by a child alone, including
+        // below the synthetic root of a multi-top design.
+        let unit_typedefs = ordered_typedefs(defs);
+        let unit_elements = !unit_typedefs.is_empty()
+            && defs.values().flat_map(|def| def.items()).any(|item| {
+                let ports = match item {
+                    ModuleItem::DPIImport(di) if di.compilation_unit => match &di.proto {
+                        DPIProto::Function(f) => &f.ports,
+                        DPIProto::Task(t) => &t.ports,
+                    },
+                    ModuleItem::DPIExport(e) if e.compilation_unit => match &e.proto {
+                        DPIProto::Function(f) => &f.ports,
+                        DPIProto::Task(t) => &t.ports,
+                    },
+                    ModuleItem::FunctionDeclaration(f) => &f.ports,
+                    ModuleItem::TaskDeclaration(t) => &t.ports,
+                    _ => return false,
+                };
+                ports.iter().any(|p| {
+                    dpi_type_has_reference(&p.data_type, &|name| {
+                        name.name.name.starts_with("$unit::")
+                    }) || (matches!(p.data_type, DataType::Struct(_) | DataType::Enum(_))
+                        && !p.dimensions.is_empty())
+                })
+            });
+        for td in &unit_typedefs {
             process_typedef(td, &mut elab);
+            if unit_elements {
+                register_scoped_typedef_alias("$unit", td, &mut elab);
+            }
         }
-        let unit_types: HashMap<String, DataType> = ordered_typedefs(defs)
-            .into_iter()
+        let unit_types: HashMap<String, DataType> = unit_typedefs
+            .iter()
             .filter_map(|td| {
                 let dt = elab.typedef_types.get(&td.name.name)?;
                 Some((td.name.name.clone(), dt.clone()))
@@ -280,7 +310,7 @@ pub fn elaborate_module_with_defs(
         // more, then record the entries of their members that a package also
         // declares, which `reassert_unit_enum_members` puts back once
         // instances are inlined.
-        for td in ordered_typedefs(defs) {
+        for td in unit_typedefs {
             if matches!(td.data_type, DataType::Enum(_)) {
                 process_typedef(td, &mut elab);
             }
@@ -5536,6 +5566,15 @@ pub fn elaborate_module_with_defs(
         elab.program_initial_blocks.extend(initials);
     }
 
+    let unit_exports = module
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            ModuleItem::DPIExport(e) if e.compilation_unit => Some(dpi_proto_sv_name(&e.proto)),
+            _ => None,
+        })
+        .collect();
+    lower_dpi_exports(&mut elab, 0, &unit_exports, None)?;
     check_packed_widths()?;
     Ok(elab)
 }

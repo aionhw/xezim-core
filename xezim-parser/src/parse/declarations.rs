@@ -481,6 +481,8 @@ impl<'a> Parser<'a> {
             DPIProto::Task(self.parse_task_prototype())
         };
         DPIImport {
+            compilation_unit: false,
+            generated_proto: None,
             property,
             c_name,
             proto,
@@ -503,6 +505,7 @@ impl<'a> Parser<'a> {
             DPIProto::Task(self.parse_task_prototype())
         };
         DPIExport {
+            compilation_unit: false,
             c_name,
             proto,
             span: self.span_from(start),
