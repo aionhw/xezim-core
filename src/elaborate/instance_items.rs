@@ -1373,6 +1373,10 @@ pub(super) fn inline_instantiation_items(
                     collect_declared_types(sub_mod.ports(), sub_mod.items(), &mut m, &mut e);
                     (m, e)
                 };
+                // §6.20.2, §13.4.3 (#336): the unpacked-array localparams whose
+                // packed whole the fixpoint below keeps for constant-function
+                // calls (`f(L)`); see `array_wholes` after it.
+                let array_wholes: std::cell::RefCell<HashSet<String>> = Default::default();
                 let add_params_from_items =
                     |items: &[ModuleItem],
                      local_map: &mut HashMap<String, Value>,
@@ -1468,6 +1472,9 @@ pub(super) fn inline_instantiation_items(
                                                     init_params,
                                                 ) {
                                                     let whole = array_params::packed(&values);
+                                                    array_wholes
+                                                        .borrow_mut()
+                                                        .insert(assign.name.name.clone());
                                                     changed |= local_map.get(&assign.name.name)
                                                         != Some(&whole);
                                                     local_map.insert(
@@ -2603,6 +2610,16 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
                 iprof_since("param_typedef_fixpoint", __tb);
+                // §6.20.2, §27: an unpacked-array localparam's value is its
+                // elements (`L[0]`, `L[1]`); the packed whole served only the
+                // fixpoint's constant-function calls. Left in the instance's
+                // parameters, a generate scope's `L[i]` bit-selected it at run
+                // time (`L[0]` read 1 where 9).
+                for name in array_wholes.into_inner() {
+                    if !frozen_params.contains(&name) {
+                        sub_local_params.remove(&name);
+                    }
+                }
 
                 // §23.2.2.4: a port default is a constant expression of the
                 // CHILD's scope (`input logic i = F` reads the child's own
