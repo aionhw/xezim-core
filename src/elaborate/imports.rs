@@ -1031,13 +1031,7 @@ pub(super) fn process_import(
                             let is_signed =
                                 is_type_signed_resolved(eff_dt, &elab.typedef_types);
                             let is_real = is_type_real_resolved(eff_dt, &elab.typedef_types);
-                            let is_string = matches!(
-                                eff_dt,
-                                DataType::Simple {
-                                    kind: SimpleType::String,
-                                    ..
-                                }
-                            );
+                            let is_string = is_type_string_resolved(eff_dt, &elab.typedef_types);
                             for decl in &dd.declarators {
                                 if &decl.name.name == sym_name {
                                     if is_string {
@@ -1480,13 +1474,7 @@ pub(super) fn process_import(
                             register_anonymous_enum_members(eff_dt, elab);
                             let anon_members =
                                 anon_enum_members_ordered(eff_dt, &elab.parameters);
-                            let is_string = matches!(
-                                eff_dt,
-                                DataType::Simple {
-                                    kind: SimpleType::String,
-                                    ..
-                                }
-                            );
+                            let is_string = is_type_string_resolved(eff_dt, &elab.typedef_types);
                             for decl in &dd.declarators {
                                 let qualified =
                                     if decl.name.name.starts_with(&format!("{}::", pkg_name)) {

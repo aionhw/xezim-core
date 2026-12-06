@@ -962,15 +962,10 @@ fn inline_instantiations_inner(
                                     elab.var_decl_types
                                         .entry(decl.name.name.clone())
                                         .or_insert_with(|| dd.data_type.clone());
-                                    // §6.16: a package `string` variable reads
-                                    // as text, like a module-scope one.
-                                    if matches!(
-                                        &dd.data_type,
-                                        DataType::Simple {
-                                            kind: SimpleType::String,
-                                            ..
-                                        }
-                                    ) {
+                                    // §6.16, §6.18 (#1826): a package `string`
+                                    // (or typedef-of-string) variable reads as
+                                    // text, like a module-scope one.
+                                    if is_type_string_resolved(&dd.data_type, &elab.typedef_types) {
                                         elab.string_signals.insert(decl.name.name.clone());
                                     }
                                     let qualified = format!("{}::{}", name, decl.name.name);

@@ -384,7 +384,9 @@ pub use value::Value;
 ///         v0x81: Chapter 6 data types/enums/strings/events/typedefs/UDNs/interconnect (PR #305),
 ///         Chapter 8 inheritance/default ctors/visibility/virtual overrides/interface classes
 ///         (PR #324) and std::weak_reference#(T) (PR #339).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x81";
+///         v0x82: register typedef-of-string variables/params (#1826), generate-block strings
+///         (#1831), and string ports (#1832) in string_signals.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x82";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of

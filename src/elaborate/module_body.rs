@@ -702,6 +702,13 @@ pub fn elaborate_module_with_defs(
                         elab.descending_arrays.insert(port.name.name.clone());
                     }
                 }
+                // §6.16, §6.18, §23.3.3 (#1826, #1832): a top-module `string`
+                // (or typedef-of-string) port enters `string_signals`.
+                if eff_port_dt
+                    .is_some_and(|dt| is_type_string_resolved(dt, &elab.typedef_types))
+                {
+                    elab.string_signals.insert(port.name.name.clone());
+                }
                 // §7.4.1: a port that is a packed array of a named type, or a
                 // packed structure, keeps its declared type like a variable.
                 if let Some(dt) = eff_port_dt
@@ -1752,6 +1759,11 @@ pub fn elaborate_module_with_defs(
                         elab.ranged_port_widths
                             .insert(decl.name.name.clone(), width);
                     }
+                    // §6.16, §6.18, §23.3.3 (#1826, #1832): a non-ANSI top-module
+                    // `string` (or typedef-of-string) port enters `string_signals`.
+                    if is_type_string_resolved(eff_pd_dt, &elab.typedef_types) {
+                        elab.string_signals.insert(decl.name.name.clone());
+                    }
                     // §7.4.1: a non-ANSI PORT of a packed multi-D (or packed
                     // struct) type needs the same element/field registrations
                     // a variable declaration gets.
@@ -2327,17 +2339,10 @@ pub fn elaborate_module_with_defs(
                         }
                     }
                 }
-                // String-typed declarations (LRM §6.16). Recorded for the
-                // bytecode compiler so concatenations involving string
-                // operands bail to the AST interpreter (which has byte-
-                // level concat semantics; bit-level concat truncates).
-                if matches!(
-                    &dd.data_type,
-                    DataType::Simple {
-                        kind: SimpleType::String,
-                        ..
-                    }
-                ) {
+                // String-typed declarations (LRM §6.16, §6.18, #1826). Recorded
+                // for the interpreter and bytecode compiler so string selects,
+                // compares, `%s`, and concatenations treat the variable as text.
+                if is_type_string_resolved(&dd.data_type, &elab.typedef_types) {
                     for decl in &dd.declarators {
                         elab.string_signals.insert(decl.name.name.clone());
                     }
@@ -4149,14 +4154,8 @@ pub fn elaborate_module_with_defs(
                     // T; localparam T C = …`) must read the typedef's sign.
                     let mut signed = is_type_signed_resolved(data_type, &elab.typedef_types);
                     let is_real = is_type_real_resolved(data_type, &elab.typedef_types);
-                    // A `string` parameter renders as text (`%p` quotes it).
-                    if matches!(
-                        data_type,
-                        DataType::Simple {
-                            kind: SimpleType::String,
-                            ..
-                        }
-                    ) {
+                    // A `string` (or typedef-of-string) parameter renders as text.
+                    if is_type_string_resolved(data_type, &elab.typedef_types) {
                         for a in assignments {
                             elab.string_signals.insert(a.name.name.clone());
                         }
@@ -4215,15 +4214,9 @@ pub fn elaborate_module_with_defs(
                             true,
                         );
                         // IEEE 1800-2023: keyed assignment-pattern init for
-                        // §6.16: remember STRING-typed parameters so const-eval
-                        // treats `{A, B}` over them as text concatenation.
-                        if matches!(
-                            data_type,
-                            DataType::Simple {
-                                kind: SimpleType::String,
-                                ..
-                            }
-                        ) {
+                        // §6.16, §6.18: remember STRING-typed (or typedef-of-string)
+                        // parameters so const-eval treats `{A, B}` as text concat.
+                        if is_type_string_resolved(data_type, &elab.typedef_types) {
                             tls_register_string_param(&assign.name.name);
                         }
                         // §6.20.2 unpacked-array parameter in a module BODY

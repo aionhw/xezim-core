@@ -404,6 +404,12 @@ pub(super) fn elaborate_items(
                             elab.net_delays.insert(decl.name.name.clone(), d);
                         }
                     }
+                    // §6.16, §6.18, §27.5 (#1826, #1831): a `string` (or
+                    // typedef-of-string) variable or array declared inside a
+                    // generate block enters `string_signals`.
+                    if is_type_string_resolved(&dd.data_type, &elab.typedef_types) {
+                        elab.string_signals.insert(decl.name.name.clone());
+                    }
                     let shape_dims = normalize_unpacked_dims(
                         &decl.dimensions,
                         &elab.parameters,
@@ -1027,13 +1033,7 @@ pub(super) fn elaborate_items(
                     // read the typedef's sign.
                     let base_signed = is_type_signed_resolved(data_type, &elab.typedef_types);
                     let base_is_real = is_type_real_resolved(data_type, &elab.typedef_types);
-                    if matches!(
-                        data_type,
-                        DataType::Simple {
-                            kind: SimpleType::String,
-                            ..
-                        }
-                    ) {
+                    if is_type_string_resolved(data_type, &elab.typedef_types) {
                         for a in assignments {
                             elab.string_signals.insert(a.name.name.clone());
                         }

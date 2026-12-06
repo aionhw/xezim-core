@@ -1763,6 +1763,21 @@ pub fn default_value_for_type_resolved(
     default_value_for_type(resolved, width)
 }
 
+/// §6.16, §6.18 (#1826): whether `dt` is `string` or a typedef chain
+/// resolving to `string` (without packed dimensions).
+pub fn is_type_string_resolved(
+    dt: &DataType,
+    typedef_types: &HashMap<String, DataType>,
+) -> bool {
+    matches!(
+        resolve_typedef_chain(dt, typedef_types),
+        DataType::Simple {
+            kind: SimpleType::String,
+            ..
+        }
+    )
+}
+
 pub(super) fn default_value_for_type(dt: &DataType, width: u32) -> Value {
     if is_type_real(dt) {
         return Value::from_f64(0.0);

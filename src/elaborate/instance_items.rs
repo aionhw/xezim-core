@@ -745,13 +745,10 @@ pub(super) fn inline_instantiation_items(
                         if let Some(def) = &port.default {
                             // Resolved below, once this instance's own
                             // parameters are known.
-                            let is_string = matches!(
-                                port.data_type,
-                                Some(DataType::Simple {
-                                    kind: crate::ast::types::SimpleType::String,
-                                    ..
-                                })
-                            );
+                            let is_string = port
+                                .data_type
+                                .as_ref()
+                                .is_some_and(|dt| is_type_string_resolved(dt, &elab.typedef_types));
                             port_defaults.push((name.clone(), def.as_ref().clone(), is_string));
                         } else if let Some(pull1) = pulled {
                             let lit = Expression::new(
@@ -3174,11 +3171,9 @@ pub(super) fn inline_instantiation_items(
                                         left.max(right),
                                     );
                                 }
-                                if matches!(
-                                    resolved_dt,
-                                    DataType::Simple { kind: SimpleType::String, .. }
-                                ) {
+                                if is_type_string_resolved(&resolved_dt, &elab.typedef_types) {
                                     string_ports.insert(declared.name.name.as_str());
+                                    elab.string_signals.insert(sig_name.clone());
                                 }
                                 if matches!(dt, DataType::TypeReference { .. })
                                     && is_type_two_state_resolved(&resolved_dt, &elab.typedef_types)
@@ -3816,13 +3811,11 @@ pub(super) fn inline_instantiation_items(
                             );
                             let eff_pd_dt: &DataType =
                                 pd_spec.as_ref().map_or(&pd.data_type, |r| &r.data_type);
-                            if matches!(
-                                resolve_typedef_chain(eff_pd_dt, &elab.typedef_types),
-                                DataType::Simple { kind: SimpleType::String, .. }
-                            ) {
-                                string_ports.extend(
-                                    pd.declarators.iter().map(|d| d.name.name.as_str()),
-                                );
+                            if is_type_string_resolved(eff_pd_dt, &elab.typedef_types) {
+                                for d in &pd.declarators {
+                                    string_ports.insert(d.name.name.as_str());
+                                    elab.string_signals.insert(cat2(&inst_prefix, &d.name.name));
+                                }
                             }
                             if (pd_spec.is_some()
                                 || matches!(eff_pd_dt, DataType::TypeReference { .. }))
@@ -4477,13 +4470,7 @@ pub(super) fn inline_instantiation_items(
                             // tail is what survived). Registered under both the
                             // bare and instance-scoped names, like the packed
                             // widths below.
-                            if matches!(
-                                &dd.data_type,
-                                DataType::Simple {
-                                    kind: SimpleType::String,
-                                    ..
-                                }
-                            ) {
+                            if is_type_string_resolved(&dd.data_type, &elab.typedef_types) {
                                 for decl in &dd.declarators {
                                     let bare = decl.name.name.clone();
                                     let scoped = cat2(&inst_prefix, &bare);
@@ -6348,6 +6335,39 @@ pub(super) fn inline_instantiation_items(
                     {
                         no_subst_ports.insert(pname.clone());
                     }
+                    // §6.16, §6.16.3, §23.3.3 (#1832): an input `string` port
+                    // keeps its own registered string signal unless connected
+                    // directly to a registered string variable (not a literal,
+                    // parameter, concatenation, call, or conditional).
+                    if matches!(
+                        prepared_sub.port_directions.get(pname.as_str()),
+                        Some(PortDirection::Input)
+                    ) && !prepared_sub.body_driven_ports.contains(pname.as_str())
+                        && string_ports.contains(pname.as_str())
+                    {
+                        let actual_is_string_var = match &actual.kind {
+                            ExprKind::Ident(h)
+                                if h.root.is_none()
+                                    && h.path.iter().all(|s| s.selects.is_empty()) =>
+                            {
+                                let flat = h
+                                    .path
+                                    .iter()
+                                    .map(|s| s.name.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(".");
+                                let not_param = !elab.parameters.contains_key(&flat)
+                                    && !local_params.contains_key(&flat);
+                                not_param
+                                    && elab.signals.contains_key(&flat)
+                                    && elab.string_signals.contains(&flat)
+                            }
+                            _ => false,
+                        };
+                        if !actual_is_string_var {
+                            no_subst_ports.insert(pname.clone());
+                        }
+                    }
                     // §23.3.3: "If only one of the two connections is of a
                     // user-defined nettype then ... the connection shall be
                     // treated as a continuous assignment from source to
@@ -6648,7 +6668,11 @@ pub(super) fn inline_instantiation_items(
                     let Some(actual_w) = port_conn_width(actual, elab) else {
                         continue;
                     };
-                    if actual_w != formal && actual_w != 0 && formal != 0 {
+                    if actual_w != formal
+                        && actual_w != 0
+                        && formal != 0
+                        && !string_ports.contains(pname.as_str())
+                    {
                         // §23.3.3: the formal keeps its declared size and the
                         // CONNECTION truncates/extends. Substitution would hand
                         // the body the actual's width instead, so `$bits(p)`
