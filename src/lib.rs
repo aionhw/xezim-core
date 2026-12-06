@@ -386,7 +386,13 @@ pub use value::Value;
 ///         (PR #324) and std::weak_reference#(T) (PR #339).
 ///         v0x82: register typedef-of-string variables/params (#1826), generate-block strings
 ///         (#1831), and string ports (#1832) in string_signals.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x82";
+///         v0x83: a real interface parameter's default recorded as a real, its default expression
+///         converted to real (§6.20.2, §25.9, aionhw/xezim#1843); a type named through a class
+///         specialization spelled as written in an `extends` argument, and a textual class-scoped
+///         type reference looked up as the type it stands for (§8.25, §8.25.1, aionhw/xezim#1844);
+///         an unpacked-array localparam's packed whole kept out of an instance's parameters after
+///         the parameter fixpoint (§6.20.2, §27, #336).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x83";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
