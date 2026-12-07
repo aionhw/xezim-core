@@ -41,6 +41,19 @@ pub(super) fn expr_has_call(expr: &Expression) -> bool {
             then_expr,
             else_expr,
         } => expr_has_call(condition) || expr_has_call(then_expr) || expr_has_call(else_expr),
+        // #341, §11.5.1 / §7.2.1: a call under a select or an aggregate is
+        // still a call. Missing these arms made `f()[3:0]` / `f().field`
+        // look call-free, so the constant-function substitution never ran
+        // and the parameter was stored as a deferred zero.
+        ExprKind::RangeSelect { expr, left, right, .. } => {
+            expr_has_call(expr) || expr_has_call(left) || expr_has_call(right)
+        }
+        ExprKind::Index { expr, index } => expr_has_call(expr) || expr_has_call(index),
+        ExprKind::MemberAccess { expr, .. } => expr_has_call(expr),
+        ExprKind::Concatenation(items) => items.iter().any(expr_has_call),
+        ExprKind::Replication { count, exprs } => {
+            expr_has_call(count) || exprs.iter().any(expr_has_call)
+        }
         _ => false,
     }
 }

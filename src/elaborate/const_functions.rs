@@ -1791,6 +1791,21 @@ fn const_fn_cast_type_static(dt: &DataType) -> bool {
         DataType::Enum(e) => {
             dims_ok(&e.dimensions) && e.base_type.as_deref().is_none_or(const_fn_cast_type_static)
         }
+        // #341, §7.2.1 / §6.24.1: a PACKED struct of statically-sized members
+        // fixes its own width and signing, so a cast to it inside a constant
+        // function meets the same bar as an integral target. Rejecting it made
+        // the whole function unfolderable: `f = xpt_dest_t'(0);` in the body
+        // left every parameter initialised by `f()` a deferred zero, and every
+        // elaboration-time select of that parameter folded against 0.
+        DataType::Struct(st) => {
+            st.packed
+                && matches!(st.kind, crate::ast::types::StructUnionKind::Struct)
+                && dims_ok(&st.dimensions)
+                && st.members.iter().all(|m| {
+                    const_fn_cast_type_static(&m.data_type)
+                        && m.declarators.iter().all(|d| d.dimensions.is_empty())
+                })
+        }
         _ => false,
     }
 }
@@ -2350,6 +2365,26 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
         ExprKind::SystemCall { name, args } => rebuild(ExprKind::SystemCall {
             name: name.clone(),
             args: args.iter().map(sub).collect::<Option<Vec<_>>>()?,
+        }),
+        // #341, §11.5.1 / §7.2.1: a select whose BASE is a constant-function
+        // call (`f()[3:0]`, `f().field`, `f()[i]`) must have that call folded
+        // too; leaving it untouched kept the whole initializer unresolved and
+        // the parameter was stored as a deferred zero.
+        ExprKind::RangeSelect {
+            expr, left, right, kind,
+        } => rebuild(ExprKind::RangeSelect {
+            expr: Box::new(sub(expr)?),
+            left: Box::new(sub(left)?),
+            right: Box::new(sub(right)?),
+            kind: *kind,
+        }),
+        ExprKind::Index { expr, index } => rebuild(ExprKind::Index {
+            expr: Box::new(sub(expr)?),
+            index: Box::new(sub(index)?),
+        }),
+        ExprKind::MemberAccess { expr, member } => rebuild(ExprKind::MemberAccess {
+            expr: Box::new(sub(expr)?),
+            member: member.clone(),
         }),
         // Leaves (idents, numbers, strings, …): unchanged.
         _ => expr.clone(),
