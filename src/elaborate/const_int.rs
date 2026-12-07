@@ -575,6 +575,25 @@ fn const_eval_typed_pattern_index_env<P: ParamLookup>(
     None
 }
 
+thread_local! {
+    static SIGN_EXTEND_SIZED_LITERALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Evaluate a constant integer expression like [`const_eval_i64_with_params`],
+/// sign-extending sized and non-decimal signed literals per §5.7.1 (`8'shFB`
+/// -> `-5`, `3'sb101` -> `-3`, `'shFFFFFFFB` -> `-5`). Used by class
+/// value-parameter folding (#1798–#1800) without disturbing legacy
+/// pattern-index fallback semantics.
+pub fn const_eval_class_param_i64(
+    expr: &Expression,
+    params: Option<&HashMap<String, Value>>,
+) -> Option<i64> {
+    let prev = SIGN_EXTEND_SIZED_LITERALS.with(|c| c.replace(true));
+    let res = const_eval_i64_with_params(expr, params);
+    SIGN_EXTEND_SIZED_LITERALS.with(|c| c.set(prev));
+    res
+}
+
 pub fn const_eval_i64_with_params_env<P: ParamLookup>(
     expr: &Expression,
     params: Option<&P>,
@@ -648,7 +667,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 NumberBase::Decimal => 10,
             };
             let clean = value.replace('_', "");
-            if clean.starts_with('-') {
+            if !SIGN_EXTEND_SIZED_LITERALS.with(|c| c.get()) || clean.starts_with('-') {
                 return i64::from_str_radix(&clean, r).ok();
             }
             let raw = u64::from_str_radix(&clean, r).ok()?;
