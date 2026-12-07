@@ -255,7 +255,7 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
             value,
             ..
         }) => {
-            if size.is_none() && matches!(base, NumberBase::Decimal) {
+            if size.is_none() && *signed && matches!(base, NumberBase::Decimal) {
                 return value.clone();
             }
             // Sized / based / signed literal: render unambiguously so the

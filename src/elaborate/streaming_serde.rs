@@ -320,16 +320,16 @@ impl Serialize for ElaboratedModule {
             selected_port_connections: _,
             alias_canon,
             net_port_merges,
-            source_texts: _,
+            source_texts,
             source_files,
             src_file_of_module,
             source_orig_lines,
-            source_line_maps: _,
+            source_line_maps,
             default_automatic: _,
             adopted_libs,
         } = self;
 
-        let mut st = serializer.serialize_struct("ElaboratedModule", 123)?;
+        let mut st = serializer.serialize_struct("ElaboratedModule", 125)?;
         st.serialize_field("name", name)?;
         st.serialize_field("default_net_type", default_net_type)?;
         st.serialize_field("default_net_types", default_net_types)?;
@@ -496,9 +496,11 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("alias_groups", alias_groups)?;
         st.serialize_field("alias_canon", alias_canon)?;
         st.serialize_field("net_port_merges", net_port_merges)?;
+        st.serialize_field("source_texts", source_texts)?;
         st.serialize_field("source_files", source_files)?;
         st.serialize_field("src_file_of_module", src_file_of_module)?;
         st.serialize_field("source_orig_lines", source_orig_lines)?;
+        st.serialize_field("source_line_maps", source_line_maps)?;
         st.serialize_field("adopted_libs", adopted_libs)?;
         st.end()
     }

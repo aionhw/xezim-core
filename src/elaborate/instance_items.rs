@@ -7412,7 +7412,26 @@ pub(super) fn inline_instantiation_items(
                     // register_dpi_import treats them as no-ops), so no
                     // instance prefix applies.
                     if let ModuleItem::DPIImport(di) = sub_item {
-                        register_dpi_import(di, elab, None)?;
+                        let mut baked = di.as_ref().clone();
+                        match &mut baked.proto {
+                            crate::ast::decl::DPIProto::Function(fd) => {
+                                fd.return_type = scope_local_typeref(&rewrite_data_type_genvar(
+                                    &fd.return_type,
+                                    &param_expr_map,
+                                    &no_local,
+                                    &no_iface,
+                                ));
+                                for p in &mut fd.ports {
+                                    bake_formal_type(p);
+                                }
+                            }
+                            crate::ast::decl::DPIProto::Task(td) => {
+                                for p in &mut td.ports {
+                                    bake_formal_type(p);
+                                }
+                            }
+                        }
+                        register_dpi_import(&baked, elab, None)?;
                     }
                     // §35.5.3, §35.11: an export declared in an INSTANTIATED
                     // module names THIS instance's copy of the subroutine.

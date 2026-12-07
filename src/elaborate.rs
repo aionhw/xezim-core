@@ -3561,7 +3561,7 @@ pub struct ElaboratedModule {
     /// against these to print `file:line`. Not serialized: compiled
     /// artifacts carry no sources, so artifact-driven runs simply degrade
     /// to span-less diagnostics.
-    #[serde(skip)]
+    #[serde(default)]
     pub source_texts: Vec<String>,
     /// Serialized (small): the compile-time source paths. Together with
     /// `src_file_of_module` this lets a cache-hit run repopulate
@@ -3592,7 +3592,7 @@ pub struct ElaboratedModule {
     /// `include`d file and line a span's text came from, and whether it is
     /// macro text), for `file:line:col` diagnostics. Not serialized, like
     /// `source_texts`.
-    #[serde(skip)]
+    #[serde(default)]
     pub source_line_maps: Vec<Option<sv_parser::source_map::LineMap>>,
     /// The `-v`/`-y` library files elaboration adopted definitions from, in
     /// adoption order (`crate::adopted_lib_files`), with the text each was

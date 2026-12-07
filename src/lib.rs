@@ -392,7 +392,10 @@ pub use value::Value;
 ///         type reference looked up as the type it stands for (§8.25, §8.25.1, aionhw/xezim#1844);
 ///         an unpacked-array localparam's packed whole kept out of an instance's parameters after
 ///         the parameter fixpoint (§6.20.2, §27, #336).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x83";
+///         v0x84: serialize optional `source_texts`/`source_line_maps` (#1838), lower DPI
+///         unpacked-array typedef formals/members in declaring scope (#1852), and fix signed/cast
+///         const eval (#1798-#1800).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x84";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -3431,27 +3434,67 @@ fn parse_and_elaborate(
                             .collect(),
                     )
                 };
+                // §3.12.1, §35.5.4 (#1852): when a `$unit` DPI export shares
+                // an SV name with a module-local subroutine, rename the
+                // injected `$unit` subroutine and its export's SV target so
+                // the module-local subroutine stays intact while C calls the
+                // `$unit` export under the original C linkage name.
+                let mut unit_dpi_export_renames: crate::hasher::HashMap<String, String> =
+                    crate::hasher::HashMap::default();
+                for e in top_level_dpi_exports.iter() {
+                    let sv = match &e.proto {
+                        ast::decl::DPIProto::Function(fd) => &fd.name.name.name,
+                        ast::decl::DPIProto::Task(td) => &td.name.name.name,
+                    };
+                    let module_defines_sub = items.iter().any(|it| match it {
+                        ast::decl::ModuleItem::FunctionDeclaration(fd) => fd.name.name.name == *sv,
+                        ast::decl::ModuleItem::TaskDeclaration(td) => td.name.name.name == *sv,
+                        _ => false,
+                    });
+                    let unit_defines_sub = top_level_functions
+                        .iter()
+                        .any(|fd| !fd.name.has_scope() && fd.name.name.name == *sv)
+                        || top_level_tasks
+                            .iter()
+                            .any(|td| !td.name.has_scope() && td.name.name.name == *sv);
+                    if module_defines_sub && unit_defines_sub {
+                        unit_dpi_export_renames
+                            .insert(sv.clone(), format!("__xz_unit_dpi_{sv}"));
+                    }
+                }
                 for f in top_level_functions.iter().rev() {
-                    if needed_unit_subs.as_ref().is_some_and(|needed| {
-                        f.name.has_scope() || !needed.contains(&f.name.name.name)
-                    }) {
+                    let renamed = unit_dpi_export_renames.get(&f.name.name.name);
+                    if renamed.is_none()
+                        && needed_unit_subs.as_ref().is_some_and(|needed| {
+                            f.name.has_scope() || !needed.contains(&f.name.name.name)
+                        })
+                    {
                         continue;
                     }
                     let mut f = f.clone();
                     if let Some(items) = subst_body(&f.items, &f.ports) {
                         f.items = items.into();
                     }
+                    if let Some(new_name) = renamed {
+                        f.name.name.name = new_name.clone();
+                    }
                     items.insert(0, ast::decl::ModuleItem::FunctionDeclaration(Box::new(f)));
                 }
                 for t in top_level_tasks.iter().rev() {
-                    if needed_unit_subs.as_ref().is_some_and(|needed| {
-                        t.name.has_scope() || !needed.contains(&t.name.name.name)
-                    }) {
+                    let renamed = unit_dpi_export_renames.get(&t.name.name.name);
+                    if renamed.is_none()
+                        && needed_unit_subs.as_ref().is_some_and(|needed| {
+                            t.name.has_scope() || !needed.contains(&t.name.name.name)
+                        })
+                    {
                         continue;
                     }
                     let mut t = t.clone();
                     if let Some(items) = subst_body(&t.items, &t.ports) {
                         t.items = items.into();
+                    }
+                    if let Some(new_name) = renamed {
+                        t.name.name.name = new_name.clone();
                     }
                     items.insert(0, ast::decl::ModuleItem::TaskDeclaration(Box::new(t)));
                 }
@@ -3483,7 +3526,25 @@ fn parse_and_elaborate(
                     }
                 }
                 for e in top_level_dpi_exports.iter() {
-                    items.push(ast::decl::ModuleItem::DPIExport(Box::new(e.clone())));
+                    let mut ex = e.clone();
+                    let sv = match &ex.proto {
+                        ast::decl::DPIProto::Function(fd) => fd.name.name.name.clone(),
+                        ast::decl::DPIProto::Task(td) => td.name.name.name.clone(),
+                    };
+                    if let Some(new_name) = unit_dpi_export_renames.get(&sv) {
+                        if ex.c_name.is_none() {
+                            ex.c_name = Some(sv);
+                        }
+                        match &mut ex.proto {
+                            ast::decl::DPIProto::Function(fd) => {
+                                fd.name.name.name = new_name.clone();
+                            }
+                            ast::decl::DPIProto::Task(td) => {
+                                td.name.name.name = new_name.clone();
+                            }
+                        }
+                    }
+                    items.push(ast::decl::ModuleItem::DPIExport(Box::new(ex)));
                 }
                 // A module's own property or sequence of the same name
                 // shadows the $unit one.

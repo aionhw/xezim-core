@@ -13,7 +13,7 @@ use crate::ast::Span;
 use crate::diagnostics::Location;
 
 /// A file (or `line-directive name) that contributed text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MapFile {
     pub path: String,
     /// `(file index, line)` of the `include that pulled this file in.
@@ -21,7 +21,7 @@ pub struct MapFile {
 }
 
 /// Where one line of preprocessed output came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LineOrigin {
     pub file: u32,
     /// 1-based line in `file`.
@@ -73,7 +73,7 @@ impl LineOrigin {
 
 /// A run of output lines whose origins advance by `step` lines each (`None`
 /// until a second line joins the run).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Seg {
     out: u32,
     origin: LineOrigin,
@@ -81,7 +81,7 @@ struct Seg {
 }
 
 /// One expansion and its invocation, in character columns on the same line.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MacroColumn {
     pub start: u32,
     pub end: u32,
@@ -91,7 +91,7 @@ pub(crate) struct MacroColumn {
 }
 
 /// Maps each line of one preprocessed text to its origin.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct LineMap {
     pub files: Vec<MapFile>,
     macros: Vec<String>,
@@ -101,6 +101,7 @@ pub struct LineMap {
     /// `locate` is given, so that finding a span's line is a binary search
     /// rather than a count of the newlines before it: a design can locate
     /// the spans of a cell library once per cell instance (#898).
+    #[serde(skip)]
     line_starts: OnceLock<LineStarts>,
 }
 

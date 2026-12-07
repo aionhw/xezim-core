@@ -634,14 +634,44 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
             let p = params?;
             eval_const_expr_val_inner(expr, p, &mut const_context::Types::default()).to_i64()
         }
-        ExprKind::Number(NumberLiteral::Integer { value, base, .. }) => {
+        ExprKind::Number(NumberLiteral::Integer {
+            size,
+            signed,
+            base,
+            value,
+            ..
+        }) => {
             let r = match base {
                 NumberBase::Binary => 2,
                 NumberBase::Octal => 8,
                 NumberBase::Hex => 16,
                 NumberBase::Decimal => 10,
             };
-            i64::from_str_radix(&value.replace('_', ""), r).ok()
+            let clean = value.replace('_', "");
+            if clean.starts_with('-') {
+                return i64::from_str_radix(&clean, r).ok();
+            }
+            let raw = u64::from_str_radix(&clean, r).ok()?;
+            let masked = match size {
+                Some(w) if *w > 0 && *w < 64 => raw & ((1u64 << *w) - 1),
+                _ => raw,
+            };
+            // §5.7.1: sized or non-decimal signed literals sign-extend from
+            // their bit width (`8'shFB` -> -5, `3'sb101` -> -3, `'shFFFFFFFB`
+            // -> -5). Plain decimal (`size: None, base: Decimal`) stays
+            // non-negative magnitude (unary `-` negates it).
+            if *signed && (size.is_some() || !matches!(base, NumberBase::Decimal)) {
+                let w = match size {
+                    Some(w) => *w,
+                    None => Value::unsized_integer_width(&clean, r, true),
+                };
+                if w > 0 && w < 64 && ((masked >> (w - 1)) & 1) != 0 {
+                    let sign_ext = masked | (!0u64 << w);
+                    return Some(sign_ext as i64);
+                }
+                return Some(masked as i64);
+            }
+            i64::try_from(masked).ok()
         }
         ExprKind::Number(NumberLiteral::UnbasedUnsized('0')) => Some(0),
         ExprKind::Number(NumberLiteral::UnbasedUnsized('1')) => Some(1),
@@ -922,13 +952,39 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     })
                 }
             }
-            "$unsigned" | "$signed" => const_eval_i64_with_params_env(args.first()?, params),
+            "$unsigned" | "$signed" => {
+                let arg = args.first()?;
+                if expr_has_unbound_ident(arg, params) {
+                    return None;
+                }
+                let empty = HashMap::default();
+                let v = match params {
+                    Some(p) => eval_const_expr_val_env(expr, p),
+                    None => eval_const_expr_val(expr, &empty),
+                };
+                if v.is_real || v.has_xz() {
+                    return None;
+                }
+                v.to_i64()
+            }
             // §6.24.1 casts (`int'(e)`, `N'(e)`, `T'(e)`) — the value
             // evaluator applies the cast width as the operand's context. A
             // cast in a dimension (`logic [int'(A + B) - 1:0]`) left the range
             // unresolved.
             "$__xz_size_cast" | "$__xz_type_cast" | "$__xz_named_cast" => {
-                let v = eval_const_expr_val_inner(expr, params?, &mut const_context::Types::default());
+                let check_start = if name.as_str() == "$__xz_size_cast" { 0 } else { 1 };
+                for arg in args.iter().skip(check_start) {
+                    if expr_has_unbound_ident(arg, params) {
+                        return None;
+                    }
+                }
+                let empty = HashMap::default();
+                let v = match params {
+                    Some(p) => {
+                        eval_const_expr_val_inner(expr, p, &mut const_context::Types::default())
+                    }
+                    None => eval_const_expr_val(expr, &empty),
+                };
                 if v.is_real || v.has_xz() {
                     return None;
                 }

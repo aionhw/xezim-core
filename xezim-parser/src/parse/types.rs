@@ -344,7 +344,9 @@ impl<'a> Parser<'a> {
                             if !self.at(TokenKind::RParen) {
                                 // A keyword TYPE value (`.T(bit [5:0])`) is
                                 // no expression: `parse_expression` dropped it.
-                                let value = if self.is_data_type_keyword() {
+                                let value = if self.is_data_type_keyword()
+                                    && !self.followed_by_cast_quote()
+                                {
                                     self.parse_type_keyword_arg(start)
                                 } else {
                                     self.parse_expression()
@@ -359,7 +361,9 @@ impl<'a> Parser<'a> {
                                 ));
                             }
                             self.expect(TokenKind::RParen);
-                        } else if self.is_data_type_keyword() {
+                        } else if self.is_data_type_keyword()
+                            && !self.followed_by_cast_quote()
+                        {
                             let arg = self.parse_type_keyword_arg(start);
                             type_args.push(arg);
                         } else if self.at(TokenKind::KwVirtual)

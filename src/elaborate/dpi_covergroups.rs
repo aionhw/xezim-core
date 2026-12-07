@@ -81,6 +81,149 @@ pub(super) fn register_instance_dpi_export(
     elab.dpi_export_c_names.push(c_name);
 }
 
+/// Look up a typedef's underlying `DataType` and any unpacked dimensions in
+/// the declaring scope (`pkg::name` first when declared inside a package,
+/// otherwise scoped/bare lookup in `elab`).
+fn lookup_dpi_typedef<'a>(
+    name: &crate::ast::types::TypeName,
+    pkg: Option<&str>,
+    elab: &'a ElaboratedModule,
+) -> (Option<&'a DataType>, Option<&'a [UnpackedDimension]>) {
+    if name.scopes.is_empty()
+        && let Some(p) = pkg
+    {
+        let q = format!("{p}::{}", name.name.name);
+        if elab.typedef_types.contains_key(&q) || elab.typedef_unpacked_dims.contains_key(&q) {
+            return (
+                elab.typedef_types.get(&q),
+                elab.typedef_unpacked_dims.get(&q).map(Vec::as_slice),
+            );
+        }
+    }
+    let dt = lookup_scoped_type(name, &elab.typedef_types);
+    let dims = lookup_scoped_type(name, &elab.typedef_unpacked_dims).map(Vec::as_slice);
+    (dt, dims)
+}
+
+/// §6.18, §7.4.2, §35.5.6 (#1852): lower a DPI formal/member type and its
+/// unpacked dimensions against the declaring scope's typedef tables so later
+/// homonymous typedefs in other scopes cannot hijack the DPI ABI, and carry
+/// typedef unpacked dimensions onto both formals and unpacked-struct members
+/// (outermost formal/member dimensions first, typedef dimensions innermost).
+pub(super) fn lower_dpi_type_and_dims(
+    dt: &DataType,
+    dims: &[UnpackedDimension],
+    pkg: Option<&str>,
+    elab: &ElaboratedModule,
+) -> (DataType, Vec<UnpackedDimension>) {
+    let mut cur = dt.clone();
+    let mut all_dims: Vec<UnpackedDimension> = dims.to_vec();
+    for _ in 0..32 {
+        let DataType::TypeReference {
+            ref name,
+            dimensions: ref tr_dims,
+            ..
+        } = cur
+        else {
+            break;
+        };
+        if !tr_dims.is_empty() {
+            break;
+        }
+        let (next_dt, next_dims) = lookup_dpi_typedef(name, pkg, elab);
+        if let Some(nd) = next_dims {
+            all_dims.extend(nd.iter().cloned());
+        }
+        match next_dt {
+            Some(ndt) => cur = ndt.clone(),
+            None => break,
+        }
+    }
+    if let DataType::Struct(mut su) = cur {
+        for m in &mut su.members {
+            let (m_dt, m_td_dims) = lower_dpi_type_and_dims(&m.data_type, &[], pkg, elab);
+            m.data_type = m_dt;
+            if !m_td_dims.is_empty() {
+                for d in &mut m.declarators {
+                    d.dimensions.extend(m_td_dims.iter().cloned());
+                }
+            }
+        }
+        cur = DataType::Struct(su);
+    }
+    (cur, all_dims)
+}
+
+/// Lower a DPI-exported function's formal ports and return type against its
+/// declaring scope's typedefs (#1852).
+pub(super) fn lower_dpi_function_sig(
+    fd: &FunctionDeclaration,
+    pkg: Option<&str>,
+    elab: &ElaboratedModule,
+) -> FunctionDeclaration {
+    let mut out = fd.clone();
+    for p in &mut out.ports {
+        let (dt, dims) = lower_dpi_type_and_dims(&p.data_type, &p.dimensions, pkg, elab);
+        p.data_type = dt;
+        p.dimensions = dims;
+    }
+    let (ret_dt, ret_dims) = lower_dpi_type_and_dims(&out.return_type, &[], pkg, elab);
+    if ret_dims.is_empty() {
+        out.return_type = ret_dt;
+    } else if let DataType::TypeReference { name, .. } = &mut out.return_type {
+        name.scopes.clear();
+        name.name.name = "__xz_dpi_unpacked_array_return__".to_string();
+    }
+    out
+}
+
+/// Lower a DPI-exported task's formal ports against its declaring scope's
+/// typedefs (#1852).
+pub(super) fn lower_dpi_task_sig(
+    td: &TaskDeclaration,
+    pkg: Option<&str>,
+    elab: &ElaboratedModule,
+) -> TaskDeclaration {
+    let mut out = td.clone();
+    for p in &mut out.ports {
+        let (dt, dims) = lower_dpi_type_and_dims(&p.data_type, &p.dimensions, pkg, elab);
+        p.data_type = dt;
+        p.dimensions = dims;
+    }
+    out
+}
+
+/// Lower every formal and return type of a DPI prototype in its declaring scope.
+fn lower_dpi_proto(proto: &DPIProto, pkg: Option<&str>, elab: &ElaboratedModule) -> DPIProto {
+    let mut out = proto.clone();
+    let lower_ports = |ports: &mut [FunctionPort]| {
+        for p in ports {
+            let (dt, dims) = lower_dpi_type_and_dims(&p.data_type, &p.dimensions, pkg, elab);
+            p.data_type = dt;
+            p.dimensions = dims;
+        }
+    };
+    match &mut out {
+        DPIProto::Function(fd) => {
+            lower_ports(&mut fd.ports);
+            let (ret_dt, ret_dims) = lower_dpi_type_and_dims(&fd.return_type, &[], pkg, elab);
+            if ret_dims.is_empty() {
+                fd.return_type = ret_dt;
+            } else if let DataType::TypeReference { name, .. } = &mut fd.return_type {
+                // §35.5.5: unpacked-array return types are illegal on DPI
+                // functions; mark with an unresolvable sentinel so a later
+                // homonymous scalar typedef cannot make it bind.
+                name.scopes.clear();
+                name.name.name = "__xz_dpi_unpacked_array_return__".to_string();
+            }
+        }
+        DPIProto::Task(td) => {
+            lower_ports(&mut td.ports);
+        }
+    }
+    out
+}
+
 /// `pkg`: the package the declaration is in, None for any other scope.
 pub(super) fn register_dpi_import(
     di: &DPIImport,
@@ -110,10 +253,11 @@ pub(super) fn register_dpi_import(
             key, existing.c_name, existing.property, c_name, di.property
         ));
     }
+    let lowered_proto = lower_dpi_proto(&di.proto, pkg, elab);
     let spec = DpiImportSpec {
         c_name,
         property: di.property,
-        proto: di.proto.clone(),
+        proto: lowered_proto,
     };
     elab.dpi_imports.insert(key.clone(), spec.clone());
     match pkg {

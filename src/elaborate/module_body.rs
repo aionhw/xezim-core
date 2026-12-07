@@ -5202,14 +5202,18 @@ pub fn elaborate_module_with_defs(
                 for it in &p.items {
                     match it {
                         crate::ast::decl::PackageItem::Task(td) if td.name.name.name == sv => {
-                            elab.tasks
-                                .entry(q.clone())
-                                .or_insert_with(|| td.as_ref().clone());
+                            if !elab.tasks.contains_key(&q) {
+                                let lowered = lower_dpi_task_sig(td, Some(pname.as_str()), &elab);
+                                elab.tasks.insert(q.clone(), lowered);
+                            }
                             found = true;
                         }
                         crate::ast::decl::PackageItem::Function(fd) if fd.name.name.name == sv => {
-                            elab.functions
-                                .insert_if_absent_with(q.clone(), || fd.as_ref().clone());
+                            if !elab.functions.contains_key(&q) {
+                                let lowered =
+                                    lower_dpi_function_sig(fd, Some(pname.as_str()), &elab);
+                                elab.functions.insert(q.clone(), lowered);
+                            }
                             found = true;
                         }
                         _ => {}
