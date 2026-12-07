@@ -1,5 +1,66 @@
 use super::*;
 
+/// §9.4.2.1 / §15.5 (#1717): an event-control expression that names a WHOLE
+/// unpacked aggregate (array or non-packed struct). Returns the offending
+/// name; `None` when the expression is singular (scalar/vector/packed), or is
+/// indexed/selected down to a singular element (`arr[i]`, `mem[j].f`), or
+/// names something other than a local signal.
+fn singular_violation(e: &Expression, elab: &ElaboratedModule) -> Option<String> {
+    use crate::ast::expr::ExprKind;
+    let ExprKind::Ident(hier) = &e.kind else { return None; };
+    if hier.path.len() != 1 {
+        return None;
+    }
+    let seg = &hier.path[0];
+    // Indexing/part-selecting an array (or a packed-struct member select) names
+    // a singular element, not the aggregate itself.
+    if !seg.selects.is_empty() {
+        return None;
+    }
+    let name = &seg.name.name;
+    // An UNPACKED array.
+    if elab.unpacked_decl_dims.contains_key(name) {
+        return Some(name.clone());
+    }
+    // An UNPACKED struct/union variable (distinct from a packed one, which is
+    // singular). `sab.a` and other selected members are handled above (they
+    // carry selects or resolve as scalar member signals). Follow typedef
+    // references to the underlying struct.
+    if elab.struct_members.contains_key(name)
+        && let Some(ty) = elab.var_decl_types.get(name)
+    {
+        let mut cur = ty;
+        loop {
+            match cur {
+                crate::ast::types::DataType::Struct(su) => {
+                    if !su.packed {
+                        return Some(name.clone());
+                    }
+                    break;
+                }
+                crate::ast::types::DataType::TypeReference { name: tn, .. } => {
+                    let key = if tn.scopes.is_empty() {
+                        tn.name.name.clone()
+                    } else {
+                        tn.scopes
+                            .iter()
+                            .map(|s| s.name.name.as_str())
+                            .chain(std::iter::once(tn.name.name.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("::")
+                    };
+                    match elab.typedef_types.get(&key) {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
 /// Names bound by a §12.6 pattern's `.v` sub-patterns.
 pub(super) fn collect_pattern_bindings(p: &crate::ast::stmt::Pattern, out: &mut Vec<String>) {
     use crate::ast::stmt::Pattern as P;
@@ -877,6 +938,23 @@ fn validate_event_idents(
                         }
                     }
                 }
+                // §9.4.2.1 / §15.5 (#1717): an event-control EXPRESSION must
+                // name a singular (scalar, vector, or packed) value — not an
+                // unpacked aggregate. `@(arr)` where `arr` is an unpacked
+                // array is an error (reference: "Event expressions must
+                // result in a singular type"); `@(arr[i])` (an element) is
+                // fine because the element is singular.
+                if let Some(unpacked) = singular_violation(&ee.expr, elab) {
+                    return Err(span_error(
+                        elab,
+                        ee.expr.span,
+                        &format!(
+                            "Event expression must result in a singular type, but '{}' is an \
+                             unpacked array or struct",
+                            unpacked
+                        ),
+                    ));
+                }
                 validate_expr_idents(&ee.expr, elab, locals)?;
             }
         }
@@ -914,6 +992,20 @@ fn validate_event_idents(
                 ));
             }
         EventControl::HierIdentifier(e) => validate_expr_idents(e, elab, locals)?,
+        // §9.4.2.1 (§15.5, #1717): a bare `@(unpacked_array_name)` — parsed as
+        // an Identifier event, not an EventExpr — must be rejected as not
+        // singular.
+        EventControl::Identifier(id) if elab.unpacked_decl_dims.contains_key(&id.name) => {
+            return Err(span_error(
+                elab,
+                id.span,
+                &format!(
+                    "Event expression must result in a singular type, but '{}' is an \
+                     unpacked array or struct",
+                    id.name
+                ),
+            ));
+        }
         _ => {}
     }
     Ok(())
