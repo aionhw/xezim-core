@@ -1238,6 +1238,25 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     ExprKind::SystemCall { name: cn, .. } if is_cast_call(cn) => params
                         .and_then(|p| const_cast_bits(inner, p))
                         .map(i64::from),
+                    // §20.6.2, §20.7: the array query and bit-size functions return `int`,
+                    // so `[$bits($size(data))-1:0]` is a 32-bit vector, not one bit.
+                    ExprKind::SystemCall { name: cn, .. }
+                        if matches!(
+                            cn.as_str(),
+                            "$size"
+                                | "$left"
+                                | "$right"
+                                | "$high"
+                                | "$low"
+                                | "$increment"
+                                | "$dimensions"
+                                | "$unpacked_dimensions"
+                                | "$bits"
+                                | "$clog2"
+                        ) =>
+                    {
+                        Some(32)
+                    }
                     // §20.6.2/§11.6.1: an operator, conditional or call
                     // operand has its self-determined width.
                     ExprKind::Binary { .. }
