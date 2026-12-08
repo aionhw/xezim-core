@@ -76,8 +76,12 @@ const PASTE_SEPARATOR: char = '\u{1}';
 pub struct Preprocessor {
     defines: HashMap<String, MacroDef>,
     /// Directories to search for `include files (in order).
-    /// The directory of the current source file is always searched first.
+    /// Explicit `-I` / `+incdir+` directories are searched before the including
+    /// file's own directory so include-path overrides take effect (§22.4).
     include_dirs: Vec<PathBuf>,
+    /// Parent directories of top-level source files, searched after explicit
+    /// `include_dirs` and the currently-including file's own directory.
+    source_parent_dirs: Vec<PathBuf>,
     /// Current include depth (to prevent infinite recursion).
     include_depth: usize,
     /// Current source file path (for `__FILE__` expansion). Updated on entry
@@ -493,6 +497,7 @@ impl Preprocessor {
         Self {
             defines,
             include_dirs: Vec::new(),
+            source_parent_dirs: Vec::new(),
             include_depth: 0,
             current_file: String::new(),
             current_line: 0,
@@ -1032,7 +1037,9 @@ impl Preprocessor {
     /// Preprocess source text, resolving `include directives relative to `source_path`.
     /// If `source_path` is None, `include directives that require file I/O are skipped.
     pub fn preprocess_file(&mut self, source: &str, source_path: Option<&Path>) -> String {
-        // Automatically add the source file's parent directory to include search
+        // Record the source file's parent directory as a fallback include dir
+        // searched after explicit `-I` dirs and the currently-including file's
+        // own directory.
         if let Some(path) = source_path {
             if let Some(parent) = path.parent() {
                 let parent = if parent.as_os_str().is_empty() {
@@ -1040,7 +1047,9 @@ impl Preprocessor {
                 } else {
                     parent.to_path_buf()
                 };
-                self.add_include_dir(parent);
+                if !self.source_parent_dirs.contains(&parent) {
+                    self.source_parent_dirs.push(parent);
+                }
             }
         }
         let name = source_path
@@ -1887,7 +1896,8 @@ impl Preprocessor {
                             // reference tooling hard-errors here; so do we.
                             self.push_error_here(format!(
                                 "cannot find `include file '{}' (searched the including file's directory and {} include dir(s))",
-                                inc_file, self.include_dirs.len()
+                                inc_file,
+                                self.include_dirs.len() + self.source_parent_dirs.len()
                             ));
                         }
                     } else {
@@ -2597,9 +2607,10 @@ impl Preprocessor {
         }
     }
 
-    /// Resolve an `include filename to an absolute path by searching:
-    /// 1. The directory of the currently-processed source file
-    /// 2. Each directory in include_dirs (in order)
+    /// Resolve an `include filename by searching (§22.4):
+    /// 1. Each explicit directory in `include_dirs` (in order)
+    /// 2. The directory of the currently-processed source file
+    /// 3. Top-level source file parent directories, then CWD
     fn resolve_include(&self, filename: &str, source_dir: Option<&Path>) -> Option<PathBuf> {
         let _timer = include_stats::timer();
         include_stats::DIRECTIVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2630,10 +2641,11 @@ impl Preprocessor {
         }
         let chosen_bytes = include_stats::read(chosen).ok();
         let mut dirs: Vec<PathBuf> = Vec::new();
+        dirs.extend(self.include_dirs.iter().cloned());
         if let Some(d) = source_dir {
             dirs.push(d.to_path_buf());
         }
-        dirs.extend(self.include_dirs.iter().cloned());
+        dirs.extend(self.source_parent_dirs.iter().cloned());
         for dir in dirs {
             let other = dir.join(filename);
             if !include_stats::exists(&other) || same_file(&other, chosen) {
@@ -2669,17 +2681,34 @@ impl Preprocessor {
             return None;
         }
 
-        // Search relative to the current source file's directory first
-        if let Some(dir) = source_dir {
-            let candidate = dir.join(inc_path);
+        let join_dir = |dir: &Path| {
+            if dir.as_os_str().is_empty() || dir == Path::new(".") {
+                inc_path.to_path_buf()
+            } else {
+                dir.join(inc_path)
+            }
+        };
+
+        // Search explicit include directories first so `-I` overrides take
+        // precedence over files adjacent to the including file (§22.4).
+        for dir in &self.include_dirs {
+            let candidate = join_dir(dir);
             if include_stats::exists(&candidate) {
                 return Some(candidate);
             }
         }
 
-        // Search include directories
-        for dir in &self.include_dirs {
-            let candidate = dir.join(inc_path);
+        // Search relative to the current source file's directory
+        if let Some(dir) = source_dir {
+            let candidate = join_dir(dir);
+            if include_stats::exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+
+        // Search top-level source file parent directories as fallback
+        for dir in &self.source_parent_dirs {
+            let candidate = join_dir(dir);
             if include_stats::exists(&candidate) {
                 return Some(candidate);
             }

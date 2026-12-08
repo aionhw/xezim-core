@@ -85,7 +85,13 @@ pub(super) fn elaborate_items(
                                     width,
                                     is_real,
                                     pd.net_type,
+                                    &elab.typedef_types,
                                 ).into();
+                                if !is_real
+                                    && is_type_two_state_resolved(&pd.data_type, &elab.typedef_types)
+                                {
+                                    elab.two_state_signals.insert(decl.name.name.clone());
+                                }
                             }
                             if !elab.port_order.contains(&decl.name.name) {
                                 elab.port_order.push(decl.name.name.clone());
@@ -123,6 +129,7 @@ pub(super) fn elaborate_items(
                             width,
                             is_real,
                             port_decl_net_type(pd),
+                            &elab.typedef_types,
                         ).into(),
                         is_real,
                         type_name: declared_user_nettype(elab, &pd.data_type)
@@ -130,6 +137,9 @@ pub(super) fn elaborate_items(
                             .map(SharedName::from),
                     };
                     signals_insert_traced(&mut elab.signals, line!(), decl.name.name.clone(), sig);
+                    if !is_real && is_type_two_state_resolved(&pd.data_type, &elab.typedef_types) {
+                        elab.two_state_signals.insert(decl.name.name.clone());
+                    }
                     if let Some(net_type) = port_decl_net_type(pd) {
                         register_net_type(elab, &decl.name.name, net_type, Some(&pd.data_type));
                     }

@@ -616,6 +616,19 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
             new_td.items = rename_subroutine_body(&td.items, &td.ports);
             ModuleItem::TaskDeclaration(new_td)
         }
+        ModuleItem::DPIImport(di) => {
+            let mut new_di = di.clone();
+            match &mut new_di.proto {
+                crate::ast::decl::DPIProto::Function(fd) => {
+                    fd.return_type = gen_type(&fd.return_type);
+                    rename_subroutine_ports(&mut fd.ports);
+                }
+                crate::ast::decl::DPIProto::Task(td) => {
+                    rename_subroutine_ports(&mut td.ports);
+                }
+            }
+            ModuleItem::DPIImport(new_di)
+        }
         // §6.18: a block's typedef is the block's (`a.t`); its type reads the
         // block's parameters and types.
         ModuleItem::TypedefDeclaration(td) => {

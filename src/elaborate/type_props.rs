@@ -1969,6 +1969,7 @@ pub(super) fn default_port_value(
     width: u32,
     is_real: bool,
     net_type: Option<NetType>,
+    typedef_types: &HashMap<String, DataType>,
 ) -> Value {
     if is_real {
         return Value::from_f64(0.0);
@@ -1976,7 +1977,9 @@ pub(super) fn default_port_value(
     if let Some(net_type) = net_type {
         return default_net_value(net_type, width, false);
     }
-    let two_state = data_type.map(is_type_two_state).unwrap_or(false);
+    let two_state = data_type
+        .map(|dt| is_type_two_state_resolved(dt, typedef_types))
+        .unwrap_or(false);
     if matches!(direction, Some(PortDirection::Input | PortDirection::Inout)) {
         if two_state {
             Value::zero(width)

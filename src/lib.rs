@@ -395,7 +395,10 @@ pub use value::Value;
 ///         v0x84: serialize optional `source_texts`/`source_line_maps` (#1838), lower DPI
 ///         unpacked-array typedef formals/members in declaring scope (#1852), and fix signed/cast
 ///         const eval (#1798-#1800).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x84";
+///         v0x85: `$sva_not` property negation (#1868), `$unit` DPI typedef/export disambiguation
+///         (#1858), top-level 2-state ports (#1880), unpacked-struct conditional CA/nettype
+///         lowering (#1861), and packed-struct const-fn casts (core #341).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x85";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -3285,6 +3288,53 @@ fn parse_and_elaborate(
         || !top_level_dpi_exports.is_empty()
     {
         let _oom_unit = oom_trace::scope("compilation-unit declarations", "", "", "");
+        let unit_typedef_names: std::collections::HashSet<String> = definitions
+            .values()
+            .filter_map(|d| match d {
+                SourceDefinition::Typedef(td) => Some(td.name.name.clone()),
+                _ => None,
+            })
+            .collect();
+        fn scope_unit_data_type(
+            dt: &ast::types::DataType,
+            unit_typedefs: &std::collections::HashSet<String>,
+        ) -> ast::types::DataType {
+            if unit_typedefs.is_empty() {
+                return dt.clone();
+            }
+            match dt {
+                ast::types::DataType::TypeReference {
+                    name,
+                    dimensions,
+                    type_args,
+                    span,
+                } if name.scopes.is_empty() && unit_typedefs.contains(&name.name.name) => {
+                    let mut nn = name.clone();
+                    nn.name.name = format!("$unit::{}", name.name.name);
+                    ast::types::DataType::TypeReference {
+                        name: nn,
+                        dimensions: dimensions.clone(),
+                        type_args: type_args.clone(),
+                        span: *span,
+                    }
+                }
+                ast::types::DataType::Struct(su) => {
+                    let mut s2 = su.clone();
+                    for m in &mut s2.members {
+                        m.data_type = scope_unit_data_type(&m.data_type, unit_typedefs);
+                    }
+                    ast::types::DataType::Struct(s2)
+                }
+                ast::types::DataType::Enum(e) => {
+                    let mut e2 = e.clone();
+                    if let Some(b) = &e.base_type {
+                        e2.base_type = Some(Box::new(scope_unit_data_type(b, unit_typedefs)));
+                    }
+                    ast::types::DataType::Enum(e2)
+                }
+                _ => dt.clone(),
+            }
+        }
         for (def_name, def) in definitions.iter_mut() {
             let _oom_definition = if oom_trace::enabled() {
                 let definition = match &*def {
@@ -3401,15 +3451,47 @@ fn parse_and_elaborate(
                         _ => Vec::new(),
                     }
                 }));
+                // §3.12.1, §35.5.4 (#1852, #1858): when a `$unit` DPI export
+                // shares an SV name with a module-local subroutine, rename the
+                // injected `$unit` subroutine, its export's SV target, and any
+                // bare return-by-name / self-recursive references in `$unit`
+                // subroutine bodies so the module-local subroutine stays intact
+                // while C calls the `$unit` export under the original C name.
+                let mut unit_dpi_export_renames: crate::hasher::HashMap<String, String> =
+                    crate::hasher::HashMap::default();
+                for e in top_level_dpi_exports.iter() {
+                    let sv = match &e.proto {
+                        ast::decl::DPIProto::Function(fd) => &fd.name.name.name,
+                        ast::decl::DPIProto::Task(td) => &td.name.name.name,
+                    };
+                    let module_defines_sub = items.iter().any(|it| match it {
+                        ast::decl::ModuleItem::FunctionDeclaration(fd) => fd.name.name.name == *sv,
+                        ast::decl::ModuleItem::TaskDeclaration(td) => td.name.name.name == *sv,
+                        _ => false,
+                    });
+                    let unit_defines_sub = top_level_functions
+                        .iter()
+                        .any(|fd| !fd.name.has_scope() && fd.name.name.name == *sv)
+                        || top_level_tasks
+                            .iter()
+                            .any(|td| !td.name.has_scope() && td.name.name.name == *sv);
+                    if module_defines_sub && unit_defines_sub {
+                        unit_dpi_export_renames
+                            .insert(sv.clone(), format!("__xz_unit_dpi_{sv}"));
+                    }
+                }
                 let subst_body = |items: &[ast::stmt::Statement],
                                   ports: &[ast::decl::FunctionPort]|
                  -> Option<Vec<ast::stmt::Statement>> {
-                    if shadowed_unit_vars.is_empty() {
+                    if shadowed_unit_vars.is_empty() && unit_dpi_export_renames.is_empty() {
                         return None;
                     }
                     // A formal or body-local of the same name re-shadows —
                     // drop those from the substitution for this subroutine.
                     let mut map = shadowed_unit_vars.clone();
+                    for (orig, renamed) in &unit_dpi_export_renames {
+                        map.entry(orig.clone()).or_insert_with(|| renamed.clone());
+                    }
                     for p in ports {
                         map.remove(&p.name.name);
                     }
@@ -3434,34 +3516,6 @@ fn parse_and_elaborate(
                             .collect(),
                     )
                 };
-                // §3.12.1, §35.5.4 (#1852): when a `$unit` DPI export shares
-                // an SV name with a module-local subroutine, rename the
-                // injected `$unit` subroutine and its export's SV target so
-                // the module-local subroutine stays intact while C calls the
-                // `$unit` export under the original C linkage name.
-                let mut unit_dpi_export_renames: crate::hasher::HashMap<String, String> =
-                    crate::hasher::HashMap::default();
-                for e in top_level_dpi_exports.iter() {
-                    let sv = match &e.proto {
-                        ast::decl::DPIProto::Function(fd) => &fd.name.name.name,
-                        ast::decl::DPIProto::Task(td) => &td.name.name.name,
-                    };
-                    let module_defines_sub = items.iter().any(|it| match it {
-                        ast::decl::ModuleItem::FunctionDeclaration(fd) => fd.name.name.name == *sv,
-                        ast::decl::ModuleItem::TaskDeclaration(td) => td.name.name.name == *sv,
-                        _ => false,
-                    });
-                    let unit_defines_sub = top_level_functions
-                        .iter()
-                        .any(|fd| !fd.name.has_scope() && fd.name.name.name == *sv)
-                        || top_level_tasks
-                            .iter()
-                            .any(|td| !td.name.has_scope() && td.name.name.name == *sv);
-                    if module_defines_sub && unit_defines_sub {
-                        unit_dpi_export_renames
-                            .insert(sv.clone(), format!("__xz_unit_dpi_{sv}"));
-                    }
-                }
                 for f in top_level_functions.iter().rev() {
                     let renamed = unit_dpi_export_renames.get(&f.name.name.name);
                     if renamed.is_none()
@@ -3522,7 +3576,26 @@ fn parse_and_elaborate(
                         })
                     });
                     if !own {
-                        items.insert(0, ast::decl::ModuleItem::DPIImport(Box::new(di.clone())));
+                        let mut di = di.clone();
+                        if !unit_typedef_names.is_empty() {
+                            match &mut di.proto {
+                                ast::decl::DPIProto::Function(fd) => {
+                                    fd.return_type =
+                                        scope_unit_data_type(&fd.return_type, &unit_typedef_names);
+                                    for p in &mut fd.ports {
+                                        p.data_type =
+                                            scope_unit_data_type(&p.data_type, &unit_typedef_names);
+                                    }
+                                }
+                                ast::decl::DPIProto::Task(td) => {
+                                    for p in &mut td.ports {
+                                        p.data_type =
+                                            scope_unit_data_type(&p.data_type, &unit_typedef_names);
+                                    }
+                                }
+                            }
+                        }
+                        items.insert(0, ast::decl::ModuleItem::DPIImport(Box::new(di)));
                     }
                 }
                 for e in top_level_dpi_exports.iter() {
@@ -5463,10 +5536,69 @@ fn resolve_library_modules(
         format!("$__xz_lib_unit_{file}")
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LibraryIndexOrigin {
+        ExplicitV,
+        DirectYHit,
+        SpeculativeYScan,
+    }
+
+    /// Fast pre-parse check for speculative `-y` directory scans (#1863):
+    /// returns true iff `preprocessed` (comments already stripped) contains a
+    /// standalone design-unit keyword outside string literals. Files that are
+    /// purely `` `include `` fragments (case-item bodies, parameter-port lists,
+    /// etc.) lack any such keyword and are skipped without parsing or emitting
+    /// spurious standalone parse errors.
+    fn has_standalone_design_keyword(preprocessed: &str) -> bool {
+        let bytes = preprocessed.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                if matches!(
+                    &preprocessed[start..i],
+                    "module"
+                        | "macromodule"
+                        | "interface"
+                        | "program"
+                        | "primitive"
+                        | "typedef"
+                        | "package"
+                ) {
+                    return true;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn index_library_file(
         path: std::path::PathBuf,
-        explicit_v: bool,
+        origin: LibraryIndexOrigin,
         include_dirs: &[String],
         lib_macros: &mut LibraryMacros,
         lib_cli: &LibraryCli,
@@ -5484,18 +5616,21 @@ fn resolve_library_modules(
         indexed: &mut Vec<(std::path::PathBuf, bool)>,
         timescales: &mut crate::hasher::HashMap<String, (i32, i32)>,
     ) {
+        let explicit_v = origin == LibraryIndexOrigin::ExplicitV;
+        let speculative = origin == LibraryIndexOrigin::SpeculativeYScan;
         let source = match read_library_file(&path) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
-                    "Warning: library file '{}' unreadable: {}",
-                    path.display(),
-                    e
-                );
+                if !speculative {
+                    eprintln!(
+                        "Warning: library file '{}' unreadable: {}",
+                        path.display(),
+                        e
+                    );
+                }
                 return;
             }
         };
-        scanned_paths.push(path.clone());
         let mut pp = preprocessor::Preprocessor::new();
         for dir in include_dirs {
             pp.add_include_dir(std::path::PathBuf::from(dir));
@@ -5504,17 +5639,25 @@ fn resolve_library_modules(
             pp.define(name.clone(), def.clone());
         }
         let preprocessed = pp.preprocess_file(&source, Some(&path));
+        if speculative && !has_standalone_design_keyword(&preprocessed) {
+            return;
+        }
+        scanned_paths.push(path.clone());
         // §22.5.1, §3.12.1: under `--carry-lib-macros` the library files
         // share one compilation unit, so a macro this file defines (or an
         // `include` of the design's headers defines) stays defined for every
         // library file read after it, and one it undefines is gone. Otherwise
         // each file starts from the same macros again.
-        lib_macros.after_file(lib_cli.macro_carry, &pp, &path);
+        if !speculative {
+            lib_macros.after_file(lib_cli.macro_carry, &pp, &path);
+        }
         let line_map = pp.take_line_map();
         // A missing `include or illegal directive in a library file: nothing
         // else reports the preprocessor's list on this path.
-        for e in pp.errors() {
-            eprintln!("{}", e);
+        if !speculative {
+            for e in pp.errors() {
+                eprintln!("{}", e);
+            }
         }
         let preprocessed_cleanly = pp.errors().is_empty();
         let mut result = sv_parser::parse(&preprocessed);
@@ -5587,7 +5730,7 @@ fn resolve_library_modules(
         // point of failure — the classic "-v vendor.v then Module 'X' not
         // found". Surface it: file:line:col per error (first three), located
         // through the line map in the original (possibly `include`d) file.
-        if !result.errors.is_empty() {
+        if !result.errors.is_empty() && !speculative {
             eprintln!(
                 "Warning: library file '{}': {} parse error(s) — definitions after the first error may be lost:",
                 path.display(),
@@ -5787,7 +5930,11 @@ fn resolve_library_modules(
     for (path, explicit_v) in files {
         index_library_file(
             path,
-            explicit_v,
+            if explicit_v {
+                LibraryIndexOrigin::ExplicitV
+            } else {
+                LibraryIndexOrigin::DirectYHit
+            },
             include_dirs,
             &mut lib_macros,
             lib_cli,
@@ -5893,7 +6040,7 @@ fn resolve_library_modules(
             for path in hit {
                 index_library_file(
                     path,
-                    false,
+                    LibraryIndexOrigin::DirectYHit,
                     include_dirs,
                     &mut lib_macros,
                     lib_cli,
@@ -5913,7 +6060,7 @@ fn resolve_library_modules(
                 for path in std::mem::take(&mut pending) {
                     index_library_file(
                         path,
-                        false,
+                        LibraryIndexOrigin::SpeculativeYScan,
                         include_dirs,
                         &mut lib_macros,
                         lib_cli,
@@ -6083,7 +6230,7 @@ fn resolve_library_modules(
         for path in std::mem::take(&mut pending) {
             index_library_file(
                 path,
-                false,
+                LibraryIndexOrigin::SpeculativeYScan,
                 include_dirs,
                 &mut lib_macros,
                 lib_cli,

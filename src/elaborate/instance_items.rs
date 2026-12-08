@@ -3358,6 +3358,7 @@ pub(super) fn inline_instantiation_items(
                                         width,
                                         is_real,
                                         ansi_port_net_type(port),
+                                        &elab.typedef_types,
                                     )
                                 });
                                 let sig_signed = eff_port_dt
@@ -4048,6 +4049,7 @@ pub(super) fn inline_instantiation_items(
                                             width,
                                             port_is_real,
                                             port_decl_net_type(pd),
+                                            &elab.typedef_types,
                                         ).into(),
                                         is_real: port_is_real,
                                         type_name: pd_type_name,
@@ -4946,6 +4948,7 @@ pub(super) fn inline_instantiation_items(
                                             width,
                                             decl_is_real,
                                             None,
+                                            &elab.typedef_types,
                                         ).into();
                                     }
                                     if is_type_two_state_resolved(

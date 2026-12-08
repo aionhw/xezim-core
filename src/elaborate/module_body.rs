@@ -257,6 +257,7 @@ pub fn elaborate_module_with_defs(
         // and overwrites, so correct entries are unchanged and stale ones heal.
         for td in ordered_typedefs(defs) {
             process_typedef(td, &mut elab);
+            register_scoped_typedef_alias("$unit", td, &mut elab);
         }
         let unit_types: HashMap<String, DataType> = ordered_typedefs(defs)
             .into_iter()
@@ -283,6 +284,7 @@ pub fn elaborate_module_with_defs(
         for td in ordered_typedefs(defs) {
             if matches!(td.data_type, DataType::Enum(_)) {
                 process_typedef(td, &mut elab);
+                register_scoped_typedef_alias("$unit", td, &mut elab);
             }
         }
         elab.unit_member_slots = contested_unit_member_slots(defs, &elab);
@@ -758,6 +760,7 @@ pub fn elaborate_module_with_defs(
                             width,
                             is_real,
                             ansi_port_net_type(port),
+                            &elab.typedef_types,
                         )
                     }).into(),
                     type_name: port
@@ -795,6 +798,9 @@ pub fn elaborate_module_with_defs(
                     // `is_real` (a `real` member read back as its f64 BIT
                     // PATTERN: 9.25 as 4621396905123905536).
                     if let Some(dt) = eff_port_dt {
+                        if !is_real && is_type_two_state_resolved(dt, &elab.typedef_types) {
+                            elab.two_state_signals.insert(port.name.name.clone());
+                        }
                         register_unpacked_aggregate(&mut elab, &port.name.name, dt);
                         elab.var_decl_types
                             .insert(port.name.name.clone(), dt.clone());
@@ -1865,7 +1871,13 @@ pub fn elaborate_module_with_defs(
                                     width,
                                     is_real,
                                     pd.net_type,
+                                    &elab.typedef_types,
                                 ).into();
+                                if !is_real
+                                    && is_type_two_state_resolved(&pd.data_type, &elab.typedef_types)
+                                {
+                                    elab.two_state_signals.insert(decl.name.name.clone());
+                                }
                             }
                             if !elab.port_order.contains(&decl.name.name) {
                                 elab.port_order.push(decl.name.name.clone());
@@ -1904,6 +1916,7 @@ pub fn elaborate_module_with_defs(
                             width,
                             is_real,
                             port_decl_net_type(pd),
+                            &elab.typedef_types,
                         ).into(),
                         type_name: declared_user_nettype(&elab, &pd.data_type)
                             .or_else(|| get_type_name(&pd.data_type))
@@ -1913,6 +1926,9 @@ pub fn elaborate_module_with_defs(
                         elab.port_order.push(decl.name.name.clone());
                     }
                     signals_insert_traced(&mut elab.signals, line!(), decl.name.name.clone(), sig);
+                    if !is_real && is_type_two_state_resolved(&pd.data_type, &elab.typedef_types) {
+                        elab.two_state_signals.insert(decl.name.name.clone());
+                    }
                     if let Some(net_type) = port_decl_net_type(pd) {
                         register_net_type(
                             &mut elab,
@@ -2512,6 +2528,7 @@ pub fn elaborate_module_with_defs(
                                     width,
                                     decl_is_real,
                                     None,
+                                    &elab.typedef_types,
                                 )
 .into()                            };
                         }

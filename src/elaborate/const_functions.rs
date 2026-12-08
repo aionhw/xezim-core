@@ -1791,6 +1791,15 @@ fn const_fn_cast_type_static(dt: &DataType) -> bool {
         DataType::Enum(e) => {
             dims_ok(&e.dimensions) && e.base_type.as_deref().is_none_or(const_fn_cast_type_static)
         }
+        DataType::Struct(s) if s.packed => {
+            dims_ok(&s.dimensions)
+                && !s.members.is_empty()
+                && s.members.iter().all(|m| {
+                    !m.declarators.is_empty()
+                        && m.declarators.iter().all(|d| d.dimensions.is_empty())
+                        && const_fn_cast_type_static(&m.data_type)
+                })
+        }
         _ => false,
     }
 }
@@ -1981,10 +1990,63 @@ fn const_fn_cast_typedef(target: &Expression, elab: &ElaboratedModule) -> Option
                 };
             }
             DataType::TypeReference { .. } => return None,
-            _ => return Some(dt),
+            _ => return const_fn_inline_cast_type(dt, pkg.as_deref(), elab, 0),
         }
     }
     None
+}
+
+/// Recursively resolve nested `TypeReference`s inside a cast target's packed
+/// struct/union member types or enum base type so `const_fn_cast_type_static`
+/// and `resolve_type_width_env` can size the cast without relying on ambient
+/// `TYPEDEFS_TLS`.
+fn const_fn_inline_cast_type(
+    dt: DataType,
+    pkg: Option<&str>,
+    elab: &ElaboratedModule,
+    depth: usize,
+) -> Option<DataType> {
+    if depth >= 16 {
+        return None;
+    }
+    match dt {
+        DataType::TypeReference {
+            name, dimensions, ..
+        } if dimensions.is_empty() => {
+            let resolved = match pkg {
+                Some(p) if name.scopes.is_empty() => {
+                    const_fn_package_typedef(p, &name.name.name, elab)?.clone()
+                }
+                None if name.scopes.is_empty() && CONST_FN_IN_UNIT.with(|c| c.get()) => {
+                    const_fn_unit_typedef(&name.name.name, elab)?
+                }
+                None if name.scopes.is_empty() && CONST_FN_IN_INSTANCE.with(|c| c.get()) => {
+                    const_fn_local_typedef(&name.name.name, elab)?
+                }
+                _ => lookup_scoped_type(&name, &elab.typedef_types)?.clone(),
+            };
+            const_fn_inline_cast_type(resolved, pkg, elab, depth + 1)
+        }
+        DataType::Enum(mut e) => {
+            if let Some(base) = e.base_type.take() {
+                e.base_type = Some(Box::new(const_fn_inline_cast_type(
+                    *base,
+                    pkg,
+                    elab,
+                    depth + 1,
+                )?));
+            }
+            Some(DataType::Enum(e))
+        }
+        DataType::Struct(mut s) if s.packed => {
+            for m in &mut s.members {
+                let mdt = std::mem::replace(&mut m.data_type, DataType::Void(Span::dummy()));
+                m.data_type = const_fn_inline_cast_type(mdt, pkg, elab, depth + 1)?;
+            }
+            Some(DataType::Struct(s))
+        }
+        other => Some(other),
+    }
 }
 
 /// §6.24.1: inside a constant function, replace each cast to a typedef
