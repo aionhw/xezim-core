@@ -2429,12 +2429,96 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
             expr: Box::new(sub(expr)?),
             index: Box::new(sub(index)?),
         }),
-        ExprKind::MemberAccess { expr, member } => rebuild(ExprKind::MemberAccess {
-            expr: Box::new(sub(expr)?),
-            member: member.clone(),
-        }),
+        ExprKind::MemberAccess { expr: base, member } => {
+            // §7.2.1: `f().a.b` selects the member by the layout of the
+            // function's packed-struct return type; the folded call is a plain
+            // literal that no longer carries that layout.
+            if let Some((call, path)) = call_member_path(expr) {
+                return const_fn_call_member(call, &path, params, elab, depth, expr.span);
+            }
+            rebuild(ExprKind::MemberAccess {
+                expr: Box::new(sub(base)?),
+                member: member.clone(),
+            })
+        }
         // Leaves (idents, numbers, strings, …): unchanged.
         _ => expr.clone(),
+    })
+}
+
+/// The call under a member-select chain (`f().a.b`, `(f()).a`) and the
+/// member path (`a.b`); `None` when the chain does not start at a call.
+fn call_member_path(expr: &Expression) -> Option<(&Expression, String)> {
+    let mut path = Vec::new();
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::MemberAccess { expr, member } => {
+                path.push(member.name.as_str());
+                cur = expr;
+            }
+            ExprKind::Paren(inner) if !path.is_empty() => cur = inner,
+            ExprKind::Call { .. } if !path.is_empty() => break,
+            _ => return None,
+        }
+    }
+    path.reverse();
+    Some((cur, path.join(".")))
+}
+
+/// §7.2.1, §11.5.1: fold `call.path` to a part-select of the folded call at
+/// the member's position in the packed-struct return type, signed when the
+/// member's own type is. `None` (left unresolved) when the return type is not
+/// a packed struct or has no such member.
+fn const_fn_call_member<P: ParamLookup>(
+    call: &Expression,
+    path: &str,
+    params: Option<&P>,
+    elab: &ElaboratedModule,
+    depth: u32,
+    span: crate::ast::Span,
+) -> Option<Expression> {
+    let ExprKind::Call { func, .. } = &call.kind else {
+        return None;
+    };
+    let (fname, scoped_key) = const_fn_call_name(func)?;
+    let fd = scoped_key
+        .as_deref()
+        .and_then(|k| elab.functions.get(k))
+        .or_else(|| elab.functions.get(&fname))?;
+    let inlined = inline_instance_typedefs(&fd.return_type);
+    let ret = inlined.as_ref().unwrap_or(&fd.return_type);
+    let env: &dyn ParamLookup = match params {
+        Some(p) => p,
+        None => &elab.parameters,
+    };
+    let fields = packed_struct_field_layout_env(ret, env, &elab.typedefs, &elab.typedef_types)?;
+    let idx = fields.iter().position(|(f, _, _)| f == path)?;
+    let (_, off, w) = fields[idx];
+    if w == 0 {
+        return None;
+    }
+    let signed = struct_member_signs(ret, &fields, &elab.typedef_types)[idx];
+    let folded = substitute_const_fn_calls(call, params, elab, depth)?;
+    let sel = Expression::new(
+        ExprKind::RangeSelect {
+            expr: Box::new(folded),
+            kind: crate::ast::expr::RangeKind::Constant,
+            left: Box::new(make_i64_literal(i64::from(off + w - 1), span)),
+            right: Box::new(make_i64_literal(i64::from(off), span)),
+        },
+        span,
+    );
+    Some(if signed {
+        Expression::new(
+            ExprKind::SystemCall {
+                name: "$signed".to_string(),
+                args: vec![sel],
+            },
+            span,
+        )
+    } else {
+        sel
     })
 }
 
