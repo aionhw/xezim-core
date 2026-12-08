@@ -1670,11 +1670,16 @@ pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
         // 1 segment: local/param. 2 segments: a SCOPED package param
         // (`q::DEPTH`) — eval_const_expr_val resolves it via the `q::DEPTH`
         // alias, so `LOG2(q::DEPTH)` args are safe to admit.
+        // §7.2.1: 3+ segments are a nested member of a packed-struct local,
+        // formal or return variable (`f.mid.u`; a constant function names no
+        // hierarchy, §13.4.3); they read and write through its flattened
+        // layout, which has no per-segment selects.
         ExprKind::Ident(h) => {
-            h.path.len() <= 2
+            (h.path.len() <= 2
                 && h.path
                     .iter()
-                    .all(|seg| seg.selects.iter().all(const_fn_expr_supported))
+                    .all(|seg| seg.selects.iter().all(const_fn_expr_supported)))
+                || h.path.iter().all(|seg| seg.selects.is_empty())
         }
         ExprKind::Index { expr, index } => {
             const_fn_expr_supported(expr) && const_fn_expr_supported(index)
@@ -1702,7 +1707,9 @@ pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
             {
                 true
             }
-            ExprKind::Index { .. } => const_fn_expr_supported(base),
+            ExprKind::Index { .. } | ExprKind::MemberAccess { .. } => {
+                const_fn_expr_supported(base)
+            }
             _ => false,
         },
         ExprKind::Paren(i) => const_fn_expr_supported(i),
