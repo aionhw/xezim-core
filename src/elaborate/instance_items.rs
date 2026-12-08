@@ -4043,14 +4043,32 @@ pub(super) fn inline_instantiation_items(
                                         width,
                                         is_signed,
                                         direction: Some(pd.direction),
-                                        value: default_port_value(
-                                            Some(pd.direction),
-                                            Some(eff_pd_dt),
-                                            width,
-                                            port_is_real,
-                                            port_decl_net_type(pd),
-                                            &elab.typedef_types,
-                                        ).into(),
+                                        value: match (&pd.direction, &decl.init) {
+                                            // §23.2.2.4: an output variable port starts at its
+                                            // declaration initializer, as in the ANSI form.
+                                            (PortDirection::Output, Some(init))
+                                                if decl.dimensions.is_empty() =>
+                                            {
+                                                if port_is_real {
+                                                    Value::from_f64(
+                                                        eval_const_expr(init, &sub_merged_params)
+                                                            as f64,
+                                                    )
+                                                } else {
+                                                    eval_const_expr_val(init, &sub_merged_params)
+                                                        .resize(width)
+                                                }
+                                            }
+                                            _ => default_port_value(
+                                                Some(pd.direction),
+                                                Some(eff_pd_dt),
+                                                width,
+                                                port_is_real,
+                                                port_decl_net_type(pd),
+                                                &elab.typedef_types,
+                                            ),
+                                        }
+                                        .into(),
                                         is_real: port_is_real,
                                         type_name: pd_type_name,
                                     },
@@ -4942,14 +4960,33 @@ pub(super) fn inline_instantiation_items(
                                         existing.is_signed = is_signed;
                                         existing.is_real = decl_is_real;
                                         existing.type_name = dd_type_name;
-                                        existing.value = default_port_value(
-                                            existing.direction,
-                                            Some(&dd.data_type),
-                                            width,
-                                            decl_is_real,
-                                            None,
-                                            &elab.typedef_types,
-                                        ).into();
+                                        existing.value = match (existing.direction, &decl.init) {
+                                            // §23.2.2.1, §23.2.2.4: `output tx; logic tx = 1;`
+                                            // keeps the initializer of the variable that
+                                            // completes the output port.
+                                            (Some(PortDirection::Output), Some(init))
+                                                if decl.dimensions.is_empty() =>
+                                            {
+                                                if decl_is_real {
+                                                    Value::from_f64(
+                                                        eval_const_expr(init, &sub_merged_params)
+                                                            as f64,
+                                                    )
+                                                } else {
+                                                    eval_const_expr_val(init, &sub_merged_params)
+                                                        .resize(width)
+                                                }
+                                            }
+                                            _ => default_port_value(
+                                                existing.direction,
+                                                Some(&dd.data_type),
+                                                width,
+                                                decl_is_real,
+                                                None,
+                                                &elab.typedef_types,
+                                            ),
+                                        }
+                                        .into();
                                     }
                                     if is_type_two_state_resolved(
                                         &dd.data_type,
