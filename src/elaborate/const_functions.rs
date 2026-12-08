@@ -395,11 +395,24 @@ fn const_fn_array_shape(
     let mut nd: Vec<Vec<i64>> = Vec::with_capacity(dims.len());
     let mut total: usize = 1;
     for d in &dims {
-        let crate::ast::types::UnpackedDimension::Range { left, right, .. } = d else {
-            return None;
+        // §7.4.2: `[N]` is shorthand for `[0:N-1]`. Without this arm a
+        // size-form dimension returned None here, the function fell back to
+        // the scalar return path, and every element of the folded array was
+        // truncated to one bit (`typedef logic [31:0] t [N]`).
+        let (l, r) = match d {
+            crate::ast::types::UnpackedDimension::Range { left, right, .. } => (
+                const_eval_i64_with_params_env(left, Some(geom))?,
+                const_eval_i64_with_params_env(right, Some(geom))?,
+            ),
+            crate::ast::types::UnpackedDimension::Expression { expr, .. } => {
+                let n = const_eval_i64_with_params_env(expr, Some(geom))?;
+                if n <= 0 {
+                    return None;
+                }
+                (0, n - 1)
+            }
+            _ => return None,
         };
-        let l = const_eval_i64_with_params_env(left, Some(geom))?;
-        let r = const_eval_i64_with_params_env(right, Some(geom))?;
         let count = (l - r).abs() + 1;
         total = total.checked_mul(count as usize)?;
         if total > 65536 {
