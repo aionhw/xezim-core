@@ -378,6 +378,10 @@ pub(super) fn register_packed_param_shape(
 /// member as a path SEGMENT yields `u1.o.a`, which is exactly the registered
 /// leaf. For an ordinary base (`s`) the two forms resolve identically.
 pub(super) fn member_ref_expr(base: &Expression, member: &Identifier) -> Expression {
+    let mut base = base;
+    while let ExprKind::Paren(inner) = &base.kind {
+        base = inner;
+    }
     if let ExprKind::Ident(h) = &base.kind {
         if h.root.is_none() && !h.path.is_empty() && h.path.iter().all(|sg| sg.selects.is_empty()) {
             let mut segs = h.path.clone();
@@ -542,6 +546,476 @@ pub fn struct_pattern_has_array_member(
 /// and THAT has nowhere to land either — `nn.inner` is not a stored signal
 /// (only its leaves are), and the pass had already moved past it, so a nested
 /// member read back 0 while sibling scalar members were correct.
+/// Peel any surrounding parentheses from an expression.
+fn peel_parens(mut e: &Expression) -> &Expression {
+    while let ExprKind::Paren(inner) = &e.kind {
+        e = inner;
+    }
+    e
+}
+
+/// IEEE 1800-2023 Table 7-1 default expression for a scalar leaf of type `dt`.
+fn unpacked_struct_leaf_default(
+    dt: &DataType,
+    typedef_types: &HashMap<String, DataType>,
+    params: &HashMap<String, Value>,
+    default_types: Option<&ElaboratedModule>,
+    span: Span,
+) -> Expression {
+    if is_type_real_resolved(dt, typedef_types) {
+        return Expression::new(ExprKind::Number(NumberLiteral::Real(0.0)), span);
+    }
+    if matches!(
+        resolve_typedef_chain(dt, typedef_types),
+        DataType::Simple {
+            kind: crate::ast::types::SimpleType::String,
+            ..
+        }
+    ) {
+        return Expression::new(ExprKind::StringLiteral(String::new()), span);
+    }
+    let typedefs = default_types.map(|e| &*e.typedefs);
+    let w = resolve_type_width(dt, Some(params), typedefs).max(1);
+    let signed = is_type_signed_resolved(dt, typedef_types);
+    let value = if is_type_two_state_resolved(dt, typedef_types) {
+        "0"
+    } else {
+        "x"
+    };
+    Expression::new(
+        ExprKind::Number(NumberLiteral::Integer {
+            size: Some(w),
+            signed,
+            base: NumberBase::Binary,
+            value: value.to_string(),
+            cached_val: Default::default(),
+        }),
+        span,
+    )
+}
+
+/// Flatten an unpacked struct's `(name, type, unpacked_dims)` members in declaration order.
+fn struct_flat_members(
+    su: &crate::ast::types::StructUnionType,
+    typedef_unpacked_dims: &HashMap<String, Vec<UnpackedDimension>>,
+) -> Vec<(String, DataType, Vec<UnpackedDimension>)> {
+    let mut flat = Vec::new();
+    for m in &su.members {
+        for d in &m.declarators {
+            flat.push((
+                d.name.name.clone(),
+                m.data_type.clone(),
+                struct_member_dims(&m.data_type, &d.dimensions, typedef_unpacked_dims).into_owned(),
+            ));
+        }
+    }
+    flat
+}
+
+/// Collect the scalar leaf `DataType`s of an unpacked struct in the exact
+/// emission order of `emit_struct_member_assigns` / `struct_expr_to_pattern`.
+fn collect_flat_leaf_types(
+    flat: &[(String, DataType, Vec<UnpackedDimension>)],
+    typedef_types: &HashMap<String, DataType>,
+    typedef_unpacked_dims: &HashMap<String, Vec<UnpackedDimension>>,
+    params: &HashMap<String, Value>,
+    out: &mut Vec<DataType>,
+    depth: u32,
+) {
+    if depth > 16 {
+        return;
+    }
+    for (_, mdt, mdims) in flat {
+        let count: usize = if mdims.is_empty() {
+            1
+        } else if let Some(lists) = fixed_unpacked_index_lists(mdims, params, typedef_types) {
+            lists.iter().map(Vec::len).product()
+        } else {
+            1
+        };
+        let resolved = resolve_typedef_chain(mdt, typedef_types);
+        for _ in 0..count {
+            match resolved {
+                DataType::Struct(inner) if !inner.packed && !inner.members.is_empty() => {
+                    let inner_flat = struct_flat_members(inner, typedef_unpacked_dims);
+                    collect_flat_leaf_types(
+                        &inner_flat,
+                        typedef_types,
+                        typedef_unpacked_dims,
+                        params,
+                        out,
+                        depth + 1,
+                    );
+                }
+                _ => out.push(mdt.clone()),
+            }
+        }
+    }
+}
+
+fn bit_lit(bit: &str, span: Span) -> Expression {
+    Expression::new(
+        ExprKind::Number(NumberLiteral::Integer {
+            size: Some(1),
+            signed: false,
+            base: NumberBase::Binary,
+            value: bit.to_string(),
+            cached_val: Default::default(),
+        }),
+        span,
+    )
+}
+
+/// Build §11.4.11 `(cond_is_1, cond_is_0, eq_all)` selector expressions for an
+/// unpacked-struct conditional `condition ? then_leaves : else_leaves`.
+fn build_struct_cond_selectors(
+    condition: &Expression,
+    then_leaves: &[Expression],
+    else_leaves: &[Expression],
+    span: Span,
+) -> (Expression, Expression, Expression) {
+    let cond_norm = Expression::new(
+        ExprKind::Conditional {
+            condition: Box::new(condition.clone()),
+            then_expr: Box::new(bit_lit("1", span)),
+            else_expr: Box::new(bit_lit("0", span)),
+        },
+        span,
+    );
+    let cond_is_1 = Expression::new(
+        ExprKind::Binary {
+            op: BinaryOp::CaseEq,
+            left: Box::new(cond_norm.clone()),
+            right: Box::new(bit_lit("1", span)),
+        },
+        span,
+    );
+    let cond_is_0 = Expression::new(
+        ExprKind::Binary {
+            op: BinaryOp::CaseEq,
+            left: Box::new(cond_norm),
+            right: Box::new(bit_lit("0", span)),
+        },
+        span,
+    );
+    let mut eq_all: Option<Expression> = None;
+    for (t, f) in then_leaves.iter().zip(else_leaves.iter()) {
+        let leaf_eq = Expression::new(
+            ExprKind::Binary {
+                op: BinaryOp::CaseEq,
+                left: Box::new(Expression::new(
+                    ExprKind::Binary {
+                        op: BinaryOp::Eq,
+                        left: Box::new(t.clone()),
+                        right: Box::new(f.clone()),
+                    },
+                    span,
+                )),
+                right: Box::new(bit_lit("1", span)),
+            },
+            span,
+        );
+        eq_all = Some(match eq_all {
+            Some(prev) => Expression::new(
+                ExprKind::Binary {
+                    op: BinaryOp::LogAnd,
+                    left: Box::new(prev),
+                    right: Box::new(leaf_eq),
+                },
+                span,
+            ),
+            None => leaf_eq,
+        });
+    }
+    (
+        cond_is_1,
+        cond_is_0,
+        eq_all.unwrap_or_else(|| bit_lit("1", span)),
+    )
+}
+
+fn combine_struct_cond_leaf(
+    cond_is_1: &Expression,
+    cond_is_0: &Expression,
+    eq_all: &Expression,
+    t_expr: Expression,
+    f_expr: Expression,
+    default_expr: Expression,
+    span: Span,
+) -> Expression {
+    let ambig = Expression::new(
+        ExprKind::Conditional {
+            condition: Box::new(eq_all.clone()),
+            then_expr: Box::new(t_expr.clone()),
+            else_expr: Box::new(default_expr),
+        },
+        span,
+    );
+    let false_or_ambig = Expression::new(
+        ExprKind::Conditional {
+            condition: Box::new(cond_is_0.clone()),
+            then_expr: Box::new(f_expr),
+            else_expr: Box::new(ambig),
+        },
+        span,
+    );
+    Expression::new(
+        ExprKind::Conditional {
+            condition: Box::new(cond_is_1.clone()),
+            then_expr: Box::new(t_expr),
+            else_expr: Box::new(false_or_ambig),
+        },
+        span,
+    )
+}
+
+/// Convert an unpacked-struct expression (including `?:`, parenthesized
+/// expressions, assignment patterns, variables, array elements, and calls)
+/// into a normalized ordered `AssignmentPattern` tree whose leaves are scalar
+/// expressions, suitable for passing into a user-defined nettype resolution
+/// function (§6.6.7, §11.4.11, #1861).
+pub(super) fn struct_expr_to_pattern(
+    expr: &Expression,
+    flat: &[(String, DataType, Vec<UnpackedDimension>)],
+    scope: &str,
+    elab: &ElaboratedModule,
+    depth: u32,
+) -> Expression {
+    let expr = peel_parens(expr);
+    let span = expr.span;
+    if depth > 16 {
+        return expr.clone();
+    }
+    if let ExprKind::Conditional {
+        condition,
+        then_expr,
+        else_expr,
+    } = &expr.kind
+    {
+        let t_pat = struct_expr_to_pattern(then_expr, flat, scope, elab, depth + 1);
+        let f_pat = struct_expr_to_pattern(else_expr, flat, scope, elab, depth + 1);
+        let mut t_leaves = Vec::new();
+        let mut f_leaves = Vec::new();
+        fn collect_pattern_leaves(e: &Expression, out: &mut Vec<Expression>) {
+            match &e.kind {
+                ExprKind::AssignmentPattern(items) => {
+                    for it in items {
+                        if let AssignmentPatternItem::Ordered(sub) = it {
+                            collect_pattern_leaves(sub, out);
+                        } else {
+                            out.push(e.clone());
+                            return;
+                        }
+                    }
+                }
+                _ => out.push(e.clone()),
+            }
+        }
+        collect_pattern_leaves(&t_pat, &mut t_leaves);
+        collect_pattern_leaves(&f_pat, &mut f_leaves);
+        let mut leaf_dts = Vec::new();
+        collect_flat_leaf_types(
+            flat,
+            &elab.typedef_types,
+            &elab.typedef_unpacked_dims,
+            &elab.parameters,
+            &mut leaf_dts,
+            depth,
+        );
+        if !t_leaves.is_empty()
+            && t_leaves.len() == f_leaves.len()
+            && t_leaves.len() == leaf_dts.len()
+        {
+            let (cond_is_1, cond_is_0, eq_all) =
+                build_struct_cond_selectors(condition, &t_leaves, &f_leaves, span);
+            let mut combined: Vec<Expression> = t_leaves
+                .into_iter()
+                .zip(f_leaves)
+                .zip(leaf_dts)
+                .map(|((t_e, f_e), ldt)| {
+                    let def_e = unpacked_struct_leaf_default(
+                        &ldt,
+                        &elab.typedef_types,
+                        &elab.parameters,
+                        Some(elab),
+                        span,
+                    );
+                    combine_struct_cond_leaf(&cond_is_1, &cond_is_0, &eq_all, t_e, f_e, def_e, span)
+                })
+                .collect();
+            fn rebuild_pattern_tree(
+                template: &Expression,
+                iter: &mut std::vec::IntoIter<Expression>,
+            ) -> Expression {
+                match &template.kind {
+                    ExprKind::AssignmentPattern(items) => {
+                        let new_items = items
+                            .iter()
+                            .map(|it| match it {
+                                AssignmentPatternItem::Ordered(sub) => {
+                                    AssignmentPatternItem::Ordered(rebuild_pattern_tree(sub, iter))
+                                }
+                                other => other.clone(),
+                            })
+                            .collect();
+                        Expression::new(ExprKind::AssignmentPattern(new_items), template.span)
+                    }
+                    _ => iter.next().unwrap_or_else(|| template.clone()),
+                }
+            }
+            let mut iter = combined.drain(..).collect::<Vec<_>>().into_iter();
+            return rebuild_pattern_tree(&t_pat, &mut iter);
+        }
+    }
+
+    let pat_items: Option<Vec<(Expression, Vec<(DataType, Expression)>)>> =
+        match &peel_unpacked_typed_pattern(expr).kind {
+            ExprKind::AssignmentPattern(items) => bind_struct_pattern(
+                items,
+                flat,
+                &elab.typedef_types,
+                &elab.parameters,
+                scope,
+                Some(elab),
+                span,
+            ),
+            _ => None,
+        };
+    let has_array_member = flat.iter().any(|(_, _, dims)| !dims.is_empty());
+    let pat_items = match &peel_unpacked_typed_pattern(expr).kind {
+        ExprKind::AssignmentPattern(items) if !has_array_member => {
+            struct_pattern_replication(items, flat.len())
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .map(|e| (e.clone(), Vec::new()))
+                        .collect()
+                })
+                .or(pat_items)
+        }
+        _ => pat_items,
+    };
+
+    fn member_elem_to_pattern(
+        rhs: Expression,
+        rhs_is_item: bool,
+        outer_types: &[(DataType, Expression)],
+        mdt: &DataType,
+        lists: &[Vec<i64>],
+        scope: &str,
+        elab: &ElaboratedModule,
+        depth: u32,
+    ) -> Expression {
+        let span = rhs.span;
+        let leaf_to_pat = |sub: Expression| -> Expression {
+            match resolve_typedef_chain(mdt, &elab.typedef_types) {
+                DataType::Struct(inner) if !inner.packed && !inner.members.is_empty() => {
+                    let inner_flat = struct_flat_members(inner, &elab.typedef_unpacked_dims);
+                    struct_expr_to_pattern(&sub, &inner_flat, scope, elab, depth + 1)
+                }
+                _ => sub,
+            }
+        };
+        if lists.is_empty() {
+            return leaf_to_pat(rhs);
+        }
+        if rhs_is_item {
+            let mut leaves: Vec<(Vec<i64>, Expression)> = Vec::new();
+            let slot = ArraySlot {
+                elem_dt: mdt,
+                typedef_types: &elab.typedef_types,
+                params: &elab.parameters,
+                scope,
+                default_types: Some(elab),
+            };
+            if slot
+                .bind(&rhs, lists, &mut Vec::new(), &mut leaves, outer_types)
+                .is_some()
+            {
+                let mut iter = leaves
+                    .into_iter()
+                    .map(|(_, sub)| leaf_to_pat(sub))
+                    .collect::<Vec<_>>()
+                    .into_iter();
+                fn nest_from_leaves(
+                    lists: &[Vec<i64>],
+                    iter: &mut std::vec::IntoIter<Expression>,
+                    span: Span,
+                ) -> Expression {
+                    let Some((list, rest)) = lists.split_first() else {
+                        return iter.next().unwrap_or_else(|| bit_lit("0", span));
+                    };
+                    let items = list
+                        .iter()
+                        .map(|_| AssignmentPatternItem::Ordered(nest_from_leaves(rest, iter, span)))
+                        .collect();
+                    Expression::new(ExprKind::AssignmentPattern(items), span)
+                }
+                return nest_from_leaves(lists, &mut iter, span);
+            }
+        }
+        fn nest_indexed(
+            base: Expression,
+            lists: &[Vec<i64>],
+            leaf_to_pat: &dyn Fn(Expression) -> Expression,
+        ) -> Expression {
+            let Some((list, rest)) = lists.split_first() else {
+                return leaf_to_pat(base);
+            };
+            let span = base.span;
+            let items = list
+                .iter()
+                .map(|&i| {
+                    AssignmentPatternItem::Ordered(nest_indexed(
+                        index_expr_of(base.clone(), i),
+                        rest,
+                        leaf_to_pat,
+                    ))
+                })
+                .collect();
+            Expression::new(ExprKind::AssignmentPattern(items), span)
+        }
+        nest_indexed(rhs, lists, &leaf_to_pat)
+    }
+
+    let fields: Vec<AssignmentPatternItem> = flat
+        .iter()
+        .enumerate()
+        .map(|(i, (mname, mdt, mdims))| {
+            let mident = Identifier {
+                name: mname.clone(),
+                span: Span::dummy(),
+            };
+            let (mrhs, m_outer_types) = match &pat_items {
+                Some(items) => (items[i].0.clone(), items[i].1.clone()),
+                None => {
+                    let mut e = member_ref_expr(expr, &mident);
+                    e.span = span;
+                    (e, Vec::new())
+                }
+            };
+            let lists = if mdims.is_empty() {
+                Vec::new()
+            } else {
+                fixed_unpacked_index_lists(mdims, &elab.parameters, &elab.typedef_types)
+                    .unwrap_or_default()
+            };
+            let norm = member_elem_to_pattern(
+                mrhs,
+                pat_items.is_some(),
+                &m_outer_types,
+                mdt,
+                &lists,
+                scope,
+                elab,
+                depth,
+            );
+            AssignmentPatternItem::Ordered(norm)
+        })
+        .collect();
+    Expression::new(ExprKind::AssignmentPattern(fields), span)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_struct_member_assigns(
     lhs_base: &Expression,
@@ -555,6 +1029,7 @@ pub(super) fn emit_struct_member_assigns(
     out: &mut Vec<ContinuousAssignment>,
     depth: u32,
 ) {
+    let rhs = peel_parens(rhs);
     // Bounded against a malformed self-referential typedef.
     if depth > 16 {
         out.push(ContinuousAssignment::with_same_metadata(
@@ -566,14 +1041,82 @@ pub(super) fn emit_struct_member_assigns(
     }
     // Flat (member, declared type, unpacked dims) list in declaration order —
     // the order an ORDERED assignment pattern maps onto position-wise.
-    let mut flat: Vec<(String, DataType, Vec<UnpackedDimension>)> = Vec::new();
-    for m in &su.members {
-        for d in &m.declarators {
-            flat.push((
-                d.name.name.clone(),
-                m.data_type.clone(),
-                struct_member_dims(&m.data_type, &d.dimensions, typedef_unpacked_dims).into_owned(),
-            ));
+    let flat = struct_flat_members(su, typedef_unpacked_dims);
+    // §11.4.11 (#1861): distribute conditional `c ? a : b` across all scalar
+    // leaves of an unpacked struct, preserving whole-struct logical-equivalence
+    // checking and Table 7-1 defaults when `c` is `x`/`z`.
+    if let ExprKind::Conditional {
+        condition,
+        then_expr,
+        else_expr,
+    } = &rhs.kind
+    {
+        let mut then_cas = Vec::new();
+        let mut else_cas = Vec::new();
+        emit_struct_member_assigns(
+            lhs_base,
+            then_expr,
+            su,
+            ca,
+            typedef_types,
+            typedef_unpacked_dims,
+            params,
+            default_types,
+            &mut then_cas,
+            depth + 1,
+        );
+        emit_struct_member_assigns(
+            lhs_base,
+            else_expr,
+            su,
+            ca,
+            typedef_types,
+            typedef_unpacked_dims,
+            params,
+            default_types,
+            &mut else_cas,
+            depth + 1,
+        );
+        let mut leaf_dts = Vec::new();
+        collect_flat_leaf_types(
+            &flat,
+            typedef_types,
+            typedef_unpacked_dims,
+            params,
+            &mut leaf_dts,
+            depth,
+        );
+        if !then_cas.is_empty()
+            && then_cas.len() == else_cas.len()
+            && then_cas.len() == leaf_dts.len()
+        {
+            let span = rhs.span;
+            let t_exprs: Vec<Expression> = then_cas.iter().map(|c| c.rhs_expr().into_owned()).collect();
+            let f_exprs: Vec<Expression> = else_cas.iter().map(|c| c.rhs_expr().into_owned()).collect();
+            let (cond_is_1, cond_is_0, eq_all) =
+                build_struct_cond_selectors(condition, &t_exprs, &f_exprs, span);
+            for (((t_ca, t_e), f_e), ldt) in then_cas
+                .into_iter()
+                .zip(t_exprs)
+                .zip(f_exprs)
+                .zip(leaf_dts)
+            {
+                let def_e = unpacked_struct_leaf_default(
+                    &ldt,
+                    typedef_types,
+                    params,
+                    default_types,
+                    span,
+                );
+                let merged =
+                    combine_struct_cond_leaf(&cond_is_1, &cond_is_0, &eq_all, t_e, f_e, def_e, span);
+                out.push(ContinuousAssignment::with_same_metadata(
+                    t_ca.lhs_expr().into_owned(),
+                    merged,
+                    ca,
+                ));
+            }
+            return;
         }
     }
     // An assignment pattern on the RHS is taken APART here, item by item.

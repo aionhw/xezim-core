@@ -325,7 +325,14 @@ impl<'a> Parser<'a> {
                 } else {
                     for d in &pd.declarators {
                         if !explicit.contains(&d.name.name) {
-                            self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                            // §23.2.2.1: a non-ANSI port with no net/variable
+                            // kind and no separate declaration defaults to the
+                            // default net type. Under `default_nettype none`
+                            // that is `none`, but real designs rely on the
+                            // implicit-net fallback, so warn and let
+                            // elaboration resolve the port to a wire instead
+                            // of failing the parse (aionhw/xezim#1658).
+                            self.diagnostics.push(crate::diagnostics::Diagnostic::warning(
                                 format!("port '{}' requires an explicit declaration under `default_nettype none (IEEE 1800-2023 §6.10)", d.name.name),
                                 d.name.span,
                             ));

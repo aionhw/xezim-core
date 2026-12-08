@@ -797,8 +797,10 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 // §6.24.1: an integral target is the operand's context width.
                 let integral = matches!(
                     dt.as_ref(),
-                    DataType::IntegerAtom { .. } | DataType::IntegerVector { .. } | DataType::Enum(_)
-                );
+                    DataType::IntegerAtom { .. }
+                        | DataType::IntegerVector { .. }
+                        | DataType::Enum(_)
+                ) || matches!(dt.as_ref(), DataType::Struct(s) if s.packed);
                 let v = if integral {
                     eval_const_expr_val_with_ctx(&args[1], params, Some(w), types)
                 } else {

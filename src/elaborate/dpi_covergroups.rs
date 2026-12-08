@@ -89,9 +89,15 @@ fn lookup_dpi_typedef<'a>(
     pkg: Option<&str>,
     elab: &'a ElaboratedModule,
 ) -> (Option<&'a DataType>, Option<&'a [UnpackedDimension]>) {
-    if name.scopes.is_empty()
-        && let Some(p) = pkg
-    {
+    if !name.scopes.is_empty() {
+        let q = name.qualified();
+        if elab.typedef_types.contains_key(&q) || elab.typedef_unpacked_dims.contains_key(&q) {
+            return (
+                elab.typedef_types.get(&q),
+                elab.typedef_unpacked_dims.get(&q).map(Vec::as_slice),
+            );
+        }
+    } else if let Some(p) = pkg {
         let q = format!("{p}::{}", name.name.name);
         if elab.typedef_types.contains_key(&q) || elab.typedef_unpacked_dims.contains_key(&q) {
             return (

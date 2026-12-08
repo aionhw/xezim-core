@@ -1670,11 +1670,16 @@ pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
         // 1 segment: local/param. 2 segments: a SCOPED package param
         // (`q::DEPTH`) — eval_const_expr_val resolves it via the `q::DEPTH`
         // alias, so `LOG2(q::DEPTH)` args are safe to admit.
+        // §7.2.1: 3+ segments are a nested member of a packed-struct local,
+        // formal or return variable (`f.mid.u`; a constant function names no
+        // hierarchy, §13.4.3); they read and write through its flattened
+        // layout, which has no per-segment selects.
         ExprKind::Ident(h) => {
-            h.path.len() <= 2
+            (h.path.len() <= 2
                 && h.path
                     .iter()
-                    .all(|seg| seg.selects.iter().all(const_fn_expr_supported))
+                    .all(|seg| seg.selects.iter().all(const_fn_expr_supported)))
+                || h.path.iter().all(|seg| seg.selects.is_empty())
         }
         ExprKind::Index { expr, index } => {
             const_fn_expr_supported(expr) && const_fn_expr_supported(index)
@@ -1702,7 +1707,9 @@ pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
             {
                 true
             }
-            ExprKind::Index { .. } => const_fn_expr_supported(base),
+            ExprKind::Index { .. } | ExprKind::MemberAccess { .. } => {
+                const_fn_expr_supported(base)
+            }
             _ => false,
         },
         ExprKind::Paren(i) => const_fn_expr_supported(i),
@@ -1790,6 +1797,15 @@ fn const_fn_cast_type_static(dt: &DataType) -> bool {
         DataType::IntegerVector { dimensions, .. } => dims_ok(dimensions),
         DataType::Enum(e) => {
             dims_ok(&e.dimensions) && e.base_type.as_deref().is_none_or(const_fn_cast_type_static)
+        }
+        DataType::Struct(s) if s.packed => {
+            dims_ok(&s.dimensions)
+                && !s.members.is_empty()
+                && s.members.iter().all(|m| {
+                    !m.declarators.is_empty()
+                        && m.declarators.iter().all(|d| d.dimensions.is_empty())
+                        && const_fn_cast_type_static(&m.data_type)
+                })
         }
         _ => false,
     }
@@ -1981,10 +1997,63 @@ fn const_fn_cast_typedef(target: &Expression, elab: &ElaboratedModule) -> Option
                 };
             }
             DataType::TypeReference { .. } => return None,
-            _ => return Some(dt),
+            _ => return const_fn_inline_cast_type(dt, pkg.as_deref(), elab, 0),
         }
     }
     None
+}
+
+/// Recursively resolve nested `TypeReference`s inside a cast target's packed
+/// struct/union member types or enum base type so `const_fn_cast_type_static`
+/// and `resolve_type_width_env` can size the cast without relying on ambient
+/// `TYPEDEFS_TLS`.
+fn const_fn_inline_cast_type(
+    dt: DataType,
+    pkg: Option<&str>,
+    elab: &ElaboratedModule,
+    depth: usize,
+) -> Option<DataType> {
+    if depth >= 16 {
+        return None;
+    }
+    match dt {
+        DataType::TypeReference {
+            name, dimensions, ..
+        } if dimensions.is_empty() => {
+            let resolved = match pkg {
+                Some(p) if name.scopes.is_empty() => {
+                    const_fn_package_typedef(p, &name.name.name, elab)?.clone()
+                }
+                None if name.scopes.is_empty() && CONST_FN_IN_UNIT.with(|c| c.get()) => {
+                    const_fn_unit_typedef(&name.name.name, elab)?
+                }
+                None if name.scopes.is_empty() && CONST_FN_IN_INSTANCE.with(|c| c.get()) => {
+                    const_fn_local_typedef(&name.name.name, elab)?
+                }
+                _ => lookup_scoped_type(&name, &elab.typedef_types)?.clone(),
+            };
+            const_fn_inline_cast_type(resolved, pkg, elab, depth + 1)
+        }
+        DataType::Enum(mut e) => {
+            if let Some(base) = e.base_type.take() {
+                e.base_type = Some(Box::new(const_fn_inline_cast_type(
+                    *base,
+                    pkg,
+                    elab,
+                    depth + 1,
+                )?));
+            }
+            Some(DataType::Enum(e))
+        }
+        DataType::Struct(mut s) if s.packed => {
+            for m in &mut s.members {
+                let mdt = std::mem::replace(&mut m.data_type, DataType::Void(Span::dummy()));
+                m.data_type = const_fn_inline_cast_type(mdt, pkg, elab, depth + 1)?;
+            }
+            Some(DataType::Struct(s))
+        }
+        other => Some(other),
+    }
 }
 
 /// §6.24.1: inside a constant function, replace each cast to a typedef
@@ -2351,8 +2420,112 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
             name: name.clone(),
             args: args.iter().map(sub).collect::<Option<Vec<_>>>()?,
         }),
+        // #341, §11.5.1 / §7.2.1: a select whose BASE is a constant-function
+        // call (`f()[3:0]`, `f().field`, `f()[i]`) must have that call folded
+        // too; leaving it untouched kept the whole initializer unresolved and
+        // the parameter was stored as a deferred zero.
+        ExprKind::RangeSelect {
+            expr, left, right, kind,
+        } => rebuild(ExprKind::RangeSelect {
+            expr: Box::new(sub(expr)?),
+            left: Box::new(sub(left)?),
+            right: Box::new(sub(right)?),
+            kind: *kind,
+        }),
+        ExprKind::Index { expr, index } => rebuild(ExprKind::Index {
+            expr: Box::new(sub(expr)?),
+            index: Box::new(sub(index)?),
+        }),
+        ExprKind::MemberAccess { expr: base, member } => {
+            // §7.2.1: `f().a.b` selects the member by the layout of the
+            // function's packed-struct return type; the folded call is a plain
+            // literal that no longer carries that layout.
+            if let Some((call, path)) = call_member_path(expr) {
+                return const_fn_call_member(call, &path, params, elab, depth, expr.span);
+            }
+            rebuild(ExprKind::MemberAccess {
+                expr: Box::new(sub(base)?),
+                member: member.clone(),
+            })
+        }
         // Leaves (idents, numbers, strings, …): unchanged.
         _ => expr.clone(),
+    })
+}
+
+/// The call under a member-select chain (`f().a.b`, `(f()).a`) and the
+/// member path (`a.b`); `None` when the chain does not start at a call.
+fn call_member_path(expr: &Expression) -> Option<(&Expression, String)> {
+    let mut path = Vec::new();
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::MemberAccess { expr, member } => {
+                path.push(member.name.as_str());
+                cur = expr;
+            }
+            ExprKind::Paren(inner) if !path.is_empty() => cur = inner,
+            ExprKind::Call { .. } if !path.is_empty() => break,
+            _ => return None,
+        }
+    }
+    path.reverse();
+    Some((cur, path.join(".")))
+}
+
+/// §7.2.1, §11.5.1: fold `call.path` to a part-select of the folded call at
+/// the member's position in the packed-struct return type, signed when the
+/// member's own type is. `None` (left unresolved) when the return type is not
+/// a packed struct or has no such member.
+fn const_fn_call_member<P: ParamLookup>(
+    call: &Expression,
+    path: &str,
+    params: Option<&P>,
+    elab: &ElaboratedModule,
+    depth: u32,
+    span: crate::ast::Span,
+) -> Option<Expression> {
+    let ExprKind::Call { func, .. } = &call.kind else {
+        return None;
+    };
+    let (fname, scoped_key) = const_fn_call_name(func)?;
+    let fd = scoped_key
+        .as_deref()
+        .and_then(|k| elab.functions.get(k))
+        .or_else(|| elab.functions.get(&fname))?;
+    let inlined = inline_instance_typedefs(&fd.return_type);
+    let ret = inlined.as_ref().unwrap_or(&fd.return_type);
+    let env: &dyn ParamLookup = match params {
+        Some(p) => p,
+        None => &elab.parameters,
+    };
+    let fields = packed_struct_field_layout_env(ret, env, &elab.typedefs, &elab.typedef_types)?;
+    let idx = fields.iter().position(|(f, _, _)| f == path)?;
+    let (_, off, w) = fields[idx];
+    if w == 0 {
+        return None;
+    }
+    let signed = struct_member_signs(ret, &fields, &elab.typedef_types)[idx];
+    let folded = substitute_const_fn_calls(call, params, elab, depth)?;
+    let sel = Expression::new(
+        ExprKind::RangeSelect {
+            expr: Box::new(folded),
+            kind: crate::ast::expr::RangeKind::Constant,
+            left: Box::new(make_i64_literal(i64::from(off + w - 1), span)),
+            right: Box::new(make_i64_literal(i64::from(off), span)),
+        },
+        span,
+    );
+    Some(if signed {
+        Expression::new(
+            ExprKind::SystemCall {
+                name: "$signed".to_string(),
+                args: vec![sel],
+            },
+            span,
+        )
+    } else {
+        sel
     })
 }
 

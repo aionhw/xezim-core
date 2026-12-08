@@ -1443,7 +1443,11 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                     mlhs.span = span;
                     let mut mrhs = member_ref_expr(&rhs, &mident);
                     mrhs.span = span;
-                    if !mdims.is_empty() {
+                    let is_nested_unpacked_struct = matches!(
+                        resolve_typedef_chain(mdt, &elab.typedef_types),
+                        DataType::Struct(inner) if !inner.packed && !inner.members.is_empty()
+                    );
+                    if !mdims.is_empty() || is_nested_unpacked_struct {
                         // §7.2, §7.4: an unpacked array member has no storage
                         // of its own; each element is its own leaf, and gets
                         // that element of the resolved value (§6.6.7).
@@ -1629,36 +1633,13 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                     (Some(ms), ExprKind::TypedPattern { pattern, .. }) => {
                         qualify_nettype_pattern_types((**pattern).clone(), Some(ms), driver_scope, elab)
                     }
-                    // Name it member by member instead: '{d.m0, d.m1, ..}
+                    // Expand conditional, parenthesized, nested-struct, or
+                    // variable/call/indexed drivers into an ordered pattern
+                    // tree whose leaves are scalar expressions (§6.6.7, §11.4.11).
                     (Some(ms), _) => {
-                        let span = fold.span;
-                        let fields: Vec<crate::ast::expr::AssignmentPatternItem> = ms
-                            .iter()
-                            .map(|(m, _, mdims)| {
-                                let mident = Identifier {
-                                    name: m.clone(),
-                                    span: Span::dummy(),
-                                };
-                                let mut e = member_ref_expr(&fold, &mident);
-                                e.span = span;
-                                // An unpacked array member is read
-                                // element by element (§7.4).
-                                if let Some(lists) = (!mdims.is_empty())
-                                    .then(|| {
-                                        fixed_unpacked_index_lists(
-                                            mdims,
-                                            &elab.parameters,
-                                            &elab.typedef_types,
-                                        )
-                                    })
-                                    .flatten()
-                                {
-                                    e = element_pattern(&e, &lists);
-                                }
-                                crate::ast::expr::AssignmentPatternItem::Ordered(e)
-                            })
-                            .collect();
-                        Expression::new(ExprKind::AssignmentPattern(fields), span)
+                        let scope = driver_scope.as_str();
+                        let pat = struct_expr_to_pattern(&fold, ms, scope, elab, 0);
+                        qualify_nettype_pattern_types(pat, Some(ms), driver_scope, elab)
                     }
                     _ => fold,
                 };

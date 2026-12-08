@@ -2222,22 +2222,16 @@ impl<'a> Parser<'a> {
             TokenKind::KwCase if self.in_sva_seq => self.parse_sva_property_case(),
             // LRM §16.12.9 — `not property_expr`: the property holds iff the
             // operand does NOT. For a boolean property (the common assertion
-            // form, e.g. `not (a && b)`) this is logical negation, so desugar to
-            // `!(expr)`, which the SVA executor evaluates directly. Full
-            // temporal-sequence negation is not modeled — the approximate
-            // handling matches nexttime/always above. `not` in gate-primitive
-            // position is caught at item level (items.rs) before reaching here.
+            // SVA property negation `not property_expr` (§16.12.3): kept distinct
+            // from boolean `!expr` via `$sva_not(...)` because `not b` holds when
+            // boolean `b` evaluates to `x`/`z` (property `b` fails), whereas `!b`
+            // evaluates to `x` and fails. `not` in gate-primitive position is
+            // caught at item level (items.rs) before reaching here.
             TokenKind::KwNot => {
                 let start = self.current_span().start;
                 self.bump();
                 let operand = self.parse_expr_bp(3);
-                Expression::new(
-                    ExprKind::Unary {
-                        op: UnaryOp::LogNot,
-                        operand: Box::new(operand),
-                    },
-                    self.span_from(start),
-                )
+                Self::sva_marker("$sva_not", vec![operand], self.span_from(start))
             }
             TokenKind::KwFirst_match => {
                 // LRM §16.9.7 `first_match(sequence_expr [, sequence_match_item…])`.
@@ -3485,6 +3479,7 @@ impl<'a> Parser<'a> {
                     | "$sva_follow_nonoverlap"
                     | "$sva_strong"
                     | "$sva_weak"
+                    | "$sva_not"
                     | "$sva_implies"
                     | "$sva_accept_on"
                     | "$sva_reject_on"

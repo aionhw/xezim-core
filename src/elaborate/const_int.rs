@@ -1498,6 +1498,20 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
             let p = params?;
             eval_const_expr_val_inner(expr, p, &mut const_context::Types::default()).to_i64()
         }
+        // §11.5.1: a part-select of a parameter (`logic [C[9:7]:0] v`). With
+        // no arm here a dimension bounded by it evaluated nothing, and the
+        // variable was declared one bit wide. Only a base that names a
+        // parameter is sliced; anything else stays unresolved.
+        ExprKind::RangeSelect { expr: base, .. }
+            if matches!(
+                &base.kind,
+                ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
+            ) && const_parameter_path(base, params)
+                .is_some_and(|k| params.is_some_and(|p| p.get(&k).is_some())) =>
+        {
+            let p = params?;
+            eval_const_expr_val_inner(expr, p, &mut const_context::Types::default()).to_i64()
+        }
         // §11.4.12: a constant concatenation or replication, such as the
         // `{Width{1'b1}}` bound of a covergroup bin range.
         ExprKind::Concatenation(_) | ExprKind::Replication { .. } => {

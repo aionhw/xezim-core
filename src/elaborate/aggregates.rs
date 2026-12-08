@@ -177,21 +177,6 @@ pub(super) fn cartesian_index_tuples(lists: &[Vec<i64>]) -> Vec<Vec<i64>> {
     tuples
 }
 
-/// The ordered pattern `'{base[i0], base[i1], ...}` of the elements of
-/// `base` over the dimensions `lists`, one nested level per dimension.
-pub(super) fn element_pattern(base: &Expression, lists: &[Vec<i64>]) -> Expression {
-    let Some((list, rest)) = lists.split_first() else {
-        return base.clone();
-    };
-    let items = list
-        .iter()
-        .map(|&i| {
-            AssignmentPatternItem::Ordered(element_pattern(&index_expr_of(base.clone(), i), rest))
-        })
-        .collect();
-    Expression::new(ExprKind::AssignmentPattern(items), base.span)
-}
-
 /// `base[idx]` as an expression.
 pub(super) fn index_expr_of(base: Expression, idx: i64) -> Expression {
     // §7.4.2 / §10.9.1: negative declared indices select array elements too.
