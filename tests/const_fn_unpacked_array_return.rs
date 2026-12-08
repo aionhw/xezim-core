@@ -330,3 +330,47 @@ endmodule
         Some(8)
     );
 }
+
+/// §7.4.2: `[N]` is shorthand for `[0:N-1]`. A constant function returning a
+/// typedef whose unpacked dimension was written in the size form fell off the
+/// array path (only `Range` dimensions were recognised), so every element of the
+/// folded array was truncated to one bit: `32'h5a5a5a5a` read back as `0`,
+/// `32'hc3c3c3c3` as `1`. The range form `[N-1:0]` was never affected.
+#[test]
+fn const_fn_size_form_unpacked_array_return_keeps_element_width() {
+    let src = "\
+module top #(parameter int unsigned N = 2);
+  typedef logic [31:0] fixed_t [2];
+  typedef logic [31:0] param_t [N];
+  typedef logic [7:0]  byte_t  [N];
+  function automatic fixed_t f_fixed();
+    f_fixed[0] = 32'h5a5a5a5a;
+    f_fixed[1] = 32'hc3c3c3c3;
+  endfunction
+  function automatic param_t f_loop();
+    for (int unsigned i = 0; i < N; i++) f_loop[i] = 32'(i * 32'h1000 + 32'hfff);
+  endfunction
+  function automatic param_t f_pat();
+    f_pat = '{32'h5a5a5a5a, 32'hc3c3c3c3};
+  endfunction
+  function automatic byte_t f_byte();
+    f_byte[0] = 8'h5a;
+    f_byte[1] = 8'hc3;
+  endfunction
+  localparam fixed_t A = f_fixed();
+  localparam param_t B = f_loop();
+  localparam param_t C = f_pat();
+  localparam byte_t  D = f_byte();
+endmodule
+";
+    let m = elaborate(src);
+    let get = |k: &str| m.parameters.get(k).and_then(|v| v.to_u64());
+    assert_eq!(get("A[0]"), Some(0x5a5a_5a5a), "fixed [2], element 0");
+    assert_eq!(get("A[1]"), Some(0xc3c3_c3c3), "fixed [2], element 1");
+    assert_eq!(get("B[0]"), Some(0x0fff), "[N] filled in a loop, element 0");
+    assert_eq!(get("B[1]"), Some(0x1fff), "[N] filled in a loop, element 1");
+    assert_eq!(get("C[0]"), Some(0x5a5a_5a5a), "[N] pattern, element 0");
+    assert_eq!(get("C[1]"), Some(0xc3c3_c3c3), "[N] pattern, element 1");
+    assert_eq!(get("D[0]"), Some(0x5a), "8-bit elements, element 0");
+    assert_eq!(get("D[1]"), Some(0xc3), "8-bit elements, element 1");
+}
