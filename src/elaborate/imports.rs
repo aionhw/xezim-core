@@ -1553,7 +1553,20 @@ pub(super) fn process_import(
                                         type_name: tn.map(SharedName::from),
                                     },
                                 );
-                                if let Some(fields) = &struct_fields {
+                                // §7.2, §7.3: an UNPACKED struct has no contiguous bit
+                                // layout; each member is its own signal
+                                // (`register_unpacked_aggregate` below). A packed layout
+                                // registered for it made a member write through the
+                                // wildcard-imported name (`sv.x = 6`) a splice into the
+                                // whole-variable signal, which no read looks at, so the
+                                // write was lost (§26.3). An unpacked union keeps its
+                                // layout: it is one piece of storage (§7.3).
+                                let unpacked_struct = matches!(
+                                    resolve_typedef_chain(&dd.data_type, &elab.typedef_types),
+                                    DataType::Struct(su)
+                                        if !su.packed && matches!(su.kind, StructUnionKind::Struct)
+                                );
+                                if !unpacked_struct && let Some(fields) = &struct_fields {
                                     tls_register_struct_layout(&decl.name.name, fields);
                                     elab.packed_struct_fields
                                         .insert(decl.name.name.clone(), fields.clone());
