@@ -152,3 +152,36 @@ endmodule
     )
     .expect("reading interface parameter through modport must elaborate cleanly");
 }
+
+/// §23.9: a subroutine's formal, or a local, named like an interface port
+/// hides it, so `b.field` of a struct formal `b` is not a modport member access.
+/// The member check still applies to the port itself inside the subroutine.
+#[test]
+fn modport_member_check_skips_names_a_subroutine_declares() {
+    let elab = |body: &str| {
+        let src = format!(
+            r#"
+interface bus_if; logic a; logic hidden; modport mp (input a); endinterface
+module m(bus_if.mp b);
+  typedef struct packed {{ logic [3:0] field; }} s_t;
+  {body}
+endmodule
+module top; bus_if i(); m u(i); endmodule
+"#
+        );
+        xezim_core::parse_and_elaborate_multi(&[src], Some("top"), &[], &["t.sv".into()], &[])
+    };
+    elab("function automatic logic [3:0] f(s_t b); return b.field; endfunction")
+        .expect("a struct formal named like the port");
+    elab("task automatic t(input s_t b, output logic [3:0] o); o = b.field; endtask")
+        .expect("a task formal named like the port");
+    elab("function logic [3:0] f; input s_t b; f = b.field; endfunction")
+        .expect("a non-ANSI formal named like the port");
+    elab("function automatic logic [3:0] f(); s_t b; b = '0; return b.field; endfunction")
+        .expect("a local named like the port");
+    elab("logic [3:0] o; initial begin s_t b; b = '0; o = b.field; end")
+        .expect("a block local named like the port");
+    let err = elab("function automatic logic f(); return b.hidden; endfunction")
+        .expect_err("the port's own member outside the modport");
+    assert!(err.contains("b.hidden"), "unexpected error: {err}");
+}
