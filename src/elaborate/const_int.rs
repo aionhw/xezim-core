@@ -222,11 +222,26 @@ pub(super) fn const_eval_user_call(
             })
             .cloned()
     })?;
-    let fd = scoped_key
-        .as_deref()
-        .and_then(|k| funcs.get(k))
-        .or_else(|| funcs.get(&fname))
-        .cloned()?;
+    // The instance's OWN declaration of a name it declares at its own scope
+    // wins over whichever same-named function registered first design-wide
+    // (`calcBaseAddrs` exists in both verilog-axi's `axi_interconnect` and
+    // `axi_apb_bridge`; the bare-name table kept the wrong body).
+    let local_fd = if scoped_key.is_none() {
+        CONST_FN_LOCAL_BODIES.with(|c| {
+            c.borrow()
+                .as_ref()
+                .and_then(|bodies| bodies.get(&fname).cloned())
+        })
+    } else {
+        None
+    };
+    let fd = local_fd.or_else(|| {
+        scoped_key
+            .as_deref()
+            .and_then(|k| funcs.get(k))
+            .or_else(|| funcs.get(&fname))
+            .cloned()
+    })?;
     let mut shell = ElaboratedModule::new(String::new());
     if let Some(p) = params {
         shell.parameters = p.clone();
