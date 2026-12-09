@@ -10,6 +10,25 @@ pub(super) fn simple_lhs_name(expr: &Expression) -> Option<String> {
     }
 }
 
+/// If `stmt` is a SYNTHETIC declaration-initializer block (`a = '{...};`
+/// built by `module_body.rs` for an unpacked variable's declaration
+/// initializer), returns the initialized variable's base name. The synthetic
+/// block is a bare whole-variable `BlockingAssign` constructed with
+/// `Span::dummy()` (`start==0 && end==0`), so a user-written `initial a
+/// = ...;` from real source text (nonzero spans) never matches.
+fn synthetic_decl_init_name(stmt: &Statement) -> Option<String> {
+    if let StatementKind::BlockingAssign { lvalue, .. } = &stmt.kind {
+        if lvalue.span.start == 0
+            && lvalue.span.end == 0
+            && stmt.span.start == 0
+            && stmt.span.end == 0
+        {
+            return simple_lhs_name(lvalue);
+        }
+    }
+    None
+}
+
 pub(super) fn collect_written_idents(stmt: &Statement, out: &mut HashSet<String>) {
     match &stmt.kind {
         StatementKind::BlockingAssign { lvalue, .. }
@@ -373,7 +392,21 @@ pub(super) fn validate_driver_conflicts(
         add_process(&ab.stmt, kind, &mut next);
     }
     for ib in elab.initial_blocks.iter().chain(&elab.final_blocks) {
-        add_process(&ib.stmt, WriterKind::Other, &mut next);
+        // §6.8/§10.9: a declaration initializer on an UNPACKED variable is
+        // elaborated by `module_body.rs` as a synthetic `initial` block
+        // (`a = '{...};` built with `make_ident_expr`/`Span::dummy`), because
+        // unlike a scalar there is no stored initial value to seed. Such a
+        // block is a declaration INITIALIZATION, exempt from the §9.2.2
+        // single-writer rules exactly like a scalar's stored initializer —
+        // an `always_ff`/`always_comb` may drive a variable that is also
+        // declaration-initialized (matches the reference simulator). A
+        // user-written `initial a = ...;` (real source span) is a genuine
+        // competing process and must still conflict.
+        if let Some(_) = synthetic_decl_init_name(&ib.stmt) {
+            add_process(&ib.stmt, WriterKind::Initialization, &mut next);
+        } else {
+            add_process(&ib.stmt, WriterKind::Other, &mut next);
+        }
     }
     let overlap = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| match (a, b) {
         (Some((al, ah)), Some((bl, bh))) => al <= bh && bl <= ah,
