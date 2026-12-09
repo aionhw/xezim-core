@@ -401,7 +401,9 @@ pub use value::Value;
 ///         v0x86: constant-function calls under a select, member selects of a call, nested
 ///         struct-member reads and writes in a constant function, and a part-select of a
 ///         parameter bounding a dimension fold at elaboration (§7.2.1, §11.5.1, §13.4.3, #341).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x86";
+///         v0x87: a constant-function call resolves in the scope that makes it, so two modules
+///         declaring a helper of the same name no longer share one body (§13.4.3, #346).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x87";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
