@@ -404,7 +404,9 @@ pub use value::Value;
 ///         v0x87: instance-array port actuals split per element through typedef'd packed and
 ///         unpacked shapes, and non-ANSI port lists take their declared widths (§7.4, §23.2.2.1,
 ///         §23.3.2, §23.3.3.5, #1940).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x87";
+///         v0x8a: an edge actual bound to a checker event formal becomes an edge event in the
+///         checker's event controls (§17.2, §17.7).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8a";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
