@@ -362,6 +362,17 @@ impl<'a> SdfParser<'a> {
         Ok(file)
     }
 
+    /// Whether the `(` at the current position opens a `(RETAIN ...)` group.
+    fn retain_group_follows(&self) -> bool {
+        let rest = self.input[self.pos + 1..].trim_start();
+        rest.get(..6)
+            .is_some_and(|w| w.eq_ignore_ascii_case("RETAIN"))
+            && rest[6..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || c == '(')
+    }
+
     fn skip_to_close_paren(&mut self) {
         let mut depth = 1;
         while self.pos < self.input.len() && depth > 0 {
@@ -597,6 +608,16 @@ impl<'a> SdfParser<'a> {
         self.skip_ws();
         while self.peek().is_some_and(|c| c != ')') {
             let start = self.pos;
+            // IEEE 1497 §5 retain_def: `(RETAIN rvalue_list)` may precede the
+            // delay values of an IOPATH. It has no Verilog counterpart, so it
+            // is skipped, and the delays that follow are annotated.
+            if self.peek() == Some('(') && self.retain_group_follows() {
+                self.pos += 1;
+                self.read_token();
+                self.skip_to_close_paren();
+                self.skip_ws();
+                continue;
+            }
             values.push(self.parse_delay_value()?);
             if self.pos == start {
                 return Err(format!("SDF: expected delay at pos {start}"));
