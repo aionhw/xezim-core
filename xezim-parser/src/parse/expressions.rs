@@ -2253,28 +2253,33 @@ impl<'a> Parser<'a> {
                     );
                 }
                 let seq = self.parse_expr_bp(0);
-                // Optional `, sequence_match_item` list (§16.10 local-variable
-                // assignments). Nothing here consumes them; skip to the close
-                // paren so the rest of the property still parses.
-                let mut depth = 0usize;
-                while !self.at(TokenKind::Eof) {
-                    match self.current_kind() {
-                        TokenKind::LParen => {
-                            depth += 1;
-                            let _ = self.bump();
-                        }
-                        TokenKind::RParen if depth == 0 => break,
-                        TokenKind::RParen => {
-                            depth -= 1;
-                            let _ = self.bump();
-                        }
-                        _ => {
-                            let _ = self.bump();
-                        }
-                    }
+                // Optional `, sequence_match_item` list (§16.9.7, §16.10 local
+                // variable assignments, increments and subroutine calls). They
+                // run on the match `first_match` keeps, so they wrap the
+                // marker as `$sva_match($sva_first_match(seq), item...)`, the
+                // shape a parenthesized `(seq, item...)` has.
+                let mut items = Vec::new();
+                while self.eat(TokenKind::Comma).is_some() {
+                    let istart = self.current_span().start;
+                    let item = self.parse_expression();
+                    items.push(self.parse_paren_assign_tail(item, istart));
                 }
-                let _ = self.eat(TokenKind::RParen);
-                Self::sva_marker("$sva_first_match", vec![seq], self.span_from(start))
+                self.expect(TokenKind::RParen);
+                let first_match =
+                    Self::sva_marker("$sva_first_match", vec![seq], self.span_from(start));
+                if items.is_empty() {
+                    first_match
+                } else {
+                    let mut args = vec![first_match];
+                    args.extend(items);
+                    Expression::new(
+                        ExprKind::SystemCall {
+                            name: "$sva_match".to_string(),
+                            args,
+                        },
+                        self.span_from(start),
+                    )
+                }
             }
             // §16.12.14 abort properties: `accept_on (b) p`, `reject_on (b)
             // p` and their `sync_` forms, kept as `$sva_<operator>(b, p)`
