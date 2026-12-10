@@ -357,7 +357,9 @@ impl<'a> Parser<'a> {
         let name = self.parse_identifier();
         let header_imports = self.parse_module_header_imports();
         let params = self.parse_parameter_port_list();
-        let ports = self.parse_port_list();
+        let ports = self
+            .parse_wildcard_ports(&name.name)
+            .unwrap_or_else(|| self.parse_port_list());
         let port_exprs = std::mem::take(&mut self.port_exprs);
         self.expect(TokenKind::Semicolon);
 
@@ -404,7 +406,9 @@ impl<'a> Parser<'a> {
         let name = self.parse_identifier();
         let header_imports = self.parse_module_header_imports();
         let params = self.parse_parameter_port_list();
-        let ports = self.parse_port_list();
+        let ports = self
+            .parse_wildcard_ports(&name.name)
+            .unwrap_or_else(|| self.parse_port_list());
         let port_exprs = std::mem::take(&mut self.port_exprs);
         self.expect(TokenKind::Semicolon);
 
@@ -482,6 +486,29 @@ impl<'a> Parser<'a> {
             endlabel,
             span: self.span_from(start),
         }
+    }
+
+    /// §23.5: a header written `(.*)` takes the port list of the extern
+    /// prototype of the same name. `None` when the header is not `(.*)`.
+    fn parse_wildcard_ports(&mut self, name: &str) -> Option<PortList> {
+        let saved = self.pos;
+        if self.eat(TokenKind::LParen).is_some()
+            && self.eat(TokenKind::Dot).is_some()
+            && self.eat(TokenKind::Star).is_some()
+            && self.eat(TokenKind::RParen).is_some()
+        {
+            return Some(match self.extern_ports.get(name) {
+                Some(ports) => ports.clone(),
+                None => {
+                    self.error(format!(
+                        "`(.*)` port list of '{name}' needs a preceding extern declaration"
+                    ));
+                    PortList::Empty
+                }
+            });
+        }
+        self.pos = saved;
+        None
     }
 
     fn parse_module_header_imports(&mut self) -> Vec<ModuleItem> {
