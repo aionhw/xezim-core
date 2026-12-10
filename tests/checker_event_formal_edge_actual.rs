@@ -11,11 +11,16 @@ const SRC: &str = r#"checker ck(event clk, logic a);
   int n = 0;
   always_ff @clk n++;
 endchecker
+checker ckp(event clk, logic a);
+  int n = 0;
+  always_ff @(clk) n++;
+endchecker
 module t;
   bit clk = 0, a = 1, rst = 0;
   ck c_pos(posedge clk, a);
   ck c_neg(negedge clk, a);
   ck c_any(clk, a);
+  ckp c_paren(posedge clk, a);
 endmodule"#;
 
 fn design() -> xezim_core::elaborate::ElaboratedModule {
@@ -63,4 +68,13 @@ fn plain_event_actual_still_names_the_actual() {
     let t = block_text("c_any");
     assert!(!t.contains("Posedge") && !t.contains("Negedge"), "{t}");
     assert!(t.contains("\"clk\""), "{t}");
+}
+
+/// The parenthesized event control `always_ff @(formal)` takes the edge of
+/// the actual too.
+#[test]
+fn parenthesized_event_control_takes_the_edge() {
+    let t = block_text("c_paren");
+    assert!(t.contains("Posedge"), "{t}");
+    assert!(t.contains("\"clk\""), "the actual's signal, not the formal: {t}");
 }
