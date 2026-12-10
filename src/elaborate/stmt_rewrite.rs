@@ -998,14 +998,24 @@ fn rewrite_event_control(
         EventControl::EventExpr(exprs) => EventControl::EventExpr(
             exprs
                 .iter()
-                .map(|e| EventExpr {
-                    edge: e.edge,
-                    expr: rewrite_expr(&e.expr, prefix, port_map, local_names, interface_map),
-                    iff: e
-                        .iff
-                        .as_ref()
-                        .map(|i| rewrite_expr(i, prefix, port_map, local_names, interface_map)),
-                    span: e.span,
+                .map(|e| {
+                    let rewritten =
+                        rewrite_expr(&e.expr, prefix, port_map, local_names, interface_map);
+                    // §17.2: the same edge actual in a parenthesized event
+                    // control (`always_ff @(formal)`, or an entry of an `or`
+                    // list) takes its edge from the marker.
+                    let (edge, expr) = match (e.edge, edge_marker(&rewritten)) {
+                        (None, Some((edge, inner))) => (Some(edge), inner.clone()),
+                        _ => (e.edge, rewritten),
+                    };
+                    EventExpr {
+                        edge,
+                        expr,
+                        iff: e.iff.as_ref().map(|i| {
+                            rewrite_expr(i, prefix, port_map, local_names, interface_map)
+                        }),
+                        span: e.span,
+                    }
                 })
                 .collect(),
         ),
