@@ -209,6 +209,31 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
         // simulator's delayed update is per signal, so a vector net takes the
         // driver-net route and follows it bit by bit.
         let per_bit = width > 1 && !is_real;
+        // §28.16 on an UNPACKED ARRAY of nets: the net delay applies per
+        // element, and the runtime addresses elements through const_elem_ref
+        // cells. A whole-net `$netdrv`/`$netbit<i>` stage is fundamentally
+        // incompatible with that scalar-cell addressing — it re-routes each
+        // element write into a merged vector and the element never sees its
+        // own schedule. Push the delay onto each element's driver assignment
+        // instead and let the runtime's element path apply it (the same path
+        // a `#d` on `assign w[i] = e` already takes). A driver that targets
+        // the whole array (`assign w = {…}`) is also delayed here.
+        if elab.unpacked_decl_dims.get_shared(&net).is_some() {
+            if gate_staged.contains(&net) || drivers.get(&net).is_some_and(|v| !v.is_empty()) {
+                for &i in drivers.get(&net).map(Vec::as_slice).unwrap_or(&[]) {
+                    let ca = &mut elab.continuous_assigns[i];
+                    ca.set_delay(rise);
+                    if let Some(f) = fall {
+                        ca.set_delay_fall(Some(f));
+                    }
+                    if let Some(o) = off {
+                        ca.set_delay_off(Some(o));
+                    }
+                    ca.set_delay_select(Some((0, width, false)));
+                }
+            }
+            continue;
+        }
         if gate_staged.contains(&net) && !per_bit {
             // §28.4/§28.5: retain z→x even on the delayed evaluator path.
             // A conditional ending in z could be a MOS or a buf input;
