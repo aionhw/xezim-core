@@ -1084,11 +1084,37 @@ fn alias_canonical(alias_canon: &HashMap<String, String>, name: String) -> Strin
     alias_canon.get(name.as_str()).cloned().unwrap_or(name)
 }
 
-pub fn unify_alias_nets(elab: &mut ElaboratedModule) {
+pub fn unify_alias_nets(elab: &mut ElaboratedModule) -> Result<(), String> {
     if elab.alias_groups.is_empty() {
-        return;
+        return Ok(());
     }
     let components = collect_alias_components(elab);
+    // §10.11: the members of an EXPLICIT aliasing statement must be
+    // TYPE-compatible — the same declared net type (§6.6.2). “wire” and
+    // “tri” are distinct types even though they resolve identically, and a
+    // “wand” cannot be aliased to a “wor”. Only an explicit
+    // `alias a = b = ...` group is checked here — port merges may
+    // legitimately join differing net types, so they are left out.
+    for group in &elab.alias_groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let first_t = group
+            .first()
+            .and_then(|m| elab.net_types.get(m.as_str()));
+        for m in &group[1..] {
+            if let (Some(t), Some(other)) = (
+                first_t,
+                elab.net_types.get(m.as_str()),
+            ) && t != other
+            {
+                return Err(format!(
+                    "'{}' and '{}' must be the same net type for aliasing (IEEE 1800-2017 \u{00a7}10.11)",
+                    group[0], m
+                ));
+            }
+        }
+    }
     // The canonical name of each component: the first member that names a net
     // the elaborated tables know. A member whose net does not exist (a port
     // already collapsed onto its actual, say) cannot stand for the group.
@@ -1128,6 +1154,7 @@ pub fn unify_alias_nets(elab: &mut ElaboratedModule) {
             }
         }
     }
+    Ok(())
 }
 
 /// §7.4.2: a constant subscript on a fixed array of nets names a whole

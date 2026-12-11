@@ -278,6 +278,7 @@ impl Serialize for ElaboratedModule {
             implicit_nets,
             interconnect_nets,
             interconnect_elem_types,
+            net_types,
             elab_diagnostics,
             instances,
             upward_scopes: _,
@@ -466,6 +467,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("nets", nets)?;
         st.serialize_field("implicit_nets", implicit_nets)?;
         st.serialize_field("interconnect_nets", interconnect_nets)?;
+        st.serialize_field("net_types", net_types)?;
         st.serialize_field("interconnect_elem_types", interconnect_elem_types)?;
         st.serialize_field("elab_diagnostics", elab_diagnostics)?;
         st.serialize_field("instances", instances)?;

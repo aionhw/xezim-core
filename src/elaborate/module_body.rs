@@ -4775,9 +4775,16 @@ pub fn elaborate_module_with_defs(
                 }
             }
             ModuleItem::AliasDecl(terms) => {
-                // §10.11: resolve each term to a flat name; widths must
-                // agree. The whole statement names ONE physical net, so it
-                // is recorded as a GROUP (see `alias_groups`).
+                // §10.11: `alias net_lvalue = net_lvalue { = net_lvalue };`
+                // needs at least TWO operands, each resolved to a flat net
+                // name; widths must agree. The whole statement names ONE
+                // physical net, so it is recorded as a GROUP.
+                if terms.len() < 2 {
+                    return Err(
+                        "an alias statement requires at least two net operands (IEEE 1800-2017 \u{00a7}10.11)"
+                            .to_string(),
+                    );
+                }
                 let Ok(names) = alias_term_names(terms) else {
                     return Err(
                         "alias operands must be plain nets (IEEE 1800-2017 \u{00a7}10.11)"
@@ -4789,6 +4796,31 @@ pub fn elaborate_module_with_defs(
                         "alias operands must be plain nets (IEEE 1800-2017 \u{00a7}10.11)"
                             .to_string(),
                     );
+                }
+                // §10.11: an aliasing statement may not name an individual
+                // signal to itself, nor repeat an operand — each operand must
+                // be a distinct net (the reference simulators reject a
+                // self-alias `alias a = a`).
+                if let Some(dupe) = names.iter().find(|n| {
+                    names.iter().filter(|m| m == n).count() > 1
+                }) {
+                    return Err(format!(
+                        "aliasing a net to itself is not allowed ('{}') — IEEE 1800-2017 \u{00a7}10.11",
+                        dupe
+                    ));
+                }
+                // §10.11: only NETS may be aliased — a variable (or any
+                // non-net) operand is illegal. An unpublished operand is
+                // still an implicit net candidate (see create_implicit_nets),
+                // so only a name that is already a declared VALUE (in
+                // `signals`) but not a NET is rejected here.
+                if let Some(v) = names.iter().find(|n| {
+                    elab.signals.contains_key(n.as_str()) && !elab.nets.contains(n.as_str())
+                }) {
+                    return Err(format!(
+                        "'{}' is not allowed in an alias statement (only nets may be aliased) — IEEE 1800-2017 \u{00a7}10.11",
+                        v
+                    ));
                 }
                 let w0 = names
                     .first()

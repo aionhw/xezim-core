@@ -3313,6 +3313,12 @@ pub struct ElaboratedModule {
     /// placeholder (1-bit z) signal from the first definitely-typed formal.
     #[serde(default)]
     pub interconnect_nets: HashSet<String>,
+    /// Declared built-in net type of every net, by name (§6.6.2). Used to
+    /// enforce §10.11's type-compatibility rule — `wire` and `tri` are
+    /// distinct types even though they resolve identically, so an
+    /// `alias wand = wire` (or `tri = wire`) statement is illegal.
+    #[serde(default)]
+    pub net_types: HashMap<String, NetType>,
     /// §6.6.8: per-element shape `(width, is_real, type_name)` adopted by an
     /// `interconnect` unpacked array element (`iBus[1]`) from the typed port
     /// bound to it, keeping heterogeneous elements independent.
@@ -3873,6 +3879,7 @@ impl ElaboratedModule {
             nets: Default::default(),
             implicit_nets: HashSet::default(),
             interconnect_nets: HashSet::default(),
+            net_types: HashMap::default(),
             interconnect_elem_types: HashMap::default(),
             elab_diagnostics: Vec::new(),
             instances: Vec::new(),
