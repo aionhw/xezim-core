@@ -689,6 +689,12 @@ fn implicit_net_uses<'i>(items: &'i [ModuleItem], out: &mut Vec<(&'i str, Span)>
     for item in items {
         match item {
             ModuleItem::ContinuousAssign(c) => c.assignments.iter().for_each(|(l, _)| bare(l, out)),
+            // §6.10/§10.11: an alias term that no scope declares is an
+            // implicit net of this scope, just as a continuous-assignment
+            // target is. Without this decl the identifier stays bound
+            // UPWARD and later reads of it fail the undeclared-identifier
+            // check, even after create_implicit_nets makes the signal.
+            ModuleItem::AliasDecl(a) => a.iter().for_each(|e| bare(e, out)),
             ModuleItem::ModuleInstantiation(m) => {
                 for c in m.instances.iter().flat_map(|i| &i.connections) {
                     match c {
