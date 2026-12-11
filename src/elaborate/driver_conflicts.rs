@@ -10,6 +10,25 @@ pub(super) fn simple_lhs_name(expr: &Expression) -> Option<String> {
     }
 }
 
+/// If `stmt` is a SYNTHETIC declaration-initializer block (`a = '{...};`
+/// built by `module_body.rs` for an unpacked variable's declaration
+/// initializer), returns the initialized variable's base name. The synthetic
+/// block is a bare whole-variable `BlockingAssign` constructed with
+/// `Span::dummy()` (`start==0 && end==0`), so a user-written `initial a
+/// = ...;` from real source text (nonzero spans) never matches.
+fn synthetic_decl_init_name(stmt: &Statement) -> Option<String> {
+    if let StatementKind::BlockingAssign { lvalue, .. } = &stmt.kind {
+        if lvalue.span.start == 0
+            && lvalue.span.end == 0
+            && stmt.span.start == 0
+            && stmt.span.end == 0
+        {
+            return simple_lhs_name(lvalue);
+        }
+    }
+    None
+}
+
 pub(super) fn collect_written_idents(stmt: &Statement, out: &mut HashSet<String>) {
     match &stmt.kind {
         StatementKind::BlockingAssign { lvalue, .. }
@@ -107,9 +126,40 @@ fn lvalue_write_spans(
             }
         }
         ExprKind::Index { expr, index } => {
-            if let Some(n) = simple_lhs_name(expr).filter(|n| plain_vector(n)) {
-                if let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters)) {
-                    out.push((n, Some((i, i))));
+            if let Some(n) = simple_lhs_name(expr) {
+                if plain_vector(&n) {
+                    // A packed 1-D vector: keep the bit index as the span.
+                    if let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters)) {
+                        out.push((n, Some((i, i))));
+                    }
+                } else if elab.arrays.contains_key(&n) {
+                    // §9.2.2.2: an UNPACKED-array element write is a distinct
+                    // driver per element. Record it at element granularity so
+                    // two always_comb writing the SAME element conflict but
+                    // different elements do not. A non-constant (runtime)
+                    // index cannot be placed, so it is dropped (never
+                    // reported) — matching the packed path's fallback.
+                    if let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters)) {
+                        out.push((format!("{n}[{i}]"), None));
+                    }
+                }
+            }
+        }
+        // §9.2.2.2: a struct/union member write is a distinct driver per
+        // member. `s.a` is keyed as `s.a`; the whole-struct write (`s =
+        // {...}`) stays keyed as `s` with no span.
+        ExprKind::MemberAccess { expr, member } => {
+            if let Some(n) = simple_lhs_name(expr) {
+                // Only a scalar struct member (no trailing selects) — an
+                // array-of-struct `s[0].a` or a hierarchy with succeeding
+                // selects is left to the whole-variable key.
+                if let ExprKind::Ident(h) = &expr.kind
+                    && h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                {
+                    out.push((format!("{n}.{}", member.name), None));
+                } else {
+                    out.push((n, None));
                 }
             }
         }
@@ -218,6 +268,26 @@ pub(super) fn validate_driver_conflicts(
     all_defs: Option<&HashMap<String, Definition>>,
 ) -> Result<(), String> {
     let is_var = |n: &str| elab.signals.contains_key(n) && !elab.nets.contains(n);
+    // A compound driver key (`arr[2]`, `s.a`) names an element or member of a
+    // VARIABLE; its base name is the signal. A net element is still multi-
+    // drivable, so only the variable base admits the single-driver check.
+    //
+    // Written as an `fn` (not a closure) so the elided output lifetime is
+    // returned from the input `&str`, avoiding a closure-lifetime error.
+    fn compound_base(n: &str) -> &str {
+        match n.find(['[', '.']) {
+            Some(p) => &n[..p],
+            None => n,
+        }
+    }
+    // An unpacked-array variable lives in `elab.arrays`, not `elab.signals`,
+    // so a compound base that is an array is also a variable (an unpacked-
+    // array VARIABLE cannot be a net — §6.8 nets are packed), and an element
+    // of it is a single driver.
+    let is_var_any = |n: &str| {
+        let base = compound_base(n);
+        is_var(base) || elab.arrays.contains_key(base)
+    };
     // (writer index, kind, span) per variable.
     let mut writers: HashMap<String, Vec<(usize, WriterKind, Option<(i64, i64)>)>> =
         HashMap::default();
@@ -302,7 +372,11 @@ pub(super) fn validate_driver_conflicts(
             collect_stmt_declared_names(stmt, &mut local);
             let mut seen: HashSet<(String, Option<(i64, i64)>)> = HashSet::default();
             for (n, sp) in spans {
-                if is_var(&n) && !local.contains(&n) && seen.insert((n.clone(), sp)) {
+                // Driver keys may be whole variables (`arr`) or compound
+                // element/member keys (`arr[2]`, `s.a`). Accept both, but only
+                // for an underlying variable (a net element stays multi-
+                // drivable).
+                if is_var_any(&n) && !local.contains(&n) && seen.insert((n.clone(), sp)) {
                     writers.entry(n).or_default().push((*next, kind, sp));
                 }
             }
@@ -318,7 +392,21 @@ pub(super) fn validate_driver_conflicts(
         add_process(&ab.stmt, kind, &mut next);
     }
     for ib in elab.initial_blocks.iter().chain(&elab.final_blocks) {
-        add_process(&ib.stmt, WriterKind::Other, &mut next);
+        // §6.8/§10.9: a declaration initializer on an UNPACKED variable is
+        // elaborated by `module_body.rs` as a synthetic `initial` block
+        // (`a = '{...};` built with `make_ident_expr`/`Span::dummy`), because
+        // unlike a scalar there is no stored initial value to seed. Such a
+        // block is a declaration INITIALIZATION, exempt from the §9.2.2
+        // single-writer rules exactly like a scalar's stored initializer —
+        // an `always_ff`/`always_comb` may drive a variable that is also
+        // declaration-initialized (matches the reference simulator). A
+        // user-written `initial a = ...;` (real source span) is a genuine
+        // competing process and must still conflict.
+        if let Some(_) = synthetic_decl_init_name(&ib.stmt) {
+            add_process(&ib.stmt, WriterKind::Initialization, &mut next);
+        } else {
+            add_process(&ib.stmt, WriterKind::Other, &mut next);
+        }
     }
     let overlap = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| match (a, b) {
         (Some((al, ah)), Some((bl, bh))) => al <= bh && bl <= ah,
