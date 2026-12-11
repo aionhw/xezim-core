@@ -1008,6 +1008,91 @@ pub(super) fn ai_expand_instances(
     out
 }
 
+/// §6.18: `TYPEDEF_SHAPES_TLS`'s type table as an owned snapshot, taken once
+/// per shape scan. `$unit` and package typedefs are registered before any
+/// module is elaborated, so a declaration whose shape is spelled through
+/// one (`slab_t s;`, `goop_t [0:3][0:3] a;`) resolves here.
+pub(super) fn ai_tls_typedef_types() -> HashMap<String, DataType> {
+    TYPEDEF_SHAPES_TLS.with(|c| c.borrow().0.clone())
+}
+
+/// §7.4: the full packed dimensions (outermost first, the element's own bit
+/// range innermost) of `dt`, resolving a typedef chain through `types`.
+/// `packed_full_dims_of` sees the declaration alone and has no
+/// `DataType::TypeReference` arm, so without the chain walk the slicer
+/// degrades a multi-dimensional packed actual to a flat bit-range select
+/// where §23.3.3.2 wants the element select. A chain bottoming out in a
+/// packed STRUCT is left to `packed_struct_array_info`, exactly as
+/// `packed_member_meta` orders its fallbacks.
+pub(super) fn ai_packed_full_dims(
+    dt: &DataType,
+    params: &HashMap<String, Value>,
+    types: &HashMap<String, DataType>,
+) -> Option<Vec<(i64, i64)>> {
+    packed_full_dims_of(dt, params)
+        .or_else(|| packed_full_dims_chained(dt, params, types))
+        .or_else(|| packed_struct_array_info(dt, params, types).map(|(dims, _)| dims))
+}
+
+/// §7.4.2: the unpacked dimensions a bare typedef name carries
+/// (`typedef goop_t un_arr_t [0:3][0:3]; un_arr_t a;`), following the chain
+/// when the typedef's target is again a bare typedef name so that a
+/// `typedef un_row_t un_arr2_t [0:2];` contributes its own dims outermost.
+/// None when `dt` spells its dimensions itself or names no typedef.
+pub(super) fn ai_typedef_unpacked_dims(
+    dt: &DataType,
+    params: &HashMap<String, Value>,
+) -> Option<Vec<(i64, i64)>> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    let mut cur = dt.clone();
+    for _ in 0..32 {
+        let DataType::TypeReference {
+            name, dimensions, ..
+        } = &cur
+        else {
+            break;
+        };
+        if !dimensions.is_empty() {
+            break;
+        }
+        let (dims, next) = TYPEDEF_SHAPES_TLS.with(|c| {
+            let c = c.borrow();
+            (
+                lookup_scoped_type(name, &c.1).cloned(),
+                lookup_scoped_type(name, &c.0).cloned(),
+            )
+        });
+        if let Some(dims) = dims {
+            out.extend(declared_unpacked_dims(&dims, params)?);
+        }
+        match next {
+            Some(n) => cur = n,
+            None => break,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// §23.2: a non-ANSI port list declares its ports' types in the body. The
+/// body's port declarations by declarator name: the declared data type and
+/// the declarator's own unpacked dimensions.
+fn ai_nonansi_port_decls<'a, 'b>(
+    def: &'a Definition<'b>,
+) -> HashMap<&'a str, (&'a DataType, &'a [UnpackedDimension])> {
+    let mut by_name = HashMap::default();
+    for item in def.items() {
+        if let ModuleItem::PortDeclaration(pd) = item {
+            for d in &pd.declarators {
+                by_name.insert(
+                    d.name.name.as_str(),
+                    (&pd.data_type, d.dimensions.as_slice()),
+                );
+            }
+        }
+    }
+    by_name
+}
+
 pub(super) fn ai_module_port_widths(
     def: &Definition,
     params: &HashMap<String, Value>,
@@ -1024,6 +1109,21 @@ pub(super) fn ai_module_port_widths(
                     .max(1)
             })
             .collect(),
+        // §23.2: the widths come from the body's port declarations; a header
+        // name with no body declaration is a 1-bit implicit net.
+        PortList::NonAnsi(names) => {
+            let by_name = ai_nonansi_port_decls(def);
+            names
+                .iter()
+                .map(|n| {
+                    by_name
+                        .get(n.name.as_str())
+                        .map(|(dt, _)| resolve_type_width(dt, Some(params), Some(typedefs)))
+                        .unwrap_or(1)
+                        .max(1)
+                })
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -1034,6 +1134,7 @@ pub(super) fn ai_module_port_widths(
 pub(super) fn ai_module_port_names(def: &Definition) -> Vec<String> {
     match def.ports() {
         PortList::Ansi(ps) => ps.iter().map(|p| p.name.name.clone()).collect(),
+        PortList::NonAnsi(names) => names.iter().map(|n| n.name.clone()).collect(),
         _ => Vec::new(),
     }
 }
@@ -1045,8 +1146,30 @@ pub(super) fn ai_module_port_shapes(
     match def.ports() {
         PortList::Ansi(ps) => ps
             .iter()
-            .map(|p| declared_unpacked_dims(&p.dimensions, params).unwrap_or_default())
+            .map(|p| match declared_unpacked_dims(&p.dimensions, params) {
+                Some(shape) => shape,
+                // §7.4.2: the formal's unpacked dimensions may live in the
+                // typedef it is declared with (`input un_row_t p;`).
+                None => p
+                    .data_type
+                    .as_ref()
+                    .and_then(|dt| ai_typedef_unpacked_dims(dt, params))
+                    .unwrap_or_default(),
+            })
             .collect(),
+        // §23.2: the shapes come from the body's port declarations.
+        PortList::NonAnsi(names) => {
+            let by_name = ai_nonansi_port_decls(def);
+            names
+                .iter()
+                .map(|n| match by_name.get(n.name.as_str()) {
+                    Some((dt, dims)) => declared_unpacked_dims(dims, params)
+                        .or_else(|| ai_typedef_unpacked_dims(dt, params))
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                })
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -1096,8 +1219,11 @@ pub(super) fn ai_scan_packed_shapes(
     typedefs: &HashMap<String, u32>,
 ) -> HashMap<String, (Vec<(i64, i64)>, u32)> {
     let mut shapes = HashMap::default();
+    let types = ai_tls_typedef_types();
     let mut note = |dt: &DataType, names: &mut dyn Iterator<Item = &Identifier>| {
-        let Some(dims) = packed_full_dims_of(dt, params) else {
+        // §7.4: a typedef-based packed shape (`slab_t s;`,
+        // `goop_t [0:3][0:3] a;`) only resolves through the typedef chain.
+        let Some(dims) = ai_packed_full_dims(dt, params, &types) else {
             return;
         };
         let width = resolve_type_width(dt, Some(params), Some(typedefs)).max(1);
@@ -1127,33 +1253,39 @@ pub(super) fn ai_scan_unpacked_shapes(
     params: &HashMap<String, Value>,
 ) -> HashMap<String, Vec<(i64, i64)>> {
     let mut shapes = HashMap::default();
+    fn note(
+        name: &Identifier,
+        dims: &[UnpackedDimension],
+        dt: &DataType,
+        params: &HashMap<String, Value>,
+        shapes: &mut HashMap<String, Vec<(i64, i64)>>,
+    ) {
+        // §7.4.2: the unpacked dimensions may live in the typedef the
+        // declaration spells (`un_arr_t a;`) rather than in the declarator.
+        let Some(shape) =
+            declared_unpacked_dims(dims, params).or_else(|| ai_typedef_unpacked_dims(dt, params))
+        else {
+            return;
+        };
+        if !shape.is_empty() {
+            shapes.insert(name.name.clone(), shape);
+        }
+    }
     for item in items {
         match item {
             ModuleItem::PortDeclaration(pd) => {
                 for d in &pd.declarators {
-                    if let Some(shape) = declared_unpacked_dims(&d.dimensions, params) {
-                        if !shape.is_empty() {
-                            shapes.insert(d.name.name.clone(), shape);
-                        }
-                    }
+                    note(&d.name, &d.dimensions, &pd.data_type, params, &mut shapes);
                 }
             }
             ModuleItem::NetDeclaration(nd) => {
                 for d in &nd.declarators {
-                    if let Some(shape) = declared_unpacked_dims(&d.dimensions, params) {
-                        if !shape.is_empty() {
-                            shapes.insert(d.name.name.clone(), shape);
-                        }
-                    }
+                    note(&d.name, &d.dimensions, &nd.data_type, params, &mut shapes);
                 }
             }
             ModuleItem::DataDeclaration(dd) => {
                 for d in &dd.declarators {
-                    if let Some(shape) = declared_unpacked_dims(&d.dimensions, params) {
-                        if !shape.is_empty() {
-                            shapes.insert(d.name.name.clone(), shape);
-                        }
-                    }
+                    note(&d.name, &d.dimensions, &dd.data_type, params, &mut shapes);
                 }
             }
             _ => {}
