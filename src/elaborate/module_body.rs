@@ -4809,6 +4809,36 @@ pub fn elaborate_module_with_defs(
                 let (delay, delay_fall, delay_off, delay_exprs) = cont_assign_delays(
                     [ca.delay.as_deref(), ca.delay_fall.as_deref(), ca.delay_off.as_deref()], &elab.parameters);
                 for (lhs, rhs) in &ca.assignments {
+                    // §10.3.3: a user-defined nettype allows at most a single
+                    // delay value; two or three delays on such a target is
+                    // illegal. (A variable continuous assignment §10.3.2 takes
+                    // a single `delay_control`, but the reference simulators
+                    // accept the extra values and use them, so only the nettype
+                    // case is rejected.)
+                    if (delay_fall.is_some() || delay_off.is_some())
+                        && let Some(n) = ident_flat_name(lhs)
+                        && is_net_name(&elab, &n)
+                        && let Some(t) = elab.signals.get(&n).and_then(|s| s.type_name.as_deref())
+                        && elab.nettype_resolvers.contains_key(t)
+                    {
+                        return Err(format!(
+                            "a continuous assignment to a user-defined nettype '{}' permits at most one delay value (IEEE 1800-2023 \u{00a7}10.3.3)",
+                            t
+                        ));
+                    }
+                    // §10.3.4/Syntax 10-1: a drive strength is a net
+                    // property; a continuous assignment to a variable cannot
+                    // carry one (the reference simulators reject it).
+                    if ca.strength.is_some()
+                        && let Some(n) = ident_flat_name(lhs)
+                        && elab.signals.contains_key(&n)
+                        && !is_net_name(&elab, &n)
+                    {
+                        return Err(format!(
+                            "drive strength is not allowed on a continuous assignment to the variable '{}' (IEEE 1800-2023 \u{00a7}10.3.4)",
+                            n
+                        ));
+                    }
                     // §10.3.1 / §21.2.1.5: record the drive strength pair on
                     // the target net so `%v` can report it (e.g. "Pu0").
                     if let Some(s) = &ca.strength {

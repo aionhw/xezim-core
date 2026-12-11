@@ -401,18 +401,27 @@ impl<'a> Parser<'a> {
                 let delay = if self.eat(TokenKind::Hash).is_some() {
                     if self.eat(TokenKind::LParen).is_some() {
                         // §10.3.3 `#(rise, fall[, turnoff])`: up to three
-                        // comma-separated delays.
+                        // comma-separated delays, each possibly a
+                        // min:typ:max triple (§31), of which the typical
+                        // value is selected.
                         let expr = self.parse_expression();
+                        let expr = self.parse_mintypmax_rest(expr);
+                        delay_fall = if self.eat(TokenKind::Comma).is_some() {
+                            let f = self.parse_expression();
+                            Some(self.parse_mintypmax_rest(f))
+                        } else {
+                            None
+                        };
                         if self.eat(TokenKind::Comma).is_some() {
-                            delay_fall = Some(self.parse_expression());
-                            if self.eat(TokenKind::Comma).is_some() {
-                                delay_off = Some(self.parse_expression());
-                            }
+                            let o = self.parse_expression();
+                            delay_off = Some(self.parse_mintypmax_rest(o));
                         }
                         self.expect(TokenKind::RParen);
                         Some(expr)
                     } else {
-                        Some(self.parse_expression())
+                        // §10.3.3 `#delay_value`: a single delay on an
+                        // assignment control, not a general expression.
+                        Some(self.parse_delay_value())
                     }
                 } else {
                     None

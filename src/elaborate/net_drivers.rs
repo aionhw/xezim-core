@@ -243,6 +243,15 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
         sig.direction = None;
         elab.signals.insert(drv.clone(), sig);
         elab.nets.insert(drv.clone());
+        // §7.6/§10.3.3: an unpacked array of nets staged for a net delay keeps
+        // its element geometry so `w[i]` lvalue/rvalue selects address the
+        // driver side the same way they address the net.
+        if let Some(dims) = elab.unpacked_decl_dims.get_shared(&net).cloned() {
+            elab.unpacked_decl_dims.insert(drv.clone(), dims);
+        }
+        if elab.descending_arrays.contains(&net) {
+            elab.descending_arrays.insert(drv.clone());
+        }
         if let Some(k) = elab.resolved_net_kinds.get(&net).cloned() {
             elab.resolved_net_kinds.insert(drv.clone(), k);
         }
@@ -687,6 +696,25 @@ fn widen_overlapping_select_drivers(elab: &mut ElaboratedModule, include: impl F
             pending_hits.push((idx, n));
         }
     }
+    // §28.12: a lone bit-/part-select driver with an explicit drive strength
+    // (e.g. `highz1`) must still have its value widened to the WHOLE net so
+    // the strength fold (`$__sres`) applies the hi-Z / pull to the right
+    // bits. Without this, non-overlapping selects never entered the fold and
+    // the marker's hi-Z side was silently dropped.
+    let ca_has_strength = |ca: &ContinuousAssignment| {
+        matches!(
+            &ca.rhs_expr().kind,
+            ExprKind::SystemCall { name, .. }
+                if matches!(name.as_str(), "$__supply" | "$__drive" | "$__pull" | "$__weak")
+        )
+    };
+    let strength_driver_nets: HashSet<String> = elab
+        .continuous_assigns
+        .iter()
+        .filter(|ca| ca_has_strength(ca))
+        .filter_map(|ca| ca_driver_span(ca, elab).map(|(n, _, _)| n))
+        .filter(|n| select_nets.contains(n))
+        .collect();
     // §6.6.5: every bit of a tri0 or tri1 net resolves against the net's
     // implicit pull, which the whole-net fold supplies; a select driver left
     // per-select kept its z bits, and the bits no select drives, at z.
@@ -701,6 +729,7 @@ fn widen_overlapping_select_drivers(elab: &mut ElaboratedModule, include: impl F
         .filter(|(n, v)| {
             include(n) && v.iter().any(|s| s.2)
                 && (pulled(n)
+                    || strength_driver_nets.contains(n.as_str())
                     || v.iter()
                         .enumerate()
                         .any(|(i, a)| v[i + 1..].iter().any(|b| a.0 <= b.1 && b.0 <= a.1)))

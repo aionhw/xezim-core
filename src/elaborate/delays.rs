@@ -1079,14 +1079,14 @@ pub(super) fn net_decl_assign_delay(
 /// declaration, the delay is part of the continuous assignment and is not a
 /// net delay", so a declarator with an initializer has none (its delay rides
 /// on that assignment; see `net_decl_assign_delay`). None as well for an
-/// all-zero delay and for an array of nets.
+/// all-zero delay.
 pub(super) fn net_delay_of(
     decl: &crate::ast::decl::NetDeclarator,
     nd: &crate::ast::decl::NetDeclaration,
     params: &HashMap<String, Value>,
 ) -> Option<(u64, Option<u64>, Option<u64>, Option<DelayExpressions>)> {
     nd.delay()?;
-    if decl.init.is_some() || !decl.dimensions.is_empty() {
+    if decl.init.is_some() {
         return None;
     }
     let (rise, fall, off, exprs) = net_decl_assign_delay(nd, params);
