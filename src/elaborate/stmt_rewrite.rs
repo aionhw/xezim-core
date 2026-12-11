@@ -929,6 +929,25 @@ fn rewrite_disable(
     out
 }
 
+/// §17.2: the edge and the expression of a checker event actual written as
+/// `posedge x`, `negedge x` or `edge x`, which the instance carries as a
+/// marker call.
+fn edge_marker(e: &Expression) -> Option<(Edge, &Expression)> {
+    let ExprKind::SystemCall { name, args } = &e.kind else {
+        return None;
+    };
+    let [inner] = args.as_slice() else {
+        return None;
+    };
+    let edge = match name.as_str() {
+        "$__posedge" => Edge::Posedge,
+        "$__negedge" => Edge::Negedge,
+        "$__edge" => Edge::Edge,
+        _ => return None,
+    };
+    Some((edge, inner))
+}
+
 fn rewrite_event_control(
     ev: &EventControl,
     prefix: &str,
@@ -938,6 +957,19 @@ fn rewrite_event_control(
 ) -> EventControl {
     match ev {
         EventControl::Identifier(id) => {
+            // §17.2: a checker event formal bound to an edge actual
+            // (`ck c(posedge clk, a)`) carries the edge as a marker call, and
+            // `always_ff @formal` waits for that edge on the actual's
+            // expression. A bare name would keep the checker-local formal,
+            // which is no signal, and the block never ran.
+            if let Some((edge, inner)) = port_map.get(&id.name).and_then(edge_marker) {
+                return EventControl::EventExpr(vec![EventExpr {
+                    edge: Some(edge),
+                    expr: inner.clone(),
+                    iff: None,
+                    span: id.span,
+                }]);
+            }
             let name = if let Some(mapped) = port_map.get(&id.name) {
                 whole_net_ident_name(mapped).unwrap_or_else(|| id.name.clone())
             } else if local_names.contains(&id.name) {
@@ -950,24 +982,40 @@ fn rewrite_event_control(
                 span: id.span,
             })
         }
-        EventControl::HierIdentifier(expr) => EventControl::HierIdentifier(rewrite_expr(
-            expr,
-            prefix,
-            port_map,
-            local_names,
-            interface_map,
-        )),
+        EventControl::HierIdentifier(expr) => {
+            let rewritten = rewrite_expr(expr, prefix, port_map, local_names, interface_map);
+            // §17.2: the same edge actual, reached as an expression.
+            match edge_marker(&rewritten) {
+                Some((edge, inner)) => EventControl::EventExpr(vec![EventExpr {
+                    edge: Some(edge),
+                    expr: inner.clone(),
+                    iff: None,
+                    span: expr.span,
+                }]),
+                None => EventControl::HierIdentifier(rewritten),
+            }
+        }
         EventControl::EventExpr(exprs) => EventControl::EventExpr(
             exprs
                 .iter()
-                .map(|e| EventExpr {
-                    edge: e.edge,
-                    expr: rewrite_expr(&e.expr, prefix, port_map, local_names, interface_map),
-                    iff: e
-                        .iff
-                        .as_ref()
-                        .map(|i| rewrite_expr(i, prefix, port_map, local_names, interface_map)),
-                    span: e.span,
+                .map(|e| {
+                    let rewritten =
+                        rewrite_expr(&e.expr, prefix, port_map, local_names, interface_map);
+                    // §17.2: the same edge actual in a parenthesized event
+                    // control (`always_ff @(formal)`, or an entry of an `or`
+                    // list) takes its edge from the marker.
+                    let (edge, expr) = match (e.edge, edge_marker(&rewritten)) {
+                        (None, Some((edge, inner))) => (Some(edge), inner.clone()),
+                        _ => (e.edge, rewritten),
+                    };
+                    EventExpr {
+                        edge,
+                        expr,
+                        iff: e.iff.as_ref().map(|i| {
+                            rewrite_expr(i, prefix, port_map, local_names, interface_map)
+                        }),
+                        span: e.span,
+                    }
                 })
                 .collect(),
         ),
