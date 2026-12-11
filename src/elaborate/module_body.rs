@@ -5335,10 +5335,10 @@ pub fn elaborate_module_with_defs(
         out
     };
     for ib in &elab.initial_blocks {
-        validate_stmt_idents(&ib.stmt, &elab, &mut block_labels.clone())?;
+        validate_stmt_idents(&ib.stmt, &elab, &mut block_labels.clone(), &mut HashSet::default())?;
     }
     for ab in &elab.always_blocks {
-        validate_stmt_idents(&ab.stmt, &elab, &mut block_labels.clone())?;
+        validate_stmt_idents(&ab.stmt, &elab, &mut block_labels.clone(), &mut HashSet::default())?;
     }
     for ca in &elab.continuous_assigns {
         validate_expr_idents(&ca.lhs_expr(), &elab, &HashSet::default())?;

@@ -1,5 +1,66 @@
 use super::*;
 
+/// §9.4.2.1 / §15.5 (#1717): an event-control expression that names a WHOLE
+/// unpacked aggregate (array or non-packed struct). Returns the offending
+/// name; `None` when the expression is singular (scalar/vector/packed), or is
+/// indexed/selected down to a singular element (`arr[i]`, `mem[j].f`), or
+/// names something other than a local signal.
+fn singular_violation(e: &Expression, elab: &ElaboratedModule) -> Option<String> {
+    use crate::ast::expr::ExprKind;
+    let ExprKind::Ident(hier) = &e.kind else { return None; };
+    if hier.path.len() != 1 {
+        return None;
+    }
+    let seg = &hier.path[0];
+    // Indexing/part-selecting an array (or a packed-struct member select) names
+    // a singular element, not the aggregate itself.
+    if !seg.selects.is_empty() {
+        return None;
+    }
+    let name = &seg.name.name;
+    // An UNPACKED array.
+    if elab.unpacked_decl_dims.contains_key(name) {
+        return Some(name.clone());
+    }
+    // An UNPACKED struct/union variable (distinct from a packed one, which is
+    // singular). `sab.a` and other selected members are handled above (they
+    // carry selects or resolve as scalar member signals). Follow typedef
+    // references to the underlying struct.
+    if elab.struct_members.contains_key(name)
+        && let Some(ty) = elab.var_decl_types.get(name)
+    {
+        let mut cur = ty;
+        loop {
+            match cur {
+                crate::ast::types::DataType::Struct(su) => {
+                    if !su.packed {
+                        return Some(name.clone());
+                    }
+                    break;
+                }
+                crate::ast::types::DataType::TypeReference { name: tn, .. } => {
+                    let key = if tn.scopes.is_empty() {
+                        tn.name.name.clone()
+                    } else {
+                        tn.scopes
+                            .iter()
+                            .map(|s| s.name.name.as_str())
+                            .chain(std::iter::once(tn.name.name.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("::")
+                    };
+                    match elab.typedef_types.get(&key) {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
 /// Names bound by a §12.6 pattern's `.v` sub-patterns.
 pub(super) fn collect_pattern_bindings(p: &crate::ast::stmt::Pattern, out: &mut Vec<String>) {
     use crate::ast::stmt::Pattern as P;
@@ -86,6 +147,7 @@ pub(super) fn validate_stmt_idents(
     stmt: &Statement,
     elab: &ElaboratedModule,
     locals: &mut HashSet<String>,
+    consts: &mut HashSet<String>,
 ) -> Result<(), String> {
     match &stmt.kind {
         StatementKind::BlockingAssign { lvalue, rvalue }
@@ -104,6 +166,13 @@ pub(super) fn validate_stmt_idents(
                     )
                 };
                 if let Some(n) = name {
+                    // §6.20.2/§6.20.3: a block-scope `parameter` /
+                    // `localparam` (a `ParamDecl`) is a constant — writing to
+                    // it is illegal (LRM §6.20.1). Module-level constants
+                    // (`elab.signals[].is_const`) are checked below.
+                    if consts.contains(&n) {
+                        return Err(format!("Illegal write to constant identifier '{}'", n));
+                    }
                     if let Some(sig) = elab.signals.get(&n) {
                         if sig.is_const && !elab.const_decl_inits.contains(&n) {
                             return Err(format!("Illegal write to constant identifier '{}'", n));
@@ -158,13 +227,13 @@ pub(super) fn validate_stmt_idents(
                 .filter(|b| locals.insert((*b).clone()))
                 .cloned()
                 .collect();
-            let r = validate_stmt_idents(then_stmt, elab, locals);
+            let r = validate_stmt_idents(then_stmt, elab, locals, consts);
             for b in fresh {
                 locals.remove(&b);
             }
             r?;
             if let Some(eb) = else_stmt {
-                validate_stmt_idents(eb, elab, locals)?;
+                validate_stmt_idents(eb, elab, locals, consts)?;
             }
         }
         StatementKind::Case { expr, items, .. } => {
@@ -188,7 +257,7 @@ pub(super) fn validate_stmt_idents(
                 if let Some(g) = &item.guard {
                     validate_expr_idents(g, elab, locals)?;
                 }
-                let r = validate_stmt_idents(&item.stmt, elab, locals);
+                let r = validate_stmt_idents(&item.stmt, elab, locals, consts);
                 for b in fresh {
                     locals.remove(&b);
                 }
@@ -225,7 +294,7 @@ pub(super) fn validate_stmt_idents(
             for s in step {
                 validate_expr_idents(s, elab, locals)?;
             }
-            validate_stmt_idents(body, elab, locals)?;
+            validate_stmt_idents(body, elab, locals, consts)?;
             for n in for_locals {
                 locals.remove(&n);
             }
@@ -238,36 +307,63 @@ pub(super) fn validate_stmt_idents(
                     foreach_locals.push(id.name.clone());
                 }
             }
-            validate_stmt_idents(body, elab, locals)?;
+            validate_stmt_idents(body, elab, locals, consts)?;
             for n in foreach_locals {
                 locals.remove(&n);
             }
         }
         StatementKind::While { condition, body } | StatementKind::DoWhile { body, condition } => {
             validate_expr_idents(condition, elab, locals)?;
-            validate_stmt_idents(body, elab, locals)?;
+            validate_stmt_idents(body, elab, locals, consts)?;
         }
         StatementKind::Repeat { count, body } => {
             validate_expr_idents(count, elab, locals)?;
-            validate_stmt_idents(body, elab, locals)?;
+            validate_stmt_idents(body, elab, locals, consts)?;
         }
-        StatementKind::Forever { body } => validate_stmt_idents(body, elab, locals)?,
+        StatementKind::Forever { body } => validate_stmt_idents(body, elab, locals, consts)?,
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-            for s in stmts {
-                validate_stmt_idents(s, elab, locals)?;
+            // §6.20.1: a block-scope `parameter`/`localparam` is scoped to the
+            // block that declares it. Restore the parent's const set when the
+            // block exits so a sibling block's same-named non-const variable is
+            // not refused as a write target.
+            let added: Vec<String> = stmts
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    StatementKind::ParamDecl { declarators, .. } => {
+                        let names: Vec<String> =
+                            declarators.iter().map(|d| d.name.name.clone()).collect();
+                        let fresh: Vec<String> = names
+                            .into_iter()
+                            .filter(|n| consts.insert(n.clone()))
+                            .collect();
+                        Some(fresh)
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let r: Result<(), String> = (|| {
+                for s in stmts {
+                    validate_stmt_idents(s, elab, locals, consts)?;
+                }
+                Ok(())
+            })();
+            for n in added {
+                consts.remove(&n);
             }
+            r?;
         }
         StatementKind::TimingControl { control, stmt } => {
             match control {
                 TimingControl::Delay(e) => validate_expr_idents(e, elab, locals)?,
                 TimingControl::Event(ev) => validate_event_idents(ev, elab, locals)?,
             }
-            validate_stmt_idents(stmt, elab, locals)?;
+            validate_stmt_idents(stmt, elab, locals, consts)?;
         }
         StatementKind::Expr(e) => validate_expr_idents(e, elab, locals)?,
         StatementKind::Wait { condition, stmt } => {
             validate_expr_idents(condition, elab, locals)?;
-            validate_stmt_idents(stmt, elab, locals)?;
+            validate_stmt_idents(stmt, elab, locals, consts)?;
         }
         StatementKind::Assertion(a) => {
             validate_expr_idents(&a.expr, elab, locals)?;
@@ -300,7 +396,7 @@ pub(super) fn validate_stmt_idents(
                         ));
                     }
                 }
-                validate_stmt_idents(action, elab, locals)?;
+                validate_stmt_idents(action, elab, locals, consts)?;
             }
         }
         StatementKind::Return(Some(expr)) => {
@@ -308,11 +404,17 @@ pub(super) fn validate_stmt_idents(
         }
         StatementKind::VarDecl { declarators, .. }
         | StatementKind::ParamDecl { declarators, .. } => {
+            let is_param = matches!(&stmt.kind, StatementKind::ParamDecl { .. });
             for d in declarators {
                 if let Some(init) = &d.init {
                     validate_expr_idents(init, elab, locals)?;
                 }
                 locals.insert(d.name.name.clone());
+                // §6.20.1: block-scope `parameter` / `localparam` is a
+                // constant — record it so an assignment to it is rejected.
+                if is_param {
+                    consts.insert(d.name.name.clone());
+                }
             }
         }
         // §6.18: a block-local typedef introduces a type name later statements
@@ -877,6 +979,23 @@ fn validate_event_idents(
                         }
                     }
                 }
+                // §9.4.2.1 / §15.5 (#1717): an event-control EXPRESSION must
+                // name a singular (scalar, vector, or packed) value — not an
+                // unpacked aggregate. `@(arr)` where `arr` is an unpacked
+                // array is an error (reference: "Event expressions must
+                // result in a singular type"); `@(arr[i])` (an element) is
+                // fine because the element is singular.
+                if let Some(unpacked) = singular_violation(&ee.expr, elab) {
+                    return Err(span_error(
+                        elab,
+                        ee.expr.span,
+                        &format!(
+                            "Event expression must result in a singular type, but '{}' is an \
+                             unpacked array or struct",
+                            unpacked
+                        ),
+                    ));
+                }
                 validate_expr_idents(&ee.expr, elab, locals)?;
             }
         }
@@ -914,6 +1033,20 @@ fn validate_event_idents(
                 ));
             }
         EventControl::HierIdentifier(e) => validate_expr_idents(e, elab, locals)?,
+        // §9.4.2.1 (§15.5, #1717): a bare `@(unpacked_array_name)` — parsed as
+        // an Identifier event, not an EventExpr — must be rejected as not
+        // singular.
+        EventControl::Identifier(id) if elab.unpacked_decl_dims.contains_key(&id.name) => {
+            return Err(span_error(
+                elab,
+                id.span,
+                &format!(
+                    "Event expression must result in a singular type, but '{}' is an \
+                     unpacked array or struct",
+                    id.name
+                ),
+            ));
+        }
         _ => {}
     }
     Ok(())
