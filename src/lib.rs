@@ -404,7 +404,10 @@ pub use value::Value;
 ///         v0x87: instance-array port actuals split per element through typedef'd packed and
 ///         unpacked shapes, and non-ANSI port lists take their declared widths (§7.4, §23.2.2.1,
 ///         §23.3.2, §23.3.3.5, #1940).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x87";
+///         v0x88: `$bits` of a concatenation of struct-port members, of an element or
+///         part-select of a packed member and of a member of an array element folds in a
+///         submodule's localparam; it was 0 (§7.4.5, §11.4.12, §20.6.2).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x88";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
