@@ -112,6 +112,23 @@ fn lvalue_write_spans(
                     out.push((n, Some((i, i))));
                 }
             }
+            // §6.5: an unpacked ARRAY element `arr[i]` is a write of the
+            // element's bit range within the single `arr` signal, so two
+            // continuous/procedural writes of the same element conflict but
+            // writes of disjoint elements do not. Overlap is judged on the
+            // LSB offset of the element within the array's packed layout.
+            if let Some(n) = simple_lhs_name(expr) {
+                if let Some(&(lo, hi, width)) = elab.arrays.get(&n)
+                    && let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters))
+                {
+                    let (first, last) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                    if i >= first && i <= last {
+                        let ordinal = if lo <= hi { i - lo } else { lo - i };
+                        let off = (ordinal as u64).saturating_mul(width as u64) as i64;
+                        out.push((n, Some((off, off + width as i64 - 1))));
+                    }
+                }
+            }
         }
         ExprKind::RangeSelect {
             expr,
@@ -131,6 +148,32 @@ fn lvalue_write_spans(
                     };
                     if let Some(span) = span {
                         out.push((n, Some(span)));
+                    }
+                }
+            }
+        }
+        // §6.5: a packed-struct member `s.m` and a packed-array element
+        // `p[i]` are writes of the member/element's bit range within the
+        // enclosing `s`/`p` signal (the member and element are packed into
+        // the parent's storage), so overlapping writes of the same member or
+        // element conflict while disjoint members do not.
+        ExprKind::MemberAccess { expr, member } => {
+            if let Some(base) = simple_lhs_name(expr) {
+                // Packed struct: the member's bit offset within `base`.
+                if let Some(fields) = elab.packed_struct_fields.get(&base) {
+                    if let Some((_, off, width)) =
+                        fields.iter().find(|(n, _, _)| n == member.name.as_str())
+                    {
+                        let off = *off as i64;
+                        out.push((base, Some((off, off + *width as i64 - 1))));
+                    }
+                } else if let Some(names) = elab.struct_members.get(&base) {
+                    // Unpacked struct: each member is an independent unit, so
+                    // use the member's declaration ordinal as the overlap
+                    // discriminator — the same member overlaps itself, distinct
+                    // members (and bits) never do.
+                    if let Some(i) = names.iter().position(|m| m == member.name.as_str()) {
+                        out.push((base, Some((i as i64, i as i64))));
                     }
                 }
             }
@@ -217,7 +260,39 @@ pub(super) fn validate_driver_conflicts(
     module: Definition,
     all_defs: Option<&HashMap<String, Definition>>,
 ) -> Result<(), String> {
-    let is_var = |n: &str| elab.signals.contains_key(n) && !elab.nets.contains(n);
+    // A container (unpacked array / struct) is registered in BOTH `signals`
+    // and `nets` by the flattening machinery, so `!nets.contains(n)` alone
+    // would classify a VARIABLE array/struct as a net and skip the §6.5
+    // one-driver rule that a `logic arr[0:1]` element is still subject to.
+    // A real net has a declared type that resolves to `Implicit` (the
+    // ``wire`` style); a variable (`logic`/`reg`/`bit`/...) array resolves to
+    // an `IntegerVector`/variable type and must enforce the rule.
+    let decl_type_is_net = |n: &str| -> bool {
+        // Reachable only when `nets.contains(n)` (a plain variable that never
+        // entered `nets` is handled by the `!nets` path). Classify whether a
+        // net-tracked container is a genuine NET or a §6.5 variable that the
+        // continuous-assignment machinery staged as an implicit "net"
+        // container (`create_implicit_nets`):
+        //  - a net with no recorded declared type is an implicit net -> net;
+        //  - ``wire``/„tri“ style built-in type -> net;
+        //  - a user-defined nettype declared type (`enet n;`, `lwr a[2];`)
+        //    -> net, whether genuine or staged;
+        //  - any other declared (variable) type is a net only if it was
+        //    genuinely declared as one (`wire logic wl;`) and NOT staged as
+        //    an implicit container (`logic arr[0:1]` IS staged -> variable).
+        match elab.var_decl_types.get(n) {
+            None => true,
+            Some(DataType::Implicit { .. }) => true,
+            Some(DataType::TypeReference { name, .. }) => {
+                elab.nettype_resolvers.contains_key(&name.qualified())
+            }
+            Some(_) => !elab.implicit_nets.contains(n),
+        }
+    };
+    let is_var = |n: &str| {
+        elab.signals.contains_key(n)
+            && (!elab.nets.contains(n) || !decl_type_is_net(n))
+    };
     // (writer index, kind, span) per variable.
     let mut writers: HashMap<String, Vec<(usize, WriterKind, Option<(i64, i64)>)>> =
         HashMap::default();
