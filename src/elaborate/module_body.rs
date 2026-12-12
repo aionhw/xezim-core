@@ -4786,10 +4786,93 @@ pub fn elaborate_module_with_defs(
                     );
                 }
                 let Ok(names) = alias_term_names(terms) else {
-                    return Err(
-                        "alias operands must be plain nets (IEEE 1800-2017 \u{00a7}10.11)"
-                            .to_string(),
+                    // §10.11 `constant_select` / ``{ }`` concat operand: a
+                    // bit-overlay alias. Every term must be a same-width,
+                    // distinct-base slice group; the reference simulators
+                    // accept these (byte_swap / byte_rip in §10.11), so a
+                    // valid statement is recorded as a slice group, and only
+                    // an unsupported term is rejected as "not a plain net".
+                    let mut groups_slices: Vec<Vec<(String, i64, u64)>> =
+                        Vec::with_capacity(terms.len());
+                    for t in terms {
+                        match alias_term_slices(&elab, t) {
+                            Ok(sl) => groups_slices.push(sl),
+                            Err(()) => {
+                                return Err(
+                                    "alias operands must be plain nets (IEEE 1800-2017 \u{00a7}10.11)"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    // §10.11: every operand overlays the same bits, so the
+                    // total width must agree. A bare net's width is its whole
+                    // width; a slice's is the slice width.
+                    if groups_slices.len() < 2 {
+                        return Err(
+                            "an alias statement requires at least two net operands (IEEE 1800-2017 \u{00a7}10.11)"
+                                .to_string(),
+                        );
+                    }
+                    let w0: u64 = groups_slices[0].iter().map(|s| s.2).sum();
+                    for g in &groups_slices[1..] {
+                        let w: u64 = g.iter().map(|s| s.2).sum();
+                        if w != w0 {
+                            return Err(format!(
+                                "alias operands must have identical widths (one has {} bits, another {} bits) — IEEE 1800-2017 \u{00a7}10.11",
+                                w0, w
+                            ));
+                        }
+                    }
+                    // §10.11: only NETS may be aliased — a variable operand
+                    // is illegal; a base that is already a declared variable
+                    // (in `signals`) but not a net is rejected.
+                    for g in &groups_slices {
+                        for (n, _, _) in g {
+                            if elab.signals.contains_key(n.as_str())
+                                && !elab.nets.contains(n.as_str())
+                            {
+                                return Err(format!(
+                                    "'{}' is not allowed in an alias statement (only nets may be aliased) — IEEE 1800-2017 \u{00a7}10.11",
+                                    n
+                                ));
+                            }
+                        }
+                    }
+                    // §10.11: aliasing a net to itself is illegal. A base
+                    // net that appears in TWO different operands makes the
+                    // net a member of itself (the reference rejects
+                    // `alias a[1:0] = a[3:2]`). A base repeated within ONE
+                    // operand (a concat like ``{a[1:0], a[3:2]}``) is fine.
+                    let mut base_ops: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::new();
+                    for g in &groups_slices {
+                        let mut seen_this_op: std::collections::HashSet<&str> =
+                            std::collections::HashSet::new();
+                        for (n, _, _) in g {
+                            if seen_this_op.insert(n.as_str()) {
+                                *base_ops.entry(n.clone()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    if let Some((self_net, _)) = base_ops.iter().find(|(_, c)| **c > 1) {
+                        return Err(format!(
+                            "aliasing a net to itself is not allowed ('{}') — IEEE 1800-2017 \u{00a7}10.11",
+                            self_net
+                        ));
+                    }
+                    // The overlay's canonical home: the first operand's first
+                    // slice (its lowest-address byte of the overlay). Base
+                    // nets stay in their own slices; the runtime overlays.
+                    let canon = (
+                        groups_slices[0][0].0.clone(),
+                        groups_slices[0][0].1,
                     );
+                    elab.alias_slice_groups.push(AliasSliceGroup {
+                        operands: groups_slices,
+                        canon,
+                    });
+                    continue;
                 };
                 if names.len() != terms.len() {
                     return Err(

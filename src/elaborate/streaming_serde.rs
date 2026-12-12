@@ -317,6 +317,7 @@ impl Serialize for ElaboratedModule {
             elided_port_count,
             elided_port_leaves,
             alias_pairs,
+            alias_slice_groups,
             alias_groups,
             selected_port_connections: _,
             alias_canon,
@@ -495,6 +496,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("elided_port_count", elided_port_count)?;
         st.serialize_field("elided_port_leaves", elided_port_leaves)?;
         st.serialize_field("alias_pairs", alias_pairs)?;
+        st.serialize_field("alias_slice_groups", alias_slice_groups)?;
         st.serialize_field("alias_groups", alias_groups)?;
         st.serialize_field("alias_canon", alias_canon)?;
         st.serialize_field("net_port_merges", net_port_merges)?;

@@ -134,7 +134,8 @@ pub use sv_parser::{self, ParseResult, ast, diagnostics, lexer, parse, preproces
 pub use value::Value;
 
 /// Magic bytes identifying a xezim compiled artifact.
-/// Version byte: \x20 = \x1f + ContinuousAssignment.origin (source span
+/// Version byte: \x21 = \x20 + ElaboratedModule.alias_slice_groups
+/// (§10.11 bit-overlay select/concat aliases, item 10); \x20 = \x1f + ContinuousAssignment.origin (source span
 /// and scope of an `assign` or net declaration assignment, for code
 /// coverage); \x1f = \x1e + PackageItem::Covergroup (package and
 /// file-scope covergroups, §19.3), CoverBin.array_size, TransStep transitions,
@@ -403,7 +404,7 @@ pub use value::Value;
 ///         parameter bounding a dimension fold at elaboration (§7.2.1, §11.5.1, §13.4.3, #341).
 ///         v0x87: ElaboratedModule.net_types — the declared §6.6.2 built-in net type of every
 ///         net, added to enforce the §10.11 net-alias type-compatibility rule.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x87";
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x88";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -4656,6 +4657,10 @@ fn parse_and_elaborate(
     // drivers resolve together and every read of any of them sees the
     // resolved value.
     elaborate::unify_alias_nets(&mut elab)?;
+    // §10.11 bit-overlay aliases (constant_select / concat members): partition
+    // participating nets into cells, reassemble them and retarget their
+    // drivers so aliased bits share one wire.
+    elaborate::apply_alias_overlays(&mut elab);
     // §6.6.1: a net with several continuous drivers resolves them all.
     elaborate::resolve_multi_driver_nets(&mut elab);
     elab_phase("net delays and multi-driver nets", &mut phase_t);
