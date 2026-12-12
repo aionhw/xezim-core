@@ -350,9 +350,19 @@ pub(super) fn genvar_hidden(bound: Bound) -> bool {
         && GEN_RENAME_TLS.with(|g| g.borrow().last().is_some_and(|f| !f.genvar.is_empty()))
 }
 
-/// Whether a process local's type is being renamed (`local_type_takes`).
+/// Whether a process local's type is being renamed (`local_type_takes`)
+/// or takes the genvar of the iteration being substituted.
 pub(super) fn gen_renames_local_types(prefix: &str) -> bool {
-    prefix.is_empty() && GEN_RENAME_TLS.with(|g| g.borrow().last().is_some_and(|f| f.local_kinds))
+    // §27.4: an iteration's genvar is a localparam of the block, so a
+    // process local's type and dimensions (`bit [k-1:0] a;`) take its value
+    // as the block's own parameters do; they kept the bare genvar, which
+    // resolved to nothing and left the local 1 bit wide.
+    prefix.is_empty()
+        && GEN_RENAME_TLS.with(|g| {
+            g.borrow()
+                .last()
+                .is_some_and(|f| f.local_kinds || !f.genvar.is_empty())
+        })
 }
 
 /// `f` with the rename taking only the kinds `part` takes.
