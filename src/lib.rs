@@ -404,7 +404,9 @@ pub use value::Value;
 ///         v0x87: instance-array port actuals split per element through typedef'd packed and
 ///         unpacked shapes, and non-ANSI port lists take their declared widths (§7.4, §23.2.2.1,
 ///         §23.3.2, §23.3.3.5, #1940).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x87";
+///         v0x88: a package or $unit typedef folds its parameters at their declared width, so
+///         an enum member `{16'h6e5d, F0}` of a 16-bit `F0` is 32 bits (§6.20.2, §11.4.12).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x88";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
