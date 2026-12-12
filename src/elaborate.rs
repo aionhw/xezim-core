@@ -32,7 +32,7 @@ mod module_class_scope;
 mod net_drivers;
 use net_drivers::{cont_assign_has_own_delay, cont_assign_net_span, fixed_net_cell};
 pub use net_drivers::{
-    apply_net_delays, continuous_assign_delay_select, resolve_bidirectional_switches,
+    apply_alias_overlays, apply_net_delays, continuous_assign_delay_select, resolve_bidirectional_switches,
     resolve_multi_driver_nets, unify_alias_nets,
 };
 mod param_prefix_index;
@@ -1057,6 +1057,18 @@ pub struct Signal {
     pub value: SignalValue,
     /// Name of the data type (e.g. class name).
     pub type_name: Option<SharedName>,
+}
+
+/// §10.11 bit-overlay alias group (`constant_select`/``{ }`` concat members).
+/// Serialized inside `alias_slice_groups`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AliasSliceGroup {
+    /// Each operand -> its ordered (flat base net, LSB offset, width) slices.
+    pub operands: Vec<Vec<(String, i64, u64)>>,
+    /// Canonical (flat base net, LSB offset) of the group: the overlay's
+    /// physical home. Bit `k` of every operand is the same wire as bit `k`
+    /// of the canonical slice at this location.
+    pub canon: (String, i64),
 }
 
 /// §28.12: one driver of a net whose drivers carry drive strengths, kept so
@@ -3313,6 +3325,12 @@ pub struct ElaboratedModule {
     /// placeholder (1-bit z) signal from the first definitely-typed formal.
     #[serde(default)]
     pub interconnect_nets: HashSet<String>,
+    /// Declared built-in net type of every net, by name (§6.6.2). Used to
+    /// enforce §10.11's type-compatibility rule — `wire` and `tri` are
+    /// distinct types even though they resolve identically, so an
+    /// `alias wand = wire` (or `tri = wire`) statement is illegal.
+    #[serde(default)]
+    pub net_types: HashMap<String, NetType>,
     /// §6.6.8: per-element shape `(width, is_real, type_name)` adopted by an
     /// `interconnect` unpacked array element (`iBus[1]`) from the typed port
     /// bound to it, keeping heterogeneous elements independent.
@@ -3528,6 +3546,16 @@ pub struct ElaboratedModule {
     /// the names share ONE storage slot.
     #[serde(default)]
     pub alias_pairs: Vec<(String, String)>,
+    /// §10.11 bit-overlay aliases (`constant_select`/``{ }`` concat members).
+    /// A whole-net alias where every operand is a bare net stays in
+    /// `alias_pairs`/`alias_groups`; a statement with ANY select or concat
+    /// operand is recorded here instead. Each group stores every operand as
+    /// its ordered (flat base net, LSB offset, width) slice list (concat
+    /// left-to-right), so bit `k` of every operand overlays the same physical
+    /// wire bits as bit `k` of every other operand (§10.11: "bit overlay rules
+    /// are the same as for a packed union").
+    #[serde(default)]
+    pub alias_slice_groups: Vec<AliasSliceGroup>,
     /// §10.11 `alias` net unification, collected as GROUPS: every name an
     /// alias statement names is ONE physical net. The groups are cumulative
     /// ("The same nets can appear in multiple alias statements. The effects
@@ -3873,6 +3901,7 @@ impl ElaboratedModule {
             nets: Default::default(),
             implicit_nets: HashSet::default(),
             interconnect_nets: HashSet::default(),
+            net_types: HashMap::default(),
             interconnect_elem_types: HashMap::default(),
             elab_diagnostics: Vec::new(),
             instances: Vec::new(),
@@ -3913,6 +3942,7 @@ impl ElaboratedModule {
             elided_port_count: 0,
             elided_port_leaves: HashSet::default(),
             alias_pairs: Vec::new(),
+            alias_slice_groups: Vec::new(),
             alias_groups: Vec::new(),
             selected_port_connections: Vec::new(),
             alias_canon: HashMap::default(),

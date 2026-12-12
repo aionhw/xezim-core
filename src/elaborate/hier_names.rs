@@ -130,6 +130,121 @@ pub(super) fn alias_term_names(terms: &[Expression]) -> Result<Vec<String>, ()> 
     Ok(names)
 }
 
+/// §10.11 `constant_select` / ``{ }`` member resolution for an alias
+/// operand. Returns the operand as an ordered list of
+/// `(flat base net name, LSB bit offset, width)` slices in
+/// concat-left-to-right (MSB-first) order, exactly the packed value a
+/// `{...}` term forms. A bare whole net is a single full-width slice at
+/// offset 0. The bits of the operand are the concat of these slices, so the
+/// operand's total width is the sum of the slice widths.
+///
+/// Only a constant select of a planar packed net, a whole net, or a (nested)
+/// concatenation of those is accepted. Variables, hierarchical references,
+/// unpacked-array element selects, assignment patterns and dynamic selects
+/// are rejected (matching the reference simulators' rejection per §10.11's
+/// `constant_select` and the "variables cannot be aliased" rule). Returns
+/// `Err(())` for an unsupported term.
+pub(super) fn alias_term_slices(
+    elab: &ElaboratedModule,
+    term: &Expression,
+) -> Result<Vec<(String, i64, u64)>, ()> {
+    let mut out = Vec::new();
+    collect_alias_slices(elab, term, &mut out)?;
+    if out.is_empty() {
+        return Err(());
+    }
+    Ok(out)
+}
+
+fn collect_alias_slices(
+    elab: &ElaboratedModule,
+    expr: &Expression,
+    out: &mut Vec<(String, i64, u64)>,
+) -> Result<(), ()> {
+    match &expr.kind {
+        ExprKind::Ident(h) if h.path.iter().all(|p| p.selects.is_empty()) => {
+            // A whole net. Must be a plain, non-hierarchical net name.
+            if h.path.len() != 1 {
+                return Err(());
+            }
+            let flat = h.path[0].name.name.as_str();
+            let width = match elab.signals.get(flat) {
+                Some(s) if s.width > 0 => s.width,
+                _ => return Err(()),
+            };
+            let n = flat.to_owned();
+            if !is_net_name(elab, &n) {
+                return Err(());
+            }
+            out.push((n, 0, width as u64));
+            Ok(())
+        }
+        ExprKind::Index { expr: base, index } => {
+            // Constant bit-select of a planar packed net: slice (net, i, 1).
+            let i = const_eval_i64_with_params(index, None).ok_or(())?;
+            let (flat, width) = packed_net_base(elab, base).ok_or(())?;
+            if width == 1 && i == 0 {
+                out.push((flat, 0, 1));
+            } else {
+                if i < 0 || i as u64 >= width as u64 {
+                    return Err(());
+                }
+                out.push((flat, i, 1));
+            }
+            Ok(())
+        }
+        ExprKind::RangeSelect {
+            expr: base,
+            left,
+            right,
+            kind,
+        } => {
+            let (flat, width) = packed_net_base(elab, base).ok_or(())?;
+            let l = const_eval_i64_with_params(left, None).ok_or(())?;
+            let r = const_eval_i64_with_params(right, None).ok_or(())?;
+            let (lo, hi) = match kind {
+                RangeKind::Constant => (l.min(r), l.max(r)),
+                RangeKind::IndexedUp if r > 0 => (l, l + r - 1),
+                RangeKind::IndexedDown if r > 0 => (l - r + 1, l),
+                _ => return Err(()),
+            };
+            if lo < 0 || hi >= width as i64 || hi < lo {
+                return Err(());
+            }
+            out.push((flat, lo, (hi - lo + 1) as u64));
+            Ok(())
+        }
+        ExprKind::Concatenation(parts) => {
+            for p in parts {
+                collect_alias_slices(elab, p, out)?;
+            }
+            Ok(())
+        }
+        _ => Err(()),
+    }
+}
+
+/// The flat name and bit-width of a constant-selected base that is a planar
+/// packed net (not an unpacked array element, not a variable). Returns
+/// `None` when the base is not an eligible plain net.
+fn packed_net_base(elab: &ElaboratedModule, base: &Expression) -> Option<(String, i64)> {
+    let ExprKind::Ident(h) = &base.kind else {
+        return None;
+    };
+    if h.path.len() != 1 || !h.path[0].selects.is_empty() {
+        return None;
+    }
+    let flat = h.path[0].name.name.as_str();
+    let sig = elab.signals.get(flat)?;
+    if !elab.nets.contains(flat) {
+        return None;
+    }
+    if elab.arrays.contains_key(flat) {
+        return None;
+    }
+    Some((flat.to_owned(), sig.width as i64))
+}
+
 pub(super) fn make_ident_expr(name: &str) -> Expression {
     Expression::new(
         ExprKind::Ident(HierarchicalIdentifier {
