@@ -1157,7 +1157,12 @@ pub(super) fn elaborate_items(
                                     promote_implicit_real: false,
                                     narrow_implicit_string_lit: false,
                                     force_signed_on_override: false,
-                                    eval_packed_aggregate: false,
+                                    // §27.5, §10.9.1: a generate block's
+                                    // localparam packs an assignment pattern
+                                    // (`'{3'd3, 3'd2, 3'd1, 3'd0}`) by its
+                                    // declared packed type, as the module
+                                    // body does; the scalar path read it 0.
+                                    eval_packed_aggregate: true,
                                     require_known_idents: false,
                                     signed_from_pkg_helper: false,
                                 },
