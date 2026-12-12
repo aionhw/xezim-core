@@ -156,6 +156,9 @@ struct ClassInfo {
     /// ua_t[3];`). Every reference is replaced by this type (see
     /// `inline_type`, `splice_unpacked`).
     inline: HashMap<String, (DataType, Vec<UnpackedDimension>)>,
+    /// Imports written in the class body, which its out-of-block method
+    /// bodies see as its in-class ones do.
+    imports: Vec<ImportDeclaration>,
 }
 
 /// One `#(...)` header parameter of a class.
@@ -252,6 +255,7 @@ fn record_class(
             ClassItem::Nettype(nd) => {
                 ci.types.insert(nd.name.name.clone());
             }
+            ClassItem::Import(imp) => ci.imports.push(imp.clone()),
             ClassItem::Class(nc) => {
                 ci.types.insert(nc.name.name.clone());
                 let m = if cc.contains(&nc.name.name) {
@@ -3165,7 +3169,7 @@ impl Rw<'_> {
         self.frames.push(Frame::default());
         self.dtype(&mut f.return_type);
         let pushed = self.push_method_class(&f.name);
-        self.subroutine_body(&mut f.ports, &mut f.items, method);
+        self.subroutine_body(&mut f.ports, &mut f.items, method && !pushed);
         if pushed {
             self.frames.pop();
         }
@@ -3178,7 +3182,7 @@ impl Rw<'_> {
         // A nested frame for the formals, as in `function`.
         self.frames.push(Frame::default());
         let pushed = self.push_method_class(&t.name);
-        self.subroutine_body(&mut t.ports, &mut t.items, method);
+        self.subroutine_body(&mut t.ports, &mut t.items, method && !pushed);
         if pushed {
             self.frames.pop();
         }
@@ -3186,7 +3190,13 @@ impl Rw<'_> {
     }
 
     /// §8.24: the formals and body of an out-of-block method `C::f` are in
-    /// the scope of class C — push its frame for the class's type names.
+    /// the scope of class C — push its frame for the class's type names and
+    /// its own value names, as its in-class frame holds them. A name the
+    /// class neither declares nor inherits then resolves past it, through
+    /// the enclosing package's imports (§26.3), as it does in an in-class
+    /// body: `bit [BUS_DW-1:0] x;` with `BUS_DW` from `import bp::*;` is
+    /// sized by `bp::BUS_DW`, where the class frame hid every name and left
+    /// the bare `BUS_DW` unresolved (1 bit wide).
     fn push_method_class(&mut self, tn: &TypeName) -> bool {
         if tn.scopes.is_empty() {
             return false;
@@ -3196,12 +3206,18 @@ impl Rw<'_> {
             return false;
         };
         let bases = self.class_bases(&c);
-        self.frames.push(Frame {
-            inherits: true,
+        let ci = self.info.classes.get(&c);
+        let mut f = Frame {
+            inherits: ci.is_none_or(|ci| ci.base.is_some()),
             cls: Some(c),
             bases,
             ..Frame::default()
-        });
+        };
+        if let Some(ci) = ci {
+            f.values.extend(ci.values.iter().cloned());
+            ci.imports.iter().for_each(|imp| f.add_imports(imp));
+        }
+        self.frames.push(f);
         true
     }
 
@@ -3226,8 +3242,9 @@ impl Rw<'_> {
         bases
     }
 
-    /// `method`: the body of an out-of-block class method, which sees the
-    /// class's members (not tracked here) before any import.
+    /// `method`: the body of an out-of-block class method whose class is
+    /// not known here, which sees that class's members (not tracked) before
+    /// any import.
     fn subroutine_body(
         &mut self,
         ports: &mut [FunctionPort],
