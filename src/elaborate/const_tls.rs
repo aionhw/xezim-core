@@ -264,18 +264,31 @@ impl Drop for ImportScope {
 
 /// §26.3: element `index` of the array `name` (`V`, or a row `V[0]` of it)
 /// that the definition being read imports, under its package's qualified key
-/// (`p::V[0][index]`). An explicit `import p::V` names the package;
-/// otherwise exactly one of the wildcard-imported packages must declare the
-/// element. The innermost definition that imports it decides, from the one
-/// that wrote the expression outward (`ImportScope`).
+/// (`p::V[0][index]`). See `imported_item`.
 pub(super) fn imported_array_element<P: ParamLookup>(
     name: &str,
     index: i64,
     params: &P,
 ) -> Option<Value> {
     let (root, rows) = name.split_at(name.find('[').unwrap_or(name.len()));
+    imported_item(root, &format!("{rows}[{index}]"), params)
+}
+
+/// §26.3: the parameter `name` that the definition being read imports, under
+/// its package's qualified key (`p::NA`). See `imported_item`.
+pub(super) fn imported_parameter<P: ParamLookup>(name: &str, params: &P) -> Option<Value> {
+    imported_item(name, "", params)
+}
+
+/// §26.3: `root` followed by `selects` (`""`, or `[0][3]` for an array
+/// element) as the definition being read imports it, under its package's
+/// qualified key. An explicit `import p::root` names the package; otherwise
+/// exactly one of the wildcard-imported packages must declare it. The
+/// innermost definition that imports it decides, from the one that wrote the
+/// expression outward (`ImportScope`).
+fn imported_item<P: ParamLookup>(root: &str, selects: &str, params: &P) -> Option<Value> {
     let read = |pkg: &str| {
-        let key = format!("{pkg}::{root}{rows}[{index}]");
+        let key = format!("{pkg}::{root}{selects}");
         params
             .get(&key)
             .cloned()

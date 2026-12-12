@@ -245,17 +245,48 @@ pub(super) fn const_eval_user_call(
     if let Some(widths) = TYPEDEF_WIDTHS_TLS.with(|c| c.borrow().clone()) {
         shell.typedefs = TypedefTable::from_shared(widths);
     }
+    // §13.4.3, §26.3: the actuals are evaluated in the calling scope. A
+    // package parameter its definition imports (`vbits(NA)` under
+    // `import p::*`) is in an instance's map only as `p::NA` when the
+    // parent does not import `p`, so read a bare name the map lacks through
+    // the definition's imports, else from the package/$unit fallback, as a
+    // bare name is read elsewhere in the evaluator. The body below still
+    // sees only the caller's map.
+    let mut imported: HashMap<String, Value> = HashMap::default();
+    for a in args {
+        for_each_sub_expr(a, &mut |e| {
+            if let ExprKind::Ident(h) = &e.kind
+                && h.root.is_none()
+                && let [seg] = h.path.as_slice()
+                && !shell.parameters.contains_key(&seg.name.name)
+                && !imported.contains_key(&seg.name.name)
+                && let Some(v) =
+                    imported_parameter(&seg.name.name, params.unwrap_or(&shell.parameters))
+                        .or_else(|| param_fallback_get(&seg.name.name))
+            {
+                imported.insert(seg.name.name.clone(), v);
+            }
+        });
+    }
+    let actual_env = if imported.is_empty() {
+        ParamEnv::Single(&shell.parameters)
+    } else {
+        ParamEnv::Overlay {
+            base: &shell.parameters,
+            top: &imported,
+        }
+    };
     let mut argv = Vec::with_capacity(args.len());
     for a in args {
         // A pattern actual of a packed-struct formal (#680), as in a constant.
         if let Some(v) =
-            const_fn_struct_pattern_actual(fd.ports.get(argv.len()), a, Some(&shell.parameters), &shell)
+            const_fn_struct_pattern_actual(fd.ports.get(argv.len()), a, Some(&actual_env), &shell)
         {
             argv.push(v);
             continue;
         }
-        let folded = substitute_const_fn_calls(a,Some(&shell.parameters), &shell, 0)?;
-        if expr_has_call(&folded) || !is_const_expr(&folded, &shell.parameters) {
+        let folded = substitute_const_fn_calls(a, Some(&actual_env), &shell, 0)?;
+        if expr_has_call(&folded) || !is_const_expr(&folded, &actual_env) {
             return None;
         }
         // §13.4.3: actuals retain width, signedness, realness and X/Z until
@@ -263,7 +294,7 @@ pub(super) fn const_eval_user_call(
         argv.push(const_function_actual(
             fd.ports.get(argv.len()),
             &folded,
-            Some(&shell.parameters),
+            Some(&actual_env),
             &shell,
         ));
     }
