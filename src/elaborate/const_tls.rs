@@ -918,23 +918,146 @@ fn bits_from_declared_types(
         }
         return None;
     }
-    // `arr[i]` / `arr[i].member` on an unpacked array — size from the ELEMENT
-    // type. A bit-select of a packed vector is handled by the signal-table
-    // path, which knows the declaration is not an array.
-    if let ExprKind::Index { expr, .. } = &arg.kind {
-        let (base, path) = flatten_member_chain(expr)?;
-        if params.contains_key(&base) {
-            return None;
-        }
-        let dt = elem_decls.get(&base)?;
-        return member_path_width(dt, &path, params, typedefs, typedef_types, 0);
+    // §11.4.12, §20.6.2: a concatenation is as wide as its operands together
+    // (`$bits({r_i.fips, r_i.bus})` of a struct port), a replication that
+    // many times over.
+    let operands = match &arg.kind {
+        ExprKind::Concatenation(parts) => Some((parts, 1)),
+        ExprKind::Replication { count, exprs } => Some((
+            exprs,
+            u32::try_from(const_eval_i64_with_params(count, Some(params))?).ok()?,
+        )),
+        _ => None,
+    };
+    if let Some((parts, count)) = operands {
+        let one = parts.iter().try_fold(0u32, |total, part| {
+            let width = decl_select_bits(part, Some(params))
+                .and_then(|bits| u32::try_from(bits).ok())
+                .filter(|w| *w > 0)
+                .or_else(|| {
+                    bits_from_declared_types(
+                        part,
+                        decls,
+                        elem_decls,
+                        params,
+                        typedefs,
+                        typedef_types,
+                    )
+                })
+                .or_else(|| const_self_width(part, params))?;
+            total.checked_add(width)
+        })?;
+        return one.checked_mul(count).filter(|w| *w > 0);
     }
-    let (base, path) = flatten_member_chain(arg)?;
+    let (base, steps) = decl_select_chain(arg, params)?;
     if params.contains_key(&base) || typedefs.contains_key(&base) {
         return None;
     }
-    let dt = decls.get(&base)?;
-    member_path_width(dt, &path, params, typedefs, typedef_types, 0)
+    // `arr[i]`, `arr[i].member` on an unpacked array start from the ELEMENT
+    // type; `$bits(arr)` is the whole array, not modelled here.
+    let (mut dt, steps) = match (elem_decls.get(&base), steps.first()) {
+        (Some(elem), Some(DeclSelect::Element)) => (elem.clone(), &steps[1..]),
+        (Some(_), _) => return None,
+        (None, _) => (decls.get(&base)?.clone(), &steps[..]),
+    };
+    // §7.2, §7.4.5, §7.4.6: a member select takes the member's declared
+    // type, an element select of a packed dimension drops it, and a final
+    // part-select keeps that many elements of it (`k_i.key[0]`,
+    // `r_i.bus[7:0]`, `r_a[1].bus`, `r_p[1].ack`).
+    let mut elements = None;
+    for step in steps {
+        if elements.is_some() {
+            // A select after a part-select indexes the slice; not modelled.
+            return None;
+        }
+        dt = match step {
+            DeclSelect::Member(name) => {
+                member_path_type(&dt, std::slice::from_ref(name), typedef_types, 0)?
+            }
+            DeclSelect::Element => drop_packed_dimension(dt, typedef_types)?,
+            DeclSelect::Slice(n) => {
+                elements = Some(*n);
+                drop_packed_dimension(dt, typedef_types)?
+            }
+        };
+    }
+    resolve_type_width(&dt, Some(params), Some(typedefs))
+        .checked_mul(elements.unwrap_or(1))
+        .filter(|w| *w > 0)
+}
+
+/// One select applied to a declared variable, in source order.
+enum DeclSelect {
+    /// `.name`
+    Member(String),
+    /// `[i]`
+    Element,
+    /// `[a:b]`, `[i +: n]`, `[i -: n]`: that many elements.
+    Slice(u32),
+}
+
+/// Split `r_a[1].bus[7:0]` into its base variable and the selects applied
+/// to it. The base comes from `flatten_member_chain`, so callers must
+/// confirm it names a declaration.
+fn decl_select_chain(
+    e: &Expression,
+    params: &HashMap<String, Value>,
+) -> Option<(String, Vec<DeclSelect>)> {
+    let (inner, step) = match &e.kind {
+        ExprKind::MemberAccess { expr, member } => (expr, DeclSelect::Member(member.name.clone())),
+        ExprKind::Index { expr, .. } => (expr, DeclSelect::Element),
+        ExprKind::RangeSelect {
+            expr,
+            kind,
+            left,
+            right,
+        } => {
+            let n = match kind {
+                RangeKind::Constant => {
+                    let l = const_eval_i64_with_params(left, Some(params))?;
+                    let r = const_eval_i64_with_params(right, Some(params))?;
+                    (l - r).abs() + 1
+                }
+                RangeKind::IndexedUp | RangeKind::IndexedDown => {
+                    const_eval_i64_with_params(right, Some(params))?
+                }
+            };
+            (expr, DeclSelect::Slice(u32::try_from(n).ok()?))
+        }
+        _ => {
+            return flatten_member_chain(e)
+                .map(|(base, path)| (base, path.into_iter().map(DeclSelect::Member).collect()));
+        }
+    };
+    let (base, mut steps) = decl_select_chain(inner, params)?;
+    steps.push(step);
+    Some((base, steps))
+}
+
+/// `dt` without its outermost packed dimension (`logic [1:0][15:0]` to
+/// `logic [15:0]`), read through a type name whose own dimensions are used
+/// up (`key_t [1:0]`, then `key_t`'s). None for a type that has none.
+fn drop_packed_dimension(
+    mut dt: DataType,
+    typedef_types: &HashMap<String, DataType>,
+) -> Option<DataType> {
+    for _ in 0..8 {
+        match &mut dt {
+            DataType::IntegerVector { dimensions, .. }
+            | DataType::Implicit { dimensions, .. }
+            | DataType::TypeReference { dimensions, .. }
+                if !dimensions.is_empty() =>
+            {
+                dimensions.remove(0);
+                return Some(dt);
+            }
+            DataType::TypeReference { name, .. } => {
+                dt = typedef_types.get(&name.name.name)?.clone();
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Rewrite every `$bits(<decl-rooted expr>)` in `e` to a literal, using
@@ -1035,10 +1158,22 @@ fn member_path_width(
     typedef_types: &HashMap<String, DataType>,
     depth: u32,
 ) -> Option<u32> {
+    let member = member_path_type(dt, path, typedef_types, depth)?;
+    // §7.4.2: a packed dimension on the member multiplies its width, which
+    // `resolve_type_width` already accounts for.
+    Some(resolve_type_width(&member, Some(params), Some(typedefs))).filter(|w| *w > 0)
+}
+
+/// The declared type of the struct/union member PATH (`.w0`, `.w0.a`)
+/// starting from `dt`, walked as `member_path_width` describes.
+fn member_path_type(
+    dt: &DataType,
+    path: &[String],
+    typedef_types: &HashMap<String, DataType>,
+    depth: u32,
+) -> Option<DataType> {
     if path.is_empty() {
-        // §7.4.2: a packed dimension on the member multiplies its width, which
-        // `resolve_type_width` already accounts for.
-        return Some(resolve_type_width(dt, Some(params), Some(typedefs))).filter(|w| *w > 0);
+        return Some(dt.clone());
     }
     if depth > 8 {
         return None;
@@ -1064,14 +1199,7 @@ fn member_path_width(
                 if !d.dimensions.is_empty() {
                     return None;
                 }
-                return member_path_width(
-                    &m.data_type,
-                    &path[1..],
-                    params,
-                    typedefs,
-                    typedef_types,
-                    depth + 1,
-                );
+                return member_path_type(&m.data_type, &path[1..], typedef_types, depth + 1);
             }
         }
     }
