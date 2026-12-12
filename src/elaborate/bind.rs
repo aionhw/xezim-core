@@ -52,6 +52,9 @@ pub struct DesignNames {
     /// §23.3.1: the modules, interfaces and programs nothing instantiates:
     /// the top-level instances.
     tops: HashSet<String>,
+    /// §23.3.2.4: the named ports of each module, interface and program,
+    /// which a `.*` connection list connects by name.
+    ports: HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -77,6 +80,24 @@ impl DesignNames {
             };
             crate::collect_instantiated_modules(items, &mut instantiated);
             n.tops.insert(name.name.clone());
+        }
+        for d in descs {
+            let (name, ports) = match d {
+                Description::Module(m) => (&m.name, &m.ports),
+                Description::Interface(m) => (&m.name, &m.ports),
+                Description::Program(m) => (&m.name, &m.ports),
+                _ => continue,
+            };
+            let ports = match ports {
+                PortList::Ansi(ports) => ports.iter().map(|p| p.name.name.clone()).collect(),
+                PortList::NonAnsi(names) => names
+                    .iter()
+                    .filter(|n| !super::is_unnamed_port_placeholder(&n.name))
+                    .map(|n| n.name.clone())
+                    .collect(),
+                PortList::Empty => Vec::new(),
+            };
+            n.ports.insert(name.name.clone(), ports);
         }
         n.tops.retain(|t| !instantiated.contains(t));
         for d in descs {
@@ -728,6 +749,69 @@ impl<'a> Binder<'a> {
         self.callee = false;
     }
 
+    /// §23.3.2.3, §23.3.2.4: an implicit `.name` connection, and each port
+    /// a `.*` fills, connects the net `name` visible at the instance, found
+    /// like any other simple name (§23.9): inside a generate block that is
+    /// the block's own declaration, which hides a same-named one of the
+    /// module. Such a connection whose name binds to a declaration of a
+    /// generate block is given that name as its actual, so the generate
+    /// rename (`rename_decls_in_iter`) gives it the block's key; it stays
+    /// marked implicit. A name the module itself declares keeps the plain
+    /// form, which binds in the module scope already.
+    fn block_implicit_ports(&self, module: &str, conns: &mut Vec<PortConnection>) {
+        let block_decl = |b: &Self, name: &str| match b.resolve(name, true) {
+            Outcome::Decl(d) if b.tree.decls[d.0 as usize].scope != b.tree.root => {
+                Some(Bound::decl(d))
+            }
+            _ => None,
+        };
+        let mut wildcard = false;
+        for c in conns.iter_mut() {
+            match c {
+                PortConnection::Named {
+                    name,
+                    expr: expr @ None,
+                    implicit: true,
+                } => {
+                    if let Some(bound) = block_decl(self, &name.name) {
+                        *expr = Some(Box::new(PortConnection::ident_expr(name, bound)));
+                    }
+                }
+                PortConnection::Wildcard => wildcard = true,
+                _ => {}
+            }
+        }
+        if !wildcard || self.tree.root == self.scope {
+            return;
+        }
+        let Some(ports) = self.names.ports.get(module) else {
+            return;
+        };
+        for port in ports {
+            let listed = conns.iter().any(|c| match c {
+                PortConnection::Named { name, .. } | PortConnection::NamedIdent { name, .. } => {
+                    name.name == *port
+                }
+                _ => false,
+            });
+            if listed {
+                continue;
+            }
+            if let Some(bound) = block_decl(self, port) {
+                let name = Identifier {
+                    name: port.clone(),
+                    span: Span::dummy(),
+                };
+                let expr = Some(Box::new(PortConnection::ident_expr(&name, bound)));
+                conns.push(PortConnection::Named {
+                    name,
+                    expr,
+                    implicit: true,
+                });
+            }
+        }
+    }
+
     /// §9.6.2, §23.9: a `disable` target, resolved from where it is written.
     /// A task (or, ill-formed, a function) gets `bound`, its declaration. A
     /// path through generate blocks to a task becomes one segment, the task's
@@ -998,6 +1082,7 @@ impl<'a> Binder<'a> {
                 for i in &mut m.instances {
                     i.decl = self.own_decl(&i.name.name);
                     self.with_pos("instance-dim", |b| b.unpacked(&mut i.dimensions));
+                    self.block_implicit_ports(&m.module_name.name, &mut i.connections);
                     for c in &mut i.connections {
                         match c {
                             PortConnection::Named { expr: Some(e), .. }
