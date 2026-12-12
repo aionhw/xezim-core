@@ -197,6 +197,7 @@ impl Serialize for ElaboratedModule {
             initial_blocks,
             final_blocks,
             static_init_blocks,
+            late_static_init_blocks: _,
             program_initial_blocks,
             parameters,
             declared_parameters,

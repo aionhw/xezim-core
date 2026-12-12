@@ -2965,6 +2965,13 @@ pub struct ElaboratedModule {
     /// globals (e.g. riscv-dv's `supported_isa[$] = {...}`) are populated before
     /// user code that reads them.
     pub static_init_blocks: Vec<InitialBlock>,
+    /// Static initializers that must run AFTER module/package non-constant
+    /// declaration initializers (e.g. subroutine-local `static int fs = m + 100;`
+    /// whose initializer reads module state). Kept separate from
+    /// `static_init_blocks` so the pre-time-0 phase runs them behind the
+    /// synthesized module decl inits (#1872 §10.5).
+    #[serde(skip, default)]
+    pub late_static_init_blocks: Vec<InitialBlock>,
     /// LRM §24 program block initials. Drained in the reactive region
     /// (after the observed region) rather than the active region — the
     /// simulator routes their statements through `pending_reactive`.
@@ -3820,6 +3827,7 @@ impl ElaboratedModule {
             final_blocks: Vec::new(),
             default_automatic: false,
             static_init_blocks: Vec::new(),
+            late_static_init_blocks: Vec::new(),
             program_initial_blocks: Vec::new(),
             parameters: HashMap::default(),
             declared_parameters: HashSet::default(),
