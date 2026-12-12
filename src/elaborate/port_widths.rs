@@ -48,6 +48,17 @@ pub(super) fn port_conn_width(e: &Expression, elab: &ElaboratedModule) -> Option
                 if let Some(&(_, _, elem_w)) = elab.arrays.get(&name) {
                     return Some(elem_w);
                 }
+                // §7.4: a 2-D/N-D unpacked array's element width lives in the
+                // shape tables, not `arrays`; without this an element-select
+                // actual (`arr[i]` on `byte mem [0:3][0:7]`, e.g. an
+                // instance-array slice) fell through to the packed-vector
+                // bit-select default of 1 and warned a bogus mismatch.
+                if let Some(&(_, _, elem_w)) = elab.arrays_2d.get(&name) {
+                    return Some(elem_w);
+                }
+                if let Some(&(_, elem_w)) = elab.arrays_nd.get(&name) {
+                    return Some(elem_w);
+                }
                 if let Some(&ew) = elab.packed_signal_elem_widths.get(&name) {
                     return Some(ew);
                 }

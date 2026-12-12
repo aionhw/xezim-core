@@ -404,6 +404,9 @@ pub use value::Value;
 ///         parameter bounding a dimension fold at elaboration (§7.2.1, §11.5.1, §13.4.3, #341).
 ///         v0x87: ElaboratedModule.net_types — the declared §6.6.2 built-in net type of every
 ///         net, added to enforce the §10.11 net-alias type-compatibility rule.
+///         v0x88: instance-array port actuals split per element through typedef'd packed and
+///         unpacked shapes, and non-ANSI port lists take their declared widths (§7.4, §23.2.2.1,
+///         §23.3.2, §23.3.3.5, #1940).
 pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x88";
 
 /// Name of the synthetic root that instantiates every top of a multi-top

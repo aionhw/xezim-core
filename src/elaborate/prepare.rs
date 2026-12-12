@@ -411,18 +411,29 @@ pub(super) fn ai_scope_shapes(
                 .unwrap_or(1)
                 .max(1);
             widths.insert(port.name.name.clone(), width);
-            if let Some(shape) = declared_unpacked_dims(&port.dimensions, local_params) {
+            // §7.4.2: the port's unpacked dimensions may live in the typedef
+            // it is declared with (`input un_arr_t p;`).
+            if let Some(shape) =
+                declared_unpacked_dims(&port.dimensions, local_params).or_else(|| {
+                    port.data_type
+                        .as_ref()
+                        .and_then(|dt| ai_typedef_unpacked_dims(dt, local_params))
+                })
+            {
                 unpacked_shapes.insert(port.name.name.clone(), shape);
             }
         }
     }
     let mut packed = ai_scan_packed_shapes(items, local_params, typedef_widths);
     if let PortList::Ansi(ports) = source_def.ports() {
+        let types = ai_tls_typedef_types();
         for port in ports {
             let Some(dt) = &port.data_type else {
                 continue;
             };
-            if let Some(dims) = packed_full_dims_of(dt, local_params) {
+            // §7.4: a typedef-based packed shape only resolves through the
+            // typedef chain (`input slab_t p;`).
+            if let Some(dims) = ai_packed_full_dims(dt, local_params, &types) {
                 let width = resolve_type_width(dt, Some(local_params), Some(typedef_widths)).max(1);
                 packed.insert(port.name.name.clone(), (dims, width));
             }
