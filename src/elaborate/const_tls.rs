@@ -605,15 +605,11 @@ pub(super) fn register_struct_member_elem_widths(
     }
 }
 
-/// Element `idx` of a packed-array value whose element width was registered
-/// for `base` (`Implementation.UnitTypes[opgrp]`). `[0:N]` keeps element 0 in
-/// the MS bits; `[N:0]` keeps it at the LSB.
-pub(super) fn const_packed_array_elem<P: ParamLookup>(
-    base: &Expression,
-    base_val: &Value,
-    idx: i64,
-    params: &P,
-) -> Option<Value> {
+/// The registered layout of the packed-array elements that `base[i]`
+/// selects: (element width, whether index 0 sits in the MS bits, lowest
+/// index). Under `M[i][j]` (`base` itself an element select of a
+/// multi-dimensional packed parameter) it is the next dimension's layout.
+fn packed_select_layout<P: ParamLookup>(base: &Expression, params: &P) -> Option<(u32, bool, i64)> {
     // §7.4.1: `M[i][j]` — `base` is itself an element select of a
     // multi-dimensional packed parameter; this select takes one element of
     // the next dimension out of the value the selects before it produced.
@@ -641,9 +637,8 @@ pub(super) fn const_packed_array_elem<P: ParamLookup>(
                 .find_map(|k| map.get(k))
                 .and_then(|levels| levels.get(depth - 1).copied())
         });
-        if let Some((ew, msb0, low)) = level {
-            let lo = packed_elem_slot_lo(base_val.width, ew, msb0, low, idx)?;
-            return Some(base_val.range_select((lo + ew - 1) as usize, lo as usize));
+        if level.is_some() {
+            return level;
         }
     }
     let mut keys = Vec::new();
@@ -651,7 +646,7 @@ pub(super) fn const_packed_array_elem<P: ParamLookup>(
         keys.push(path);
     }
     const_index_base_keys(base, Some(params), &mut keys);
-    let (ew, msb0, low) = PACKED_ELEM_W_TLS.with(|widths| {
+    PACKED_ELEM_W_TLS.with(|widths| {
         let widths = widths.borrow();
         PACKED_ELEM_MSB0_TLS.with(|msb| {
             let msb = msb.borrow();
@@ -661,12 +656,40 @@ pub(super) fn const_packed_array_elem<P: ParamLookup>(
                 Some((ew, msb.contains(&k), low.unwrap_or(0)))
             })
         })
-    })?;
-    if ew == 0 || base_val.width < ew {
-        return None;
-    }
+    })
+}
+
+/// Element `idx` of a packed-array value whose element width was registered
+/// for `base` (`Implementation.UnitTypes[opgrp]`). `[0:N]` keeps element 0 in
+/// the MS bits; `[N:0]` keeps it at the LSB.
+pub(super) fn const_packed_array_elem<P: ParamLookup>(
+    base: &Expression,
+    base_val: &Value,
+    idx: i64,
+    params: &P,
+) -> Option<Value> {
+    let (ew, msb0, low) = packed_select_layout(base, params)?;
     let lo = packed_elem_slot_lo(base_val.width, ew, msb0, low, idx)?;
     Some(base_val.range_select((lo + ew - 1) as usize, lo as usize))
+}
+
+/// §7.4.6, §11.5.1: a part-select `P[a:b]` (`P[a+:w]`, `P[a-:w]`) of a
+/// multi-dimensional packed parameter selects elements `a`..`b` of the
+/// dimension it applies to, each as wide as one element, not bits.
+/// `lo_idx`/`hi_idx` are the lowest and highest index selected; `None` when
+/// `base` has no registered element layout or the range leaves the array.
+pub(super) fn const_packed_array_slice<P: ParamLookup>(
+    base: &Expression,
+    base_val: &Value,
+    lo_idx: i64,
+    hi_idx: i64,
+    params: &P,
+) -> Option<Value> {
+    let (ew, msb0, low) = packed_select_layout(base, params)?;
+    let a = packed_elem_slot_lo(base_val.width, ew, msb0, low, lo_idx)?;
+    let b = packed_elem_slot_lo(base_val.width, ew, msb0, low, hi_idx)?;
+    let (first, last) = (a.min(b), a.max(b));
+    Some(base_val.range_select((last + ew - 1) as usize, first as usize))
 }
 
 /// §7.4.1, §7.2: the packed shape of a port of the module being elaborated,
