@@ -404,7 +404,9 @@ pub use value::Value;
 ///         v0x87: instance-array port actuals split per element through typedef'd packed and
 ///         unpacked shapes, and non-ANSI port lists take their declared widths (§7.4, §23.2.2.1,
 ///         §23.3.2, §23.3.3.5, #1940).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x87";
+///         v0x88: a package or $unit typedef folds its parameters at their declared width, so
+///         an enum member `{16'h6e5d, F0}` of a 16-bit `F0` is 32 bits (§6.20.2, §11.4.12).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x88";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -3900,24 +3902,14 @@ fn parse_and_elaborate(
             Value,
             crate::hasher::DeterministicState,
         > = Default::default();
-        for pd in &top_level_params {
-            if let ast::decl::ParameterKind::Data { assignments, .. } = &pd.kind {
-                for a in assignments {
-                    if let Some(init) = &a.init {
-                        if let Some(v) =
-                            elaborate::const_eval_i64_with_params(init, Some(&unit_params))
-                        {
-                            let mut val = Value::from_u64(v as u64, 32);
-                            val.is_signed = true;
-                            unit_params.insert(a.name.name.clone(), val);
-                        }
-                    }
-                }
-            }
-        }
         {
             type PTable =
                 std::collections::HashMap<String, Value, crate::hasher::DeterministicState>;
+            // §6.20.2: the $unit parameters, each with its declared type, as
+            // a package's are below.
+            for pd in &top_level_params {
+                eval_params_into(pd, &mut unit_params);
+            }
             /// The package an expression belongs to and its own parameters
             /// declared so far (§26.3).
             struct PkgScope<'a> {
@@ -4123,37 +4115,45 @@ fn parse_and_elaborate(
                         // A later same-named parameter replaces an earlier one.
                         table.remove(&a.name.name);
                         if let Some(init) = &a.init {
-                            if let Some(v) =
-                                early_integer(init, table)
-                                && holds_unchanged(data_type, v, table)
+                            if let Some(v) = early_integer(init, table)
+                                && let Some((width, signed)) = held_shape(data_type, init, v, table)
                             {
-                                let mut val = Value::from_u64(v as u64, 32);
-                                val.is_signed = true;
+                                // §6.20.2: the parameter has its declared
+                                // type, so a self-determined use
+                                // (`{16'h6e5d, F0}`) sees its own width.
+                                let mut val = Value::from_u64(v as u64, width);
+                                val.is_signed = signed;
                                 table.insert(a.name.name.clone(), val);
                             }
                         }
                     }
                 }
             }
-            /// §6.20.2: whether a parameter of type `dt` holds the integer `v`
-            /// unchanged, so the early fold may use it: the value fits the
-            /// declared integer atom or one-dimensional vector (its range
-            /// foldable here), or the parameter is untyped and the value fits
-            /// 32 bits. Any other type, or a value the type would truncate or
+            /// §6.20.2: the width and signedness of a parameter of type `dt`
+            /// that holds the integer `v` unchanged, so the early fold may use
+            /// it: the value fits the declared integer atom or one-dimensional
+            /// vector (its range foldable here), or the parameter is untyped
+            /// and takes the type of its value `init` (an unsized one is 32
+            /// bits). Any other type, or a value the type would truncate or
             /// re-sign (`localparam byte LO = 2147483646`), is left to the
             /// typed evaluation in the package scope.
-            fn holds_unchanged(dt: &ast::types::DataType, v: i64, table: &PTable) -> bool {
+            fn held_shape(
+                dt: &ast::types::DataType,
+                init: &ast::expr::Expression,
+                v: i64,
+                table: &PTable,
+            ) -> Option<(u32, bool)> {
                 use ast::types::{DataType as D, IntegerAtomType as A, PackedDimension as P};
                 let fits = |w: u32, signed: bool| {
-                    if w >= 64 {
-                        return signed || v >= 0;
-                    }
-                    if signed {
+                    let held = if w >= 64 {
+                        signed || v >= 0
+                    } else if signed {
                         let half = 1i64 << (w - 1);
                         (-half..half).contains(&v)
                     } else {
                         (0..(1i64 << w)).contains(&v)
-                    }
+                    };
+                    held.then_some((w, signed))
                 };
                 let signed_of = |s: &Option<ast::types::Signing>, default: bool| match s {
                     Some(ast::types::Signing::Signed) => true,
@@ -4167,14 +4167,13 @@ fn parse_and_elaborate(
                             elaborate::const_eval_i64_with_params(left, Some(table)),
                             elaborate::const_eval_i64_with_params(right, Some(table)),
                         ) {
-                            (Some(l), Some(r)) => fits(
-                                ((l - r).unsigned_abs() + 1).min(64) as u32,
-                                signed_of(signing, false),
-                            ),
-                            _ => false,
+                            (Some(l), Some(r)) => u32::try_from((l - r).unsigned_abs() + 1)
+                                .ok()
+                                .and_then(|w| fits(w, signed_of(signing, false))),
+                            _ => None,
                         }
                     }
-                    _ => false,
+                    _ => None,
                 };
                 match dt {
                     D::Implicit {
@@ -4183,7 +4182,13 @@ fn parse_and_elaborate(
                         ..
                     } => {
                         if dimensions.is_empty() {
-                            fits(32, true)
+                            // `parameter U = 16'hf97d;` is 16 bits wide.
+                            let own = elaborate::eval_const_expr_val_env(init, table);
+                            if own.is_real || own.is_fill || !(1..=64).contains(&own.width) {
+                                fits(32, signed_of(signing, true))
+                            } else {
+                                fits(own.width, signed_of(signing, own.is_signed))
+                            }
                         } else {
                             vector(dimensions, signing)
                         }
@@ -4203,7 +4208,7 @@ fn parse_and_elaborate(
                         };
                         fits(w, signed_of(signing, default))
                     }
-                    _ => false,
+                    _ => None,
                 }
             }
             // $unit typedefs fold against the $unit params.
