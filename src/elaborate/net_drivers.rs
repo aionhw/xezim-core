@@ -154,7 +154,15 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
     let mut staged: HashSet<String> = HashSet::default();
     let mut gate_staged: HashSet<String> = HashSet::default();
     for (i, ca) in elab.continuous_assigns.iter().enumerate() {
-        let ts = targets_of(&ca.lhs_expr());
+        // PlainLink: the lhs is a single whole net — read its name directly
+        // instead of materializing a fresh Expression AST and re-traversing
+        // it (`lhs_expr()` allocates an Ident for every PlainLink).
+        let ts: Vec<(String, bool)> = match ca {
+            ContinuousAssignment::PlainLink { lhs, .. } if is_net(lhs.as_str()) => {
+                vec![(lhs.as_str().to_owned(), true)]
+            }
+            _ => targets_of(&ca.lhs_expr()),
+        };
         let own_delay = ca.delay() != 0 || ca.delay_fall().is_some() || ca.delay_off().is_some();
         let gate_delay = !own_delay && cont_assign_has_own_delay(ca);
         for (n, whole) in ts.iter().filter(|(n, _)| is_net(n)) {
