@@ -452,7 +452,8 @@ fn const_fn_array_key(name: &str, t: &[i64]) -> String {
 
 /// §13.4.1: a const function's result — a scalar Value, or the elements of a
 /// typedef'd unpacked-array return in assignment-pattern order (left bound
-/// first), folded to literal expressions.
+/// first), folded to literal expressions: one item per index of the
+/// outermost dimension, each a row pattern when there are more dimensions.
 pub(super) enum ConstFnResult {
     Scalar(Value),
     Array(Vec<Expression>),
@@ -1633,6 +1634,22 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         for t in &tuples {
             let v = locals.get(&const_fn_array_key(&fname, t))?;
             items.push(const_value_literal(v, fd.name.span)?);
+        }
+        // §10.9.1: a pattern for a multi-dimensional array nests one pattern
+        // level per unpacked dimension, so group the elements into rows from
+        // the innermost dimension out.
+        for dim in nd[1..].iter().rev() {
+            items = items
+                .chunks(dim.len().max(1))
+                .map(|row| {
+                    Expression::new(
+                        ExprKind::AssignmentPattern(
+                            row.iter().cloned().map(AssignmentPatternItem::Ordered).collect(),
+                        ),
+                        fd.name.span,
+                    )
+                })
+                .collect();
         }
         return Some(ConstFnResult::Array(items));
     }
