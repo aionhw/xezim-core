@@ -2182,13 +2182,7 @@ impl Value {
                         let x = buf.get(h + $i).copied().unwrap_or(0);
                         v & !x
                     }
-                    ValueStorage::Bytes(bytes) => {
-                        if $i == 0 {
-                            ValueStorage::bytes_word(bytes, 0)
-                        } else {
-                            0
-                        }
-                    }
+                    ValueStorage::Bytes(bytes) => ValueStorage::bytes_word(bytes, $i),
                 }
             }};
         }
