@@ -271,6 +271,43 @@ pub fn concat_array_assign_parts(
                     rhs_elems.push(item.clone());
                 }
             }
+            // §10.10.1: a typed unpacked-array assignment pattern
+            // (`AI3'{5, 6, 7}`) contributes its element values in order, as
+            // an array operand's elements do, instead of being treated as
+            // one scalar value (#1875). The item's own type fixes how many
+            // elements it contributes.
+            ExprKind::TypedPattern { ty, .. } => {
+                let n = super::instance_arrays::ai_typedef_unpacked_dims(ty, t.params)
+                    .map(|dims| dims.iter().map(|&(l, r)| (l - r).abs() + 1).product::<i64>());
+                let Some(n) = n.filter(|&n| n > 0) else {
+                    return None;
+                };
+                let pat = peel_unpacked_typed_pattern(item);
+                let ExprKind::AssignmentPattern(its) = &pat.kind else {
+                    return None;
+                };
+                let mut elems: Vec<&Expression> = Vec::with_capacity(n as usize);
+                let mut default: Option<&Expression> = None;
+                for it in its {
+                    match it {
+                        crate::ast::expr::AssignmentPatternItem::Ordered(e) => elems.push(e),
+                        crate::ast::expr::AssignmentPatternItem::Default(e) => default = Some(e),
+                        _ => return None,
+                    }
+                }
+                if elems.len() > n as usize {
+                    return None;
+                }
+                for i in 0..n as usize {
+                    match elems.get(i) {
+                        Some(e) => rhs_elems.push((*e).clone()),
+                        None => match default {
+                            Some(d) => rhs_elems.push(d.clone()),
+                            None => return None,
+                        },
+                    }
+                }
+            }
             ExprKind::AssignmentPattern(_) | ExprKind::MemberAccess { .. } => return None,
             // §10.10.3: nested braces are a self-determined concatenation
             // evaluated as one element, just like other scalar expressions.
