@@ -379,17 +379,11 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
         // §8.25.1: a type named through a class specialization
         // (`extends holder#(box#(PX)::item_t)`), spelled as written; the
         // simulator folds the specialization's arguments.
-        ExprKind::MemberAccess {
-            expr: scope,
-            member,
-        } if matches!(scope.kind, ExprKind::Specialization { .. }) => {
-            let scope = expr_to_arg_string(scope);
-            if scope == "<unknown>" {
-                scope
-            } else {
-                format!("{}::{}", scope, member.name)
-            }
-        }
+        // NB: this shape is handled by the `MemberAccess { expr, member }`
+        // arm above — `expr_to_arg_string` and `expr_to_arg_string_inner`
+        // are the same function, so a specialization base renders the same
+        // `#(...)::member` spelling here. The dedicated arm below would be
+        // unreachable (the catch-all above matches first), so it is omitted.
         ExprKind::StringLiteral(s) => format!("\"{}\"", s),
         _ => "<unknown>".to_string(),
     }
