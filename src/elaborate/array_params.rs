@@ -426,11 +426,65 @@ fn pattern_items(
     let nested = !rest.is_empty();
     let items = match &super::peel_unpacked_typed_pattern(e).kind {
         ExprKind::Concatenation(v) => {
-            return Some(
-                v.iter()
-                    .map(|x| (x.clone(), outer_types.to_vec(), false))
-                    .collect(),
-            );
+            // §10.10: each `{}` item is one element UNLESS it is itself an
+            // unpacked-array operand, whose elements fill the target in
+            // declaration order (`localparam int A5[5] = {A3, 4, 5}`). A
+            // referenced unpacked-array parameter (`A3`, `pkg::A3`) was
+            // placed as a single item, so its elements were never expanded.
+            let mut out = Vec::new();
+            for x in v {
+                let mut keys = Vec::new();
+                super::const_index_base_keys(x, Some(&params), &mut keys);
+                let mut expanded = false;
+                for k in &keys {
+                    // Expand only a 1-D source: a multi-`[]`-dimension target
+                    // that matches a row is handled by the per-element loop
+                    // below; here we split a whole-array operand into its
+                    // scalar elements for a trailing-level target.
+                    if let Some(dims) = elab.unpacked_decl_dims.get(k)
+                        && params.get(&format!("{k}[0]")).is_some()
+                        && dims.len() == 1
+                        && let Some((l, r)) = dims.first().copied()
+                    {
+                        // Declaration order is left bound to right bound:
+                        // `[2:0]` expands AD[2], AD[1], AD[0] (how `'{
+                        // 4,5,6}` stored it), not reversed by lo→hi.
+                        let direction: Box<dyn Iterator<Item = _>> =
+                            if l > r { Box::new((r..=l).rev()) } else { Box::new(l..=r) };
+                        for idx in direction {
+                            let index = Expression::new(
+                                ExprKind::Number(NumberLiteral::Integer {
+                                    size: None,
+                                    signed: true,
+                                    base: crate::ast::expr::NumberBase::Decimal,
+                                    value: idx.to_string(),
+                                    cached_val: crate::ast::cache::LiteralCache::new(
+                                        None,
+                                    ),
+                                }),
+                                x.span,
+                            );
+                            out.push((
+                                Expression::new(
+                                    ExprKind::Index {
+                                        expr: Box::new(x.clone()),
+                                        index: Box::new(index),
+                                    },
+                                    x.span,
+                                ),
+                                outer_types.to_vec(),
+                                false,
+                            ));
+                        }
+                        expanded = true;
+                        break;
+                    }
+                }
+                if !expanded {
+                    out.push((x.clone(), outer_types.to_vec(), false));
+                }
+            }
+            return Some(out);
         }
         ExprKind::AssignmentPattern(items) => items,
         _ => return None,
