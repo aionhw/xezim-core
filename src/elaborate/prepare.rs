@@ -414,11 +414,7 @@ pub(super) fn ai_scope_shapes(
             // §7.4.2: the port's unpacked dimensions may live in the typedef
             // it is declared with (`input un_arr_t p;`).
             if let Some(shape) =
-                declared_unpacked_dims(&port.dimensions, local_params).or_else(|| {
-                    port.data_type
-                        .as_ref()
-                        .and_then(|dt| ai_typedef_unpacked_dims(dt, local_params))
-                })
+                ai_decl_unpacked_dims(&port.dimensions, port.data_type.as_ref(), local_params)
             {
                 unpacked_shapes.insert(port.name.name.clone(), shape);
             }
