@@ -58,6 +58,69 @@ endmodule
 }
 
 #[test]
+fn const_fn_multidim_unpacked_array_return() {
+    // §13.4.3 + §7.4.2 (#352): a constant function returning an unpacked
+    // array of several dimensions sets every element of the parameter it
+    // initializes, whatever the direction and base of each range.
+    let src = "\
+module top;
+  typedef int mat_t [1:0][1:0];
+  function automatic mat_t f_mat();
+    mat_t m;
+    m[1][1] = 1; m[1][0] = 2; m[0][1] = 3; m[0][0] = 4;
+    return m;
+  endfunction
+  typedef int asc_t [0:1][2:3];
+  function automatic asc_t f_asc();
+    for (int i = 0; i <= 1; i++)
+      for (int j = 2; j <= 3; j++)
+        f_asc[i][j] = 10 * i + j;
+  endfunction
+  typedef int cube_t [1:0][0:1][2:1];
+  function automatic cube_t f_cube();
+    for (int i = 0; i <= 1; i++)
+      for (int j = 0; j <= 1; j++)
+        for (int k = 1; k <= 2; k++)
+          f_cube[i][j][k] = 100 * i + 10 * j + k;
+  endfunction
+  typedef bit [99:0] wide_t [1:0][0:1];
+  function automatic wide_t f_wide();
+    for (int i = 0; i <= 1; i++)
+      for (int j = 0; j <= 1; j++)
+        f_wide[i][j] = (100'(1) << (90 + 2 * i + j)) | 100'(4 * i + j);
+  endfunction
+  localparam mat_t P = f_mat();
+  localparam asc_t A = f_asc();
+  localparam cube_t C = f_cube();
+  localparam wide_t W = f_wide();
+endmodule
+";
+    let m = elaborate(src);
+    let int = |k: &str| m.parameters.get(k).and_then(|v| v.to_u64());
+    for (k, want) in [("P[1][1]", 1), ("P[1][0]", 2), ("P[0][1]", 3), ("P[0][0]", 4)] {
+        assert_eq!(int(k), Some(want), "{k}");
+    }
+    for (i, j) in [(0, 2), (0, 3), (1, 2), (1, 3)] {
+        let k = format!("A[{i}][{j}]");
+        assert_eq!(int(&k), Some(10 * i + j), "{k}");
+    }
+    for (i, j, k) in [(0, 0, 1), (0, 1, 2), (1, 0, 2), (1, 1, 1)] {
+        let key = format!("C[{i}][{j}][{k}]");
+        assert_eq!(int(&key), Some(100 * i + 10 * j + k), "{key}");
+    }
+    for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let k = format!("W[{i}][{j}]");
+        let v = m.parameters.get(&k).unwrap_or_else(|| panic!("{k} missing"));
+        assert_eq!(v.width, 100, "{k}");
+        assert_eq!(
+            v.to_u128(),
+            (1u128 << (90 + 2 * i + j)) | (4 * i + j) as u128,
+            "{k}"
+        );
+    }
+}
+
+#[test]
 fn param_derived_typedef_array_const_fn_controls_generate_branch() {
     let child = "\
 module arrgen #(parameter int NSRC = 1, parameter int DW = 32,
