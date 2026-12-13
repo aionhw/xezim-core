@@ -2015,11 +2015,32 @@ impl<'a> Parser<'a> {
             | TokenKind::KwReal
             | TokenKind::KwShortreal
             | TokenKind::KwRealtime
-                if self.followed_by_cast_quote() =>
+                if self.followed_by_cast_quote() ||
+                    (self.peek_kind() == TokenKind::ApostropheLBrace) =>
             {
                 let cast_kw = self.current_kind();
+                let cast_kw_span = self.span_from(start);
                 self.bump(); // skip type keyword
-                self.bump(); // skip '
+                // §10.9.2 a keyword-typed assignment pattern `byte'{3, 4}` or
+                // `integer'{31:1, default:0}` — the lexer folded `'{` into one
+                // `ApostropheLBrace`, unlike the cast `'(`.[^ ]*
+                if self.eat(TokenKind::ApostropheLBrace).is_some() {
+                    let items = self.parse_assignment_pattern_items();
+                    self.expect(TokenKind::RBrace);
+                    let dt = Self::cast_keyword_type(cast_kw, cast_kw_span);
+                    let pattern = Expression::new(
+                        ExprKind::AssignmentPattern(items),
+                        self.span_from(start),
+                    );
+                    return Expression::new(
+                        ExprKind::TypedPattern {
+                            ty: Box::new(dt),
+                            pattern: Box::new(pattern),
+                        },
+                        self.span_from(start),
+                    );
+                }
+                self.bump(); // skip ' (cast form `type'(...)`)
                 self.expect(TokenKind::LParen);
                 let inner = self.parse_expression();
                 self.expect(TokenKind::RParen);
