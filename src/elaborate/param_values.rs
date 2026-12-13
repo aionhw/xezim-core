@@ -353,6 +353,25 @@ fn peel_packed_dim_const(
                     span,
                 };
             }
+            DataType::IntegerAtom { kind, .. } => {
+                // A bare fixed-width integer atom (`integer`, `int`, `byte`, …)
+                // with no declared packed dims is a single [`w-1:0] vector of
+                // 1-bit elements, so `integer P = '{31:1, 0:1, default:0}`
+                // packs by bit index (§10.9.1).
+                let w = match kind {
+                    IntegerAtomType::Byte => 8,
+                    IntegerAtomType::ShortInt => 16,
+                    IntegerAtomType::Int | IntegerAtomType::Integer => 32,
+                    IntegerAtomType::LongInt | IntegerAtomType::Time => 64,
+                };
+                let elem = DataType::IntegerVector {
+                    kind: IntegerVectorType::Logic,
+                    signing: None,
+                    dimensions: Vec::new(),
+                    span: crate::ast::Span::dummy(),
+                };
+                return Some(((w - 1) as i64, 0i64, elem));
+            }
             DataType::Enum(mut e) => {
                 if e.dimensions.is_empty() {
                     return None;
@@ -717,6 +736,24 @@ pub(super) fn eval_param_value(
     typedef_types: &HashMap<String, DataType>,
     width: u32,
 ) -> Value {
+    // §10.7/§10.9: a parameter initializer may be an assignment pattern
+    // wrapped in a constant cast (`ust_t'('{a: 7, b: 8})`) or a constant
+    // conditional (`P = c ? '{1, 2} : '{3, 4}`). Peeling those wrappers here
+    // lets the packing entry points below see the pattern with the target
+    // type as its context; otherwise `eval_param_init`'s generic const-eval
+    // evaluates a context-less pattern to 0.
+    if let Some(peeled) = peel_pattern_context(dt, init, params, typedef_types) {
+        if let Some(v) = pack_packed_array_const_value(dt, peeled, params, typedefs, typedef_types) {
+            return v.resize(width);
+        }
+        if let Some(v) = pack_struct_const_value(dt, peeled, params, typedefs, typedef_types) {
+            return v.resize(width);
+        }
+        if let Some(v) = pack_packed_vector_pattern(dt, peeled, params, typedef_types) {
+            return v.resize(width);
+        }
+        return eval_param_init(dt, peeled, params, typedef_types, width);
+    }
     if let Some(v) = pack_packed_array_const_value(dt, init, params, typedefs, typedef_types) {
         return v.resize(width);
     }
@@ -727,9 +764,51 @@ pub(super) fn eval_param_value(
         return v.resize(width);
     }
     eval_param_init(dt, init, params, typedef_types, width)
-}
+} 
 
-/// §6.20.2 / §10.7: a parameter with an explicit type or range is ASSIGNED its
+/// §10.7/§10.9: unwrap a parameter initializer down to an assignment-pattern
+/// when it is wrapped in a constant cast (`ust_t'('{...})`) or a constant
+/// conditional (`c ? '{1, 2} : '{3, 4}`), both of which are assignment-like
+/// contexts that keep the target type. Returns `Some(inner_pattern)` when a
+/// pattern is reachable; `None` means it is an ordinary expression.
+fn peel_pattern_context<'a>(
+    _dt: &DataType,
+    init: &'a Expression,
+    params: &HashMap<String, Value>,
+    typedef_types: &HashMap<String, DataType>,
+) -> Option<&'a Expression> {
+    use crate::ast::expr::ExprKind;
+    match &init.kind {
+        ExprKind::AssignmentPattern(_) | ExprKind::TypedPattern { .. } => Some(init),
+        ExprKind::Paren(inner) => peel_pattern_context(_dt, inner, params, typedef_types),
+        // `T'('{...})` / `T('{...}')`: a typed cast with a pattern operand.
+        ExprKind::SystemCall { name, args }
+            if args.len() == 2 && (name == "$__xz_type_cast" || name == "$__xz_named_cast") =>
+        {
+            peel_pattern_context(_dt, &args[1], params, typedef_types)
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            // Only peel when at least one branch is itself an assignment
+            // pattern (so `P = c ? 1 : 2` stays on the generic const path).
+            let branch = |b: &'a Expression| matches!(b.kind, ExprKind::AssignmentPattern(_));
+            if branch(then_expr) || branch(else_expr) {
+                let c = eval_const_expr_val(condition, params);
+                if c.is_true() {
+                    peel_pattern_context(_dt, then_expr, params, typedef_types)
+                } else {
+                    peel_pattern_context(_dt, else_expr, params, typedef_types)
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
 /// value, so the declared width is the initializer's context — `localparam
 /// int P = A + B` over 8-bit A and B is 300, not the 8-bit wrap 44. An untyped
 /// parameter keeps its value's self-determined width, and a real target takes
