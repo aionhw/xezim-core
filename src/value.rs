@@ -6104,6 +6104,41 @@ mod tests {
     }
 
     #[test]
+    fn clear_xz_with_mask_inline_wide_and_bytes() {
+        let mut v = Value::from_str_radix("xz10xz10", 2, 8);
+        let mask = Value::from_u64(0b1111_0000, 8);
+        assert!(v.clear_xz_with_mask(&mask));
+        assert_eq!(v.to_bin(), "0010xz10");
+        assert!(!v.clear_xz_with_mask(&mask));
+
+        let mut wide = Value::new(130);
+        wide.set_bit(129, LogicBit::Z);
+        let mut wmask = Value::zero(130);
+        wmask.set_bit(2, LogicBit::One);
+        wmask.set_bit(70, LogicBit::One);
+        wmask.set_bit(129, LogicBit::One);
+        assert!(wide.clear_xz_with_mask(&wmask));
+        assert_eq!(wide.get_bit(2), LogicBit::Zero);
+        assert_eq!(wide.get_bit(70), LogicBit::Zero);
+        assert_eq!(wide.get_bit(129), LogicBit::Zero);
+        assert_eq!(wide.get_bit(0), LogicBit::X);
+        assert_eq!(wide.get_bit(69), LogicBit::X);
+        assert!(!wide.clear_xz_with_mask(&wmask));
+
+        // #353: a byte-backed mask clears every word, not only the first.
+        let mut bytes = Value::new(128);
+        assert!(bytes.clear_xz_with_mask(&Value::from_bytes(&[0xff; 16])));
+        assert!(!bytes.has_xz());
+        let mut half = Value::new(128);
+        let mut hmask = [0u8; 16];
+        hmask[..8].fill(0xff);
+        assert!(half.clear_xz_with_mask(&Value::from_bytes(&hmask)));
+        assert_eq!(half.get_bit(127), LogicBit::Zero);
+        assert_eq!(half.get_bit(64), LogicBit::Zero);
+        assert_eq!(half.get_bit(63), LogicBit::X);
+    }
+
+    #[test]
     fn concat_refs_preserves_order_and_unknown_bits() {
         let a = Value::from_str_radix("10xz", 2, 4);
         let b = Value::from_str_radix("0110", 2, 4);
