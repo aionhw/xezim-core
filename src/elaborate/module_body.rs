@@ -4244,7 +4244,15 @@ pub fn elaborate_module_with_defs(
                         let td_dims = if assign.dimensions.is_empty() {
                             typedef_array_dims(data_type, &elab)
                         } else {
-                            None
+                            // §7.4.5: declarator dimensions come before the
+                            // typedef's, so `localparam row_t LPK[2]` (row_t =
+                            // `int[2]`) is a `[2][2]` unpacked array, not a
+                            // flattened `[2]` of `row_t`.
+                            typedef_array_dims(data_type, &elab).map(|td| {
+                                let mut d = assign.dimensions.clone();
+                                d.extend(td);
+                                d
+                            })
                         };
                         if !assign.dimensions.is_empty() || td_dims.is_some() {
                             let dims = td_dims.as_deref().unwrap_or(&assign.dimensions);
