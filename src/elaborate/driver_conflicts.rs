@@ -194,6 +194,14 @@ fn collect_stmt_write_spans(
         K::BlockingAssign { lvalue, .. } | K::NonblockingAssign { lvalue, .. } => {
             lvalue_write_spans(lvalue, elab, out)
         }
+        // A procedural continuous `assign` (IEEE 1800-2017 §10.6.1) is a
+        // procedural writer for the §6.5 mixed-driver rule: a variable written
+        // by both a module-level continuous `assign` and a procedural `assign`
+        // is illegal. `force`/`deassign`/`release` are a separate layer and do
+        // not count as independent drivers here.
+        K::ProceduralContinuous(crate::ast::stmt::ProceduralContinuous::Assign {
+            lvalue, ..
+        }) => lvalue_write_spans(lvalue, elab, out),
         K::Expr(e) => {
             if let ExprKind::AssignExpr { lvalue, .. } = &e.kind {
                 lvalue_write_spans(lvalue, elab, out);
