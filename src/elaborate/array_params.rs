@@ -213,9 +213,10 @@ fn elements_with_outer(
     for (position, index) in outer.iter().enumerate() {
         let key = format!("{name}[{index}]");
         let item_pair = items.as_ref().and_then(|v| v.get(position));
-        let item = item_pair.map(|(e, _)| e);
+        let item = item_pair.map(|(e, _, _)| e);
         let elem_outer: &[(DataType, Expression)] =
-            item_pair.map_or(outer_types, |(_, ot)| ot.as_slice());
+            item_pair.map_or(outer_types, |(_, ot, _)| ot.as_slice());
+        let from_default = item_pair.is_some_and(|(_, _, d)| *d);
         let packed = override_val.map(|v| {
             let low = (outer.len() - 1 - position) * row_w;
             v.range_select(low + row_w - 1, low)
@@ -296,7 +297,16 @@ fn elements_with_outer(
                 )
             })
             .map(|v| v.resize(elem_w))
-            .unwrap_or_else(|| eval_init_for_width(item, init_params, elem_w))
+            .unwrap_or_else(|| {
+                if from_default {
+                    // §10.8: a default correspondence is not an assignment-like
+                    // context — evaluate self-determined, then fit to the
+                    // element type.
+                    eval_const_expr_val_env(item, &init_params).resize_for_assign(elem_w)
+                } else {
+                    eval_init_for_width(item, init_params, elem_w)
+                }
+            })
         };
         // §6.12, §6.20.2: an element of a real array is the element type's
         // value, so a `shortreal` element holds the binary32 rounding.
@@ -409,13 +419,16 @@ fn pattern_items(
     elab: &ElaboratedModule,
     params: &dyn ParamLookup,
     outer_types: &[(DataType, Expression)],
-) -> Option<Vec<(Expression, Vec<(DataType, Expression)>)>> {
+) -> Option<Vec<(Expression, Vec<(DataType, Expression)>, bool)>> {
+    // The trailing bool marks an item filled by a `default:` correspondence,
+    // which is not an assignment-like context (§10.8): its value evaluates
+    // self-determined rather than in the element type's width context.
     let nested = !rest.is_empty();
     let items = match &super::peel_unpacked_typed_pattern(e).kind {
         ExprKind::Concatenation(v) => {
             return Some(
                 v.iter()
-                    .map(|x| (x.clone(), outer_types.to_vec()))
+                    .map(|x| (x.clone(), outer_types.to_vec(), false))
                     .collect(),
             );
         }
@@ -441,14 +454,14 @@ fn pattern_items(
                     .iter()
                     .cycle()
                     .take(reps * exprs.len())
-                    .map(|x| (x.clone(), outer_types.to_vec()))
+                    .map(|x| (x.clone(), outer_types.to_vec(), false))
                     .collect(),
             );
         }
         return Some(
             items
                 .iter()
-                .map(|it| (it.expr().clone(), outer_types.to_vec()))
+                .map(|it| (it.expr().clone(), outer_types.to_vec(), false))
                 .collect(),
         );
     }
@@ -507,10 +520,10 @@ fn pattern_items(
     slots
         .into_iter()
         .map(|slot| match slot {
-            Some(v) => Some((v.clone(), outer_types.to_vec())),
+            Some(v) => Some((v.clone(), outer_types.to_vec(), false)),
             None => {
                 if let Some(tv) = matched_type {
-                    return Some((tv.clone(), Vec::new()));
+                    return Some((tv.clone(), Vec::new(), false));
                 }
                 if let Some(d) = default {
                     if nested && !default_is_row(d, struct_elem) {
@@ -522,14 +535,16 @@ fn pattern_items(
                                 d.span,
                             ),
                             combined.clone(),
+                            true,
                         ));
                     }
-                    return Some((d.clone(), combined.clone()));
+                    return Some((d.clone(), combined.clone(), true));
                 }
                 if !combined.is_empty() && is_agg {
                     return Some((
                         Expression::new(ExprKind::AssignmentPattern(Vec::new()), e.span),
                         combined.clone(),
+                        false,
                     ));
                 }
                 None
