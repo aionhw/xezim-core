@@ -365,9 +365,11 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Semicolon);
 
         // §11.13: a design element is a let scope.
+        let outer_global_clock = self.enter_global_clock_scope(TokenKind::KwEndmodule);
         self.push_let_scope();
         let mut items = self.parse_module_items();
         self.pop_let_scope();
+        self.global_clock = outer_global_clock;
         if !header_imports.is_empty() {
             let mut prefixed = Vec::with_capacity(header_imports.len() + items.len());
             prefixed.extend(header_imports);
@@ -415,9 +417,11 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Semicolon);
 
         // §11.13: a design element is a let scope.
+        let outer_global_clock = self.enter_global_clock_scope(TokenKind::KwEndinterface);
         self.push_let_scope();
         let mut items = self.parse_module_items();
         self.pop_let_scope();
+        self.global_clock = outer_global_clock;
         if !header_imports.is_empty() {
             let mut prefixed = Vec::with_capacity(header_imports.len() + items.len());
             prefixed.extend(header_imports);
@@ -459,9 +463,11 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Semicolon);
 
         // §11.13: a design element is a let scope.
+        let outer_global_clock = self.enter_global_clock_scope(TokenKind::KwEndprogram);
         self.push_let_scope();
         let mut items = self.parse_module_items();
         self.pop_let_scope();
+        self.global_clock = outer_global_clock;
         if !header_imports.is_empty() {
             let mut prefixed = Vec::with_capacity(header_imports.len() + items.len());
             prefixed.extend(header_imports);

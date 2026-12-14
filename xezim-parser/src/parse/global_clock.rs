@@ -1,0 +1,182 @@
+//! IEEE 1800-2023 §14.14: `global clocking` and `$global_clock`.
+//!
+//! `$global_clock` stands for the event expression of the global clocking
+//! declared in the design element (module, interface or program) being
+//! parsed. A use can come before the declaration, so the element is scanned
+//! ahead for it when its header has been read, and every event expression
+//! that names `$global_clock` is then resolved while it is parsed, to the
+//! declaration's edge and signal. Nothing about the declaration needs to be
+//! kept in the syntax tree.
+//!
+//! Not covered: a global clocking of an enclosing instance (§14.14 looks up
+//! the hierarchy), and an event that is more than one edge and one simple
+//! signal (`@(clk1 or clk2)`, `iff`, a hierarchical name). Those uses keep
+//! `$global_clock` unresolved and say so with a warning.
+
+use super::*;
+use crate::ast::expr::{ExprKind, Expression};
+use crate::ast::stmt::Edge;
+
+/// The event of a global clocking, as far as it can be resolved.
+#[derive(Clone, Debug)]
+pub(crate) struct GlobalClock {
+    /// The edge of the declaration's event, `None` for a bare signal.
+    pub(super) edge: Option<crate::ast::stmt::Edge>,
+    /// The signal name, when the event is one edge keyword and one simple
+    /// identifier.
+    pub(super) signal: Option<String>,
+}
+
+/// What a look-ahead through a design element found.
+pub(crate) struct GlobalClockScan {
+    pub(super) clock: Option<GlobalClock>,
+    /// A second `global clocking` in the same element (§14.14 allows one).
+    pub(super) duplicate: bool,
+}
+
+impl<'a> Parser<'a> {
+    /// Scan ahead from the current token to the first `end` keyword for a
+    /// `global clocking` declaration. A nested design element ends the scan
+    /// early at its own end keyword, which can miss a declaration that comes
+    /// after it: the cost of not tracking nesting.
+    pub(super) fn scan_global_clocking(&self, end: TokenKind) -> GlobalClockScan {
+        let mut found: Option<GlobalClock> = None;
+        let mut duplicate = false;
+        let mut i = 0usize;
+        loop {
+            let Some(tok) = self.tokens.get(self.pos + i) else {
+                break;
+            };
+            if tok.kind == TokenKind::Eof || tok.kind == end {
+                break;
+            }
+            if tok.kind == TokenKind::KwGlobal && self.kind_ahead(i + 1) == TokenKind::KwClocking {
+                let clock = self.read_clocking_event(i + 2);
+                if found.is_some() {
+                    duplicate = true;
+                } else {
+                    found = Some(clock);
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        GlobalClockScan {
+            clock: found,
+            duplicate,
+        }
+    }
+
+    /// Make the global clocking of the design element that starts here the
+    /// current one, reporting a second declaration (§14.14 allows one). The
+    /// previous one is returned for the caller to put back at the end.
+    pub(super) fn enter_global_clock_scope(&mut self, end: TokenKind) -> Option<GlobalClock> {
+        let scan = self.scan_global_clocking(end);
+        if scan.duplicate {
+            self.error(
+                "a design element has at most one global clocking (IEEE 1800-2023 §14.14)"
+                    .to_string(),
+            );
+        }
+        std::mem::replace(&mut self.global_clock, scan.clock)
+    }
+
+    fn kind_ahead(&self, n: usize) -> TokenKind {
+        self.tokens
+            .get(self.pos + n)
+            .map(|t| t.kind)
+            .unwrap_or(TokenKind::Eof)
+    }
+
+    /// The clocking event that starts at look-ahead offset `n` (after
+    /// `global clocking`): `[name] @ ( [edge] signal )`.
+    fn read_clocking_event(&self, mut n: usize) -> GlobalClock {
+        let unresolved = GlobalClock {
+            edge: None,
+            signal: None,
+        };
+        if matches!(
+            self.kind_ahead(n),
+            TokenKind::Identifier | TokenKind::EscapedIdentifier
+        ) {
+            n += 1;
+        }
+        if self.kind_ahead(n) != TokenKind::At || self.kind_ahead(n + 1) != TokenKind::LParen {
+            return unresolved;
+        }
+        n += 2;
+        let edge = match self.kind_ahead(n) {
+            TokenKind::KwPosedge => Some(crate::ast::stmt::Edge::Posedge),
+            TokenKind::KwNegedge => Some(crate::ast::stmt::Edge::Negedge),
+            TokenKind::KwEdge => Some(crate::ast::stmt::Edge::Edge),
+            _ => None,
+        };
+        if edge.is_some() {
+            n += 1;
+        }
+        // Exactly one simple identifier, then the closing parenthesis.
+        if self.kind_ahead(n) != TokenKind::Identifier || self.kind_ahead(n + 1) != TokenKind::RParen
+        {
+            return unresolved;
+        }
+        let name = self
+            .tokens
+            .get(self.pos + n)
+            .map(|t| self.token_text(t).into_owned());
+        GlobalClock { edge, signal: name }
+    }
+
+    /// Whether `expr` is a call of `$global_clock`.
+    fn is_global_clock_call(expr: &Expression) -> bool {
+        matches!(&expr.kind, ExprKind::SystemCall { name, args }
+            if name == "$global_clock" && args.is_empty())
+    }
+
+    /// Resolve a `$global_clock` event term to the declared event: the edge
+    /// is set and the expression becomes the clocking's signal. Anything
+    /// else is left as it is.
+    pub(super) fn resolve_global_clock_term(
+        &mut self,
+        edge: &mut Option<Edge>,
+        expr: &mut Expression,
+    ) {
+        if edge.is_some() || !Self::is_global_clock_call(expr) {
+            return;
+        }
+        let span = expr.span;
+        match self.global_clock.clone() {
+            Some(GlobalClock {
+                edge: e,
+                signal: Some(name),
+            }) => {
+                *edge = e;
+                *expr = Expression::new(
+                    ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                        root: None,
+                        path: vec![crate::ast::expr::HierPathSegment {
+                            name: crate::ast::Identifier { name, span },
+                            selects: Vec::new(),
+                        }],
+                        span,
+                        cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                        cached_resolved_name: crate::ast::cache::NameCache::new(),
+                        bound: crate::ast::binding::Bound::UNSET,
+                    }),
+                    span,
+                );
+            }
+            Some(_) => self.diagnostics.push(crate::diagnostics::Diagnostic::warning(
+                "`$global_clock` is not resolved: the global clocking event is not a single \
+                 edge on a simple signal (IEEE 1800-2023 §14.14)",
+                span,
+            )),
+            None => self.diagnostics.push(crate::diagnostics::Diagnostic::warning(
+                "`$global_clock` is not resolved: no `global clocking` is declared in this \
+                 design element, and a declaration in an enclosing instance is not looked up \
+                 (IEEE 1800-2023 §14.14)",
+                span,
+            )),
+        }
+    }
+}
