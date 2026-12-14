@@ -4667,6 +4667,26 @@ pub fn elaborate_module_with_defs(
                     check_fn_fork(it)?;
                 }
                 check_non_class_null_return(fd)?;
+                // A `ref` formal requires an automatic subroutine (vlog-13300),
+                // matching the task check and the reference simulator.
+                if sub_default_static
+                    && fd.lifetime != Some(Lifetime::Automatic)
+                    && fd.name.scopes.is_empty()
+                {
+                    if let Some(first) = fd.ports.iter().find_map(|p| {
+                        if matches!(p.direction, crate::ast::types::PortDirection::Ref) {
+                            Some(p.name.name.clone())
+                        } else {
+                            None
+                        }
+                    }) {
+                        return Err(format!(
+                            "subroutine '{}' with ref argument '{}' must be automatic \
+                             (IEEE 1800-2023 §13.5.2)",
+                            fd.name.name.name, first
+                        ));
+                    }
+                }
                 if sub_default_static
                     && fd.lifetime != Some(Lifetime::Automatic)
                     && fd.name.scopes.is_empty()
@@ -4775,6 +4795,24 @@ pub fn elaborate_module_with_defs(
                     .filter(|p| matches!(p.direction, crate::ast::types::PortDirection::Ref))
                     .map(|p| p.name.name.clone())
                     .collect();
+                // A `ref` formal requires an automatic subroutine: a static
+                // task/function's `ref` formals share storage that can be
+                // captured, so the reference rejects it with vlog-13300.
+                if !ref_formals.is_empty()
+                    && sub_default_static
+                    && td.lifetime != Some(Lifetime::Automatic)
+                    && td.name.scopes.is_empty()
+                {
+                    let first = ref_formals
+                        .iter()
+                        .next()
+                        .cloned()
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "subroutine '{}' with ref argument '{}' must be automatic (IEEE 1800-2023 §13.5.2)",
+                        td.name.name.name, first
+                    ));
+                }
                 if !ref_formals.is_empty() {
                     fn expr_uses_ref(
                         e: &crate::ast::expr::Expression,
