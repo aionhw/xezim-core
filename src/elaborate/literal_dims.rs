@@ -45,10 +45,76 @@ pub(super) fn literalize_stmt_decl_dims(items: &mut [ModuleItem], params: &HashM
             tds.insert(td.name.name.clone(), dt);
         }
     }
-    if params.is_empty() && tds.is_empty() {
+    // §6.20.1, §9.3: a block may declare its own parameters, and a local in
+    // the same block may size a dimension with one (`localparam int n = 5;
+    // logic [n-1:0] a;`). Nothing else binds that name for the run-time
+    // sizing, so a module without parameters or typedefs still needs the
+    // fold when one of its bodies declares a parameter.
+    if params.is_empty() && tds.is_empty() && !items_declare_stmt_params(items) {
         return;
     }
     lsdd_items(items, params, &tds);
+}
+
+/// §6.20.1: whether a procedural body of `items` (an `initial`, `always` or
+/// `final` procedure, a task or function, a class method, also inside a
+/// generate construct) declares a `parameter` or `localparam`.
+pub(super) fn items_declare_stmt_params(items: &[ModuleItem]) -> bool {
+    items.iter().any(|item| match item {
+        ModuleItem::AlwaysConstruct(ac) => stmt_declares_param(&ac.stmt),
+        ModuleItem::InitialConstruct(ic) => stmt_declares_param(&ic.stmt),
+        ModuleItem::FinalConstruct(fc) => stmt_declares_param(&fc.stmt),
+        ModuleItem::TaskDeclaration(td) => td.items.iter().any(stmt_declares_param),
+        ModuleItem::FunctionDeclaration(fd) => fd.items.iter().any(stmt_declares_param),
+        ModuleItem::ClassDeclaration(cd) => class_declares_stmt_params(cd),
+        ModuleItem::GenerateFor(gf) => items_declare_stmt_params(&gf.items),
+        ModuleItem::GenerateRegion(gr) => items_declare_stmt_params(&gr.items),
+        ModuleItem::GenerateIf(gi) => gi.branches.iter().any(|(_c, its)| items_declare_stmt_params(its)),
+        ModuleItem::GenerateCase(gc) => gc.arms.iter().any(|arm| items_declare_stmt_params(&arm.items)),
+        _ => false,
+    })
+}
+
+fn class_declares_stmt_params(c: &crate::ast::decl::ClassDeclaration) -> bool {
+    use crate::ast::decl::{ClassItem, ClassMethodKind};
+    c.items.iter().any(|item| match item {
+        ClassItem::Method(m) => match &m.kind {
+            ClassMethodKind::Function(fd)
+            | ClassMethodKind::PureVirtual(fd)
+            | ClassMethodKind::Extern(fd) => fd.items.iter().any(stmt_declares_param),
+            ClassMethodKind::Task(td) => td.items.iter().any(stmt_declares_param),
+        },
+        ClassItem::Class(nc) => class_declares_stmt_params(nc),
+        _ => false,
+    })
+}
+
+/// Mirror `lsdd_may_fold_decl`'s walk: a `ParamDecl` anywhere in `s`.
+fn stmt_declares_param(s: &Statement) -> bool {
+    match &s.kind {
+        StatementKind::ParamDecl { .. } => true,
+        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+            stmts.iter().any(stmt_declares_param)
+        }
+        StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
+            stmt_declares_param(stmt)
+        }
+        StatementKind::If {
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
+            stmt_declares_param(then_stmt) || else_stmt.as_ref().is_some_and(|s| stmt_declares_param(s))
+        }
+        StatementKind::For { body, .. }
+        | StatementKind::Foreach { body, .. }
+        | StatementKind::While { body, .. }
+        | StatementKind::DoWhile { body, .. }
+        | StatementKind::Repeat { body, .. }
+        | StatementKind::Forever { body, .. } => stmt_declares_param(body),
+        StatementKind::Case { items, .. } => items.iter().any(|it| stmt_declares_param(&it.stmt)),
+        _ => false,
+    }
 }
 
 fn lsdd_items(
