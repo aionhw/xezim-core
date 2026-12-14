@@ -4051,8 +4051,8 @@ pub(super) fn inline_instantiation_items(
                                             {
                                                 if port_is_real {
                                                     Value::from_f64(
-                                                        eval_const_expr(init, &sub_merged_params)
-                                                            as f64,
+                                                        eval_const_expr_val(init, &sub_merged_params)
+                                                            .to_f64(),
                                                     )
                                                 } else {
                                                     eval_const_expr_val(init, &sub_merged_params)
@@ -4969,8 +4969,8 @@ pub(super) fn inline_instantiation_items(
                                             {
                                                 if decl_is_real {
                                                     Value::from_f64(
-                                                        eval_const_expr(init, &sub_merged_params)
-                                                            as f64,
+                                                        eval_const_expr_val(init, &sub_merged_params)
+                                                            .to_f64(),
                                                     )
                                                 } else {
                                                     eval_const_expr_val(init, &sub_merged_params)
