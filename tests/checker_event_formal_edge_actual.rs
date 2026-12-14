@@ -9,11 +9,11 @@
 
 const SRC: &str = r#"checker ck(event clk, logic a);
   int n = 0;
-  always_ff @clk n++;
+  always_ff @clk n <= n + 1;
 endchecker
 checker ckp(event clk, logic a);
   int n = 0;
-  always_ff @(clk) n++;
+  always_ff @(clk) n <= n + 1;
 endchecker
 module t;
   bit clk = 0, a = 1, rst = 0;
