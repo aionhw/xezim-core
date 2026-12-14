@@ -409,7 +409,9 @@ pub use value::Value;
 ///         §23.3.2, §23.3.3.5, #1940).
 ///         v0x89: procedural block parameter dimensions, checker event actuals,
 ///         first_match items, unpacked struct imports and non-ANSI output initializers.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x89";
+///         v0x8a: generated local dimensions and patterns, constant-function array returns,
+///         and instance arrays with dimensions inherited from a typedef.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8a";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
