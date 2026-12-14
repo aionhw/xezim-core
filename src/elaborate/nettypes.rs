@@ -990,20 +990,16 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                         .any(|(i, _)| net_resolver.contains_key(&n[..i]))
             }) {
                 let ca = pca.materialize(&elab.parameters);
-                // §6.6.7, §7.6: undelayed whole-array drivers contribute one
-                // value per element — a copy from another unpacked array
-                // (`assign o = r;`) too, which the bulk-copy lowering would
-                // keep whole on the container key. The resolver keys and port
-                // merges are already per element. Delayed array drivers need
-                // separate staging for each element and retain their
-                // existing path.
+                // §6.6.7, §7.6: whole-array drivers contribute one value per
+                // element — a copy from another unpacked array (`assign o = r;`)
+                // too, which the bulk-copy lowering would keep whole on the
+                // container key. The resolver keys, port merges, and per-element
+                // delay stages are all per element.
                 let is_resolved_array = net.as_deref().is_some_and(|n| {
                     elab.arrays.contains_key(n)
                         && net_resolver.get(n).is_some_and(|r| !r.is_empty())
                 });
                 if is_resolved_array
-                    && ca.delay() == 0
-                    && ca.delay_exprs().is_none()
                     && ca.delay_fall().is_none()
                     && ca.delay_off().is_none()
                     && let Some(parts) = element_array_assign_parts(&ca, elab)
@@ -1163,9 +1159,10 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
     }
 
     // net -> its real drivers with their own delays and origin scope (§10.3.3).
-    let mut real_drivers: HashMap<String, Vec<(Expression, u64, String)>> = HashMap::default();
+    let mut real_drivers: HashMap<String, Vec<(Expression, u64, String, Option<DelayExpressions>)>> =
+        HashMap::default();
     let mut order: Vec<String> = Vec::new();
-    let mut delays: HashMap<String, u64> = HashMap::default();
+    let mut delays: HashMap<String, (u64, Option<DelayExpressions>)> = HashMap::default();
     let mut kept: Vec<ContinuousAssignment> = Vec::new();
 
     // Member-wise drivers of resolver-less nets: net -> member -> count.
@@ -1247,12 +1244,10 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
         // lazy-path expansion: consume the whole driver and record one
         // element driver per part. The leftover whole container driver would
         // otherwise re-fold into its own resolution on the next settle.
-        // Delayed array drivers keep the existing single-container path
-        // (they need per-element staging for the delay itself).
+        // Split whole-array drivers (including delayed ones) into per-element
+        // parts so they enter per-element resolution and `<elem>$drv<k>` staging.
         let whole_parts: Option<Vec<ContinuousAssignment>> = if elab.arrays.contains_key(&lhs_name)
             && net_resolver.get(&lhs_name).is_some_and(|r| !r.is_empty())
-            && ca.delay() == 0
-            && ca.delay_exprs().is_none()
             && ca.delay_fall().is_none()
             && ca.delay_off().is_none()
             && !matches!(ca.lhs_expr().kind, ExprKind::Index { .. })
@@ -1273,6 +1268,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
             })
         {
             let ca_delay = ca.delay();
+            let ca_delay_exprs = ca.delay_exprs().cloned();
             for part in parts {
                 let pname = driver_net(
                     elab,
@@ -1283,7 +1279,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     delays.entry(pname.clone())
                 {
-                    entry.insert(ca_delay);
+                    entry.insert((ca_delay, ca_delay_exprs.clone()));
                     order.push(pname.clone());
                 }
                 let pscope = part.origin().map_or(String::new(), |(_, s)| s.to_string());
@@ -1291,13 +1287,15 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                     part.into_full().rhs,
                     ca_delay,
                     pscope,
+                    ca_delay_exprs.clone(),
                 ));
             }
             continue;
         }
         let ca_delay = ca.delay();
+        let ca_delay_exprs = ca.delay_exprs().cloned();
         if let std::collections::hash_map::Entry::Vacant(entry) = delays.entry(lhs_name.clone()) {
-            entry.insert(ca_delay);
+            entry.insert((ca_delay, ca_delay_exprs.clone()));
             order.push(lhs_name.clone());
         }
         let scope = ca
@@ -1307,7 +1305,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
         real_drivers
             .entry(lhs_name)
             .or_default()
-            .push((ca.into_full().rhs, ca_delay, scope));
+            .push((ca.into_full().rhs, ca_delay, scope, ca_delay_exprs));
     }
 
     // Choose a deterministic representative name for each component:
@@ -1352,17 +1350,20 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
     // CA order is observable through settle ordering). Each driver keeps its
     // OWN delay (§10.3.3: a delay on one continuous assignment delays that
     // driver's contribution alone, before resolution folds the others in).
-    let mut comp_drivers: HashMap<String, Vec<(Expression, u64, String)>> = HashMap::default();
+    let mut comp_drivers: HashMap<
+        String,
+        Vec<(Expression, u64, String, Option<DelayExpressions>)>,
+    > = HashMap::default();
     let mut comp_first_lhs: HashMap<String, String> = HashMap::default();
     let mut comp_order: Vec<String> = Vec::new();
-    let mut comp_delay: HashMap<String, u64> = HashMap::default();
+    let mut comp_delay: HashMap<String, (u64, Option<DelayExpressions>)> = HashMap::default();
     for n in &order {
         let root_id = dsu.find(net_id[n.as_str()]);
         let rep = all_nets[dsu_rep[root_id as usize] as usize].clone();
         if !comp_drivers.contains_key(&rep) {
             comp_order.push(rep.clone());
             comp_first_lhs.insert(rep.clone(), n.clone());
-            comp_delay.insert(rep.clone(), *delays.get(n).unwrap_or(&0));
+            comp_delay.insert(rep.clone(), delays.get(n).cloned().unwrap_or((0, None)));
         }
         let ds = real_drivers.remove(n).unwrap_or_default();
         comp_drivers.entry(rep).or_default().extend(ds);
@@ -1481,6 +1482,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                 rhs: Expression,
                 members: &NetMembers,
                 delay: u64,
+                delay_exprs: Option<DelayExpressions>,
                 span: Span,
                 elab: &ElaboratedModule| {
         match members {
@@ -1515,7 +1517,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                             None,
                             None,
                             None,
-                            None,
+                            delay_exprs.clone(),
                             None,
                             None,
                         );
@@ -1544,7 +1546,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                         None,
                         None,
                         None,
-                        None,
+                        delay_exprs.clone(),
                         None,
                         None,
                     ));
@@ -1561,7 +1563,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                     None,
                     None,
                     None,
-                    None,
+                    delay_exprs,
                     None,
                     None,
                 ))
@@ -1582,13 +1584,17 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
         // stages undelayed; the resolver then re-evaluates the moment any
         // driver's staged contribution changes. Uniform delays (all equal, 0
         // included) keep the current single folded call — equal-delay drivers
-        // collapse exactly onto it.
+        // collapse exactly onto it. Any driver carrying a runtime delay
+        // expression (`delay_exprs`) also stages so its expression is evaluated
+        // independently rather than folded under another driver's delay.
         let staged = members.is_none()
             && drivers.len() > 1
-            && drivers[1..].iter().any(|(_, d, _)| *d != drivers[0].1);
-        let mut delay = comp_delay.remove(&root).unwrap_or(0);
+            && (drivers[1..].iter().any(|(_, d, _, _)| *d != drivers[0].1)
+                || drivers.iter().any(|(_, _, _, de)| de.is_some()));
+        let (mut delay, mut delay_exprs) = comp_delay.remove(&root).unwrap_or((0, None));
         if staged {
             delay = 0;
+            delay_exprs = None;
         }
 
         let rhs = if resolver.is_empty() {
@@ -1621,6 +1627,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                         net_expr(elab, src),
                         &mm,
                         0,
+                        None,
                         span,
                         elab,
                     );
@@ -1656,12 +1663,12 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
             // Each driver keeps its own fold contribution: its ORIGINAL value
             // when undelayed or uniform, or (when `staged`) the identifier of
             // its own `<net>$drv<k>` delay stage.
-            let mut stage_rhs: Vec<(String, Expression, u64)> = Vec::new();
+            let mut stage_rhs: Vec<(String, Expression, u64, Option<DelayExpressions>)> = Vec::new();
             let mut items: Vec<crate::ast::expr::AssignmentPatternItem> =
                 Vec::with_capacity(drivers.len());
             let mut k: u32 = 0;
-            for (driver, dly, driver_scope) in drivers.iter() {
-                let fold = if staged && *dly != 0 {
+            for (driver, dly, driver_scope, dly_exprs) in drivers.iter() {
+                let fold = if staged && (*dly != 0 || dly_exprs.is_some()) {
                     let stage = format!("{root}$drv{k}");
                     k += 1;
                     // §10.3.3: synthesize the driver's own delay stage — a
@@ -1670,13 +1677,84 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                     // The `<net>$drv<k>` spelling is the same stage-net shape
                     // `resolve_multi_driver_nets` synthesizes for ordinary
                     // nets, so it is not a design object in dumps/scope.
-                    if let Some(sig) = elab.signals.get(&root) {
-                        let mut s = sig.clone();
+                    // An unpacked-array element (`a[0]`) has no standalone
+                    // `elab.signals` entry — its metadata lives under the
+                    // array's base name (`a`). Peel trailing constant indices
+                    // so the stage signal is registered in `elab.signals` and
+                    // gets a signal ID / dependency edge in the runtime.
+                    let mut sig_key = root.as_str();
+                    while sig_key.ends_with(']') && !elab.signals.contains_key(sig_key) {
+                        let Some(open) = sig_key.rfind('[') else {
+                            break;
+                        };
+                        if sig_key[open + 1..sig_key.len() - 1].parse::<i64>().is_err() {
+                            break;
+                        }
+                        sig_key = &sig_key[..open];
+                    }
+                    let elem_dt = (sig_key != root)
+                        .then(|| {
+                            elab.var_decl_types.get(sig_key).or_else(|| {
+                                declared_type_name(elab, &root)
+                                    .and_then(|tn| elab.typedef_types.get(&tn))
+                            })
+                        })
+                        .flatten();
+                    let mut stage_sig = elab.signals.get(sig_key).cloned();
+                    // An unpacked-array container may live only in `elab.arrays` /
+                    // `var_decl_types` without a scalar `elab.signals` entry
+                    // (for example when driven only through a child port).
+                    if stage_sig.is_none() && sig_key != root && elem_dt.is_some() {
+                        stage_sig = Some(Signal {
+                            name: stage.clone().into(),
+                            width: 1,
+                            is_signed: false,
+                            is_real: false,
+                            is_const: false,
+                            direction: None,
+                            value: Value::zero(1).into(),
+                            type_name: None,
+                        });
+                    }
+                    if let Some(mut s) = stage_sig {
                         s.name = stage.clone().into();
                         s.direction = None;
+                        s.type_name = None;
+                        // The container entry for an unpacked array (`a`) can
+                        // hold placeholder 1-bit integral metadata while the
+                        // element type lives in `var_decl_types` / `typedef_types`.
+                        if let Some(dt) = elem_dt {
+                            let is_real = is_type_real_resolved(dt, &elab.typedef_types);
+                            let is_shortreal =
+                                is_real && is_type_shortreal_resolved(dt, &elab.typedef_types);
+                            let is_signed = is_type_signed_resolved(dt, &elab.typedef_types);
+                            let elem_w = if is_real {
+                                if is_shortreal { 32 } else { 64 }
+                            } else {
+                                elab.arrays
+                                    .get(sig_key)
+                                    .map(|a| a.2)
+                                    .or_else(|| elab.arrays_2d.get(sig_key).map(|a| a.2))
+                                    .unwrap_or_else(|| {
+                                        resolve_type_width(
+                                            dt,
+                                            Some(&elab.parameters),
+                                            Some(&elab.typedefs),
+                                        )
+                                    })
+                            };
+                            s.is_real = is_real;
+                            s.is_signed = is_signed;
+                            s.width = elem_w;
+                            if is_real {
+                                s.value = Value::from_f64(0.0).into();
+                            } else {
+                                s.value = Value::all_z(elem_w).into();
+                            }
+                        }
                         elab.signals.insert(stage.clone(), s);
                     }
-                    stage_rhs.push((stage.clone(), driver.clone(), *dly));
+                    stage_rhs.push((stage.clone(), driver.clone(), *dly, dly_exprs.clone()));
                     Expression::new(make_ident_expr(&stage).kind, driver.span)
                 } else {
                     driver.clone()
@@ -1706,13 +1784,14 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
             // own schedule (and zeroes/holds the stage's initial 0 in the
             // delay's first period — what the reference nettype resolution
             // shows at 1 ns in issue #1204). Scalar stages have no members.
-            for (stage, drv, dly) in stage_rhs {
+            for (stage, drv, dly, dly_exprs) in stage_rhs {
                 emit(
                     &mut kept,
                     &stage,
                     drv,
                     &None,
                     dly,
+                    dly_exprs,
                     span,
                     elab,
                 );
@@ -1731,6 +1810,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
             rhs,
             &members,
             delay,
+            delay_exprs,
             span,
             elab,
         );
@@ -1758,6 +1838,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                     net_expr(elab, &root),
                     &mm,
                     0,
+                    None,
                     span,
                     elab,
                 );
@@ -1822,6 +1903,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                         net_expr(elab, src),
                         &single_mem,
                         0,
+                        None,
                         Span::dummy(),
                         elab,
                     );
