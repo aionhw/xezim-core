@@ -65,3 +65,31 @@ endmodule
         assert_eq!(param(&m, name), Some(want), "{name}");
     }
 }
+
+/// §11.5.1: a partially out-of-range part-select preserves the selected
+/// elements that exist and fills the missing elements with X.
+#[test]
+fn part_select_of_packed_array_parameter_keeps_partial_overlap() {
+    let m = elaborate(
+        r#"
+module top;
+    localparam logic [7:0][3:0] DESC = 32'h76543210;
+    localparam logic [0:7][3:0] ASC = 32'h01234567;
+    localparam logic [15:0] UPPER = DESC[9:6];
+    localparam logic [15:0] LOWER = DESC[1:-2];
+    localparam logic [15:0] ASC_END = ASC[6:9];
+endmodule
+"#,
+    );
+    let upper = &m.parameters["UPPER"];
+    assert_eq!(upper.range_select(7, 0).to_u64(), Some(0x76));
+    assert_eq!(upper.range_select(15, 8).to_u64(), None);
+
+    let lower = &m.parameters["LOWER"];
+    assert_eq!(lower.range_select(15, 8).to_u64(), Some(0x10));
+    assert_eq!(lower.range_select(7, 0).to_u64(), None);
+
+    let asc = &m.parameters["ASC_END"];
+    assert_eq!(asc.range_select(15, 8).to_u64(), Some(0x67));
+    assert_eq!(asc.range_select(7, 0).to_u64(), None);
+}

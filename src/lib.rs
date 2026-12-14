@@ -411,7 +411,9 @@ pub use value::Value;
 ///         first_match items, unpacked struct imports and non-ANSI output initializers.
 ///         v0x8a: generated local dimensions and patterns, constant-function array returns,
 ///         and instance arrays with dimensions inherited from a typedef.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8a";
+///         v0x8b: scoped constant calls, member widths, implicit generate connections,
+///         and element part-select folding (§7.4.6, §13.4.3, §20.6.2, §23.9).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8b";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of

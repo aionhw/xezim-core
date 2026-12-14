@@ -690,7 +690,7 @@ pub(super) fn const_packed_array_elem<P: ParamLookup>(
 /// multi-dimensional packed parameter selects elements `a`..`b` of the
 /// dimension it applies to, each as wide as one element, not bits.
 /// `lo_idx`/`hi_idx` are the lowest and highest index selected; `None` when
-/// `base` has no registered element layout or the range leaves the array.
+/// `base` has no registered element layout. Elements outside that layout return X.
 pub(super) fn const_packed_array_slice<P: ParamLookup>(
     base: &Expression,
     base_val: &Value,
@@ -699,10 +699,29 @@ pub(super) fn const_packed_array_slice<P: ParamLookup>(
     params: &P,
 ) -> Option<Value> {
     let (ew, msb0, low) = packed_select_layout(base, params)?;
-    let a = packed_elem_slot_lo(base_val.width, ew, msb0, low, lo_idx)?;
-    let b = packed_elem_slot_lo(base_val.width, ew, msb0, low, hi_idx)?;
-    let (first, last) = (a.min(b), a.max(b));
-    Some(base_val.range_select((last + ew - 1) as usize, first as usize))
+    if ew == 0 || hi_idx < lo_idx {
+        return Some(Value::zero(0));
+    }
+    let count = i128::from(hi_idx) - i128::from(lo_idx) + 1;
+    let width = count * i128::from(ew);
+    if width > i128::from(Value::MAX_WIDTH) {
+        return Some(Value::all_x(base_val.width));
+    }
+
+    // Map even out-of-range elements to bit offsets so the signed select
+    // preserves the overlap and fills only the missing elements with X.
+    let elements = i128::from(base_val.width / ew);
+    let first = if msb0 {
+        elements - 1 - (i128::from(hi_idx) - i128::from(low))
+    } else {
+        i128::from(lo_idx) - i128::from(low)
+    };
+    let bit_lo = first * i128::from(ew);
+    let bit_hi = bit_lo + width - 1;
+    if bit_hi < 0 || bit_lo >= i128::from(base_val.width) {
+        return Some(Value::all_x(width as u32));
+    }
+    Some(base_val.range_select_signed(bit_hi as i64, bit_lo as i64))
 }
 
 /// §7.4.1, §7.2: the packed shape of a port of the module being elaborated,
