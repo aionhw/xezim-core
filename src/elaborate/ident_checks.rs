@@ -342,6 +342,18 @@ pub(super) fn validate_stmt_idents(
                 })
                 .flatten()
                 .collect();
+            // A variable the block declares hides an enclosing block's
+            // constant of the same name until the block exits.
+            let shadowed: Vec<String> = stmts
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    StatementKind::VarDecl { declarators, .. } => Some(declarators),
+                    _ => None,
+                })
+                .flatten()
+                .map(|d| d.name.name.clone())
+                .filter(|n| consts.remove(n))
+                .collect();
             let r: Result<(), String> = (|| {
                 for s in stmts {
                     validate_stmt_idents(s, elab, locals, consts)?;
@@ -351,6 +363,7 @@ pub(super) fn validate_stmt_idents(
             for n in added {
                 consts.remove(&n);
             }
+            consts.extend(shadowed);
             r?;
         }
         StatementKind::TimingControl { control, stmt } => {
