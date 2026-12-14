@@ -3024,6 +3024,14 @@ pub struct ElaboratedModule {
     /// function/task simple name (mirrors the `functions`/`tasks` maps).
     #[serde(default)]
     pub func_decl_scope: HashMap<String, String>,
+    /// §3.12.1: each `$unit` function/task whose bare `functions`/`tasks`
+    /// entry is the injected compilation-unit copy (leaf name ->
+    /// declaration span), so `%m` inside it renders at unit scope (`ufn`),
+    /// under no instance. Marked by span at the end of elaboration: the
+    /// injected copies share the `$unit` declaration's span, which a module
+    /// declaring the same name itself does not.
+    #[serde(default)]
+    pub unit_subr_scope: HashMap<String, crate::ast::Span>,
     /// Declaring package of each package-scope class (`C` -> `pk`), so `%m`
     /// in one of its methods names `pk.C.m` (§21.2.1.7).
     #[serde(default)]
@@ -3810,6 +3818,7 @@ impl ElaboratedModule {
             functions: FuncTable::default(),
             tasks: HashMap::default(),
             func_decl_scope: HashMap::default(),
+            unit_subr_scope: HashMap::default(),
             class_decl_pkg: HashMap::default(),
             dpi_imports: HashMap::default(),
             dpi_import_pkg: HashMap::default(),

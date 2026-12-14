@@ -1837,9 +1837,12 @@ thread_local! {
     /// Set while a `$unit` constant function called from inside an instance
     /// is folded: its bare cast targets resolve in `CONST_FN_UNIT_TYPES`.
     pub(super) static CONST_FN_IN_UNIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// (name, span start, span end) of each `$unit` function. They are
-    /// injected into every module's items, where they look like the
-    /// module's own; see `set_unit_function_sites`.
+    /// (name, span start, span end) of each `$unit` function or task. They
+    /// are injected into every module's items, where they look like the
+    /// module's own; see `set_unit_function_sites`. Besides constant
+    /// folding, the end-of-elaboration pass marks the bare entries that
+    /// are these copies (`ElaboratedModule::unit_subr_scope`), so `%m`
+    /// inside one renders at unit scope.
     pub(super) static UNIT_FUNCTION_SITES: std::cell::RefCell<HashSet<(String, u32, u32)>> =
         std::cell::RefCell::new(HashSet::default());
     /// The `$unit` typedefs' declared types, taken once they are all
@@ -1917,9 +1920,9 @@ fn const_fn_local_typedef(name: &str, elab: &ElaboratedModule) -> Option<DataTyp
     })
 }
 
-/// Record the `$unit` functions of the design being elaborated (name and
-/// declaration span), so an injected copy in a module is not taken for a
-/// function the module declares itself.
+/// Record the `$unit` functions and tasks of the design being elaborated
+/// (name and declaration span), so an injected copy in a module is not
+/// taken for a subroutine the module declares itself.
 pub(crate) fn set_unit_function_sites(sites: HashSet<(String, u32, u32)>) {
     UNIT_FUNCTION_SITES.with(|c| *c.borrow_mut() = sites);
 }
