@@ -1239,6 +1239,62 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                 continue;
             }
         }
+        // §6.6.7, §7.6: a WHOLE-ARRAY driver of a resolved nettype array bears
+        // one driver per element. The eager path keeps a bulk copy
+        // (`assign d = rr[1:2];`, `assign d = r;`) whole on the container
+        // key, but the resolver keys and port merges are per element, so the
+        // elements resolve empty (§6.7.3). Split it here, mirroring the
+        // lazy-path expansion: consume the whole driver and record one
+        // element driver per part. The leftover whole container driver would
+        // otherwise re-fold into its own resolution on the next settle.
+        // Delayed array drivers keep the existing single-container path
+        // (they need per-element staging for the delay itself).
+        let whole_parts: Option<Vec<ContinuousAssignment>> = if elab.arrays.contains_key(&lhs_name)
+            && net_resolver.get(&lhs_name).is_some_and(|r| !r.is_empty())
+            && ca.delay() == 0
+            && ca.delay_exprs().is_none()
+            && ca.delay_fall().is_none()
+            && ca.delay_off().is_none()
+            && !matches!(ca.lhs_expr().kind, ExprKind::Index { .. })
+        {
+            element_array_assign_parts(&ca, elab)
+        } else {
+            None
+        };
+        if let Some(parts) = whole_parts
+            && !parts.is_empty()
+            && parts.iter().all(|part| {
+                driver_net(
+                    elab,
+                    &part.lhs_expr(),
+                    part.origin().map_or("", |(_, scope)| scope.as_ref()),
+                )
+                .is_some_and(|n| net_resolver.contains_key(&n))
+            })
+        {
+            let ca_delay = ca.delay();
+            for part in parts {
+                let pname = driver_net(
+                    elab,
+                    &part.lhs_expr(),
+                    part.origin().map_or("", |(_, scope)| scope.as_ref()),
+                )
+                .expect("element part target is a resolver key");
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    delays.entry(pname.clone())
+                {
+                    entry.insert(ca_delay);
+                    order.push(pname.clone());
+                }
+                let pscope = part.origin().map_or(String::new(), |(_, s)| s.to_string());
+                real_drivers.entry(pname).or_default().push((
+                    part.into_full().rhs,
+                    ca_delay,
+                    pscope,
+                ));
+            }
+            continue;
+        }
         let ca_delay = ca.delay();
         if let std::collections::hash_map::Entry::Vacant(entry) = delays.entry(lhs_name.clone()) {
             entry.insert(ca_delay);
