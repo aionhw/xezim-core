@@ -4764,6 +4764,146 @@ pub fn elaborate_module_with_defs(
                 for it in &td.items {
                     check_no_return_in_fork(it, false)?;
                 }
+
+                // §9.3.2: a `ref` formal of the enclosing task may not be used
+                // inside a fork..join_any / fork..join_none block (the fork can
+                // outlive the call frame, leaving the reference dangling). The
+                // reference simulator rejects this with vlog-13219.
+                let ref_formals: std::collections::HashSet<String> = td
+                    .ports
+                    .iter()
+                    .filter(|p| matches!(p.direction, crate::ast::types::PortDirection::Ref))
+                    .map(|p| p.name.name.clone())
+                    .collect();
+                if !ref_formals.is_empty() {
+                    fn expr_uses_ref(
+                        e: &crate::ast::expr::Expression,
+                        rs: &std::collections::HashSet<String>,
+                    ) -> Option<String> {
+                        use crate::ast::expr::ExprKind as EK;
+                        match &e.kind {
+                            EK::Ident(h) => {
+                                if h.root.is_none()
+                                    && h.path.len() == 1
+                                    && h.path[0].selects.is_empty()
+                                    && rs.contains(&h.path[0].name.name)
+                                {
+                                    return Some(h.path[0].name.name.clone());
+                                }
+                                None
+                            }
+                            EK::Unary { operand, .. } => expr_uses_ref(operand, rs),
+                            EK::Binary { left, right, .. } => {
+                                expr_uses_ref(left, rs).or_else(|| expr_uses_ref(right, rs))
+                            }
+                            EK::Conditional {
+                                condition,
+                                then_expr,
+                                else_expr,
+                            } => expr_uses_ref(condition, rs)
+                                .or_else(|| expr_uses_ref(then_expr, rs))
+                                .or_else(|| expr_uses_ref(else_expr, rs)),
+                            EK::Concatenation(es) => {
+                                es.iter().find_map(|x| expr_uses_ref(x, rs))
+                            }
+                            EK::Replication { exprs, .. } => {
+                                exprs.iter().find_map(|x| expr_uses_ref(x, rs))
+                            }
+                            EK::Call { func, args } => expr_uses_ref(func, rs)
+                                .or_else(|| args.iter().find_map(|x| expr_uses_ref(x, rs))),
+                            EK::SystemCall { args, .. } => {
+                                args.iter().find_map(|x| expr_uses_ref(x, rs))
+                            }
+                            EK::NamedArg { expr, .. } => match expr {
+                                Some(x) => expr_uses_ref(x, rs),
+                                None => None,
+                            },
+                            EK::Index { expr, index } => {
+                                expr_uses_ref(expr, rs).or_else(|| expr_uses_ref(index, rs))
+                            }
+                            EK::MemberAccess { expr, .. } => expr_uses_ref(expr, rs),
+                            EK::RangeSelect { expr, left, right, .. } => expr_uses_ref(expr, rs)
+                                .or_else(|| expr_uses_ref(left, rs))
+                                .or_else(|| expr_uses_ref(right, rs)),
+                            _ => None,
+                        }
+                    }
+                    // Walk the body for a fork..join_any/join_none subtree that
+                    // references a ref formal. Once inside a join_any/none every
+                    // nested statement is still unsafe; a plain `join` does not
+                    // capture so it keeps descending with the flag unchanged.
+                    fn scan(
+                        s: &crate::ast::stmt::Statement,
+                        rs: &std::collections::HashSet<String>,
+                        in_fork_an: bool,
+                        errs: &mut Vec<String>,
+                    ) {
+                        use crate::ast::stmt::{JoinType, StatementKind as SK};
+                        if let SK::ParBlock { join_type, stmts, .. } = &s.kind {
+                            let child_an = in_fork_an
+                                || matches!(join_type, JoinType::JoinAny | JoinType::JoinNone);
+                            if child_an {
+                                for st in stmts.iter() {
+                                    for_each_stmt_expr(st, &mut |e| {
+                                        if let Some(name) = expr_uses_ref(e, rs) {
+                                            errs.push(format!(
+                                                "ref formal '{}' cannot be used within a \
+                                                 fork-join_any or fork_join_none block \
+                                                 (IEEE 1800-2023 §9.3.2)",
+                                                name
+                                            ));
+                                        }
+                                    });
+                                    scan(st, rs, true, errs);
+                                }
+                                return;
+                            }
+                        }
+                        match &s.kind {
+                            SK::SeqBlock { stmts, .. } => {
+                                for st in stmts.iter() {
+                                    scan(st, rs, in_fork_an, errs);
+                                }
+                            }
+                            SK::ParBlock { stmts, .. } => {
+                                for st in stmts.iter() {
+                                    scan(st, rs, in_fork_an, errs);
+                                }
+                            }
+                            SK::If {
+                                then_stmt,
+                                else_stmt,
+                                ..
+                            } => {
+                                scan(then_stmt, rs, in_fork_an, errs);
+                                if let Some(eb) = else_stmt {
+                                    scan(eb, rs, in_fork_an, errs);
+                                }
+                            }
+                            SK::Case { items, .. } => {
+                                for it in items {
+                                    scan(&it.stmt, rs, in_fork_an, errs);
+                                }
+                            }
+                            SK::For { body, .. }
+                            | SK::While { body, .. }
+                            | SK::DoWhile { body, .. }
+                            | SK::Repeat { body, .. }
+                            | SK::Forever { body }
+                            | SK::Foreach { body, .. }
+                            | SK::TimingControl { stmt: body, .. }
+                            | SK::Wait { stmt: body, .. } => scan(body, rs, in_fork_an, errs),
+                            _ => {}
+                        }
+                    }
+                    let mut errs = Vec::new();
+                    for st in &td.items {
+                        scan(st, &ref_formals, false, &mut errs);
+                    }
+                    if let Some(e) = errs.into_iter().next() {
+                        return Err(e);
+                    }
+                }
                 // Out-of-class method definitions (`task Class::method`) have
                 // `scope.is_some()` — they belong in the class, not in the
                 // module's free-task namespace. Inserting them here silently
