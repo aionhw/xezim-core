@@ -216,6 +216,7 @@ impl Serialize for ElaboratedModule {
             functions,
             tasks,
             func_decl_scope,
+            unit_subr_scope,
             class_decl_pkg,
             dpi_imports,
             dpi_import_pkg,
@@ -405,6 +406,7 @@ impl Serialize for ElaboratedModule {
             )?;
         }
         st.serialize_field("func_decl_scope", func_decl_scope)?;
+        st.serialize_field("unit_subr_scope", unit_subr_scope)?;
         st.serialize_field("class_decl_pkg", class_decl_pkg)?;
         st.serialize_field("dpi_imports", dpi_imports)?;
         st.serialize_field("dpi_import_pkg", dpi_import_pkg)?;
