@@ -91,6 +91,10 @@ pub struct Parser<'a> {
     /// §18.17.7: the productions of the randsequence rule being parsed. A
     /// code block of the rule reads each as an implicit variable.
     pub(super) rs_values: Vec<String>,
+    /// §23.5: the port lists of the `extern module`/`extern interface`
+    /// prototypes read so far, by name. A definition written `module m(.*);`
+    /// takes its ports from the prototype.
+    pub(super) extern_ports: std::collections::HashMap<String, crate::ast::module::PortList>,
 }
 
 impl<'a> Parser<'a> {
@@ -252,6 +256,7 @@ impl<'a> Parser<'a> {
             let_scopes: Vec::new(),
             let_live: 0,
             rs_values: Vec::new(),
+            extern_ports: std::collections::HashMap::new(),
         }
     }
 
@@ -479,6 +484,31 @@ impl<'a> Parser<'a> {
         path
     }
 
+    /// §23.5: read `[lifetime] name [#(params)] [(ports)];` of an extern
+    /// prototype and keep its port list under the name. Restores the
+    /// position and drops any diagnostic when the header does not parse
+    /// cleanly, so the caller skips it as it always did.
+    fn record_extern_prototype(&mut self) -> bool {
+        let saved_pos = self.pos;
+        let saved_diagnostics = self.diagnostics.len();
+        let _ = self.parse_optional_lifetime();
+        if self.at(TokenKind::Identifier) {
+            let name = self.parse_identifier();
+            let _params = self.parse_parameter_port_list();
+            let ports = self.parse_port_list();
+            self.port_exprs.clear();
+            if self.at(TokenKind::Semicolon) && self.diagnostics.len() == saved_diagnostics {
+                self.bump();
+                self.extern_ports.insert(name.name, ports);
+                return true;
+            }
+        }
+        self.pos = saved_pos;
+        self.diagnostics.truncate(saved_diagnostics);
+        self.port_exprs.clear();
+        false
+    }
+
     fn parse_description(&mut self) -> Option<Description> {
         match self.current_kind() {
             // §23.5: `extern module <name> [#(params)] (ports);` — a PROTOTYPE
@@ -495,7 +525,18 @@ impl<'a> Parser<'a> {
                 ) =>
             {
                 self.bump(); // extern
+                let proto_kind = self.current_kind();
                 self.bump(); // module/primitive/interface
+                // Record the ports of a module or interface prototype for a
+                // later `(.*)` definition; anything else, or a prototype that
+                // does not read as a plain header, is skipped as before.
+                if matches!(
+                    proto_kind,
+                    TokenKind::KwModule | TokenKind::KwMacromodule | TokenKind::KwInterface
+                ) && self.record_extern_prototype()
+                {
+                    return self.parse_description();
+                }
                 while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) {
                     self.bump();
                 }
