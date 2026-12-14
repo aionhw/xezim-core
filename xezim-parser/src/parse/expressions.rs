@@ -1284,8 +1284,9 @@ impl<'a> Parser<'a> {
         match self.current_kind() {
             // §16.13 multiclock sequence: a clocking-event prefix `@(event)` on
             // a (sub-)sequence operand — `… ##1 @(posedge clk1) out1`. Only in
-            // an SVA sequence/property body; consume the event and continue with
-            // the operand (the clock retiming is parse-accepted, not modelled).
+            // an SVA sequence/property body; the operand becomes an
+            // `SvaClocked` with that event, which reaches to the end of the
+            // operand (§16.13.1).
             // §16.9.3 sampled-value function clocking argument:
             // `$rose(x, @(posedge clk))` — parse `@(edge sig)` into the
             // internal marker call `$__xz_clocking_arg(edge_code, sig)`
@@ -1342,27 +1343,33 @@ impl<'a> Parser<'a> {
             }
             TokenKind::At if self.in_sva_seq => {
                 self.bump(); // @
-                if self.at(TokenKind::LParen) {
-                    self.bump();
-                    let mut depth = 1;
-                    while depth > 0 && !self.at(TokenKind::Eof) {
-                        match self.current_kind() {
-                            TokenKind::LParen => depth += 1,
-                            TokenKind::RParen => depth -= 1,
-                            _ => {}
-                        }
-                        self.bump();
-                    }
-                } else if matches!(
+                let events = if matches!(
                     self.current_kind(),
                     TokenKind::Identifier | TokenKind::EscapedIdentifier
                 ) {
                     // §16.13.1, §9.4.2: `clocking_event ::= @ identifier`
                     // too: `a ##1 @e b` changes the clock to the event `e`.
                     // The name is the event, not the start of the operand.
-                    let _ = self.parse_hierarchical_identifier();
-                }
-                self.parse_expr_bp(0)
+                    let ev_start = self.current_span().start;
+                    let hier = self.parse_hierarchical_identifier();
+                    let span = self.span_from(ev_start);
+                    vec![crate::ast::stmt::EventExpr {
+                        edge: None,
+                        expr: Expression::new(ExprKind::Ident(hier), span),
+                        iff: None,
+                        span,
+                    }]
+                } else {
+                    self.parse_sva_clock_event()
+                };
+                let body = self.parse_expr_bp(0);
+                Expression::new(
+                    ExprKind::SvaClocked {
+                        events,
+                        body: Box::new(body),
+                    },
+                    self.span_from(start),
+                )
             }
             // Unary operators
             TokenKind::Plus => {
