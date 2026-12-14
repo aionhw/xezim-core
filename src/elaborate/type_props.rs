@@ -1923,6 +1923,7 @@ pub(super) fn register_net_type(
         elab.vector_nets.insert(name.to_string());
     }
     elab.nets.insert(name.to_string());
+    elab.net_types.insert(name.to_string(), net_type);
     if matches!(net_type, NetType::Supply0 | NetType::Supply1) {
         elab.supply_nets.insert(name.to_string());
     }
@@ -1936,6 +1937,7 @@ pub(super) fn register_net_type(
 
 pub(super) fn unregister_net_type(elab: &mut ElaboratedModule, name: &str) {
     elab.nets.remove(name);
+    elab.net_types.remove(name);
     elab.vector_nets.remove(name);
     elab.supply_nets.remove(name);
     elab.resolved_net_kinds.remove(name);

@@ -197,6 +197,7 @@ impl Serialize for ElaboratedModule {
             initial_blocks,
             final_blocks,
             static_init_blocks,
+            late_static_init_blocks: _,
             program_initial_blocks,
             parameters,
             declared_parameters,
@@ -278,6 +279,7 @@ impl Serialize for ElaboratedModule {
             implicit_nets,
             interconnect_nets,
             interconnect_elem_types,
+            net_types,
             elab_diagnostics,
             instances,
             upward_scopes: _,
@@ -316,6 +318,7 @@ impl Serialize for ElaboratedModule {
             elided_port_count,
             elided_port_leaves,
             alias_pairs,
+            alias_slice_groups,
             alias_groups,
             selected_port_connections: _,
             alias_canon,
@@ -466,6 +469,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("nets", nets)?;
         st.serialize_field("implicit_nets", implicit_nets)?;
         st.serialize_field("interconnect_nets", interconnect_nets)?;
+        st.serialize_field("net_types", net_types)?;
         st.serialize_field("interconnect_elem_types", interconnect_elem_types)?;
         st.serialize_field("elab_diagnostics", elab_diagnostics)?;
         st.serialize_field("instances", instances)?;
@@ -493,6 +497,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("elided_port_count", elided_port_count)?;
         st.serialize_field("elided_port_leaves", elided_port_leaves)?;
         st.serialize_field("alias_pairs", alias_pairs)?;
+        st.serialize_field("alias_slice_groups", alias_slice_groups)?;
         st.serialize_field("alias_groups", alias_groups)?;
         st.serialize_field("alias_canon", alias_canon)?;
         st.serialize_field("net_port_merges", net_port_merges)?;

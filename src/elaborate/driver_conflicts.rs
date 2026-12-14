@@ -126,40 +126,26 @@ fn lvalue_write_spans(
             }
         }
         ExprKind::Index { expr, index } => {
-            if let Some(n) = simple_lhs_name(expr) {
-                if plain_vector(&n) {
-                    // A packed 1-D vector: keep the bit index as the span.
-                    if let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters)) {
-                        out.push((n, Some((i, i))));
-                    }
-                } else if elab.arrays.contains_key(&n) {
-                    // §9.2.2.2: an UNPACKED-array element write is a distinct
-                    // driver per element. Record it at element granularity so
-                    // two always_comb writing the SAME element conflict but
-                    // different elements do not. A non-constant (runtime)
-                    // index cannot be placed, so it is dropped (never
-                    // reported) — matching the packed path's fallback.
-                    if let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters)) {
-                        out.push((format!("{n}[{i}]"), None));
-                    }
+            if let Some(n) = simple_lhs_name(expr).filter(|n| plain_vector(n)) {
+                if let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters)) {
+                    out.push((n, Some((i, i))));
                 }
             }
-        }
-        // §9.2.2.2: a struct/union member write is a distinct driver per
-        // member. `s.a` is keyed as `s.a`; the whole-struct write (`s =
-        // {...}`) stays keyed as `s` with no span.
-        ExprKind::MemberAccess { expr, member } => {
+            // §6.5: an unpacked ARRAY element `arr[i]` is a write of the
+            // element's bit range within the single `arr` signal, so two
+            // continuous/procedural writes of the same element conflict but
+            // writes of disjoint elements do not. Overlap is judged on the
+            // LSB offset of the element within the array's packed layout.
             if let Some(n) = simple_lhs_name(expr) {
-                // Only a scalar struct member (no trailing selects) — an
-                // array-of-struct `s[0].a` or a hierarchy with succeeding
-                // selects is left to the whole-variable key.
-                if let ExprKind::Ident(h) = &expr.kind
-                    && h.path.len() == 1
-                    && h.path[0].selects.is_empty()
+                if let Some(&(lo, hi, width)) = elab.arrays.get(&n)
+                    && let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters))
                 {
-                    out.push((format!("{n}.{}", member.name), None));
-                } else {
-                    out.push((n, None));
+                    let (first, last) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                    if i >= first && i <= last {
+                        let ordinal = if lo <= hi { i - lo } else { lo - i };
+                        let off = (ordinal as u64).saturating_mul(width as u64) as i64;
+                        out.push((n, Some((off, off + width as i64 - 1))));
+                    }
                 }
             }
         }
@@ -185,6 +171,32 @@ fn lvalue_write_spans(
                 }
             }
         }
+        // §6.5: a packed-struct member `s.m` and a packed-array element
+        // `p[i]` are writes of the member/element's bit range within the
+        // enclosing `s`/`p` signal (the member and element are packed into
+        // the parent's storage), so overlapping writes of the same member or
+        // element conflict while disjoint members do not.
+        ExprKind::MemberAccess { expr, member } => {
+            if let Some(base) = simple_lhs_name(expr) {
+                // Packed struct: the member's bit offset within `base`.
+                if let Some(fields) = elab.packed_struct_fields.get(&base) {
+                    if let Some((_, off, width)) =
+                        fields.iter().find(|(n, _, _)| n == member.name.as_str())
+                    {
+                        let off = *off as i64;
+                        out.push((base, Some((off, off + *width as i64 - 1))));
+                    }
+                } else if let Some(names) = elab.struct_members.get(&base) {
+                    // Unpacked struct: each member is an independent unit, so
+                    // use the member's declaration ordinal as the overlap
+                    // discriminator — the same member overlaps itself, distinct
+                    // members (and bits) never do.
+                    if let Some(i) = names.iter().position(|m| m == member.name.as_str()) {
+                        out.push((base, Some((i as i64, i as i64))));
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -201,6 +213,14 @@ fn collect_stmt_write_spans(
         K::BlockingAssign { lvalue, .. } | K::NonblockingAssign { lvalue, .. } => {
             lvalue_write_spans(lvalue, elab, out)
         }
+        // A procedural continuous `assign` (IEEE 1800-2017 §10.6.1) is a
+        // procedural writer for the §6.5 mixed-driver rule: a variable written
+        // by both a module-level continuous `assign` and a procedural `assign`
+        // is illegal. `force`/`deassign`/`release` are a separate layer and do
+        // not count as independent drivers here.
+        K::ProceduralContinuous(crate::ast::stmt::ProceduralContinuous::Assign {
+            lvalue, ..
+        }) => lvalue_write_spans(lvalue, elab, out),
         K::Expr(e) => {
             if let ExprKind::AssignExpr { lvalue, .. } = &e.kind {
                 lvalue_write_spans(lvalue, elab, out);
@@ -267,7 +287,39 @@ pub(super) fn validate_driver_conflicts(
     module: Definition,
     all_defs: Option<&HashMap<String, Definition>>,
 ) -> Result<(), String> {
-    let is_var = |n: &str| elab.signals.contains_key(n) && !elab.nets.contains(n);
+    // A container (unpacked array / struct) is registered in BOTH `signals`
+    // and `nets` by the flattening machinery, so `!nets.contains(n)` alone
+    // would classify a VARIABLE array/struct as a net and skip the §6.5
+    // one-driver rule that a `logic arr[0:1]` element is still subject to.
+    // A real net has a declared type that resolves to `Implicit` (the
+    // ``wire`` style); a variable (`logic`/`reg`/`bit`/...) array resolves to
+    // an `IntegerVector`/variable type and must enforce the rule.
+    let decl_type_is_net = |n: &str| -> bool {
+        // Reachable only when `nets.contains(n)` (a plain variable that never
+        // entered `nets` is handled by the `!nets` path). Classify whether a
+        // net-tracked container is a genuine NET or a §6.5 variable that the
+        // continuous-assignment machinery staged as an implicit "net"
+        // container (`create_implicit_nets`):
+        //  - a net with no recorded declared type is an implicit net -> net;
+        //  - ``wire``/„tri“ style built-in type -> net;
+        //  - a user-defined nettype declared type (`enet n;`, `lwr a[2];`)
+        //    -> net, whether genuine or staged;
+        //  - any other declared (variable) type is a net only if it was
+        //    genuinely declared as one (`wire logic wl;`) and NOT staged as
+        //    an implicit container (`logic arr[0:1]` IS staged -> variable).
+        match elab.var_decl_types.get(n) {
+            None => true,
+            Some(DataType::Implicit { .. }) => true,
+            Some(DataType::TypeReference { name, .. }) => {
+                elab.nettype_resolvers.contains_key(&name.qualified())
+            }
+            Some(_) => !elab.implicit_nets.contains(n),
+        }
+    };
+    let is_var = |n: &str| {
+        elab.signals.contains_key(n)
+            && (!elab.nets.contains(n) || !decl_type_is_net(n))
+    };
     // A compound driver key (`arr[2]`, `s.a`) names an element or member of a
     // VARIABLE; its base name is the signal. A net element is still multi-
     // drivable, so only the variable base admits the single-driver check.

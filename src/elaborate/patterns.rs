@@ -1430,7 +1430,7 @@ pub(super) fn lookup_typedef_key_in_scope(
 /// Extract `(type_key, value_expr)` when `item` is a pattern type key
 /// (built-in type, unscoped typedef/type parameter, or scoped package/class
 /// typedef), unless `is_excluded(name)` treats a bare name as a member/index.
-pub(super) fn pattern_item_type_key<'a>(
+pub(crate) fn pattern_item_type_key<'a>(
     item: &'a AssignmentPatternItem,
     typedef_types: &HashMap<String, DataType>,
     params: &dyn ParamLookup,

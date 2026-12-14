@@ -213,9 +213,10 @@ fn elements_with_outer(
     for (position, index) in outer.iter().enumerate() {
         let key = format!("{name}[{index}]");
         let item_pair = items.as_ref().and_then(|v| v.get(position));
-        let item = item_pair.map(|(e, _)| e);
+        let item = item_pair.map(|(e, _, _)| e);
         let elem_outer: &[(DataType, Expression)] =
-            item_pair.map_or(outer_types, |(_, ot)| ot.as_slice());
+            item_pair.map_or(outer_types, |(_, ot, _)| ot.as_slice());
+        let from_default = item_pair.is_some_and(|(_, _, d)| *d);
         let packed = override_val.map(|v| {
             let low = (outer.len() - 1 - position) * row_w;
             v.range_select(low + row_w - 1, low)
@@ -296,7 +297,16 @@ fn elements_with_outer(
                 )
             })
             .map(|v| v.resize(elem_w))
-            .unwrap_or_else(|| eval_init_for_width(item, init_params, elem_w))
+            .unwrap_or_else(|| {
+                if from_default {
+                    // §10.8: a default correspondence is not an assignment-like
+                    // context — evaluate self-determined, then fit to the
+                    // element type.
+                    eval_const_expr_val_env(item, &init_params).resize_for_assign(elem_w)
+                } else {
+                    eval_init_for_width(item, init_params, elem_w)
+                }
+            })
         };
         // §6.12, §6.20.2: an element of a real array is the element type's
         // value, so a `shortreal` element holds the binary32 rounding.
@@ -409,15 +419,72 @@ fn pattern_items(
     elab: &ElaboratedModule,
     params: &dyn ParamLookup,
     outer_types: &[(DataType, Expression)],
-) -> Option<Vec<(Expression, Vec<(DataType, Expression)>)>> {
+) -> Option<Vec<(Expression, Vec<(DataType, Expression)>, bool)>> {
+    // The trailing bool marks an item filled by a `default:` correspondence,
+    // which is not an assignment-like context (§10.8): its value evaluates
+    // self-determined rather than in the element type's width context.
     let nested = !rest.is_empty();
     let items = match &super::peel_unpacked_typed_pattern(e).kind {
         ExprKind::Concatenation(v) => {
-            return Some(
-                v.iter()
-                    .map(|x| (x.clone(), outer_types.to_vec()))
-                    .collect(),
-            );
+            // §10.10: each `{}` item is one element UNLESS it is itself an
+            // unpacked-array operand, whose elements fill the target in
+            // declaration order (`localparam int A5[5] = {A3, 4, 5}`). A
+            // referenced unpacked-array parameter (`A3`, `pkg::A3`) was
+            // placed as a single item, so its elements were never expanded.
+            let mut out = Vec::new();
+            for x in v {
+                let mut keys = Vec::new();
+                super::const_index_base_keys(x, Some(&params), &mut keys);
+                let mut expanded = false;
+                for k in &keys {
+                    // Expand only a 1-D source: a multi-`[]`-dimension target
+                    // that matches a row is handled by the per-element loop
+                    // below; here we split a whole-array operand into its
+                    // scalar elements for a trailing-level target.
+                    if let Some(dims) = elab.unpacked_decl_dims.get(k)
+                        && params.get(&format!("{k}[0]")).is_some()
+                        && dims.len() == 1
+                        && let Some((l, r)) = dims.first().copied()
+                    {
+                        // Declaration order is left bound to right bound:
+                        // `[2:0]` expands AD[2], AD[1], AD[0] (how `'{
+                        // 4,5,6}` stored it), not reversed by lo→hi.
+                        let direction: Box<dyn Iterator<Item = _>> =
+                            if l > r { Box::new((r..=l).rev()) } else { Box::new(l..=r) };
+                        for idx in direction {
+                            let index = Expression::new(
+                                ExprKind::Number(NumberLiteral::Integer {
+                                    size: None,
+                                    signed: true,
+                                    base: crate::ast::expr::NumberBase::Decimal,
+                                    value: idx.to_string(),
+                                    cached_val: crate::ast::cache::LiteralCache::new(
+                                        None,
+                                    ),
+                                }),
+                                x.span,
+                            );
+                            out.push((
+                                Expression::new(
+                                    ExprKind::Index {
+                                        expr: Box::new(x.clone()),
+                                        index: Box::new(index),
+                                    },
+                                    x.span,
+                                ),
+                                outer_types.to_vec(),
+                                false,
+                            ));
+                        }
+                        expanded = true;
+                        break;
+                    }
+                }
+                if !expanded {
+                    out.push((x.clone(), outer_types.to_vec(), false));
+                }
+            }
+            return Some(out);
         }
         ExprKind::AssignmentPattern(items) => items,
         _ => return None,
@@ -441,14 +508,14 @@ fn pattern_items(
                     .iter()
                     .cycle()
                     .take(reps * exprs.len())
-                    .map(|x| (x.clone(), outer_types.to_vec()))
+                    .map(|x| (x.clone(), outer_types.to_vec(), false))
                     .collect(),
             );
         }
         return Some(
             items
                 .iter()
-                .map(|it| (it.expr().clone(), outer_types.to_vec()))
+                .map(|it| (it.expr().clone(), outer_types.to_vec(), false))
                 .collect(),
         );
     }
@@ -507,10 +574,10 @@ fn pattern_items(
     slots
         .into_iter()
         .map(|slot| match slot {
-            Some(v) => Some((v.clone(), outer_types.to_vec())),
+            Some(v) => Some((v.clone(), outer_types.to_vec(), false)),
             None => {
                 if let Some(tv) = matched_type {
-                    return Some((tv.clone(), Vec::new()));
+                    return Some((tv.clone(), Vec::new(), false));
                 }
                 if let Some(d) = default {
                     if nested && !default_is_row(d, struct_elem) {
@@ -522,14 +589,16 @@ fn pattern_items(
                                 d.span,
                             ),
                             combined.clone(),
+                            true,
                         ));
                     }
-                    return Some((d.clone(), combined.clone()));
+                    return Some((d.clone(), combined.clone(), true));
                 }
                 if !combined.is_empty() && is_agg {
                     return Some((
                         Expression::new(ExprKind::AssignmentPattern(Vec::new()), e.span),
                         combined.clone(),
+                        false,
                     ));
                 }
                 None
