@@ -543,6 +543,21 @@ pub(super) fn create_implicit_nets(
         }
     }
 
+    // §10.11: an `alias` statement names one PHYSICAL net; a term that is not
+    // explicitly declared is an implicit 1-bit net (§6.10) just like a
+    // continuous-assign operand, so create it before the unification pass
+    // merges the group. (The declared member, e.g. `wire a;` in
+    // `alias a = b;`, already exists and is skipped.)
+    let alias_names: Vec<String> = elab.alias_groups.iter().flatten().cloned().collect();
+    for name in &alias_names {
+        if !elab.signals.contains_key(name)
+            && !elab.parameters.contains_key(name)
+            && !elab.nets.contains(name)
+        {
+            store_implicit_net(elab, name.clone(), NetType::Wire);
+        }
+    }
+
     // Port-actual candidates are handled in a SEPARATE pass with a stricter
     // "already declared" test. A port actual is routinely a whole UNPACKED
     // ARRAY (`.a(data)` for `bit [1:0] data [0:2]`), and arrays live in their

@@ -10,6 +10,25 @@ pub(super) fn simple_lhs_name(expr: &Expression) -> Option<String> {
     }
 }
 
+/// If `stmt` is a SYNTHETIC declaration-initializer block (`a = '{...};`
+/// built by `module_body.rs` for an unpacked variable's declaration
+/// initializer), returns the initialized variable's base name. The synthetic
+/// block is a bare whole-variable `BlockingAssign` constructed with
+/// `Span::dummy()` (`start==0 && end==0`), so a user-written `initial a
+/// = ...;` from real source text (nonzero spans) never matches.
+fn synthetic_decl_init_name(stmt: &Statement) -> Option<String> {
+    if let StatementKind::BlockingAssign { lvalue, .. } = &stmt.kind {
+        if lvalue.span.start == 0
+            && lvalue.span.end == 0
+            && stmt.span.start == 0
+            && stmt.span.end == 0
+        {
+            return simple_lhs_name(lvalue);
+        }
+    }
+    None
+}
+
 pub(super) fn collect_written_idents(stmt: &Statement, out: &mut HashSet<String>) {
     match &stmt.kind {
         StatementKind::BlockingAssign { lvalue, .. }
@@ -112,6 +131,23 @@ fn lvalue_write_spans(
                     out.push((n, Some((i, i))));
                 }
             }
+            // §6.5: an unpacked ARRAY element `arr[i]` is a write of the
+            // element's bit range within the single `arr` signal, so two
+            // continuous/procedural writes of the same element conflict but
+            // writes of disjoint elements do not. Overlap is judged on the
+            // LSB offset of the element within the array's packed layout.
+            if let Some(n) = simple_lhs_name(expr) {
+                if let Some(&(lo, hi, width)) = elab.arrays.get(&n)
+                    && let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters))
+                {
+                    let (first, last) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                    if i >= first && i <= last {
+                        let ordinal = if lo <= hi { i - lo } else { lo - i };
+                        let off = (ordinal as u64).saturating_mul(width as u64) as i64;
+                        out.push((n, Some((off, off + width as i64 - 1))));
+                    }
+                }
+            }
         }
         ExprKind::RangeSelect {
             expr,
@@ -135,6 +171,32 @@ fn lvalue_write_spans(
                 }
             }
         }
+        // §6.5: a packed-struct member `s.m` and a packed-array element
+        // `p[i]` are writes of the member/element's bit range within the
+        // enclosing `s`/`p` signal (the member and element are packed into
+        // the parent's storage), so overlapping writes of the same member or
+        // element conflict while disjoint members do not.
+        ExprKind::MemberAccess { expr, member } => {
+            if let Some(base) = simple_lhs_name(expr) {
+                // Packed struct: the member's bit offset within `base`.
+                if let Some(fields) = elab.packed_struct_fields.get(&base) {
+                    if let Some((_, off, width)) =
+                        fields.iter().find(|(n, _, _)| n == member.name.as_str())
+                    {
+                        let off = *off as i64;
+                        out.push((base, Some((off, off + *width as i64 - 1))));
+                    }
+                } else if let Some(names) = elab.struct_members.get(&base) {
+                    // Unpacked struct: each member is an independent unit, so
+                    // use the member's declaration ordinal as the overlap
+                    // discriminator — the same member overlaps itself, distinct
+                    // members (and bits) never do.
+                    if let Some(i) = names.iter().position(|m| m == member.name.as_str()) {
+                        out.push((base, Some((i as i64, i as i64))));
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -151,6 +213,14 @@ fn collect_stmt_write_spans(
         K::BlockingAssign { lvalue, .. } | K::NonblockingAssign { lvalue, .. } => {
             lvalue_write_spans(lvalue, elab, out)
         }
+        // A procedural continuous `assign` (IEEE 1800-2017 §10.6.1) is a
+        // procedural writer for the §6.5 mixed-driver rule: a variable written
+        // by both a module-level continuous `assign` and a procedural `assign`
+        // is illegal. `force`/`deassign`/`release` are a separate layer and do
+        // not count as independent drivers here.
+        K::ProceduralContinuous(crate::ast::stmt::ProceduralContinuous::Assign {
+            lvalue, ..
+        }) => lvalue_write_spans(lvalue, elab, out),
         K::Expr(e) => {
             if let ExprKind::AssignExpr { lvalue, .. } = &e.kind {
                 lvalue_write_spans(lvalue, elab, out);
@@ -217,7 +287,59 @@ pub(super) fn validate_driver_conflicts(
     module: Definition,
     all_defs: Option<&HashMap<String, Definition>>,
 ) -> Result<(), String> {
-    let is_var = |n: &str| elab.signals.contains_key(n) && !elab.nets.contains(n);
+    // A container (unpacked array / struct) is registered in BOTH `signals`
+    // and `nets` by the flattening machinery, so `!nets.contains(n)` alone
+    // would classify a VARIABLE array/struct as a net and skip the §6.5
+    // one-driver rule that a `logic arr[0:1]` element is still subject to.
+    // A real net has a declared type that resolves to `Implicit` (the
+    // ``wire`` style); a variable (`logic`/`reg`/`bit`/...) array resolves to
+    // an `IntegerVector`/variable type and must enforce the rule.
+    let decl_type_is_net = |n: &str| -> bool {
+        // Reachable only when `nets.contains(n)` (a plain variable that never
+        // entered `nets` is handled by the `!nets` path). Classify whether a
+        // net-tracked container is a genuine NET or a §6.5 variable that the
+        // continuous-assignment machinery staged as an implicit "net"
+        // container (`create_implicit_nets`):
+        //  - a net with no recorded declared type is an implicit net -> net;
+        //  - ``wire``/„tri“ style built-in type -> net;
+        //  - a user-defined nettype declared type (`enet n;`, `lwr a[2];`)
+        //    -> net, whether genuine or staged;
+        //  - any other declared (variable) type is a net only if it was
+        //    genuinely declared as one (`wire logic wl;`) and NOT staged as
+        //    an implicit container (`logic arr[0:1]` IS staged -> variable).
+        match elab.var_decl_types.get(n) {
+            None => true,
+            Some(DataType::Implicit { .. }) => true,
+            Some(DataType::TypeReference { name, .. }) => {
+                elab.nettype_resolvers.contains_key(&name.qualified())
+            }
+            Some(_) => !elab.implicit_nets.contains(n),
+        }
+    };
+    let is_var = |n: &str| {
+        elab.signals.contains_key(n)
+            && (!elab.nets.contains(n) || !decl_type_is_net(n))
+    };
+    // A compound driver key (`arr[2]`, `s.a`) names an element or member of a
+    // VARIABLE; its base name is the signal. A net element is still multi-
+    // drivable, so only the variable base admits the single-driver check.
+    //
+    // Written as an `fn` (not a closure) so the elided output lifetime is
+    // returned from the input `&str`, avoiding a closure-lifetime error.
+    fn compound_base(n: &str) -> &str {
+        match n.find(['[', '.']) {
+            Some(p) => &n[..p],
+            None => n,
+        }
+    }
+    // An unpacked-array variable lives in `elab.arrays`, not `elab.signals`,
+    // so a compound base that is an array is also a variable (an unpacked-
+    // array VARIABLE cannot be a net — §6.8 nets are packed), and an element
+    // of it is a single driver.
+    let is_var_any = |n: &str| {
+        let base = compound_base(n);
+        is_var(base) || elab.arrays.contains_key(base)
+    };
     // (writer index, kind, span) per variable.
     let mut writers: HashMap<String, Vec<(usize, WriterKind, Option<(i64, i64)>)>> =
         HashMap::default();
@@ -302,7 +424,11 @@ pub(super) fn validate_driver_conflicts(
             collect_stmt_declared_names(stmt, &mut local);
             let mut seen: HashSet<(String, Option<(i64, i64)>)> = HashSet::default();
             for (n, sp) in spans {
-                if is_var(&n) && !local.contains(&n) && seen.insert((n.clone(), sp)) {
+                // Driver keys may be whole variables (`arr`) or compound
+                // element/member keys (`arr[2]`, `s.a`). Accept both, but only
+                // for an underlying variable (a net element stays multi-
+                // drivable).
+                if is_var_any(&n) && !local.contains(&n) && seen.insert((n.clone(), sp)) {
                     writers.entry(n).or_default().push((*next, kind, sp));
                 }
             }
@@ -318,7 +444,21 @@ pub(super) fn validate_driver_conflicts(
         add_process(&ab.stmt, kind, &mut next);
     }
     for ib in elab.initial_blocks.iter().chain(&elab.final_blocks) {
-        add_process(&ib.stmt, WriterKind::Other, &mut next);
+        // §6.8/§10.9: a declaration initializer on an UNPACKED variable is
+        // elaborated by `module_body.rs` as a synthetic `initial` block
+        // (`a = '{...};` built with `make_ident_expr`/`Span::dummy`), because
+        // unlike a scalar there is no stored initial value to seed. Such a
+        // block is a declaration INITIALIZATION, exempt from the §9.2.2
+        // single-writer rules exactly like a scalar's stored initializer —
+        // an `always_ff`/`always_comb` may drive a variable that is also
+        // declaration-initialized (matches the reference simulator). A
+        // user-written `initial a = ...;` (real source span) is a genuine
+        // competing process and must still conflict.
+        if let Some(_) = synthetic_decl_init_name(&ib.stmt) {
+            add_process(&ib.stmt, WriterKind::Initialization, &mut next);
+        } else {
+            add_process(&ib.stmt, WriterKind::Other, &mut next);
+        }
     }
     let overlap = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| match (a, b) {
         (Some((al, ah)), Some((bl, bh))) => al <= bh && bl <= ah,

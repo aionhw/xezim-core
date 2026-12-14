@@ -882,6 +882,7 @@ fn inline_instantiations_inner(
                                     let init_has_call = decl.init.as_ref().is_some_and(|e| {
                                         unpacked_struct_typed
                                             || expr_has_call(e)
+                                            || !is_const_expr(e, &elab.parameters)
                                             || matches!(&e.kind, ExprKind::Ident(h)
                                                 if h.path.len() == 1
                                                     && h.path[0].name.name == "new")

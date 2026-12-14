@@ -2015,11 +2015,32 @@ impl<'a> Parser<'a> {
             | TokenKind::KwReal
             | TokenKind::KwShortreal
             | TokenKind::KwRealtime
-                if self.followed_by_cast_quote() =>
+                if self.followed_by_cast_quote() ||
+                    (self.peek_kind() == TokenKind::ApostropheLBrace) =>
             {
                 let cast_kw = self.current_kind();
+                let cast_kw_span = self.span_from(start);
                 self.bump(); // skip type keyword
-                self.bump(); // skip '
+                // §10.9.2 a keyword-typed assignment pattern `byte'{3, 4}` or
+                // `integer'{31:1, default:0}` — the lexer folded `'{` into one
+                // `ApostropheLBrace`, unlike the cast `'(`.[^ ]*
+                if self.eat(TokenKind::ApostropheLBrace).is_some() {
+                    let items = self.parse_assignment_pattern_items();
+                    self.expect(TokenKind::RBrace);
+                    let dt = Self::cast_keyword_type(cast_kw, cast_kw_span);
+                    let pattern = Expression::new(
+                        ExprKind::AssignmentPattern(items),
+                        self.span_from(start),
+                    );
+                    return Expression::new(
+                        ExprKind::TypedPattern {
+                            ty: Box::new(dt),
+                            pattern: Box::new(pattern),
+                        },
+                        self.span_from(start),
+                    );
+                }
+                self.bump(); // skip ' (cast form `type'(...)`)
                 self.expect(TokenKind::LParen);
                 let inner = self.parse_expression();
                 self.expect(TokenKind::RParen);
@@ -2467,6 +2488,15 @@ impl<'a> Parser<'a> {
         let start = self.current_span().start;
         let mut items = Vec::new();
         let mut first = true;
+        // §10.9/§10.10.1: replication may occupy the pattern alone, and
+        // positional and keyed/\(default/named) items may not be mixed.
+        let rep_slot = |items: &[AssignmentPatternItem]| -> bool {
+            matches!(
+                items.first(),
+                Some(AssignmentPatternItem::Ordered(e))
+                    if matches!(e.kind, ExprKind::Replication { .. })
+            )
+        };
         loop {
             if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
                 break;
@@ -2479,16 +2509,44 @@ impl<'a> Parser<'a> {
             // 4. expr (ordered)
             // 5. count { expr {, expr} } — replication form,
             //    only as the first item: `'{N{expr}}` (IEEE 1800-2017 §10.10.1).
+            //
+            // When the pattern already holds a replication, a further item is
+            // the reference-rejected `'{2{1}, 2}` shape ("must have exactly
+            // one item").
+            if rep_slot(&items) {
+                self.error(
+                    "items after a replication are not allowed in an assignment pattern",
+                );
+                self.bump();
+                break;
+            }
+            let saw_positional = items.iter().any(|it| matches!(it, AssignmentPatternItem::Ordered(_)));
+            let saw_keyed = items
+                .iter()
+                .any(|it| matches!(it, AssignmentPatternItem::Default(_)
+                                          | AssignmentPatternItem::Named(..)
+                                          | AssignmentPatternItem::Keyed(..)
+                                          | AssignmentPatternItem::Typed(..)));
 
             if self.at(TokenKind::KwDefault) {
                 self.bump();
                 self.expect(TokenKind::Colon);
                 let expr = self.parse_expression();
+                if saw_positional {
+                    self.error(
+                        "cannot mix positional and keyed items in an assignment pattern",
+                    );
+                }
                 items.push(AssignmentPatternItem::Default(expr));
             } else if self.is_data_type_keyword() && self.peek_kind() == TokenKind::Colon {
                 let dt = self.parse_data_type();
                 self.expect(TokenKind::Colon);
                 let expr = self.parse_expression();
+                if saw_positional {
+                    self.error(
+                        "cannot mix positional and keyed items in an assignment pattern",
+                    );
+                }
                 items.push(AssignmentPatternItem::Typed(dt, expr));
             } else if (self.at(TokenKind::Identifier) || self.at(TokenKind::EscapedIdentifier))
                 && self.peek_kind() == TokenKind::Colon
@@ -2496,6 +2554,11 @@ impl<'a> Parser<'a> {
                 let name = self.parse_identifier();
                 self.expect(TokenKind::Colon);
                 let expr = self.parse_expression();
+                if saw_positional {
+                    self.error(
+                        "cannot mix positional and keyed items in an assignment pattern",
+                    );
+                }
                 items.push(AssignmentPatternItem::Named(name.into(), expr));
             } else if self.at(TokenKind::StringLiteral) && self.peek_kind() == TokenKind::Colon {
                 // IEEE 1800-2023 §10.10: associative-array literal
@@ -2503,6 +2566,11 @@ impl<'a> Parser<'a> {
                 let key = self.parse_expression();
                 self.expect(TokenKind::Colon);
                 let val = self.parse_expression();
+                if saw_positional {
+                    self.error(
+                        "cannot mix positional and keyed items in an assignment pattern",
+                    );
+                }
                 items.push(AssignmentPatternItem::Keyed(key, val));
             } else {
                 let count_expr = self.parse_expression();
@@ -2512,9 +2580,19 @@ impl<'a> Parser<'a> {
                     // (§10.9.2), e.g. `'{1:1, default:0}`.
                     self.bump();
                     let val = self.parse_expression();
+                    if saw_positional {
+                        self.error(
+                            "cannot mix positional and keyed items in an assignment pattern",
+                        );
+                    }
                     items.push(AssignmentPatternItem::Keyed(count_expr, val));
                 } else if first && self.at(TokenKind::LBrace) {
                     // Replication form: count { e1, e2, ... }
+                    if saw_keyed {
+                        self.error(
+                            "cannot mix positional and keyed items in an assignment pattern",
+                        );
+                    }
                     self.bump(); // '{'
                     let mut rep_items = Vec::new();
                     loop {
@@ -2540,6 +2618,11 @@ impl<'a> Parser<'a> {
                     // the expansion sites can tell them apart: a bare
                     // Ordered(Replication) always means the
                     // §10.10.1 multiplier.
+                    if saw_keyed {
+                        self.error(
+                            "cannot mix positional and keyed items in an assignment pattern",
+                        );
+                    }
                     let item_expr = if matches!(count_expr.kind, ExprKind::Replication { .. }) {
                         Expression::new(
                             ExprKind::Paren(Box::new(count_expr)),

@@ -998,12 +998,31 @@ fn rewrite_delay_expr(d: &mut Expression, unit_s: f64, prec_s: f64, tick_s: f64)
             if (scale - 1.0).abs() > f64::EPSILON {
                 let span = d.span;
                 let inner = std::mem::replace(d, Expression::new(ExprKind::Null, span));
+                // §9.4.1 (#1717): an INTEGER bare delay whose value has any X/Z
+                // bit must become zero delay. The old emit-a-real-literal scale
+                // forced the product into a real, throwing away the X/Z bits
+                // (the count of a module timeunit is always an exact integral
+                // number of ticks, so the scale is always whole here). Keep the
+                // multiply integer-typed instead so `4'b010x * scale` still
+                // carries its X/Z and the runtime's `has_xz() → 0` rule fires.
+                let scale_lit = if scale.fract() == 0.0 && scale.is_finite() && scale >= 0.0 {
+                    let n = scale as u64;
+                    crate::ast::expr::NumberLiteral::Integer {
+                        size: Some(64),
+                        signed: false,
+                        base: crate::ast::expr::NumberBase::Decimal,
+                        value: n.to_string(),
+                        cached_val: crate::ast::cache::LiteralCache::new(Some((n, 0, 64))),
+                    }
+                } else {
+                    crate::ast::expr::NumberLiteral::Real(scale)
+                };
                 *d = Expression::new(
                     ExprKind::Binary {
                         op: BinaryOp::Mul,
                         left: Box::new(inner),
                         right: Box::new(Expression::new(
-                            ExprKind::Number(NumberLiteral::Real(scale)),
+                            ExprKind::Number(scale_lit),
                             span,
                         )),
                     },
@@ -1079,14 +1098,14 @@ pub(super) fn net_decl_assign_delay(
 /// declaration, the delay is part of the continuous assignment and is not a
 /// net delay", so a declarator with an initializer has none (its delay rides
 /// on that assignment; see `net_decl_assign_delay`). None as well for an
-/// all-zero delay and for an array of nets.
+/// all-zero delay.
 pub(super) fn net_delay_of(
     decl: &crate::ast::decl::NetDeclarator,
     nd: &crate::ast::decl::NetDeclaration,
     params: &HashMap<String, Value>,
 ) -> Option<(u64, Option<u64>, Option<u64>, Option<DelayExpressions>)> {
     nd.delay()?;
-    if decl.init.is_some() || !decl.dimensions.is_empty() {
+    if decl.init.is_some() {
         return None;
     }
     let (rise, fall, off, exprs) = net_decl_assign_delay(nd, params);

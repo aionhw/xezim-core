@@ -261,7 +261,25 @@ impl<'a> Parser<'a> {
         loop {
             let first = self.parse_expression();
             vals.push(self.parse_mintypmax_rest(first));
-            if vals.len() == 3 || self.eat(TokenKind::Comma).is_none() {
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+            // §6.7.1/§28.16: a net delay has at most three values
+            // (rise, fall, turn-off). Anything past the third is a syntax
+            // error; `#(1,2,3,4)` must not be silently accepted.
+            if vals.len() == 3 {
+                self.error("a net delay takes at most three values (rise, fall, turn-off)");
+                // Recover: consume the remainder up to the closing paren so
+                // subsequent tokens still parse.
+                let mut depth = 1i32;
+                while depth > 0 && !self.at(TokenKind::Eof) {
+                    match self.current_kind() {
+                        TokenKind::LParen => depth += 1,
+                        TokenKind::RParen => depth -= 1,
+                        _ => {}
+                    }
+                    self.bump();
+                }
                 break;
             }
         }

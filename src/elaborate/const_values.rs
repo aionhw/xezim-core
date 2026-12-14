@@ -739,7 +739,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     let mut out = if v.is_real {
                         Value::from_real_wrapped(v.to_f64(), w)
                     } else {
-                        v.resize(w)
+                        v.resize_for_assign(w)
                     };
                     out.is_signed = false;
                     return out;
@@ -753,7 +753,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     let mut out = if v.is_real {
                         Value::from_real_wrapped(v.to_f64(), w)
                     } else {
-                        v.resize(w)
+                        v.resize_for_assign(w)
                     };
                     out.is_signed = signed;
                     return out;
@@ -809,7 +809,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 let mut out = if v.is_real {
                     Value::from_real_wrapped(v.to_f64(), w)
                 } else {
-                    v.resize(w)
+                    v.resize_for_assign(w)
                 };
                 out.is_signed = is_type_signed(dt);
                 out

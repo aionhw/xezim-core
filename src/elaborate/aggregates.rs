@@ -1443,22 +1443,58 @@ pub(super) fn pack_struct_const_value_with_outer(
                     // (`bit [2:0][3:0] y` given `'{4,5,6}`).
                     sub.resize(*mw)
                 } else {
-                    // §6.12.2: a real item CONVERTS (rounds) to the member
-                    // type; the width-fit would reinterpret its IEEE-754 bits.
-                    let raw = eval_const_expr_val_env(e, &params);
-                    if raw.is_real {
-                        let r = raw.to_f64().round() as i64;
-                        let m = if *mw >= 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << *mw) - 1
-                        };
-                        Value::from_u64(r as u64 & m, *mw)
-                    } else if explicit.is_some() {
-                        eval_init_for_width(e, params, *mw)
+                    // §10.9.2: a `default:` reaching an aggregate member
+                    // (`sub` below, a packed struct) applies recursively to
+                    // that member's own members, so first retry with `e`
+                    // spread as that member's `default:`. Without this, a
+                    // plain scalar default would be packed whole into the
+                    // member's container width instead of descending
+                    // (`outer_ps_t'{default: 4'h1}` gives sub.hi and sub.lo
+                    // each `4'h1`, i.e. `111`, not a single `8'h01`).
+                    let descended = if explicit.is_none()
+                        && matches!(
+                            resolve_typedef_chain(mdt, typedef_types),
+                            DataType::Struct(_)
+                        )
+                    {
+                        let default_pat = Expression::new(
+                            ExprKind::AssignmentPattern(vec![AssignmentPatternItem::Default(
+                                e.clone(),
+                            )]),
+                            e.span,
+                        );
+                        pack_struct_const_value_with_outer(
+                            mdt,
+                            &default_pat,
+                            params,
+                            typedefs,
+                            typedef_types,
+                            &[],
+                        )
+                        .map(|sub| sub.resize(*mw))
                     } else {
-                        // §10.8: default correspondence is self-determined.
-                        raw.resize_for_assign(*mw)
+                        None
+                    };
+                    if let Some(v) = descended {
+                        v
+                    } else {
+                        // §6.12.2: a real item CONVERTS (rounds) to the member
+                        // type; the width-fit would reinterpret its IEEE-754 bits.
+                        let raw = eval_const_expr_val_env(e, &params);
+                        if raw.is_real {
+                            let r = raw.to_f64().round() as i64;
+                            let m = if *mw >= 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << *mw) - 1
+                            };
+                            Value::from_u64(r as u64 & m, *mw)
+                        } else if explicit.is_some() {
+                            eval_init_for_width(e, params, *mw)
+                        } else {
+                            // §10.8: default correspondence is self-determined.
+                            raw.resize_for_assign(*mw)
+                        }
                     }
                 }
             }
