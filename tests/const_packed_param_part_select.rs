@@ -83,13 +83,13 @@ endmodule
     );
     let upper = &m.parameters["UPPER"];
     assert_eq!(upper.range_select(7, 0).to_u64(), Some(0x76));
-    assert_eq!(upper.range_select(15, 8).to_u64(), None);
+    assert_eq!(upper.range_select(15, 8), xezim_core::value::Value::all_x(8));
 
     let lower = &m.parameters["LOWER"];
     assert_eq!(lower.range_select(15, 8).to_u64(), Some(0x10));
-    assert_eq!(lower.range_select(7, 0).to_u64(), None);
+    assert_eq!(lower.range_select(7, 0), xezim_core::value::Value::all_x(8));
 
     let asc = &m.parameters["ASC_END"];
     assert_eq!(asc.range_select(15, 8).to_u64(), Some(0x67));
-    assert_eq!(asc.range_select(7, 0).to_u64(), None);
+    assert_eq!(asc.range_select(7, 0), xezim_core::value::Value::all_x(8));
 }
