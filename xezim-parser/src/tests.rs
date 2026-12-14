@@ -622,6 +622,103 @@ fn sampled_clock_arguments_preserve_sequence_actuals() {
 }
 
 /// §16.12.9 / Table 16-3: a followed-by RHS is a property, associated right.
+/// The cover of `src` in its only module, with its outer clock removed.
+fn multiclock_cover_body(src: &str) -> crate::ast::expr::Expression {
+    use crate::ast::expr::ExprKind;
+    let result = parse(src);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let Some(Description::Module(module)) = result.source.descriptions.first() else {
+        panic!("not a module")
+    };
+    let a = module
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ModuleItem::AssertionItem(a) => Some(a),
+            _ => None,
+        })
+        .unwrap();
+    let ExprKind::SvaClocked { body, .. } = &a.expr.kind else {
+        panic!("{:?}", a.expr)
+    };
+    (**body).clone()
+}
+
+/// The clocked operand right of the `##1` in `a ##1 <operand>`.
+fn clocked_after_delay(body: &crate::ast::expr::Expression) -> &crate::ast::expr::Expression {
+    use crate::ast::expr::{BinaryOp, ExprKind};
+    let ExprKind::Binary {
+        op: BinaryOp::SeqAnd,
+        right,
+        ..
+    } = &body.kind
+    else {
+        panic!("{body:?}")
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::HashHash,
+        right,
+        ..
+    } = &right.kind
+    else {
+        panic!("{right:?}")
+    };
+    right
+}
+
+#[test]
+fn multiclock_sequence_keeps_its_second_clock() {
+    use crate::ast::expr::ExprKind;
+    use crate::ast::stmt::Edge;
+    // §16.13.1: `@(posedge c2)` clocks `b ##1 c`, the rest of the operand.
+    let body = multiclock_cover_body(
+        "module m; bit c1,c2,a,b,c; cover property (@(posedge c1) a ##1 @(posedge c2) b ##1 c); endmodule",
+    );
+    let ExprKind::SvaClocked { events, body } = &clocked_after_delay(&body).kind else {
+        panic!("{body:?}")
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].edge, Some(Edge::Posedge));
+    assert!(
+        matches!(&events[0].expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "c2"),
+        "{:?}",
+        events[0].expr
+    );
+    assert!(
+        matches!(
+            body.kind,
+            ExprKind::Binary {
+                op: crate::ast::expr::BinaryOp::SeqAnd,
+                ..
+            }
+        ),
+        "{body:?}"
+    );
+}
+
+#[test]
+fn multiclock_sequence_keeps_a_named_event_clock() {
+    use crate::ast::expr::ExprKind;
+    // §16.13.1, §9.4.2: `@e` without parentheses names the event `e`.
+    let body = multiclock_cover_body(
+        "module m; bit c1,a,b; event e; cover property (@(posedge c1) a ##1 @e b); endmodule",
+    );
+    let ExprKind::SvaClocked { events, body } = &clocked_after_delay(&body).kind else {
+        panic!("{body:?}")
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].edge, None);
+    assert!(
+        matches!(&events[0].expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "e"),
+        "{:?}",
+        events[0].expr
+    );
+    assert!(
+        matches!(&body.kind, ExprKind::Ident(h) if h.path[0].name.name == "b"),
+        "{body:?}"
+    );
+}
+
 #[test]
 fn followed_by_keeps_right_associated_property() {
     use crate::ast::expr::{BinaryOp, ExprKind};
