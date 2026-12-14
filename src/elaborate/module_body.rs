@@ -1694,7 +1694,18 @@ pub fn elaborate_module_with_defs(
     // `extends` when their constraints are validated.
     let local_defs = defs_with_local_classes(module.items(), all_defs);
     let cls_defs = local_defs.as_ref().or(all_defs);
-    for (item_index, item) in module.items().iter().enumerate() {
+    // §6.20.1, §9.3: a parameter declared in a procedural body sizes the
+    // locals after it only through the dimension fold; the run-time sizing
+    // sees the module's parameters, not the block's, and left such a local
+    // of the top module 1 bit wide.
+    let folded_items: Option<Vec<ModuleItem>> =
+        items_declare_stmt_params(module.items()).then(|| {
+            let mut items = module.items().to_vec();
+            literalize_stmt_decl_dims(&mut items, &elab.parameters);
+            items
+        });
+    let body_items: &[ModuleItem] = folded_items.as_deref().unwrap_or(module.items());
+    for (item_index, item) in body_items.iter().enumerate() {
         if item_index + 4096 >= module.items().len() && crate::oom_trace::enabled() {
             crate::oom_trace::checkpoint("elaborate.last_item", &[
                 ("item_index", item_index), ("signals", elab.signals.len()),
