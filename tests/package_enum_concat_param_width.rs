@@ -57,3 +57,23 @@ endmodule
         assert_eq!(got(k), Some(want), "{k}");
     }
 }
+
+/// §6.20.2: a signed value fills its full declared width before concatenation.
+#[test]
+fn enum_concatenation_sign_extends_wide_package_parameter() {
+    let m = elaborate(
+        r#"
+package pk;
+  parameter logic signed [95:0] NEG = -1;
+  typedef enum logic [103:0] { WIDE = {8'h7f, NEG} } wide_t;
+endpackage
+module top;
+  pk::wide_t result;
+endmodule
+"#,
+    );
+    let value = &m.parameters["pk::WIDE"];
+    assert_eq!(value.width, 104);
+    assert_eq!(value.range_select(63, 0).to_u64(), Some(u64::MAX));
+    assert_eq!(value.range_select(103, 64).to_u64(), Some(0x7f_ffff_ffff));
+}

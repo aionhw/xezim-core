@@ -1,6 +1,6 @@
 //! Module-level item parsing (IEEE 1800-2017 §A.1)
 
-use super::ClassInfo;
+use super::{ClassInfo, DesignHeader};
 use super::{Parser, compact_syntax_list};
 use crate::ast::Identifier;
 use crate::ast::decl::*;
@@ -355,12 +355,13 @@ impl<'a> Parser<'a> {
         };
         let lifetime = self.parse_optional_lifetime();
         let name = self.parse_identifier();
-        let header_imports = self.parse_module_header_imports();
-        let params = self.parse_parameter_port_list();
-        let ports = self
-            .parse_wildcard_ports(&name.name)
-            .unwrap_or_else(|| self.parse_port_list());
-        let port_exprs = std::mem::take(&mut self.port_exprs);
+        let DesignHeader {
+            lifetime,
+            imports: header_imports,
+            params,
+            ports,
+            port_exprs,
+        } = self.parse_design_header(&name.name, false, lifetime);
         self.expect(TokenKind::Semicolon);
 
         // §11.13: a design element is a let scope.
@@ -404,12 +405,13 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::KwInterface);
         let lifetime = self.parse_optional_lifetime();
         let name = self.parse_identifier();
-        let header_imports = self.parse_module_header_imports();
-        let params = self.parse_parameter_port_list();
-        let ports = self
-            .parse_wildcard_ports(&name.name)
-            .unwrap_or_else(|| self.parse_port_list());
-        let port_exprs = std::mem::take(&mut self.port_exprs);
+        let DesignHeader {
+            lifetime,
+            imports: header_imports,
+            params,
+            ports,
+            port_exprs,
+        } = self.parse_design_header(&name.name, true, lifetime);
         self.expect(TokenKind::Semicolon);
 
         // §11.13: a design element is a let scope.
@@ -488,30 +490,49 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// §23.5: a header written `(.*)` takes the port list of the extern
-    /// prototype of the same name. `None` when the header is not `(.*)`.
-    fn parse_wildcard_ports(&mut self, name: &str) -> Option<PortList> {
+    /// §23.5: (.*) inherits the matching extern declaration's header,
+    /// including parameter defaults and non-ANSI port expressions.
+    fn parse_design_header(
+        &mut self,
+        name: &str,
+        is_interface: bool,
+        lifetime: Option<Lifetime>,
+    ) -> DesignHeader {
+        let mut imports = self.parse_module_header_imports();
+        let params = self.parse_parameter_port_list();
         let saved = self.pos;
         if self.eat(TokenKind::LParen).is_some()
             && self.eat(TokenKind::Dot).is_some()
             && self.eat(TokenKind::Star).is_some()
             && self.eat(TokenKind::RParen).is_some()
         {
-            return Some(match self.extern_ports.get(name) {
-                Some(ports) => ports.clone(),
-                None => {
-                    self.error(format!(
-                        "`(.*)` port list of '{name}' needs a preceding extern declaration"
-                    ));
-                    PortList::Empty
+            if let Some(prototype) = self.extern_headers.get(&(name.to_owned(), is_interface)) {
+                let mut header = prototype.clone();
+                header.lifetime = lifetime.or(header.lifetime);
+                header.imports.append(&mut imports);
+                if !params.is_empty() {
+                    header.params = params;
                 }
-            });
+                return header;
+            }
+            self.error(format!(
+                "`(.*)` port list of '{name}' needs a preceding extern declaration"
+            ));
+        } else {
+            self.pos = saved;
         }
-        self.pos = saved;
-        None
+        let ports = self.parse_port_list();
+        let port_exprs = std::mem::take(&mut self.port_exprs);
+        DesignHeader {
+            lifetime,
+            imports,
+            params,
+            ports,
+            port_exprs,
+        }
     }
 
-    fn parse_module_header_imports(&mut self) -> Vec<ModuleItem> {
+    pub(super) fn parse_module_header_imports(&mut self) -> Vec<ModuleItem> {
         let mut imports = Vec::new();
         while self.at(TokenKind::KwImport) && self.peek_kind() != TokenKind::StringLiteral {
             imports.push(ModuleItem::ImportDeclaration(

@@ -84,3 +84,41 @@ endmodule"#,
     )
     .expect("elaborate");
 }
+
+/// §23.5: the prototype supplies parameter overrides and defaults.
+#[test]
+fn wildcard_module_preserves_parameters() {
+    let elab = elaborate(
+        r#"
+extern module m #(parameter int W = 4) (input logic [W-1:0] a);
+module m(.*);
+endmodule
+module top;
+  m defaults(.a(4'hf));
+  m #(.W(7)) overridden(.a(7'h51));
+endmodule
+"#,
+        "top",
+    )
+    .expect("elaborate");
+    assert_eq!(elab.signals["defaults.a"].width, 4);
+    assert_eq!(elab.signals["overridden.a"].width, 7);
+}
+
+/// §23.5: an interface inherits the same parameter header as a module.
+#[test]
+fn wildcard_interface_preserves_parameters() {
+    let elab = elaborate(
+        r#"
+extern interface bus #(parameter int W = 3) (input logic [W-1:0] data);
+interface bus(.*);
+endinterface
+module top;
+  bus #(.W(5)) i(.data(5'h1e));
+endmodule
+"#,
+        "top",
+    )
+    .expect("elaborate");
+    assert_eq!(elab.signals["i.data"].width, 5);
+}

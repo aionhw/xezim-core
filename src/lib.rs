@@ -413,7 +413,9 @@ pub use value::Value;
 ///         and instance arrays with dimensions inherited from a typedef.
 ///         v0x8b: scoped constant calls, member widths, implicit generate connections,
 ///         and element part-select folding (§7.4.6, §13.4.3, §20.6.2, §23.9).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8b";
+///         v0x8c: wildcard extern headers preserve declared parameters and port expressions,
+///         and package or unit typedefs fold constants at their declared width (§6.20.2, §23.5).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8c";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -4135,9 +4137,9 @@ fn parse_and_elaborate(
                                 // §6.20.2: the parameter has its declared
                                 // type, so a self-determined use
                                 // (`{16'h6e5d, F0}`) sees its own width.
-                                let mut val = Value::from_u64(v as u64, width);
+                                let mut val = Value::from_u64(v as u64, 64);
                                 val.is_signed = signed;
-                                table.insert(a.name.name.clone(), val);
+                                table.insert(a.name.name.clone(), val.resize(width));
                             }
                         }
                     }
@@ -4165,7 +4167,7 @@ fn parse_and_elaborate(
                         let half = 1i64 << (w - 1);
                         (-half..half).contains(&v)
                     } else {
-                        (0..(1i64 << w)).contains(&v)
+                        (0..(1i128 << w)).contains(&i128::from(v))
                     };
                     held.then_some((w, signed))
                 };
@@ -4181,8 +4183,10 @@ fn parse_and_elaborate(
                             elaborate::const_eval_i64_with_params(left, Some(table)),
                             elaborate::const_eval_i64_with_params(right, Some(table)),
                         ) {
-                            (Some(l), Some(r)) => u32::try_from((l - r).unsigned_abs() + 1)
-                                .ok()
+                            (Some(l), Some(r)) => l
+                                .abs_diff(r)
+                                .checked_add(1)
+                                .and_then(|width| u32::try_from(width).ok())
                                 .and_then(|w| fits(w, signed_of(signing, false))),
                             _ => None,
                         }
