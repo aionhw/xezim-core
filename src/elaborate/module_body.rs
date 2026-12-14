@@ -5733,6 +5733,28 @@ pub fn elaborate_module_with_defs(
         elab.program_initial_blocks.extend(initials);
     }
 
+    // §3.12.1: mark the bare function/task keys whose table entry is the
+    // injected `$unit` copy — every copy shares the compilation-unit
+    // declaration's span, which a module declaring the same name itself
+    // does not. `%m` inside one then renders at unit scope (`ufn`), under
+    // no instance, instead of relative to the caller's.
+    elab.unit_subr_scope = UNIT_FUNCTION_SITES.with(|sites| {
+        let sites = sites.borrow();
+        let mut out = HashMap::default();
+        for (name, start, end) in sites.iter() {
+            let span = crate::ast::Span::new(*start, *end);
+            let entry = elab
+                .functions
+                .get(name)
+                .map(|f| f.span)
+                .or_else(|| elab.tasks.get(name).map(|t| t.span));
+            if entry == Some(span) {
+                out.insert(name.clone(), span);
+            }
+        }
+        out
+    });
+
     check_packed_widths()?;
     Ok(elab)
 }

@@ -3060,11 +3060,18 @@ fn parse_and_elaborate(
     }
 
     // §13.4.3/§6.24.1: constant folding distinguishes a retained `$unit`
-    // function from a function the module declares itself.
+    // function from a function the module declares itself. §3.12.1: the
+    // same sites mark the bare table entries that are `$unit` copies (of
+    // functions AND tasks), for `%m` scope resolution.
     elaborate::set_unit_function_sites(
         top_level_functions
             .iter()
             .map(|f| (f.name.name.name.clone(), f.span.start, f.span.end))
+            .chain(
+                top_level_tasks
+                    .iter()
+                    .map(|t| (t.name.name.name.clone(), t.span.start, t.span.end)),
+            )
             .collect(),
     );
 
