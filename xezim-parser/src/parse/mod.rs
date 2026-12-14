@@ -2,6 +2,7 @@
 
 mod declarations;
 mod expressions;
+mod global_clock;
 mod helpers;
 mod items;
 mod lets;
@@ -102,6 +103,9 @@ pub struct Parser<'a> {
     pub(super) rs_values: Vec<String>,
     /// §23.5: extern headers by name and whether they declare an interface.
     extern_headers: std::collections::HashMap<(String, bool), DesignHeader>,
+    /// §14.14: the global clocking of the design element being parsed, found
+    /// by a look-ahead when its header was read (see `global_clock.rs`).
+    pub(super) global_clock: Option<global_clock::GlobalClock>,
 }
 
 impl<'a> Parser<'a> {
@@ -267,6 +271,7 @@ impl<'a> Parser<'a> {
             let_live: 0,
             rs_values: Vec::new(),
             extern_headers: std::collections::HashMap::new(),
+            global_clock: None,
         }
     }
 
