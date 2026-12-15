@@ -6165,8 +6165,24 @@ pub(super) fn inline_instantiation_items(
                             elab,
                             &sub_merged_params,
                         );
-                        let actual_elems =
+                        let mut actual_elems =
                             unpacked_connection_elements(parent_expr, elab, local_params);
+                        // §10.9.1: a replicated or `default:` pattern actual
+                        // takes the formal's element count and bounds.
+                        if let Some(f) = &formal_elems
+                            && actual_elems.as_ref().is_none_or(|a| a.len() != f.len())
+                            && let Some(a) = pattern_actual_elements(
+                                parent_expr,
+                                elab.unpacked_decl_dims
+                                    .get(&sub_sig_name)
+                                    .map(|d| d.as_slice())
+                                    .unwrap_or(&[]),
+                                f.len(),
+                                local_params,
+                            )
+                        {
+                            actual_elems = Some(a);
+                        }
                         let pairs = match (formal_elems, actual_elems) {
                             (Some(f), Some(a)) if f.len() == a.len() => {
                                 f.into_iter().zip(a).collect::<Vec<_>>()
