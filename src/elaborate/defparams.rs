@@ -570,3 +570,123 @@ pub(super) fn qualify_sibling_conn(
         path
     }
 }
+
+/// §23.10.1: report a `defparam` whose path can resolve to nothing: its first
+/// segment names no instance, generate block or definition anywhere in the
+/// design, so neither the downward, the absolute nor the upward lookup can
+/// reach it. It was dropped without a message. A warning, as the reference
+/// output gives, so a design that carries a stale `defparam` still runs.
+pub(super) fn warn_unresolvable_defparams(
+    root: &str,
+    definitions: &HashMap<String, Definition>,
+    elab: &ElaboratedModule,
+) {
+    fn scope_names(items: &[ModuleItem], out: &mut HashSet<String>) {
+        for it in items {
+            match it {
+                ModuleItem::ModuleInstantiation(mi) => {
+                    out.extend(mi.instances.iter().map(|hi| hi.name.name.clone()));
+                }
+                ModuleItem::GenerateRegion(r) => scope_names(&r.items, out),
+                ModuleItem::GenerateIf(g) => {
+                    out.extend(g.branch_labels.iter().flatten().cloned());
+                    if !g.implicit_name.is_empty() {
+                        out.insert(g.implicit_name.clone());
+                    }
+                    for (_, items) in &g.branches {
+                        scope_names(items, out);
+                    }
+                }
+                ModuleItem::GenerateFor(g) => {
+                    out.extend(g.name.iter().cloned());
+                    if !g.implicit_name.is_empty() {
+                        out.insert(g.implicit_name.clone());
+                    }
+                    scope_names(&g.items, out);
+                }
+                ModuleItem::GenerateCase(g) => {
+                    if !g.implicit_name.is_empty() {
+                        out.insert(g.implicit_name.clone());
+                    }
+                    for arm in &g.arms {
+                        out.extend(arm.label.iter().cloned());
+                        scope_names(&arm.items, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Every definition the root reaches, and every scope name they declare.
+    let mut reached: Vec<&str> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::default();
+    let mut stack = vec![root.to_string()];
+    let mut known: HashSet<String> = HashSet::default();
+    while let Some(name) = stack.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some((key, def)) = definitions.get_key_value(&name) else {
+            continue;
+        };
+        reached.push(key.as_str());
+        known.insert(name.clone());
+        let mut names = HashSet::default();
+        scope_names(def.items(), &mut names);
+        known.extend(names);
+        let mut mis = Vec::new();
+        collect_instantiations(def.items(), &mut mis);
+        stack.extend(mis.into_iter().map(|mi| mi.module_name.name.clone()));
+    }
+    // A bound instance's target may be any definition, so only names that
+    // nothing in the design declares are reported.
+    known.extend(definitions.keys().cloned());
+    for def_name in reached {
+        let Some(def) = definitions.get(def_name) else {
+            continue;
+        };
+        for it in def.items() {
+            let ModuleItem::Defparam(assigns) = it else {
+                continue;
+            };
+            for (lhs, _) in assigns {
+                let Some(path) = defparam_path_segments(lhs) else {
+                    continue;
+                };
+                if path.len() < 2 || known.contains(&path[0]) {
+                    continue;
+                }
+                let where_ = span_location_of(elab, lhs.span, def_name)
+                    .map_or_else(String::new, |loc| format!(" at {loc}"));
+                crate::elab_diag(format!(
+                    "[xezim][warning] defparam '{}'{} names no instance or generate block \
+                     ('{}' is not declared); it is ignored (IEEE 1800-2017 §23.10.1)",
+                    path.join("."),
+                    where_,
+                    path[0],
+                ));
+            }
+        }
+    }
+}
+
+fn collect_instantiations<'i>(items: &'i [ModuleItem], out: &mut Vec<&'i ModuleInstantiation>) {
+    for it in items {
+        match it {
+            ModuleItem::ModuleInstantiation(mi) => out.push(mi),
+            ModuleItem::GenerateRegion(r) => collect_instantiations(&r.items, out),
+            ModuleItem::GenerateIf(g) => {
+                for (_, items) in &g.branches {
+                    collect_instantiations(items, out);
+                }
+            }
+            ModuleItem::GenerateFor(g) => collect_instantiations(&g.items, out),
+            ModuleItem::GenerateCase(g) => {
+                for arm in &g.arms {
+                    collect_instantiations(&arm.items, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
