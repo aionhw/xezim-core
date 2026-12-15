@@ -644,19 +644,52 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         Some(store_value(value, storage))
     }
 
-    fn eval_assignment(
+    fn eval_for_declared_storage(
         rhs: &Expression,
-        target: &Expression,
+        storage: &Value,
+        dt: &DataType,
         locals: &HashMap<String, Value>,
         elab: &ElaboratedModule,
         depth: u32,
     ) -> Option<Value> {
-        if let ExprKind::Ident(h) = &target.kind {
-            if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
-                if let Some(storage) = locals.get(&h.path[0].name.name) {
-                    return eval_for_storage(rhs, storage, locals, elab, depth);
-                }
+        if matches!(rhs.kind, ExprKind::AssignmentPattern(_)) {
+            // §10.9.2, §13.4.1: an untyped pattern takes its member types
+            // from the return variable or declaration on the left.
+            let inlined = inline_instance_typedefs(dt);
+            let env = ParamEnv::Overlay {
+                base: &elab.parameters,
+                top: locals,
+            };
+            let packed = pack_typed_pattern(
+                inlined.as_ref().unwrap_or(dt),
+                rhs,
+                &env,
+                &elab.typedefs,
+                &elab.typedef_types,
+            )?;
+            return Some(store_value(packed, storage));
+        }
+        eval_for_storage(rhs, storage, locals, elab, depth)
+    }
+
+    fn eval_assignment(
+        rhs: &Expression,
+        target: &Expression,
+        locals: &HashMap<String, Value>,
+        fd: &FunctionDeclaration,
+        elab: &ElaboratedModule,
+        depth: u32,
+    ) -> Option<Value> {
+        if let ExprKind::Ident(h) = &target.kind
+            && h.root.is_none()
+            && h.path.len() == 1
+            && h.path[0].selects.is_empty()
+            && let Some(storage) = locals.get(&h.path[0].name.name)
+        {
+            if h.path[0].name.name == fd.name.name.name {
+                return eval_for_declared_storage(rhs, storage, &fd.return_type, locals, elab, depth);
             }
+            return eval_for_storage(rhs, storage, locals, elab, depth);
         }
         let storage = eval_fn_expr(target, locals, elab, depth)?;
         eval_for_storage(rhs, &storage, locals, elab, depth)
@@ -869,7 +902,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     fn exec_stmt(
         stmt: &Statement,
         locals: &mut HashMap<String, Value>,
-        fname: &str,
+        fd: &FunctionDeclaration,
         geom: ParamEnv,
         elab: &ElaboratedModule,
         depth: u32,
@@ -879,12 +912,13 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             return None;
         }
         *fuel -= 1;
+        let fname = fd.name.name.name.as_str();
         use crate::ast::stmt::StatementKind as SK;
         match &stmt.kind {
             SK::Null => Some(Flow::Normal),
             SK::SeqBlock { stmts, .. } => {
                 for st in stmts {
-                    match exec_stmt(st, locals, fname, geom, elab, depth, fuel)? {
+                    match exec_stmt(st, locals, fd, geom, elab, depth, fuel)? {
                         Flow::Returned => return Some(Flow::Returned),
                         Flow::Normal => {}
                     }
@@ -925,7 +959,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 let storage = declared_storage(data_type, geom, elab)?;
                 for d in declarators {
                     let v = match &d.init {
-                        Some(e) => eval_for_storage(e, &storage, locals, elab, depth)?,
+                        Some(e) => eval_for_declared_storage(e, &storage, data_type, locals, elab, depth)?,
                         None => storage.clone(),
                     };
                     locals.insert(d.name.name.clone(), v);
@@ -969,7 +1003,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     let real = real_kind_resolved(data_type, &elab.typedef_types);
                     for d in declarators {
                         let mut v = match &d.init {
-                            Some(e) => eval_for_storage(e, &storage, locals, elab, depth)?,
+                            Some(e) => eval_for_declared_storage(e, &storage, data_type, locals, elab, depth)?,
                             None => storage.clone(),
                         };
                         if let Some(kind) = real {
@@ -1053,7 +1087,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     }
                     return Some(Flow::Normal);
                 }
-                let v = eval_assignment(rvalue, lvalue, locals, elab, depth)?;
+                let v = eval_assignment(rvalue, lvalue, locals, fd, elab, depth)?;
                 assign_local(lvalue, v, locals, elab, depth)?;
                 Some(Flow::Normal)
             }
@@ -1065,9 +1099,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             } => {
                 let c = eval_fn_expr(condition, locals, elab, depth)?;
                 if c.is_true() {
-                    exec_stmt(then_stmt, locals, fname, geom, elab, depth, fuel)
+                    exec_stmt(then_stmt, locals, fd, geom, elab, depth, fuel)
                 } else if let Some(e) = else_stmt {
-                    exec_stmt(e, locals, fname, geom, elab, depth, fuel)
+                    exec_stmt(e, locals, fd, geom, elab, depth, fuel)
                 } else {
                     Some(Flow::Normal)
                 }
@@ -1086,11 +1120,11 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             init: e,
                         } => {
                             let storage = declared_storage(data_type, geom, elab)?;
-                            let v = eval_for_storage(e, &storage, locals, elab, depth)?;
+                            let v = eval_for_declared_storage(e, &storage, data_type, locals, elab, depth)?;
                             locals.insert(name.name.clone(), v);
                         }
                         crate::ast::stmt::ForInit::Assign { lvalue, rvalue } => {
-                            let v = eval_assignment(rvalue, lvalue, locals, elab, depth)?;
+                            let v = eval_assignment(rvalue, lvalue, locals, fd, elab, depth)?;
                             assign_local(lvalue, v, locals, elab, depth)?;
                         }
                     }
@@ -1103,13 +1137,13 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     } else {
                         return None; // unbounded
                     }
-                    match exec_stmt(body, locals, fname, geom, elab, depth, fuel)? {
+                    match exec_stmt(body, locals, fd, geom, elab, depth, fuel)? {
                         Flow::Returned => return Some(Flow::Returned),
                         Flow::Normal => {}
                     }
                     // step entries are EXPRESSIONS: `i++`, `i = i + 1`.
                     for st in step {
-                        step_expr(st, locals, elab, depth)?;
+                        step_expr(st, locals, fd, elab, depth)?;
                     }
                     if *fuel == 0 {
                         return None;
@@ -1122,7 +1156,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     if !eval_fn_expr(condition, locals, elab, depth)?.is_true() {
                         break;
                     }
-                    match exec_stmt(body, locals, fname, geom, elab, depth, fuel)? {
+                    match exec_stmt(body, locals, fd, geom, elab, depth, fuel)? {
                         Flow::Returned => return Some(Flow::Returned),
                         Flow::Normal => {}
                     }
@@ -1248,7 +1282,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     chosen = items.iter().find(|i| i.is_default).map(|i| &i.stmt);
                 }
                 match chosen {
-                    Some(st) => exec_stmt(st, locals, fname, geom, elab, depth, fuel),
+                    Some(st) => exec_stmt(st, locals, fd, geom, elab, depth, fuel),
                     None => Some(Flow::Normal),
                 }
             }
@@ -1274,7 +1308,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 }
                 if let Some(e) = e {
                     let storage = locals.get(fname)?;
-                    let v = eval_for_storage(e, storage, locals, elab, depth)?;
+                    let v = eval_for_declared_storage(e, storage, &fd.return_type, locals, elab, depth)?;
                     locals.insert(fname.to_string(), v);
                 }
                 Some(Flow::Returned)
@@ -1330,6 +1364,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     fn step_expr(
         e: &Expression,
         locals: &mut HashMap<String, Value>,
+        fd: &FunctionDeclaration,
         elab: &ElaboratedModule,
         depth: u32,
     ) -> Option<()> {
@@ -1376,7 +1411,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 lvalue: left,
                 rvalue: right,
             } => {
-                let v = eval_assignment(right, left, locals, elab, depth)?;
+                let v = eval_assignment(right, left, locals, fd, elab, depth)?;
                 assign_local(left, v, locals, elab, depth)
             }
             _ => None,
@@ -1631,7 +1666,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     let mut fuel: u32 = 100_000;
     let ran = (|| -> Option<()> {
         for st in &fd.items {
-            match exec_stmt(st, &mut locals, &fname, geom, elab, depth, &mut fuel)? {
+            match exec_stmt(st, &mut locals, fd, geom, elab, depth, &mut fuel)? {
                 Flow::Returned => break,
                 Flow::Normal => {}
             }
