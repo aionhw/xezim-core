@@ -1315,7 +1315,77 @@ fn process_keyword(k: crate::ast::decl::AlwaysKind) -> &'static str {
 }
 
 // §9.2.2 and §9.2.3: reject a control directly executing in a
-// structured procedure that must finish without suspending.
+// structured procedure that must finish without suspending.  Also walks
+// expressions for intra-assignment-timing marker calls, which are illegal
+// in an `always_comb` / `always_latch` body (§9.2.2.2/§9.2.2.3) and in a
+// `final` procedure (§9.2.3).
+
+// §9.4.5 intra-assignment timing is canonicalized pre-parse into marker
+// system calls (`$__xz_intra_delay`, `$__xz_intra_ev`, `$__xz_intra_evl`,
+// `$__xz_intra_cycle`). In an `always_comb` / `always_latch` body that timing
+// is illegal (§9.2.2.2/§9.2.2.3); the reference simulator rejects `y = #5 a`
+// there. (A plain `always` / `always_ff` may carry one.)
+fn walk_expr_forbid_markers(e: &crate::ast::expr::Expression) -> bool {
+    match &e.kind {
+        ExprKind::SystemCall { name, .. } => {
+            name == "$__xz_intra_delay"
+                || name == "$__xz_intra_ev"
+                || name == "$__xz_intra_evl"
+                || name == "$__xz_intra_cycle"
+        }
+        ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+            walk_expr_forbid_markers(x)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            walk_expr_forbid_markers(left) || walk_expr_forbid_markers(right)
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            walk_expr_forbid_markers(condition)
+                || walk_expr_forbid_markers(then_expr)
+                || walk_expr_forbid_markers(else_expr)
+        }
+        ExprKind::Index { expr, index } => {
+            walk_expr_forbid_markers(expr) || walk_expr_forbid_markers(index)
+        }
+        ExprKind::RangeSelect {
+            expr, left, right, ..
+        } => {
+            walk_expr_forbid_markers(expr)
+                || walk_expr_forbid_markers(left)
+                || walk_expr_forbid_markers(right)
+        }
+        ExprKind::Concatenation(xs) => xs.iter().any(walk_expr_forbid_markers),
+        ExprKind::Replication { count, exprs } => {
+            walk_expr_forbid_markers(count) || exprs.iter().any(walk_expr_forbid_markers)
+        }
+        ExprKind::Call { func, args } => {
+            walk_expr_forbid_markers(func) || args.iter().any(walk_expr_forbid_markers)
+        }
+        ExprKind::MemberAccess { expr, .. } => walk_expr_forbid_markers(expr),
+        ExprKind::Inside { expr, ranges } => {
+            walk_expr_forbid_markers(expr) || ranges.iter().any(walk_expr_forbid_markers)
+        }
+        ExprKind::AssignmentPattern(items) => items.iter().any(|it| match it {
+            crate::ast::expr::AssignmentPatternItem::Ordered(e)
+            | crate::ast::expr::AssignmentPatternItem::Named(_, e)
+            | crate::ast::expr::AssignmentPatternItem::Typed(_, e)
+            | crate::ast::expr::AssignmentPatternItem::Default(e) => {
+                walk_expr_forbid_markers(e)
+            }
+            crate::ast::expr::AssignmentPatternItem::Keyed(k, v) => {
+                walk_expr_forbid_markers(k) || walk_expr_forbid_markers(v)
+            }
+        }),
+        ExprKind::TypedPattern { pattern, .. } => walk_expr_forbid_markers(pattern),
+        ExprKind::StreamOp { exprs, .. } => exprs.iter().any(walk_expr_forbid_markers),
+        _ => false,
+    }
+}
+
 fn walk_forbid(s: &Statement, k: Option<crate::ast::decl::AlwaysKind>) -> Result<(), String> {
     use crate::ast::stmt::{JoinType, TimingControl};
     let error = |control: &str| {
@@ -1327,19 +1397,48 @@ fn walk_forbid(s: &Statement, k: Option<crate::ast::decl::AlwaysKind>) -> Result
             "error: {control} is not allowed in {procedure} ({section})"
         ))
     };
+    // Intra-assignment timing and `wait_order` are blocking controls that
+    // suspend the procedure: illegal in `final` and in an `always_comb` /
+    // `always_latch` body (§9.2.2.2/§9.2.2.3/§9.2.3), but legal in `always` /
+    // `always_ff` (which admit a leading event control).
+    let strict_blocking = |k: &Option<crate::ast::decl::AlwaysKind>| {
+        k.is_none()
+            || matches!(
+                k,
+                Some(crate::ast::decl::AlwaysKind::AlwaysComb
+                    | crate::ast::decl::AlwaysKind::AlwaysLatch)
+            )
+    };
     match &s.kind {
         StatementKind::TimingControl { control, .. } => match control {
             TimingControl::Delay(_) => error("a blocking delay"),
             TimingControl::Event(_) => error("an event control"),
         },
         StatementKind::Wait { .. } | StatementKind::WaitFork => error("a wait statement"),
-        StatementKind::WaitOrder { .. } if k.is_none() => error("a wait statement"),
+        StatementKind::WaitOrder { .. } if strict_blocking(&k) => error("a wait_order statement"),
         StatementKind::BlockingAssign { rvalue, .. }
-            if k.is_none()
-                && matches!(&rvalue.kind, ExprKind::SystemCall { name, .. }
-                    if matches!(name.as_str(), "$__xz_intra_delay" | "$__xz_intra_ev" | "$__xz_intra_evl" | "$__xz_intra_cycle")) =>
-        {
-            error("an intra-assignment timing control")
+        | StatementKind::NonblockingAssign { rvalue, .. } => {
+            if strict_blocking(&k) && walk_expr_forbid_markers(rvalue) {
+                error("an intra-assignment timing control")
+            } else {
+                Ok(())
+            }
+        }
+        StatementKind::Expr(e) => {
+            if strict_blocking(&k) && walk_expr_forbid_markers(e) {
+                error("an intra-assignment timing control")
+            } else {
+                Ok(())
+            }
+        }
+        StatementKind::VarDecl { declarators, .. } => {
+            for d in declarators {
+                if strict_blocking(&k) && d.init.as_deref().is_some_and(walk_expr_forbid_markers)
+                {
+                    return error("an intra-assignment timing control");
+                }
+            }
+            Ok(())
         }
         StatementKind::ParBlock { join_type: JoinType::JoinNone, .. } if k.is_none() => Ok(()),
         StatementKind::ParBlock { .. } if k.is_none() => error("a blocking fork"),
