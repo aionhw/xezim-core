@@ -7954,7 +7954,10 @@ pub(super) fn inline_instantiation_items(
                         }).collect();
                         record_alias_slices(elab, &operands)?;
                     }
-                    if matches!(sub_item, ModuleItem::AlwaysConstruct(_)) {
+                    if matches!(
+                        sub_item,
+                        ModuleItem::AlwaysConstruct(_) | ModuleItem::AssertionItem(_)
+                    ) {
                         if let BodySource::Always(kind, stmt_rc, gen_scope) = body_src {
                             elab.pending_always.push(PendingAlways {
                                 kind: *kind,

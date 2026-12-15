@@ -181,6 +181,15 @@ impl<F: FnMut()> Drop for ScopeGuardLite<F> {
         (self.0)();
     }
 }
+/// §16.4: a deferred immediate assertion written as a module item
+/// (`a1: assert #0 (x == y);`, `assert final ...`) is treated as if it were
+/// in an `always_comb`, so it is checked again whenever its inputs change.
+/// Concurrent assertion items keep the synthetic initial block that
+/// registers their clocked site.
+pub(crate) fn module_assertion_is_comb(a: &crate::ast::stmt::AssertionStatement) -> bool {
+    a.deferred.is_some() && !a.is_property
+}
+
 fn scopeguard_lite<F: FnMut()>(f: F) -> ScopeGuardLite<F> {
     ScopeGuardLite(f)
 }

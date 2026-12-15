@@ -1320,13 +1320,22 @@ pub(super) fn elaborate_items(
             // so module-level `assert/assume/cover property (…)` inside
             // generate blocks or checker bodies fires too.
             ModuleItem::AssertionItem(a) => {
-                elab.initial_blocks.push(InitialBlock {
-                    stmt: crate::ast::stmt::Statement::new(
-                        crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
-                        a.span,
-                    ),
-                    scope: String::new(),
-                });
+                let stmt = crate::ast::stmt::Statement::new(
+                    crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
+                    a.span,
+                );
+                if module_assertion_is_comb(a) {
+                    elab.always_blocks.push(AlwaysBlock {
+                        kind: AlwaysKind::AlwaysComb,
+                        stmt,
+                        scope: String::new(),
+                    });
+                } else {
+                    elab.initial_blocks.push(InitialBlock {
+                        stmt,
+                        scope: String::new(),
+                    });
+                }
             }
             ModuleItem::FinalConstruct(fc) => {
                 validate_final_procedure(&fc.stmt)?;

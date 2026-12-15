@@ -1219,13 +1219,19 @@ pub(super) fn prepare_module_items(
                 // or interface) travels like the top-level hoist — one synthetic
                 // initial statement the runtime registers as a clocked site. It
                 // used to fall to `Other` and vanish: no site, no failure, ever.
-                ModuleItem::AssertionItem(a) => BodySource::Initial(
-                    std::rc::Rc::new(crate::ast::stmt::Statement::new(
+                // §16.4: a deferred immediate assertion item runs as an
+                // `always_comb` (see `module_assertion_is_comb`).
+                ModuleItem::AssertionItem(a) => {
+                    let stmt = std::rc::Rc::new(crate::ast::stmt::Statement::new(
                         crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
                         a.span,
-                    )),
-                    String::new(),
-                ),
+                    ));
+                    if module_assertion_is_comb(a) {
+                        BodySource::Always(AlwaysKind::AlwaysComb, stmt, String::new())
+                    } else {
+                        BodySource::Initial(stmt, String::new())
+                    }
+                }
                 _ => BodySource::Other,
             }
         })

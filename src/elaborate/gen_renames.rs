@@ -1381,6 +1381,17 @@ pub(super) fn assertion_item_in_gen_scope(item: &mut ModuleItem, scope: &str) {
             crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
             span,
         );
+        // §16.4: a deferred immediate assertion runs as an `always_comb`.
+        if super::module_assertion_is_comb(a) {
+            *item = ModuleItem::AlwaysConstruct(Box::new(crate::ast::decl::AlwaysConstruct {
+                kind: crate::ast::decl::AlwaysKind::AlwaysComb,
+                stmt,
+                span,
+                gen_scope: scope.to_string(),
+                label_decls: Vec::new(),
+            }));
+            return;
+        }
         *item = ModuleItem::InitialConstruct(Box::new(crate::ast::decl::InitialConstruct {
             stmt,
             span,
