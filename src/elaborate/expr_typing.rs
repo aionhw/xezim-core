@@ -34,6 +34,15 @@ pub trait TypeEnv {
     /// Signedness of `expr` given its declared shape — `None` when the leaf
     /// is unknown (a local whose type resolution is not available yet).
     fn leaf_signedness(&mut self, expr: &Expression) -> Option<bool>;
+
+    /// §11.8.2 self-determined width of a LEAF `expr` (a number, a name, an
+    /// indexed variable, a member, a call) as the engine resolves it from its
+    /// own symbol tables. Returns `0` when the width is unknown. Operator
+    /// shapes are owned by [`expression_self_width`]; only leaves reach this.
+    #[inline]
+    fn leaf_width(&mut self, _expr: &Expression) -> u32 {
+        0
+    }
 }
 
 /// §11.8.1 signedness join of two operand results: the result is unsigned if
@@ -116,6 +125,66 @@ pub fn expression_signedness<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E
         ExprKind::SystemCall { name, .. } if name == "$signed" => Some(true),
         ExprKind::SystemCall { name, .. } if name == "$unsigned" => Some(false),
         _ => env.leaf_signedness(expr),
+    }
+}
+
+/// §11.8.2 SELF-DETERMINED width of `expr` from its operator shape (the
+/// Table 11-21 essentials) and its operands' self-determined widths. Leaves
+/// defer to [`TypeEnv::leaf_width`]; unknown or engine-only shapes return `0`.
+/// Self-determined width is what an operand contributes before any context
+/// width is applied, so the same table holds for the elaborator, the bytecode
+/// compiler, the simulator, and the lint.
+///
+/// The rules:
+/// - a paren keeps its operand's width;
+/// - a sized integer literal carries its declared size, an unsized decimal
+///   its value's minimal size, an unsized based/`'`-literal `1`;
+/// - sign-magnitude unary (`+ - ~`) keeps the operand's width, every other
+///   unary (reductions, `!`) is `1`;
+/// - context-determined binary `+ - * / % & | ^ ~^` is the MAX of the two
+///   operands; a shift or `**` takes the LHS's width; every other binary is
+///   `1`;
+/// - a conditional is the MAX of its two branches;
+/// - everything else (a name, index, member, call, concatenation, streaming,
+///   `$signed`/`$unsigned`) is resolved by the environment's leaf width.
+pub fn expression_self_width<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E) -> u32 {
+    match &expr.kind {
+        ExprKind::Paren(inner) => expression_self_width(inner, env),
+        ExprKind::Number(NumberLiteral::Integer { size: Some(sz), .. }) => *sz,
+        ExprKind::Number(n @ NumberLiteral::Integer { size: None, .. }) => {
+            crate::elaborate::number_literal_width(n)
+        }
+        ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => 1,
+        ExprKind::Unary { op, operand } => match op {
+            UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot => expression_self_width(operand, env),
+            _ => 1,
+        },
+        ExprKind::Binary { op, left, right } => match op {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::BitXnor => {
+                expression_self_width(left, env).max(expression_self_width(right, env))
+            }
+            BinaryOp::ShiftLeft
+            | BinaryOp::ShiftRight
+            | BinaryOp::ArithShiftLeft
+            | BinaryOp::ArithShiftRight
+            | BinaryOp::Power => expression_self_width(left, env),
+            _ => 1,
+        },
+        ExprKind::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } => expression_self_width(then_expr, env)
+            .max(expression_self_width(else_expr, env)),
+        _ => env.leaf_width(expr),
     }
 }
 
