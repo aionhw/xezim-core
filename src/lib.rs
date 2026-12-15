@@ -432,7 +432,8 @@ pub use value::Value;
 ///         v0x96: dist default weights (§18.5.3).
 ///         v0x97: resistive MOS pull strength and generated UPF targets.
 ///         v0x98: stage strength-marked concatenation drivers once.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x98";
+///         v0x99: a type actual's struct members resolve in the instantiating scope (§6.20.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x99";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
