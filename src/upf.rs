@@ -1279,6 +1279,24 @@ fn generate(
         } else {
             conds.join(" || ")
         };
+        // IEEE 1801-2018 §6.22: when an off_state is explicitly declared it
+        // shall be an error for it to evaluate True while any on_state is
+        // also True. Evaluate the off_state expressions with the same control
+        // map as the on_states, and emit a run-time $error on the conflict.
+        // (Without an explicit off_state the output is OFF whenever no
+        // on_state holds, which the assignment below already models.)
+        let off_conds: Vec<String> = sw
+            .off_states
+            .iter()
+            .map(|(_, b)| format!("({})", bool_expr(b, &ctrl, &mut warnings)))
+            .collect();
+        if !off_conds.is_empty() {
+            let off = off_conds.join(" || ");
+            items.push_str(&format!(
+                "  always @* begin\n    if (({on}) === 1'b1 && ({off}) === 1'b1) $error(\"[UPF] Time: %0t, power switch '{n}': off_state is True while an on_state is also True (IEEE 1801-2018 6.22)\", $time);\n  end\n",
+                on = cond, off = off, n = sw.name
+            ));
+        }
         let (i, o) = (sup(&sw.input.1), sup(&sw.output.1));
         items.push_str(&format!(
             "  assign {o} = ({c}) ? {i} : (({c}) === 1'b0 ? 1'b0 : 1'bx);\n  always @* {o}_v = ({c}) ? {i}_v : 0.0;\n",
@@ -2302,6 +2320,37 @@ set_retention ret0 -domain PD_SW -elements {u_ret}
         assert!(
             glue.items.contains("release u.u_ret.r;"),
             "retained r must be released on power-up:\n{}",
+            glue.items
+        );
+    }
+    /// IEEE 1801-2018 §6.22: an explicitly declared off_state shall be an
+    /// error if it evaluates True while an on_state is also True. The
+    /// off_state expression must be parsed against the control map (so its
+    /// controls resolve) and guarded with a run-time $error.
+    #[test]
+    fn explicit_off_state_conflict_is_reported() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {a clk} -on_state {s1 vin {a}} -off_state {s0 {a}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            !glue.report.iter().any(|r| r.contains("unknown control port")),
+            "off_state control must resolve; report:\n{:#?}",
+            glue.report
+        );
+        assert!(
+            glue.items.contains("off_state is True while an on_state is also True"),
+            "an off_state/on_state overlap must emit $error:\n{}",
+            glue.items
+        );
+        // The conflict guard must test both the on and off conditions.
+        assert!(
+            glue.items.contains("=== 1'b1 &&") && glue.items.contains("&& ((clk)) === 1'b1"),
+            "conflict guard must AND the on/off conditions:\n{}",
             glue.items
         );
     }
