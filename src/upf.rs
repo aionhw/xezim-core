@@ -330,7 +330,6 @@ struct Switch {
     output: (String, String),
     controls: Vec<(String, String)>,
     on_states: Vec<(String, String, String)>,
-    #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     off_states: Vec<(String, String)>,
 }
 
