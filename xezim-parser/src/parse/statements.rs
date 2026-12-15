@@ -1940,6 +1940,22 @@ impl<'a> Parser<'a> {
     /// wait/repeat is not modeled), so `a = repeat(3) @(posedge clk) b;`
     /// parses instead of erroring on the leading `repeat`.
     pub(super) fn skip_intra_assignment_timing(&mut self) {
+        let atom = self.current_kind();
+        let timing = matches!(
+            atom,
+            TokenKind::KwRepeat | TokenKind::At | TokenKind::Hash
+        );
+        if timing && self.always_comb_latch_depth > 0 {
+            // §9.2.2.2/§9.2.2.3: an `always_comb` / `always_latch` body shall
+            // contain no timing control, including an intra-assignment delay
+            // (`y = #5 a`, `q <= #1 d`) or event/repeat-intra-assignment form.
+            // The reference simulator rejects these: "Timing control in
+            // always_comb/always_latch is not allowed".
+            self.error(
+                "timing control is not allowed in an always_comb or always_latch process \
+                 (IEEE 1800-2017 §9.2.2.2/§9.2.2.3)",
+            );
+        }
         match self.current_kind() {
             TokenKind::KwRepeat => {
                 self.bump();

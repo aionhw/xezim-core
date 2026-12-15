@@ -102,6 +102,12 @@ pub struct Parser<'a> {
     pub(super) rs_values: Vec<String>,
     /// §23.5: extern headers by name and whether they declare an interface.
     extern_headers: std::collections::HashMap<(String, bool), DesignHeader>,
+    /// Nesting depth of an `always_comb` / `always_latch` process body being
+    /// parsed. An intra-assignment timing control (`y = #5 a`, `q <= #1 d`,
+    /// `repeat(3) @(posedge clk) x = b`) is illegal there (§9.2.2.2/§9.2.2.3),
+    /// but the delay itself is otherwise discarded by the parser, so the flag
+    /// lets `skip_intra_assignment_timing` reject it while reading.
+    pub(super) always_comb_latch_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -267,6 +273,7 @@ impl<'a> Parser<'a> {
             let_live: 0,
             rs_values: Vec::new(),
             extern_headers: std::collections::HashMap::new(),
+            always_comb_latch_depth: 0,
         }
     }
 

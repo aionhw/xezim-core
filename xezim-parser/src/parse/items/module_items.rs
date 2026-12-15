@@ -346,7 +346,17 @@ impl<'a> Parser<'a> {
                 // `always_*` and the body. The preprocessor only strips
                 // standalone-line attributes; inline ones reach the parser.
                 self.skip_optional_attribute();
+                let in_comb = matches!(
+                    kind,
+                    AlwaysKind::AlwaysComb | AlwaysKind::AlwaysLatch
+                );
+                if in_comb {
+                    self.always_comb_latch_depth += 1;
+                }
                 let mut stmt = self.parse_statement();
+                if in_comb {
+                    self.always_comb_latch_depth -= 1;
+                }
                 if matches!(kind, AlwaysKind::Always | AlwaysKind::AlwaysFf) {
                     Self::infer_procedural_assertion_clocks(&mut stmt);
                 }

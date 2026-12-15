@@ -129,6 +129,12 @@ fn lvalue_write_spans(
             if let Some(n) = simple_lhs_name(expr).filter(|n| plain_vector(n)) {
                 if let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters)) {
                     out.push((n, Some((i, i))));
+                } else {
+                    // A variable-indexed write `v[i]` (runtime `i`) touches a
+                    // bit we cannot pin down statically, so it may conflict
+                    // with ANY other write to `v` (matches the reference
+                    // simulator, which rejects `v[i]` beside `v[0]`).
+                    out.push((n, None));
                 }
             }
             // §6.5: an unpacked ARRAY element `arr[i]` is a write of the
@@ -222,8 +228,29 @@ fn collect_stmt_write_spans(
             lvalue, ..
         }) => lvalue_write_spans(lvalue, elab, out),
         K::Expr(e) => {
-            if let ExprKind::AssignExpr { lvalue, .. } = &e.kind {
-                lvalue_write_spans(lvalue, elab, out);
+            match &e.kind {
+                ExprKind::AssignExpr { lvalue, .. } => {
+                    lvalue_write_spans(lvalue, elab, out);
+                }
+                // `v++` / `v--` / `++v` / `--v` statement: the operand is a
+                // written lvalue (the increment is a read-modify-write). It
+                // writes the whole variable, so emit a bare-name span that
+                // overlaps any other write to that variable (matches the
+                // reference simulator, which rejects `always_comb v = a;`
+                // beside `always_comb v++;`).
+                ExprKind::Unary {
+                    op:
+                        crate::ast::expr::UnaryOp::PreIncr
+                        | crate::ast::expr::UnaryOp::PreDecr
+                        | crate::ast::expr::UnaryOp::PostIncr
+                        | crate::ast::expr::UnaryOp::PostDecr,
+                    operand,
+                } => {
+                    if let Some(n) = simple_lhs_name(operand) {
+                        out.push((n, None));
+                    }
+                }
+                _ => {}
             }
         }
         K::If {

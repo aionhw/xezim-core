@@ -1340,9 +1340,63 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                  (IEEE 1800-2017 §9.2.2)",
                 kw(k)
             )),
+            // §9.4.5 `wait_order` blocks until its events occur in order; like
+            // `wait`/`wait fork` it is a blocking control, illegal in an
+            // `always_comb` / `always_latch` body (the reference simulator
+            // rejects it there).
+            StatementKind::WaitOrder { .. } => Err(format!(
+                "error: a wait_order statement is not allowed in an {} process \
+                 (IEEE 1800-2017 §9.2.2)",
+                kw(k)
+            )),
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
                 for st in stmts {
                     walk_forbid(st, k)?;
+                }
+                Ok(())
+            }
+            // §9.2.2.2/§9.2.2.3 intra-assignment timing in an always_comb /
+            // always_latch body (canonicalized into `$__xz_intra_*` marker
+            // calls by the pre-parse pass): the assignment itself is fine, but
+            // the hidden delay it carries is not.
+            StatementKind::BlockingAssign { rvalue, .. }
+            | StatementKind::NonblockingAssign { rvalue, .. } => {
+                if matches!(k, AlwaysKind::AlwaysComb | AlwaysKind::AlwaysLatch)
+                    && walk_expr_forbid_markers(rvalue)
+                {
+                    return Err(format!(
+                        "error: intra-assignment timing control is not allowed in an {} process \
+                         (IEEE 1800-2017 §9.2.2.2/§9.2.2.3)",
+                        kw(k)
+                    ));
+                }
+                Ok(())
+            }
+            StatementKind::Expr(e) => {
+                if matches!(k, AlwaysKind::AlwaysComb | AlwaysKind::AlwaysLatch)
+                    && walk_expr_forbid_markers(e)
+                {
+                    return Err(format!(
+                        "error: intra-assignment timing control is not allowed in an {} process \
+                         (IEEE 1800-2017 §9.2.2.2/§9.2.2.3)",
+                        kw(k)
+                    ));
+                }
+                Ok(())
+            }
+            StatementKind::VarDecl { declarators, .. } => {
+                for d in declarators {
+                    if matches!(k, AlwaysKind::AlwaysComb | AlwaysKind::AlwaysLatch)
+                        && d.init
+                            .as_deref()
+                            .is_some_and(|init| walk_expr_forbid_markers(init))
+                    {
+                        return Err(format!(
+                            "error: intra-assignment timing control is not allowed in an {} process \
+                             (IEEE 1800-2017 §9.2.2.2/§9.2.2.3)",
+                            kw(k)
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -1373,7 +1427,73 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
         }
     }
 
-    // §9.2.2.3: does the body read at least one identifier (its inferred
+    // §9.4.5 intra-assignment timing is canonicalized pre-parse into marker
+    // system calls (`$__xz_intra_delay`, `$__xz_intra_ev`, `$__xz_intra_evl`,
+    // `$__xz_intra_cycle`). In an `always_comb` / `always_latch` body that
+    // timing is illegal (§9.2.2.2/§9.2.2.3); the reference simulator rejects
+    // `y = #5 a` there. (A plain `always` / `always_ff` may carry one.)
+    fn walk_expr_forbid_markers(e: &crate::ast::expr::Expression) -> bool {
+        match &e.kind {
+            ExprKind::SystemCall { name, .. } => {
+                name == "$__xz_intra_delay"
+                    || name == "$__xz_intra_ev"
+                    || name == "$__xz_intra_evl"
+                    || name == "$__xz_intra_cycle"
+            }
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                walk_expr_forbid_markers(x)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                walk_expr_forbid_markers(left) || walk_expr_forbid_markers(right)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                walk_expr_forbid_markers(condition)
+                    || walk_expr_forbid_markers(then_expr)
+                    || walk_expr_forbid_markers(else_expr)
+            }
+            ExprKind::Index { expr, index } => {
+                walk_expr_forbid_markers(expr) || walk_expr_forbid_markers(index)
+            }
+            ExprKind::RangeSelect {
+                expr, left, right, ..
+            } => {
+                walk_expr_forbid_markers(expr)
+                    || walk_expr_forbid_markers(left)
+                    || walk_expr_forbid_markers(right)
+            }
+            ExprKind::Concatenation(xs) => xs.iter().any(walk_expr_forbid_markers),
+            ExprKind::Replication { count, exprs } => {
+                walk_expr_forbid_markers(count) || exprs.iter().any(walk_expr_forbid_markers)
+            }
+            ExprKind::Call { func, args } => {
+                walk_expr_forbid_markers(func) || args.iter().any(walk_expr_forbid_markers)
+            }
+            ExprKind::MemberAccess { expr, .. } => walk_expr_forbid_markers(expr),
+            ExprKind::Inside { expr, ranges } => {
+                walk_expr_forbid_markers(expr) || ranges.iter().any(walk_expr_forbid_markers)
+            }
+            ExprKind::AssignmentPattern(items) => items.iter().any(|it| match it {
+                crate::ast::expr::AssignmentPatternItem::Ordered(e)
+                | crate::ast::expr::AssignmentPatternItem::Named(_, e)
+                | crate::ast::expr::AssignmentPatternItem::Typed(_, e)
+                | crate::ast::expr::AssignmentPatternItem::Default(e) => {
+                    walk_expr_forbid_markers(e)
+                }
+                crate::ast::expr::AssignmentPatternItem::Keyed(k, v) => {
+                    walk_expr_forbid_markers(k) || walk_expr_forbid_markers(v)
+                }
+            }),
+            ExprKind::TypedPattern { pattern, .. } => walk_expr_forbid_markers(pattern),
+            ExprKind::StreamOp { exprs, .. } => exprs.iter().any(walk_expr_forbid_markers),
+            _ => false,
+        }
+    }
+
+    // §9.2.2.2: does the body read at least one identifier (its inferred
     // sensitivity)? A latch with an empty sensitivity list is illegal.
     fn expr_reads_ident(e: &crate::ast::expr::Expression) -> bool {
         match &e.kind {
@@ -1661,6 +1781,62 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// IEEE 1800-2017 §9.2.2 / §9.2.2.2: a `final` block may not contain timing
+/// controls. The reference simulator rejects a delay in a `final` body with
+/// "A delay control inside a final block is illegal". We walk each `final`
+/// body and flag any delay control (`#…`) — a single leading `#0` is still a
+/// (zero) delay control and is likewise illegal here.
+pub(super) fn validate_final_delay_controls(elab: &ElaboratedModule) -> Result<(), String> {
+    use crate::ast::stmt::{Statement, StatementKind, TimingControl};
+
+    fn walk(s: &Statement, elab: &ElaboratedModule) -> Result<(), String> {
+        match &s.kind {
+            StatementKind::TimingControl { control, .. } => match control {
+                TimingControl::Delay(_) => Err(span_error(
+                    elab,
+                    s.span,
+                    "a delay control inside a final block is illegal (IEEE 1800-2017 §9.2.2.2)",
+                )),
+                TimingControl::Event(_) => Ok(()),
+            },
+            StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+                for st in stmts {
+                    walk(st, elab)?;
+                }
+                Ok(())
+            }
+            StatementKind::If {
+                then_stmt,
+                else_stmt,
+                ..
+            } => {
+                walk(then_stmt, elab)?;
+                if let Some(e) = else_stmt {
+                    walk(e, elab)?;
+                }
+                Ok(())
+            }
+            StatementKind::Case { items, .. } => {
+                for it in items {
+                    walk(&it.stmt, elab)?;
+                }
+                Ok(())
+            }
+            StatementKind::For { body, .. }
+            | StatementKind::While { body, .. }
+            | StatementKind::DoWhile { body, .. }
+            | StatementKind::Forever { body }
+            | StatementKind::Repeat { body, .. }
+            | StatementKind::Foreach { body, .. } => walk(body, elab),
+            _ => Ok(()),
+        }
+    }
+    for fb in &elab.final_blocks {
+        walk(&fb.stmt, elab)?;
     }
     Ok(())
 }
