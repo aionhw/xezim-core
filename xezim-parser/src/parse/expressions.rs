@@ -3820,14 +3820,19 @@ impl<'a> Parser<'a> {
             TokenKind::KwAnd if self.in_sva_seq => Some((BinaryOp::SvaAnd, 4, 5)),
             TokenKind::KwOr if self.in_sva_seq => Some((BinaryOp::SeqOr, 3, 4)),
             // Logical implication / equivalence (IEEE 1800-2017 Table
-            // 11-2): lowest-precedence binary ops, below `||`, above the
-            // ternary. `->` is right-associative.
+            // 11-2): lowest-precedence binary ops — below `||` and below the
+            // ternary — and BOTH right-associative. `a -> (b ? c : d)` and
+            // `a <-> (b ? c : d)` nest the ternary in the RHS, which requires
+            // `r_bp` not to exceed the ternary's binding power; using the same
+            // `(2, 1)` for <-> as for -> (was `(1, 2)`, a left-associative
+            // tighter-on-the-right bound that forced `(a <-> b) ? c : d`)
+            // (issue #2026 #1).
             TokenKind::Arrow if !no_arrow => {
                 let (l_bp, r_bp) = self.sva_expr_bp((2, 1));
                 Some((BinaryOp::LogImplies, l_bp, r_bp))
             }
             TokenKind::LogEquiv => {
-                let (l_bp, r_bp) = self.sva_expr_bp((1, 2));
+                let (l_bp, r_bp) = self.sva_expr_bp((2, 1));
                 Some((BinaryOp::LogEquiv, l_bp, r_bp))
             }
             TokenKind::LogOr => Some((BinaryOp::LogOr, 13, 14)),
