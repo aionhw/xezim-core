@@ -289,7 +289,7 @@ pub fn concat_array_assign_parts(
                 if n > lhs_elems.len().saturating_sub(rhs_elems.len()) || n > 4096 {
                     return None;
                 }
-                let elem_type = resolve_typedef_chain(ty, t.typedef_types);
+                let elem_type = concat_pattern_element_type(ty, t);
                 let pat = peel_unpacked_typed_pattern(item);
                 let ExprKind::AssignmentPattern(its) = &pat.kind else {
                     return None;
@@ -340,6 +340,41 @@ pub fn concat_array_assign_parts(
             .map(|(l, r)| ContinuousAssignment::with_delay(l, r, delay))
             .collect(),
     )
+}
+
+/// The unpacked dimensions belong to the pattern operand. Keep any packed
+/// dimensions that were added by an alias of its element type.
+fn concat_pattern_element_type(
+    ty: &DataType,
+    tables: &UnpackedArrayTables<'_>,
+) -> DataType {
+    let base = resolve_typedef_chain(ty, tables.typedef_types);
+    let width = super::packed_type_width_const(ty, tables.params, None, tables.typedef_types);
+    let base_width =
+        super::packed_type_width_const(base, tables.params, None, tables.typedef_types);
+    let signed = is_type_signed_resolved(ty, tables.typedef_types);
+    if width == 0
+        || base_width == 0
+        || (width == base_width && signed == is_type_signed_resolved(base, tables.typedef_types))
+    {
+        return base.clone();
+    }
+    let kind = if is_type_two_state_resolved(ty, tables.typedef_types) {
+        IntegerVectorType::Bit
+    } else {
+        IntegerVectorType::Logic
+    };
+    let span = Span::dummy();
+    DataType::IntegerVector {
+        kind,
+        signing: signed.then_some(Signing::Signed),
+        dimensions: vec![PackedDimension::Range {
+            left: Box::new(make_udp_int_expr(i64::from(width - 1))),
+            right: Box::new(make_udp_int_expr(0)),
+            span,
+        }],
+        span,
+    }
 }
 
 /// The element expressions of one side of `slice_array_assign_parts`, left

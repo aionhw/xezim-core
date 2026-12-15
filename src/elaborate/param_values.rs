@@ -401,7 +401,7 @@ fn packed_dims_product_const(dims: &[PackedDimension], params: &dyn ParamLookup)
 }
 
 /// The packed width of `dt` with constant bounds; 0 when it cannot be sized.
-fn packed_type_width_const(
+pub(super) fn packed_type_width_const(
     dt: &DataType,
     params: &dyn ParamLookup,
     typedefs: Option<&HashMap<String, u32>>,
