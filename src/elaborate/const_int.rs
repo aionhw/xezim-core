@@ -790,6 +790,14 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 // scoped instance-merge param map) resolves instead of dropping
                 // the whole dimension — which otherwise mis-sized black-parrot's
                 // bp_pte_leaf_s and wrapped r_entry_high_bits_lp.
+                // §26.3: `p::X` names the package parameter whether or not
+                // this scope imports `p` — see `eval_const_expr_val`.
+                .or_else(|| {
+                    scoped
+                        .as_deref()
+                        .and_then(param_fallback_get)
+                        .and_then(|v| v.to_i64())
+                })
                 .or_else(|| param_fallback_get(name).and_then(|v| v.to_i64()))
                 // XEZIM_TRACE_PARAM: a name the const evaluator cannot
                 // resolve is what most callers silently turn into 0 — the

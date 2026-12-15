@@ -304,6 +304,13 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                             })
                         })
                     })
+                    // §26.3: a package-qualified `p::X` names the package
+                    // parameter whether or not this scope imports `p`. A
+                    // child's map holds only its own and imported names, so
+                    // read the `p::X` alias from the global snapshot before
+                    // the bare name, which a child that does not import `p`
+                    // never has.
+                    .or_else(|| scoped.as_deref().and_then(param_fallback_get))
                     .or_else(|| param_fallback_get(name));
                 resolved.unwrap_or_else(|| {
                     // XEZIM_TRACE_PARAM: this silent zero-default is the
