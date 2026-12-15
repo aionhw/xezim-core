@@ -442,9 +442,8 @@ fn pattern_items(
                     // below; here we split a whole-array operand into its
                     // scalar elements for a trailing-level target.
                     if let Some(dims) = elab.unpacked_decl_dims.get(k)
-                        && params.get(&format!("{k}[0]")).is_some()
-                        && dims.len() == 1
-                        && let Some((l, r)) = dims.first().copied()
+                        && let &[(l, r)] = dims.as_ref()
+                        && params.get(&format!("{k}[{l}]")).is_some()
                     {
                         // Declaration order is left bound to right bound:
                         // `[2:0]` expands AD[2], AD[1], AD[0] (how `'{

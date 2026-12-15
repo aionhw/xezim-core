@@ -79,3 +79,19 @@ endmodule
     );
     assert_eq!(ints(&design, &["u_dfl.M[0][0]", "u_dfl.M[1][1]"]), [4, 4]);
 }
+
+/// §10.10: array operands contribute their elements in declaration order,
+/// even when neither bound is zero.
+#[test]
+fn concatenate_arrays_with_nonzero_bounds() {
+    let design = elaborate(
+        r#"
+module top;
+ localparam int A[1:2] = '{10, 20};
+ localparam int B[6:5] = '{30, 40};
+ localparam int R[5] = {A, B, 50};
+endmodule
+"#,
+    );
+    assert_eq!(ints(&design, &["R[0]", "R[1]", "R[2]", "R[3]", "R[4]"]), [10, 20, 30, 40, 50]);
+}
