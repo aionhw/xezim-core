@@ -44,7 +44,7 @@ use crate::ast::decl::{ModuleItem, PortConnection};
 use crate::ast::expr::ExprKind;
 use crate::ast::module::{ModuleDeclaration, PortList};
 use crate::ast::types::PortDirection;
-use crate::ast::types::{DataType, SimpleType};
+use crate::ast::types::{DataType, SimpleType, UnpackedDimension};
 
 #[derive(Default)]
 struct Config {
@@ -803,6 +803,65 @@ fn parse_upf_file(
 // Design resolution
 // ---------------------------------------------------------------------------
 
+/// Expand a declaration's unpacked dimensions into element names:
+/// `arr[0]`, `arr[1]`, or `arr[0][0]` for a 2-D array. `None` when a
+/// dimension is not statically bounded (queue, associative, dynamic array)
+/// or the expansion would be unreasonably large.
+fn unpacked_elem_names(name: &str, dims: &[UnpackedDimension]) -> Option<Vec<String>> {
+    const MAX_ELEMS: usize = 4096;
+    let mut names = vec![name.to_string()];
+    for d in dims {
+        let (lo, hi) = match d {
+            UnpackedDimension::Range { left, right, .. } => {
+                let l = crate::elaborate::const_eval_i64_with_params(left, None)?;
+                let r = crate::elaborate::const_eval_i64_with_params(right, None)?;
+                (l.min(r), l.max(r))
+            }
+            UnpackedDimension::Expression { expr, .. } => {
+                let n = crate::elaborate::const_eval_i64_with_params(expr, None)?;
+                if n <= 0 {
+                    return None;
+                }
+                (0, n - 1)
+            }
+            _ => return None,
+        };
+        let span = hi.checked_sub(lo)?.checked_add(1)?;
+        if span <= 0 || (span as usize).saturating_mul(names.len()) > MAX_ELEMS {
+            return None;
+        }
+        let mut next = Vec::with_capacity(span as usize * names.len());
+        for nm in &names {
+            for i in lo..=hi {
+                next.push(format!("{}[{}]", nm, i));
+            }
+        }
+        names = next;
+    }
+    Some(names)
+}
+
+/// Unpacked dimensions contributed by a typedef'd array type
+/// (`typedef logic [3:0] arr_t [0:3]; arr_t a;`), following a chain of
+/// typedefs in the same module. `None` when the type adds no dimensions.
+fn typedef_unpacked_dims(m: &ModuleDeclaration, dt: &DataType) -> Option<Vec<UnpackedDimension>> {
+    let mut cur = dt;
+    for _ in 0..8 {
+        let DataType::TypeReference { name, .. } = cur else {
+            return None;
+        };
+        let td = m.items.iter().find_map(|it| match it {
+            ModuleItem::TypedefDeclaration(td) if td.name.name == name.name.name => Some(&**td),
+            _ => None,
+        })?;
+        if !td.dimensions.is_empty() {
+            return Some(td.dimensions.clone());
+        }
+        cur = &td.data_type;
+    }
+    None
+}
+
 struct Design<'a> {
     modules: HashMap<String, &'a ModuleDeclaration>,
 }
@@ -945,9 +1004,9 @@ impl<'a> Design<'a> {
     }
 
     /// Hierarchical names (relative to `prefix`) of everything in `m` that a
-    /// power-down corrupts: scalar/vector variables, nets and outputs, and
-    /// the same inside sub-instances. Inputs are the parent's nets and are
-    /// left alone; arrays and non-integral types are skipped.
+    /// power-down corrupts: scalar/vector variables, nets and outputs,
+    /// unpacked-array elements, and the same inside sub-instances. Inputs are
+    /// the parent's nets and are left alone; non-integral types are skipped.
     fn corruptible(
         &self,
         m: &'a ModuleDeclaration,
@@ -982,40 +1041,68 @@ impl<'a> Design<'a> {
             if !inputs.iter().any(|i| i == name) {
                 let full = Self::child_path(prefix, name);
                 // IEEE 1801 §6.48: skip individual retained variables/signals as
-                // well as whole excluded instances.
-                if !skip.iter().any(|s| s == &full) && !out.contains(&full) {
+                // well as whole excluded instances, including elements of a
+                // retained unpacked array (`u.arr[0]`).
+                let skipped = skip.iter().any(|s| {
+                    s == &full
+                        || (full.len() > s.len()
+                            && full.starts_with(s.as_str())
+                            && matches!(full.as_bytes()[s.len()], b'.' | b'['))
+                });
+                if !skipped && !out.contains(&full) {
                     out.push(full);
                 }
             }
         };
-        for p in Self::output_ports(m) {
-            push(&p, out);
+        // A declaration is corrupted element-wise when it is an unpacked
+        // array: the corrupt value of an array is an array of X (IEEE 1801
+        // §4.4 / §9.8 default-initial-value rule). Dimensions may live on the
+        // declarator or come from a typedef'd array type.
+        let push_decl = |name: &str, dims: &[UnpackedDimension], dt: Option<&DataType>, out: &mut Vec<String>| {
+            let mut all: Vec<UnpackedDimension> = dims.to_vec();
+            if let Some(td) = dt.and_then(|d| typedef_unpacked_dims(m, d)) {
+                all.extend(td);
+            }
+            if all.is_empty() {
+                push(name, out);
+                return;
+            }
+            if let Some(elems) = unpacked_elem_names(name, &all) {
+                for e in elems {
+                    push(&e, out);
+                }
+            }
+        };
+        if let PortList::Ansi(ps) = &m.ports {
+            let mut last = None;
+            for p in ps {
+                if p.direction.is_some() {
+                    last = p.direction;
+                }
+                if matches!(last, Some(PortDirection::Output)) {
+                    push_decl(&p.name.name, &p.dimensions, p.data_type.as_ref(), out);
+                }
+            }
         }
         for it in &m.items {
             match it {
                 ModuleItem::NetDeclaration(nd) => {
                     if ok_type(&nd.data_type) {
                         for d in &nd.declarators {
-                            if d.dimensions.is_empty() {
-                                push(&d.name.name, out);
-                            }
+                            push_decl(&d.name.name, &d.dimensions, Some(&nd.data_type), out);
                         }
                     }
                 }
                 ModuleItem::DataDeclaration(dd) => {
                     if ok_type(&dd.data_type) {
                         for d in &dd.declarators {
-                            if d.dimensions.is_empty() {
-                                push(&d.name.name, out);
-                            }
+                            push_decl(&d.name.name, &d.dimensions, Some(&dd.data_type), out);
                         }
                     }
                 }
                 ModuleItem::PortDeclaration(pd) if pd.direction == PortDirection::Output => {
                     for d in &pd.declarators {
-                        if d.dimensions.is_empty() {
-                            push(&d.name.name, out);
-                        }
+                        push_decl(&d.name.name, &d.dimensions, Some(&pd.data_type), out);
                     }
                 }
                 _ => {}
@@ -1594,7 +1681,7 @@ fn generate(
                                     sig == *r
                                         || (sig.len() > r.len()
                                             && sig.starts_with(r.as_str())
-                                            && sig.as_bytes()[r.len()] == b'.')
+                                            && matches!(sig.as_bytes()[r.len()], b'.' | b'['))
                                 })
                                 && !ret_targets.contains(&sig)
                             {
@@ -2353,5 +2440,43 @@ create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout V
             "conflict guard must AND the on/off conditions:\n{}",
             glue.items
         );
+    }
+    /// IEEE 1801 §4.4: the corrupt value of a state element or net is the
+    /// HDL's default initial value for its type. For an unpacked array (or a
+    /// typedef'd array type) that is an array of X — every element must be
+    /// corrupted, not skipped.
+    #[test]
+    fn unpacked_array_elements_are_corrupted() {
+        let design = "
+module blk(input logic clk, output logic [3:0] q);
+  logic [3:0] arr [0:1];
+  logic [3:0] two_d [0:1][0:1];
+  typedef logic [3:0] arr_t [0:2];
+  arr_t td;
+  assign q = arr[0];
+endmodule
+module top;
+  logic clk = 0; logic [3:0] q;
+  blk u_b(.clk(clk), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_b}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        for want in [
+            "force u_b.arr[0] = 'x;",
+            "force u_b.arr[1] = 'x;",
+            "force u_b.two_d[0][0] = 'x;",
+            "force u_b.two_d[1][1] = 'x;",
+            "force u_b.td[0] = 'x;",
+            "force u_b.td[2] = 'x;",
+        ] {
+            assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
+        }
     }
 }
