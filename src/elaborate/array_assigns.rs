@@ -140,6 +140,7 @@ pub struct UnpackedArrayTables<'a> {
     pub descending: &'a HashSet<String>,
     pub decl_dims: &'a crate::shared_names::SharedSliceMap<(i64, i64)>,
     pub params: &'a HashMap<String, Value>,
+    typedef_types: &'a HashMap<String, DataType>,
     /// Whether a name is a dynamic array, a queue or an associative array.
     pub other_array: &'a dyn Fn(&str) -> bool,
 }
@@ -162,6 +163,7 @@ impl ElaboratedModule {
             descending: &self.descending_arrays,
             decl_dims: &self.unpacked_decl_dims,
             params: &self.parameters,
+            typedef_types: &self.typedef_types,
             other_array: &other,
         })
     }
@@ -278,15 +280,21 @@ pub fn concat_array_assign_parts(
             // elements it contributes.
             ExprKind::TypedPattern { ty, .. } => {
                 let n = super::instance_arrays::ai_typedef_unpacked_dims(ty, t.params)
-                    .map(|dims| dims.iter().map(|&(l, r)| (l - r).abs() + 1).product::<i64>());
-                let Some(n) = n.filter(|&n| n > 0) else {
+                    .and_then(|dims| {
+                        dims.iter().try_fold(1usize, |n, &(l, r)| {
+                            let len = usize::try_from(l.abs_diff(r)).ok()?.checked_add(1)?;
+                            n.checked_mul(len)
+                        })
+                    })?;
+                if n > lhs_elems.len().saturating_sub(rhs_elems.len()) || n > 4096 {
                     return None;
-                };
+                }
+                let elem_type = concat_pattern_element_type(ty, t);
                 let pat = peel_unpacked_typed_pattern(item);
                 let ExprKind::AssignmentPattern(its) = &pat.kind else {
                     return None;
                 };
-                let mut elems: Vec<&Expression> = Vec::with_capacity(n as usize);
+                let mut elems: Vec<&Expression> = Vec::with_capacity(n);
                 let mut default: Option<&Expression> = None;
                 for it in its {
                     match it {
@@ -295,17 +303,25 @@ pub fn concat_array_assign_parts(
                         _ => return None,
                     }
                 }
-                if elems.len() > n as usize {
+                if elems.len() > n {
                     return None;
                 }
-                for i in 0..n as usize {
-                    match elems.get(i) {
-                        Some(e) => rhs_elems.push((*e).clone()),
-                        None => match default {
-                            Some(d) => rhs_elems.push(d.clone()),
-                            None => return None,
+                for i in 0..n {
+                    let value = elems.get(i).copied().or(default)?;
+                    let span = value.span;
+                    // The operand converts each expression to its own element
+                    // type before the concatenation assigns it to the target.
+                    let target = Expression::new(
+                        ExprKind::TypeLiteral(Box::new(elem_type.clone())),
+                        span,
+                    );
+                    rhs_elems.push(Expression::new(
+                        ExprKind::SystemCall {
+                            name: "$__xz_type_cast".to_string(),
+                            args: vec![target, value.clone()],
                         },
-                    }
+                        span,
+                    ));
                 }
             }
             ExprKind::AssignmentPattern(_) | ExprKind::MemberAccess { .. } => return None,
@@ -324,6 +340,41 @@ pub fn concat_array_assign_parts(
             .map(|(l, r)| ContinuousAssignment::with_delay(l, r, delay))
             .collect(),
     )
+}
+
+/// The unpacked dimensions belong to the pattern operand. Keep any packed
+/// dimensions that were added by an alias of its element type.
+fn concat_pattern_element_type(
+    ty: &DataType,
+    tables: &UnpackedArrayTables<'_>,
+) -> DataType {
+    let base = resolve_typedef_chain(ty, tables.typedef_types);
+    let width = super::packed_type_width_const(ty, tables.params, None, tables.typedef_types);
+    let base_width =
+        super::packed_type_width_const(base, tables.params, None, tables.typedef_types);
+    let signed = is_type_signed_resolved(ty, tables.typedef_types);
+    if width == 0
+        || base_width == 0
+        || (width == base_width && signed == is_type_signed_resolved(base, tables.typedef_types))
+    {
+        return base.clone();
+    }
+    let kind = if is_type_two_state_resolved(ty, tables.typedef_types) {
+        IntegerVectorType::Bit
+    } else {
+        IntegerVectorType::Logic
+    };
+    let span = Span::dummy();
+    DataType::IntegerVector {
+        kind,
+        signing: signed.then_some(Signing::Signed),
+        dimensions: vec![PackedDimension::Range {
+            left: Box::new(make_udp_int_expr(i64::from(width - 1))),
+            right: Box::new(make_udp_int_expr(0)),
+            span,
+        }],
+        span,
+    }
 }
 
 /// The element expressions of one side of `slice_array_assign_parts`, left
@@ -1039,7 +1090,7 @@ fn pattern_leaves(
         }
     } else {
         // §10.9.1/§10.9.2: a `type:` key fills the whole element this level
-        // leaves unset by an explicit index or `default:`. For an unpacked
+        // leaves unset by an explicit index, ahead of `default:`. For an unpacked
         // subarray whose WHOLE type the key names (`typedef int row_t[2];
         // row_t m[2] = '{row_t: '{7, 8}}`), the key must match the element
         // type with its own unpacked dimensions, not just a leaf scalar.
@@ -1076,35 +1127,26 @@ fn pattern_leaves(
         // A `type:` key matches level `k` when its typedef's unpacked shape
         // equals the remaining (sub-element) dimensions at that level.
         let matched_type = local_types.iter().rev().find_map(|(kt, v)| match elab {
-            Some(e) if !dims[1..].is_empty() && type_key_matches_rest(kt, &dims[1..], e, params) => {
+            Some(e) if !dims[1..].is_empty()
+                && element_dt.is_some_and(|dt| type_key_matches_rest(kt, dt, &dims[1..], e, params)) =>
+            {
                 Some(*v)
             }
             _ => None,
         });
         for (k, x) in elems.into_iter().enumerate() {
             idx.push(index_at(k));
-            match (x, default, matched_type) {
-                (Some(x), _, _) => {
-                    pattern_leaves(x, &dims[1..], idx, out, params, element_dt, elab)?
+            if let Some(item) = x.or(matched_type) {
+                pattern_leaves(item, &dims[1..], idx, out, params, element_dt, elab)?;
+            } else if let Some(d) = default {
+                // §10.9.1: only unmatched slots reach `default:`.
+                if matches!(peel_unpacked_typed_pattern(d).kind, ExprKind::AssignmentPattern(_)) {
+                    pattern_leaves(d, &dims[1..], idx, out, params, element_dt, elab)?;
+                } else {
+                    default_leaves(d, &dims[1..], idx, out);
                 }
-                // §10.9.1: `default:` reaches every leaf of a missing element.
-                (None, Some(d), _)
-                    if !matches!(
-                        peel_unpacked_typed_pattern(d).kind,
-                        ExprKind::AssignmentPattern(_)
-                    ) =>
-                {
-                    default_leaves(d, &dims[1..], idx, out)
-                }
-                (None, Some(d), _) => {
-                    pattern_leaves(d, &dims[1..], idx, out, params, element_dt, elab)?
-                }
-                (None, _, Some(tv)) => {
-                    // The matched type key's value is the whole sub-element's
-                    // pattern; recurse over the element below this level.
-                    pattern_leaves(tv, &dims[1..], idx, out, params, element_dt, elab)?
-                }
-                (None, None, None) => return None,
+            } else {
+                return None;
             }
             idx.pop();
         }
@@ -1138,6 +1180,7 @@ fn pattern_leaves(
 /// first.
 fn type_key_matches_rest(
     key_dt: &DataType,
+    element_dt: &DataType,
     rest: &[(i64, i64)],
     elab: &ElaboratedModule,
     params: Option<&HashMap<String, Value>>,
@@ -1148,11 +1191,10 @@ fn type_key_matches_rest(
     else {
         return false;
     };
-    if !dimensions.is_empty() || !name.scopes.is_empty() {
+    if !dimensions.is_empty() {
         return false;
     }
-    let key = &name.name.name;
-    let Some(unpacked) = elab.typedef_unpacked_dims.get(key) else {
+    let Some(unpacked) = lookup_scoped_type(name, &elab.typedef_unpacked_dims) else {
         return false;
     };
     if unpacked.len() != rest.len() {
@@ -1179,7 +1221,18 @@ fn type_key_matches_rest(
             return false;
         }
     }
-    true
+    let Some(leaf) = lookup_scoped_type(name, &elab.typedef_types) else {
+        return false;
+    };
+    let empty = HashMap::default();
+    let params: &dyn ParamLookup = params.unwrap_or(&empty);
+    match (
+        pattern_type_signature(leaf, &elab.typedef_types, params),
+        pattern_type_signature(element_dt, &elab.typedef_types, params),
+    ) {
+        (Some(key), Some(element)) => key == element,
+        _ => false,
+    }
 }
 
 /// Every leaf below index prefix `idx` takes the `default:` value `d`.

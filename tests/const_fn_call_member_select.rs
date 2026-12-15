@@ -88,3 +88,32 @@ fn a_nested_member_write_in_the_body_still_folds() {
         assert_eq!(param(&m, "C4"), Some(5), "C4: {body}");
     }
 }
+
+#[test]
+fn struct_assignment_patterns_provide_constant_function_results() {
+    let m = elaborate(r#"
+typedef struct packed { logic [15:0] hi, lo; } pair_t;
+module child #(parameter int K = 2);
+    function automatic pair_t make(input int n);
+        make = '{lo: 16'(n + K), hi: 16'hdead};
+    endfunction
+    function automatic pair_t direct();
+        return '{hi: 16'h1234, lo: 16'(K)};
+    endfunction
+    localparam pair_t P = make(8);
+    localparam [15:0] L = P.lo;
+    localparam pair_t Q = direct();
+endmodule
+module top;
+    child #(4) u();
+    localparam pair_t R = own();
+    function automatic pair_t own();
+        own = '{16'hbeef, 16'h0042};
+    endfunction
+endmodule
+"#);
+    assert_eq!(param(&m, "u.P"), Some(0xdead000c));
+    assert_eq!(param(&m, "u.L"), Some(12));
+    assert_eq!(param(&m, "u.Q"), Some(0x12340004));
+    assert_eq!(param(&m, "R"), Some(0xbeef0042));
+}

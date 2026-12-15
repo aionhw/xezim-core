@@ -1324,13 +1324,7 @@ pub(super) fn elaborate_items(
                 });
             }
             ModuleItem::FinalConstruct(fc) => {
-                // §24.9 — nonblocking assignments are illegal in a final block.
-                if stmt_contains_nonblocking(&fc.stmt) {
-                    return Err(
-                        "final procedures cannot contain nonblocking assignments (LRM §24.9)"
-                            .to_string(),
-                    );
-                }
+                validate_final_procedure(&fc.stmt)?;
                 // §9.2.3, §27.6: a final procedure of a generate block runs
                 // in the block's scope, as an initial procedure does.
                 let mut stmt = fc.stmt.clone();

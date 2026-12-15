@@ -16,6 +16,24 @@ fn elaborate(source: &str) -> xezim_core::ElaboratedModule {
     .1
 }
 
+#[test]
+fn assignment_pattern_uses_its_cast_type_before_parameter_sizing() {
+    let design = elaborate(
+        r#"
+package p;
+    typedef struct packed signed { bit [3:0] a, b; } pair_t;
+endpackage
+module top;
+    typedef struct packed { logic [3:0] a, b; } pair_t;
+    localparam logic [15:0] P = pair_t'('{a: 1, b: 2});
+    localparam logic [15:0] Q = p::pair_t'('{a: 4'b1x0z, b: 2});
+endmodule
+"#,
+    );
+    assert_eq!(design.parameters["P"].to_u64(), Some(0x0012));
+    assert_eq!(design.parameters["Q"].to_u64(), Some(0xff82));
+}
+
 const SRC: &str = r#"
 package p;
   typedef struct packed { logic [7:0] a; logic [7:0] b; } s_t;

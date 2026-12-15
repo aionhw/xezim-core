@@ -401,7 +401,7 @@ fn packed_dims_product_const(dims: &[PackedDimension], params: &dyn ParamLookup)
 }
 
 /// The packed width of `dt` with constant bounds; 0 when it cannot be sized.
-fn packed_type_width_const(
+pub(super) fn packed_type_width_const(
     dt: &DataType,
     params: &dyn ParamLookup,
     typedefs: Option<&HashMap<String, u32>>,
@@ -736,56 +736,48 @@ pub(super) fn eval_param_value(
     typedef_types: &HashMap<String, DataType>,
     width: u32,
 ) -> Value {
-    // §10.7/§10.9: a parameter initializer may be an assignment pattern
-    // wrapped in a constant cast (`ust_t'('{a: 7, b: 8})`) or a constant
-    // conditional (`P = c ? '{1, 2} : '{3, 4}`). Peeling those wrappers here
-    // lets the packing entry points below see the pattern with the target
-    // type as its context; otherwise `eval_param_init`'s generic const-eval
-    // evaluates a context-less pattern to 0.
-    if let Some(peeled) = peel_pattern_context(dt, init, params, typedef_types) {
-        if let Some(v) = pack_packed_array_const_value(dt, peeled, params, typedefs, typedef_types) {
-            return v.resize(width);
-        }
-        if let Some(v) = pack_struct_const_value(dt, peeled, params, typedefs, typedef_types) {
-            return v.resize(width);
-        }
-        if let Some(v) = pack_packed_vector_pattern(dt, peeled, params, typedef_types) {
-            return v.resize(width);
-        }
-        return eval_param_init(dt, peeled, params, typedef_types, width);
-    }
-    if let Some(v) = pack_packed_array_const_value(dt, init, params, typedefs, typedef_types) {
-        return v.resize(width);
-    }
-    if let Some(v) = pack_struct_const_value(dt, init, params, typedefs, typedef_types) {
-        return v.resize(width);
-    }
-    if let Some(v) = pack_packed_vector_pattern(dt, init, params, typedef_types) {
-        return v.resize(width);
+    if let Some(v) = pack_param_pattern(dt, init, params, typedefs, typedef_types) {
+        return v.resize_for_assign(width);
     }
     eval_param_init(dt, init, params, typedef_types, width)
 } 
 
-/// §10.7/§10.9: unwrap a parameter initializer down to an assignment-pattern
-/// when it is wrapped in a constant cast (`ust_t'('{...})`) or a constant
-/// conditional (`c ? '{1, 2} : '{3, 4}`), both of which are assignment-like
-/// contexts that keep the target type. Returns `Some(inner_pattern)` when a
-/// pattern is reachable; `None` means it is an ordinary expression.
-fn peel_pattern_context<'a>(
-    _dt: &DataType,
-    init: &'a Expression,
+/// §10.8–§10.9: a cast fixes the type of its pattern operand before the
+/// result is assigned to the parameter, which may have a different type.
+fn pack_param_pattern(
+    dt: &DataType,
+    init: &Expression,
     params: &HashMap<String, Value>,
+    typedefs: &HashMap<String, u32>,
     typedef_types: &HashMap<String, DataType>,
-) -> Option<&'a Expression> {
-    use crate::ast::expr::ExprKind;
+) -> Option<Value> {
     match &init.kind {
-        ExprKind::AssignmentPattern(_) | ExprKind::TypedPattern { .. } => Some(init),
-        ExprKind::Paren(inner) => peel_pattern_context(_dt, inner, params, typedef_types),
-        // `T'('{...})` / `T('{...}')`: a typed cast with a pattern operand.
+        ExprKind::AssignmentPattern(_) | ExprKind::TypedPattern { .. } => {
+            pack_typed_pattern(dt, init, params, typedefs, typedef_types)
+        }
+        ExprKind::Paren(inner) => pack_param_pattern(dt, inner, params, typedefs, typedef_types),
         ExprKind::SystemCall { name, args }
             if args.len() == 2 && (name == "$__xz_type_cast" || name == "$__xz_named_cast") =>
         {
-            peel_pattern_context(_dt, &args[1], params, typedef_types)
+            let cast_dt = match &args[0].kind {
+                ExprKind::TypeLiteral(ty) => ty.as_ref(),
+                _ => {
+                    let key = simple_lhs_name(&args[0])
+                        .or_else(|| ident_flat_name(&args[0]).map(|key| key.replace('.', "::")))?;
+                    if params.contains_key(&key) {
+                        return None;
+                    }
+                    typedef_types.get(&key)?
+                }
+            };
+            let value = pack_param_pattern(cast_dt, &args[1], params, typedefs, typedef_types)?;
+            let width = packed_type_width_const(cast_dt, params, Some(typedefs), typedef_types);
+            let mut value = value.resize_for_assign(width.max(1));
+            value.is_signed = is_type_signed_resolved(cast_dt, typedef_types);
+            if is_type_two_state_resolved(cast_dt, typedef_types) {
+                value = value.to_two_state();
+            }
+            Some(value)
         }
         ExprKind::Conditional {
             condition,
@@ -794,14 +786,11 @@ fn peel_pattern_context<'a>(
         } => {
             // Only peel when at least one branch is itself an assignment
             // pattern (so `P = c ? 1 : 2` stays on the generic const path).
-            let branch = |b: &'a Expression| matches!(b.kind, ExprKind::AssignmentPattern(_));
+            let branch = |b: &Expression| matches!(b.kind, ExprKind::AssignmentPattern(_));
             if branch(then_expr) || branch(else_expr) {
                 let c = eval_const_expr_val(condition, params);
-                if c.is_true() {
-                    peel_pattern_context(_dt, then_expr, params, typedef_types)
-                } else {
-                    peel_pattern_context(_dt, else_expr, params, typedef_types)
-                }
+                let selected = if c.is_true() { then_expr } else { else_expr };
+                pack_param_pattern(dt, selected, params, typedefs, typedef_types)
             } else {
                 None
             }
