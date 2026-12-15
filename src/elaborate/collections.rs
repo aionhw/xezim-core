@@ -328,3 +328,55 @@ pub(super) fn register_assoc_element_key_type(
     }
     elab.associative_arrays.insert(name, string_key);
 }
+
+/// [`resolve_typedef_chain`] for a type parameter's actual: a packed
+/// dimension a link of the chain adds (`typedef word_t [1:0] acc_t;`) stays
+/// in front of the vector the chain ends at (§7.4.1, §6.18), where the plain
+/// chain dropped it and `acc_t` was one `word_t` wide. A chain that ends at
+/// something other than a bit vector keeps the plain resolution.
+pub(super) fn resolve_typedef_chain_packed(
+    dt: &DataType,
+    typedef_types: &HashMap<String, DataType>,
+) -> DataType {
+    let mut outer: Vec<PackedDimension> = Vec::new();
+    let mut cur = dt;
+    for _ in 0..64 {
+        let DataType::TypeReference {
+            name, dimensions, ..
+        } = cur
+        else {
+            break;
+        };
+        let Some(next) = lookup_scoped_type(name, typedef_types) else {
+            break;
+        };
+        outer.extend(dimensions.iter().cloned());
+        cur = next;
+    }
+    if outer.is_empty() {
+        return cur.clone();
+    }
+    match cur {
+        DataType::IntegerVector {
+            kind,
+            signing,
+            dimensions,
+            span,
+        } => DataType::IntegerVector {
+            kind: kind.clone(),
+            signing: signing.clone(),
+            dimensions: outer.into_iter().chain(dimensions.iter().cloned()).collect(),
+            span: *span,
+        },
+        DataType::Implicit {
+            signing,
+            dimensions,
+            span,
+        } if !dimensions.is_empty() => DataType::Implicit {
+            signing: signing.clone(),
+            dimensions: outer.into_iter().chain(dimensions.iter().cloned()).collect(),
+            span: *span,
+        },
+        _ => resolve_typedef_chain(dt, typedef_types).clone(),
+    }
+}
