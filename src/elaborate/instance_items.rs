@@ -775,7 +775,8 @@ pub(super) fn inline_instantiation_items(
                     &inst_prefix,
                     &mut port_map,
                     elab,
-                );
+                )?;
+                validate_child_port_init_conflicts(sub_mod)?;
                 // Short-circuit: gated_clk_cell is a passthrough whose body is
                 // `assign clk_out = clk_in;` plus dead enable logic. Inlining
                 // it produces a 3-hop cont-assign chain (parent_clk_in →

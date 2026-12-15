@@ -17,7 +17,7 @@ pub(super) fn apply_child_alias_groups(
     inst_prefix: &str,
     port_map: &mut HashMap<String, Expression>,
     elab: &mut ElaboratedModule,
-) {
+) -> Result<(), String> {
     // A non-ANSI header can name the same local net in separate port
     // expressions. Track earlier whole-net actuals for a later part select.
     let mut local_actuals: HashMap<String, Expression> = HashMap::default();
@@ -26,7 +26,9 @@ pub(super) fn apply_child_alias_groups(
             continue;
         };
         let Ok(names) = alias_term_names(terms) else {
-            continue;
+            return Err(
+                "alias operands must be plain nets (IEEE 1800-2017 \u{00a7}10.11)".to_string(),
+            );
         };
         // The child's OWN nets the statement names: they carry the instance
         // prefix (`u.x`), so the group stays inside the instance's scope.
@@ -98,6 +100,7 @@ pub(super) fn apply_child_alias_groups(
             elab.alias_groups.push(actuals);
         }
     }
+    Ok(())
 }
 
 fn packed_port_select(elab: &ElaboratedModule, expr: &Expression) -> bool {
