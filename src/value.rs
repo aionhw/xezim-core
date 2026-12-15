@@ -3777,6 +3777,19 @@ impl Value {
 
     #[inline]
     pub fn bitwise_and(&self, other: &Value) -> Value {
+        // §11.8.1: the integral result of a binary op is signed when both
+        // operands are signed; and the narrower signed operand is sign-
+        // extended to the wider before a bitwise op. `resize` reproduces the
+        // sign-extension for a signed source, so recursing once on widened
+        // (now equal-width) operands both fixes the differing-width upper bits
+        // and lets every downstream arm copy the both-signed flag directly.
+        // A mixed-sign operand pair stays zero-extended and unsigned here.
+        if self.is_signed && other.is_signed && self.width != other.width {
+            let w = self.width.max(other.width);
+            return self.resize(w).bitwise_and(&other.resize(w));
+        }
+        // §11.8.1: never cleared for a signed operand pair (issue #2026 #8).
+        let rs = self.is_signed && other.is_signed;
         if !self.is_fill && !other.is_fill {
             if let (
                 ValueStorage::Inline {
@@ -3798,7 +3811,7 @@ impl Value {
                             xz_bits: 0,
                         },
                         width: w,
-                        is_signed: false,
+                        is_signed: rs,
                         is_real: false,
                         is_fill: false,
                     };
@@ -3813,7 +3826,7 @@ impl Value {
                         xz_bits: result_xz & Self::mask(w),
                     },
                     width: w,
-                    is_signed: false,
+                    is_signed: rs,
                     is_real: false,
                     is_fill: false,
                 };
@@ -3840,7 +3853,7 @@ impl Value {
         if let Some((a, b, w)) = self.wide_bitwise_pair(other) {
             // A KNOWN 0 on either side forces 0; two known 1s give 1; anything
             // else is x. "known 0" is `!val & !xz`, "known 1" is `val & !xz`.
-            return Self::wide_bitwise_lanes(
+            let mut r = Self::wide_bitwise_lanes(
                 a,
                 b,
                 w,
@@ -3851,12 +3864,21 @@ impl Value {
                 },
                 op_bit,
             );
+            r.is_signed = self.is_signed && other.is_signed;
+            return r;
         }
         self.bitwise_op_slow(other, op_bit)
     }
 
     #[inline]
     pub fn bitwise_or(&self, other: &Value) -> Value {
+        // §11.8.1 signed result + narrower signed operand sign-extension
+        // (issue #2026 #8), mirroring `bitwise_and`.
+        if self.is_signed && other.is_signed && self.width != other.width {
+            let w = self.width.max(other.width);
+            return self.resize(w).bitwise_or(&other.resize(w));
+        }
+        let rs = self.is_signed && other.is_signed;
         if !self.is_fill && !other.is_fill {
             if let (
                 ValueStorage::Inline {
@@ -3877,7 +3899,7 @@ impl Value {
                             xz_bits: 0,
                         },
                         width: w,
-                        is_signed: false,
+                        is_signed: rs,
                         is_real: false,
                         is_fill: false,
                     };
@@ -3891,7 +3913,7 @@ impl Value {
                         xz_bits: result_xz & Self::mask(w),
                     },
                     width: w,
-                    is_signed: false,
+                    is_signed: rs,
                     is_real: false,
                     is_fill: false,
                 };
@@ -3915,7 +3937,7 @@ impl Value {
         if let Some((a, b, w)) = self.wide_bitwise_pair(other) {
             // A KNOWN 1 on either side forces 1; two known 0s give 0; anything
             // else is x.
-            return Self::wide_bitwise_lanes(
+            let mut r = Self::wide_bitwise_lanes(
                 a,
                 b,
                 w,
@@ -3926,12 +3948,21 @@ impl Value {
                 },
                 op_bit,
             );
+            r.is_signed = self.is_signed && other.is_signed;
+            return r;
         }
         self.bitwise_op_slow(other, op_bit)
     }
 
     #[inline]
     pub fn bitwise_xor(&self, other: &Value) -> Value {
+        // §11.8.1 signed result + narrower signed operand sign-extension
+        // (issue #2026 #8), mirroring `bitwise_and`.
+        if self.is_signed && other.is_signed && self.width != other.width {
+            let w = self.width.max(other.width);
+            return self.resize(w).bitwise_xor(&other.resize(w));
+        }
+        let rs = self.is_signed && other.is_signed;
         if !self.is_fill && !other.is_fill {
             if let (
                 ValueStorage::Inline {
@@ -3953,7 +3984,7 @@ impl Value {
                         xz_bits: any_xz & Self::mask(w),
                     },
                     width: w,
-                    is_signed: false,
+                    is_signed: rs,
                     is_real: false,
                     is_fill: false,
                 };
@@ -3976,7 +4007,7 @@ impl Value {
         };
         if let Some((a, b, w)) = self.wide_bitwise_pair(other) {
             // Known on BOTH sides gives their xor; any unknown gives x.
-            return Self::wide_bitwise_lanes(
+            let mut r = Self::wide_bitwise_lanes(
                 a,
                 b,
                 w,
@@ -3986,6 +4017,8 @@ impl Value {
                 },
                 op_bit,
             );
+            r.is_signed = self.is_signed && other.is_signed;
+            return r;
         }
         self.bitwise_op_slow(other, op_bit)
     }
@@ -4163,6 +4196,8 @@ impl Value {
             let b = other.get_bit(i);
             result.set_bit(i, op(a, b));
         }
+        // §11.8.1 (issue #2026 #8).
+        result.is_signed = self.is_signed && other.is_signed;
         result
     }
 
@@ -6711,13 +6746,41 @@ mod tests {
             (LogicBit::Zero, LogicBit::One) | (LogicBit::One, LogicBit::Zero) => LogicBit::One,
             _ => LogicBit::X,
         };
-        // The per-bit reference the `Wide`/mixed arm still runs.
+        // The per-bit reference the `Wide`/mixed arm still runs. §11.8.1: when
+        // both operands are signed, the narrower operand's bits beyond its own
+        // width come from sign-extension of its MSB; otherwise zero-extension.
+        // (The old reference zero-extended unconditionally, which is the bug
+        // fixed for issue #2026 #8 and contradicts QuestaSim.)
         let per_bit = |a: &Value, b: &Value, op: &dyn Fn(LogicBit, LogicBit) -> LogicBit| {
             let w = a.width.max(b.width) as usize;
             let mut r = Value::zero(w as u32);
+            let both_signed = a.is_signed && b.is_signed;
             for i in 0..w {
-                r.set_bit(i, op(a.get_bit(i), b.get_bit(i)));
+                // `Value::resize` replicates the MSB only when it is a known 1
+                // (an X/Z MSB widens as 0s), so mirror that here.
+                let sign_ai = a.get_bit((a.width - 1) as usize);
+                let sign_bi = b.get_bit((b.width - 1) as usize);
+                let ai = if both_signed && (i as u32) >= a.width {
+                    if sign_ai == LogicBit::One {
+                        LogicBit::One
+                    } else {
+                        LogicBit::Zero
+                    }
+                } else {
+                    a.get_bit(i)
+                };
+                let bi = if both_signed && (i as u32) >= b.width {
+                    if sign_bi == LogicBit::One {
+                        LogicBit::One
+                    } else {
+                        LogicBit::Zero
+                    }
+                } else {
+                    b.get_bit(i)
+                };
+                r.set_bit(i, op(ai, bi));
             }
+            r.is_signed = both_signed;
             r
         };
         for wa in 1u32..=3 {
