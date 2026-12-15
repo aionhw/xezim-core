@@ -1387,8 +1387,6 @@ impl serde::Serialize for PreparedView<'_> {
 fn prepare_body_operands(items: &[ModuleItem], sampled: &mut std::collections::HashSet<String>) {
     fn fill(n: &NumberLiteral) {
         let NumberLiteral::Integer {
-            size,
-            signed,
             base,
             value,
             cached_val,
@@ -1406,10 +1404,10 @@ fn prepare_body_operands(items: &[ModuleItem], sampled: &mut std::collections::H
             NumberBase::Hex => 16,
             NumberBase::Decimal => 10,
         };
-        let w = match size {
-            Some(sz) => *sz,
-            None => Value::unsized_integer_width(value, radix, *signed),
-        };
+        // §5.7.1 self-determined literal width from the shared oracle
+        // (Part 3.2 ConstEnv consolidation), identical to the inline
+        // `unsized_integer_width` for unsized literals.
+        let w = number_literal_width(n);
         if w > 64 {
             return;
         }

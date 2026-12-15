@@ -215,7 +215,6 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         ExprKind::Number(num) => {
             match num {
                 NumberLiteral::Integer {
-                    size,
                     signed,
                     base,
                     value,
@@ -227,7 +226,10 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                         NumberBase::Hex => 16,
                         NumberBase::Decimal => 10,
                     };
-                    let w = size.unwrap_or_else(|| Value::unsized_integer_width(value, r, *signed));
+                    // §5.7.1 — share the literals' width oracle (Part 3.2
+                    // ConstEnv consolidation) instead of re-inlining
+                    // `unsized_integer_width`.
+                    let w = number_literal_width(num);
                     // A NEGATIVE genvar substituted into a generate body
                     // (`genvar_const_expr`, §27.4) spells its value `-2`; the
                     // radix parse has no sign and read it as x.
