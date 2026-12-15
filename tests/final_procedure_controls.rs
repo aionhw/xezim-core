@@ -18,6 +18,8 @@ fn reject_final_delays_and_event_controls() {
         ("final begin #0 $display(\"late\"); end", "blocking delay"),
         ("final begin @(posedge clk) $display(\"late\"); end", "event control"),
         ("final begin wait (clk); end", "wait statement"),
+        ("final assert (1) #1 $display(1);", "blocking delay"),
+        ("final assert (0) else @(clk) $display(1);", "event control"),
     ] {
         let src = format!(
             "module child; logic clk; {body} endmodule module top; child u(); endmodule"

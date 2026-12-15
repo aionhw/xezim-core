@@ -1360,6 +1360,15 @@ fn walk_forbid(s: &Statement, k: Option<crate::ast::decl::AlwaysKind>) -> Result
             }
             Ok(())
         }
+        StatementKind::Assertion(assertion) if !assertion.is_property && !assertion.is_sequence => {
+            for action in [assertion.action.as_deref(), assertion.else_action.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                walk_forbid(action, k)?;
+            }
+            Ok(())
+        }
         StatementKind::Case { items, .. } => {
             for it in items {
                 walk_forbid(&it.stmt, k)?;
