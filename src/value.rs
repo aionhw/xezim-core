@@ -3182,6 +3182,19 @@ impl Value {
             .collect()
     }
 
+    /// In-place `dst -= b` (borrow across all words). Used by the long-division
+    /// loop and two's-complement negation so those hot paths allocate no
+    /// per-step intermediate (issue #2026 Part 2.1: in-place words_divmod).
+    fn words_sub_into(dst: &mut [u64], b: &[u64]) {
+        let mut borrow = 0u64;
+        for (x, y) in dst.iter_mut().zip(b.iter()) {
+            let (d1, b1) = x.overflowing_sub(*y);
+            let (d2, b2) = d1.overflowing_sub(borrow);
+            *x = d2;
+            borrow = (b1 | b2) as u64;
+        }
+    }
+
     /// Product modulo 2^(64·len).
     fn words_mul(a: &[u64], b: &[u64]) -> Vec<u64> {
         let n = a.len();
@@ -3201,7 +3214,22 @@ impl Value {
     }
 
     fn words_neg(a: &[u64]) -> Vec<u64> {
-        Self::words_sub(&vec![0u64; a.len()], a)
+        let mut out = a.to_vec();
+        Self::words_neg_into(&mut out);
+        out
+    }
+
+    /// In-place two's-complement negation (`a = ~a + 1`) — a negation runs
+    /// borrow-free per word, so no zero-fill intermediate is needed (issue
+    /// #2026 Part 2.1: in-place words_neg).
+    fn words_neg_into(dst: &mut [u64]) {
+        let mut carry = 1u64; // the + 1
+        for w in dst.iter_mut() {
+            let n = !*w; // invert
+            let (s, c) = n.overflowing_add(carry);
+            *w = s;
+            carry = c as u64;
+        }
     }
 
     fn words_is_zero(a: &[u64]) -> bool {
@@ -3226,7 +3254,7 @@ impl Value {
                 c = nc;
             }
             if Self::words_cmp(&r, b) != std::cmp::Ordering::Less {
-                r = Self::words_sub(&r, b);
+                Self::words_sub_into(&mut r, b); // in-place, no per-step alloc
                 q[bit / 64] |= 1u64 << (bit % 64);
             }
         }
@@ -4561,6 +4589,47 @@ impl Value {
             } else {
                 LogicBit::Zero
             };
+            // SWAR fast path (issue #2026 Part 2.1): equal-width operands, both
+            // stored in the inline 64-bit word. No sign/zero extension is needed
+            // (widths match), so the X/0 result over the whole width is a purely
+            // bit-parallel function of the val/xz masks. Falls through to the
+            // per-bit loop whenever the widths or storage shapes differ.
+            if self.width == other.width
+                && self.width <= 64
+                && self.is_fill == other.is_fill
+            {
+                let mask = if self.width == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << self.width as usize) - 1
+                };
+                if let (
+                    ValueStorage::Inline {
+                        val_bits: va,
+                        xz_bits: xa,
+                    },
+                    ValueStorage::Inline {
+                        val_bits: vb,
+                        xz_bits: xb,
+                    },
+                ) = (&self.storage, &other.storage)
+                {
+                    let va = va & mask;
+                    let xa = xa & mask;
+                    let vb = vb & mask;
+                    let xb = xb & mask;
+                    // Any bit where BOTH are known and differ -> definite 0.
+                    let differ = !xa & !xb & (va ^ vb);
+                    if differ != 0 {
+                        return Value::from_u64(0, 1);
+                    }
+                    // No known mismatch; any unknown bit -> X.
+                    if (xa | xb) != 0 {
+                        return Value::new(1);
+                    }
+                    return Value::from_u64(1, 1);
+                }
+            }
             for i in 0..w {
                 let a = if i < self.width as usize {
                     self.get_bit(i)
@@ -4881,6 +4950,45 @@ impl Value {
         } else {
             LogicBit::Zero
         };
+        // SWAR fast path (issue #2026 Part 2.1): equal-width operands stored in
+        // the inline word. Right-operand X/Z are wildcards (excluded); a left
+        // unknown at a non-wildcard position => saw_unknown; any known mismatch
+        // => 0. Falls through when widths or storage shapes differ.
+        if self.width == other.width && self.width <= 64 && self.is_fill == other.is_fill
+        {
+            let mask = if self.width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << self.width as usize) - 1
+            };
+            if let (
+                ValueStorage::Inline {
+                    val_bits: va,
+                    xz_bits: xa,
+                },
+                ValueStorage::Inline {
+                    val_bits: vb,
+                    xz_bits: xb,
+                },
+            ) = (&self.storage, &other.storage)
+            {
+                let va = va & mask;
+                let xa = xa & mask;
+                let vb = vb & mask;
+                let xb = xb & mask;
+                // Right known (non-wildcard) and both known and differ -> 0.
+                let differ = !xb & !xa & (va ^ vb);
+                if differ != 0 {
+                    return Value::from_u64(0, 1);
+                }
+                // Right known but left unknown -> saw_unknown -> X.
+                let saw = !xb & xa;
+                if saw != 0 {
+                    return Value::new(1);
+                }
+                return Value::from_u64(1, 1);
+            }
+        }
         let mut saw_unknown = false;
         for i in 0..w {
             let l = if i < self.width as usize {
