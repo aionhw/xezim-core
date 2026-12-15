@@ -169,6 +169,7 @@ pub fn elaborate_module_with_defs(
                             crate::ast::decl::PackageItem::Function(f)
                                 if f.name.scopes.is_empty() =>
                             {
+                                fork_checks::check_function_fork_rules(&f.ports, &f.items)?;
                                 elab.functions.insert_if_absent_with(
                                     f.name.name.name.clone(),
                                     || f.as_ref().clone(),
@@ -185,6 +186,7 @@ pub fn elaborate_module_with_defs(
                                     .or_insert_with(|| p.name.name.clone());
                             }
                             crate::ast::decl::PackageItem::Task(t) if t.name.scopes.is_empty() => {
+                                fork_checks::check_task_fork_rules(&t.ports, &t.items)?;
                                 elab.tasks
                                     .entry(t.name.name.name.clone())
                                     .or_insert_with(|| t.as_ref().clone());
@@ -4612,60 +4614,7 @@ pub fn elaborate_module_with_defs(
                         check_void_return(it)?;
                     }
                 }
-                fn check_fn_fork(s: &crate::ast::stmt::Statement) -> Result<(), String> {
-                    use crate::ast::stmt::StatementKind as SK;
-                    match &s.kind {
-                        SK::ParBlock {
-                            join_type, stmts, ..
-                        } => {
-                            if !matches!(join_type, crate::ast::stmt::JoinType::JoinNone) {
-                                return Err(
-                                    "only fork-join_none is permitted inside a function".into()
-                                );
-                            }
-                            for st in stmts {
-                                check_fn_fork(st)?;
-                            }
-                            Ok(())
-                        }
-                        SK::SeqBlock { stmts, .. } => {
-                            for st in stmts {
-                                check_fn_fork(st)?;
-                            }
-                            Ok(())
-                        }
-                        SK::If {
-                            then_stmt,
-                            else_stmt,
-                            ..
-                        } => {
-                            check_fn_fork(then_stmt)?;
-                            if let Some(eb) = else_stmt {
-                                check_fn_fork(eb)?;
-                            }
-                            Ok(())
-                        }
-                        SK::For { body, .. }
-                        | SK::While { body, .. }
-                        | SK::DoWhile { body, .. }
-                        | SK::Repeat { body, .. }
-                        | SK::Forever { body }
-                        | SK::Foreach { body, .. } => check_fn_fork(body),
-                        SK::TimingControl { stmt, .. } | SK::Wait { stmt, .. } => {
-                            check_fn_fork(stmt)
-                        }
-                        SK::Case { items, .. } => {
-                            for it in items {
-                                check_fn_fork(&it.stmt)?;
-                            }
-                            Ok(())
-                        }
-                        _ => Ok(()),
-                    }
-                }
-                for it in &fd.items {
-                    check_fn_fork(it)?;
-                }
+                fork_checks::check_function_fork_rules(&fd.ports, &fd.items)?;
                 check_non_class_null_return(fd)?;
                 // A `ref` formal requires an automatic subroutine (vlog-13300),
                 // matching the task check and the reference simulator.
@@ -4733,56 +4682,8 @@ pub fn elaborate_module_with_defs(
                         },
                     )?;
                 }
-                fn check_no_return_in_fork(
-                    s: &crate::ast::stmt::Statement,
-                    in_fork: bool,
-                ) -> Result<(), String> {
-                    use crate::ast::stmt::StatementKind as SK;
-                    match &s.kind {
-                        SK::Return(_) if in_fork => Err("illegal return from fork".into()),
-                        SK::ParBlock { stmts, .. } => {
-                            for st in stmts {
-                                check_no_return_in_fork(st, true)?;
-                            }
-                            Ok(())
-                        }
-                        SK::SeqBlock { stmts, .. } => {
-                            for st in stmts {
-                                check_no_return_in_fork(st, in_fork)?;
-                            }
-                            Ok(())
-                        }
-                        SK::If {
-                            then_stmt,
-                            else_stmt,
-                            ..
-                        } => {
-                            check_no_return_in_fork(then_stmt, in_fork)?;
-                            if let Some(eb) = else_stmt {
-                                check_no_return_in_fork(eb, in_fork)?;
-                            }
-                            Ok(())
-                        }
-                        SK::For { body, .. }
-                        | SK::While { body, .. }
-                        | SK::DoWhile { body, .. }
-                        | SK::Repeat { body, .. }
-                        | SK::Forever { body }
-                        | SK::Foreach { body, .. } => check_no_return_in_fork(body, in_fork),
-                        SK::TimingControl { stmt, .. } | SK::Wait { stmt, .. } => {
-                            check_no_return_in_fork(stmt, in_fork)
-                        }
-                        SK::Case { items, .. } => {
-                            for it in items {
-                                check_no_return_in_fork(&it.stmt, in_fork)?;
-                            }
-                            Ok(())
-                        }
-                        _ => Ok(()),
-                    }
-                }
                 for it in &td.items {
-                    check_no_return_in_fork(it, false)?;
+                    fork_checks::check_no_return_in_fork(it, false)?;
                 }
 
                 // §9.3.2: a `ref` formal of the enclosing task may not be used
@@ -4813,135 +4714,7 @@ pub fn elaborate_module_with_defs(
                         td.name.name.name, first
                     ));
                 }
-                if !ref_formals.is_empty() {
-                    fn expr_uses_ref(
-                        e: &crate::ast::expr::Expression,
-                        rs: &std::collections::HashSet<String>,
-                    ) -> Option<String> {
-                        use crate::ast::expr::ExprKind as EK;
-                        match &e.kind {
-                            EK::Ident(h) => {
-                                if h.root.is_none()
-                                    && h.path.len() == 1
-                                    && h.path[0].selects.is_empty()
-                                    && rs.contains(&h.path[0].name.name)
-                                {
-                                    return Some(h.path[0].name.name.clone());
-                                }
-                                None
-                            }
-                            EK::Unary { operand, .. } => expr_uses_ref(operand, rs),
-                            EK::Binary { left, right, .. } => {
-                                expr_uses_ref(left, rs).or_else(|| expr_uses_ref(right, rs))
-                            }
-                            EK::Conditional {
-                                condition,
-                                then_expr,
-                                else_expr,
-                            } => expr_uses_ref(condition, rs)
-                                .or_else(|| expr_uses_ref(then_expr, rs))
-                                .or_else(|| expr_uses_ref(else_expr, rs)),
-                            EK::Concatenation(es) => {
-                                es.iter().find_map(|x| expr_uses_ref(x, rs))
-                            }
-                            EK::Replication { exprs, .. } => {
-                                exprs.iter().find_map(|x| expr_uses_ref(x, rs))
-                            }
-                            EK::Call { func, args } => expr_uses_ref(func, rs)
-                                .or_else(|| args.iter().find_map(|x| expr_uses_ref(x, rs))),
-                            EK::SystemCall { args, .. } => {
-                                args.iter().find_map(|x| expr_uses_ref(x, rs))
-                            }
-                            EK::NamedArg { expr, .. } => match expr {
-                                Some(x) => expr_uses_ref(x, rs),
-                                None => None,
-                            },
-                            EK::Index { expr, index } => {
-                                expr_uses_ref(expr, rs).or_else(|| expr_uses_ref(index, rs))
-                            }
-                            EK::MemberAccess { expr, .. } => expr_uses_ref(expr, rs),
-                            EK::RangeSelect { expr, left, right, .. } => expr_uses_ref(expr, rs)
-                                .or_else(|| expr_uses_ref(left, rs))
-                                .or_else(|| expr_uses_ref(right, rs)),
-                            _ => None,
-                        }
-                    }
-                    // Walk the body for a fork..join_any/join_none subtree that
-                    // references a ref formal. Once inside a join_any/none every
-                    // nested statement is still unsafe; a plain `join` does not
-                    // capture so it keeps descending with the flag unchanged.
-                    fn scan(
-                        s: &crate::ast::stmt::Statement,
-                        rs: &std::collections::HashSet<String>,
-                        in_fork_an: bool,
-                        errs: &mut Vec<String>,
-                    ) {
-                        use crate::ast::stmt::{JoinType, StatementKind as SK};
-                        if let SK::ParBlock { join_type, stmts, .. } = &s.kind {
-                            let child_an = in_fork_an
-                                || matches!(join_type, JoinType::JoinAny | JoinType::JoinNone);
-                            if child_an {
-                                for st in stmts.iter() {
-                                    for_each_stmt_expr(st, &mut |e| {
-                                        if let Some(name) = expr_uses_ref(e, rs) {
-                                            errs.push(format!(
-                                                "ref formal '{}' cannot be used within a \
-                                                 fork-join_any or fork_join_none block \
-                                                 (IEEE 1800-2023 §9.3.2)",
-                                                name
-                                            ));
-                                        }
-                                    });
-                                    scan(st, rs, true, errs);
-                                }
-                                return;
-                            }
-                        }
-                        match &s.kind {
-                            SK::SeqBlock { stmts, .. } => {
-                                for st in stmts.iter() {
-                                    scan(st, rs, in_fork_an, errs);
-                                }
-                            }
-                            SK::ParBlock { stmts, .. } => {
-                                for st in stmts.iter() {
-                                    scan(st, rs, in_fork_an, errs);
-                                }
-                            }
-                            SK::If {
-                                then_stmt,
-                                else_stmt,
-                                ..
-                            } => {
-                                scan(then_stmt, rs, in_fork_an, errs);
-                                if let Some(eb) = else_stmt {
-                                    scan(eb, rs, in_fork_an, errs);
-                                }
-                            }
-                            SK::Case { items, .. } => {
-                                for it in items {
-                                    scan(&it.stmt, rs, in_fork_an, errs);
-                                }
-                            }
-                            SK::For { body, .. }
-                            | SK::While { body, .. }
-                            | SK::DoWhile { body, .. }
-                            | SK::Repeat { body, .. }
-                            | SK::Forever { body }
-                            | SK::Foreach { body, .. }
-                            | SK::TimingControl { stmt: body, .. }
-                            | SK::Wait { stmt: body, .. } => scan(body, rs, in_fork_an, errs),
-                            _ => {}
-                        }
-                    }
-                    let mut errs = Vec::new();
-                    for st in &td.items {
-                        scan(st, &ref_formals, false, &mut errs);
-                    }
-                    if let Some(e) = errs.into_iter().next() {
-                        return Err(e);
-                    }
-                }
+                fork_checks::check_ref_in_fork(&td.ports, &td.items)?;
                 // Out-of-class method definitions (`task Class::method`) have
                 // `scope.is_some()` — they belong in the class, not in the
                 // module's free-task namespace. Inserting them here silently
@@ -5767,6 +5540,7 @@ pub fn elaborate_module_with_defs(
     // IEEE 1800-2017 §8.21/§8.26: class instantiation legality.
     let scope_typedefs = all_defs.map(|defs| non_class_typedef_names(defs, &module));
     validate_class_usage(&elab, scope_typedefs.as_ref())?;
+    fork_checks::validate_class_fork_rules(&elab)?;
 
     // IEEE 1800-2023 §8.20.5: a derived class may not override a `final`
     // method of any ancestor class; `:extends`/`:initial` markers must

@@ -4727,6 +4727,7 @@ fn parse_and_elaborate(
     }
     // Every class is registered now (the hoists above included).
     elaborate::drop_forward_class_placeholders(&mut elab);
+    elaborate::validate_class_fork_rules(&elab)?;
     // §8.25: a property typed through a specialization, sized now that every
     // class it may name is registered.
     elaborate::size_specialized_scope_properties(&mut elab);
