@@ -13,7 +13,9 @@
 //! The rules are currently additive: the engines still call their own
 //! hand-rolled per-operator arms. Wiring each engine's signedness onto
 //! [`expression_signedness`] (its operator-shape arms are byte-identical to
-//! the simulator's) removes that duplication.
+//! the simulator's) removes that duplication. The simulator and bytecode
+//! compiler now route through the oracle; the elaborator's bare parameter map
+//! implements [`TypeEnv`] so a constant-expression path can call it too.
 
 
 use super::*;
@@ -114,5 +116,57 @@ pub fn expression_signedness<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E
         ExprKind::SystemCall { name, .. } if name == "$signed" => Some(true),
         ExprKind::SystemCall { name, .. } if name == "$unsigned" => Some(false),
         _ => env.leaf_signedness(expr),
+    }
+}
+
+impl<T: TypeEnv + ?Sized> TypeEnv for &mut T {
+    #[inline]
+    fn leaf_signedness(&mut self, expr: &Expression) -> Option<bool> {
+        (**self).leaf_signedness(expr)
+    }
+}
+
+/// §11.8.1 leaf signedness of an expression whose named operands resolve in a
+/// bare name→`Value` table — the elaborator's common constant environment.
+/// Named operands answer from the bound value's declared signedness (§6.20.2
+/// for an untyped parameter's value), `x.y` from the `x::y` entry, a call from
+/// its function's return type, and `inside`/a select/unknown shapes unsigned or
+/// signed per the elaborator's historical answers, so adopting this trait for a
+/// parameter map never changes what `untyped_param_is_signed` reports.
+impl TypeEnv for HashMap<String, Value> {
+    fn leaf_signedness(&mut self, expr: &Expression) -> Option<bool> {
+        let lookup = |name: &str| self.get(name).filter(|v| !v.is_real).map(|v| v.is_signed);
+        Some(match &expr.kind {
+            ExprKind::Number(NumberLiteral::Integer { signed, .. }) => *signed,
+            ExprKind::Number(NumberLiteral::UnbasedUnsized(_))
+            | ExprKind::Index { .. } => true,
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+                if !h.path[0].selects.is_empty() {
+                    true
+                } else {
+                    let raw = h.path[0].name.name.as_str();
+                    lookup(raw)
+                        .or_else(|| {
+                            lookup(crate::sv_parser::strip_unit_scope_name(raw).unwrap_or(raw))
+                        })
+                        .unwrap_or(true)
+                }
+            }
+            ExprKind::MemberAccess { expr, member } => match &expr.kind {
+                ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => lookup(&format!(
+                    "{}::{}",
+                    h.path[0].name.name, member.name
+                ))
+                .unwrap_or(true),
+                _ => true,
+            },
+            ExprKind::Inside { .. } => false,
+            ExprKind::Call { func, .. } => {
+                const_context::function_type_resolved(func, &*self)
+                    .filter(|t| t.integral)
+                    .is_none_or(|t| t.signed)
+            }
+            _ => true,
+        })
     }
 }
