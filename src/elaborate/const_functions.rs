@@ -917,13 +917,42 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         match &stmt.kind {
             SK::Null => Some(Flow::Normal),
             SK::SeqBlock { stmts, .. } => {
+                // §13.4.1, §9.3.4: a block's own declarations live only in the
+                // block; one named like an input or an outer local (`integer x;`
+                // inside `begin : blk`) shadows it there and leaves it as it
+                // was after the block. The locals were one flat map, so the
+                // block's `x = 7` overwrote the input that `f = x + 1` read
+                // after it.
+                let saved: Vec<(String, Option<Value>)> = stmts
+                    .iter()
+                    .filter_map(|st| match &st.kind {
+                        SK::VarDecl { declarators, .. } => Some(declarators),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|d| (d.name.name.clone(), locals.get(&d.name.name).cloned()))
+                    .collect();
+                let mut flow = Some(Flow::Normal);
                 for st in stmts {
-                    match exec_stmt(st, locals, fd, geom, elab, depth, fuel)? {
-                        Flow::Returned => return Some(Flow::Returned),
-                        Flow::Normal => {}
+                    match exec_stmt(st, locals, fd, geom, elab, depth, fuel) {
+                        Some(Flow::Normal) => {}
+                        other => {
+                            flow = other;
+                            break;
+                        }
                     }
                 }
-                Some(Flow::Normal)
+                for (name, v) in saved {
+                    match v {
+                        Some(v) => {
+                            locals.insert(name, v);
+                        }
+                        None => {
+                            locals.remove(&name);
+                        }
+                    }
+                }
+                flow
             }
             SK::VarDecl {
                 data_type,
