@@ -1294,6 +1294,17 @@ pub(super) fn inline_instantiation_items(
                 // §6.20.3: capture every actual in the instantiating scope before
                 // installing the first child binding. In .A(byte), .B(A), B
                 // takes the parent's A, including its original unpacked shape.
+                // The child's type parameter names: inside the child they
+                // name the child's own bindings, not the parent's types.
+                let child_type_params: std::collections::HashSet<String> = sub_mod
+                    .params_and_body_types()
+                    .filter_map(|p| match &p.kind {
+                        ParameterKind::Type { assignments } => Some(assignments),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|a| a.name.name.clone())
+                    .collect();
                 let actuals: Vec<_> = type_overrides
                     .into_iter()
                     .map(|(name, dt)| {
@@ -1304,6 +1315,14 @@ pub(super) fn inline_instantiation_items(
                             &elab.typedef_types,
                         );
                         let resolved = resolve_typedef_chain(&scoped, &elab.typedef_types).clone();
+                        // §6.20.3: a member type of the actual names a type of
+                        // the instantiating scope; resolve it there before a
+                        // same-named type parameter of the child shadows it.
+                        let resolved = inline_shadowed_member_types(
+                            &resolved,
+                            &child_type_params,
+                            &elab.typedef_types,
+                        );
                         let (shape, dims) = type_param_shape(&dt, resolved, scoped_eval_params);
                         let width = resolve_type_width(
                             &shape,

@@ -515,6 +515,67 @@ pub(super) fn scope_override_typerefs(
     scope_local_typerefs(dt, &scoped, prefix)
 }
 
+/// §6.20.3: `dt`, a type actual resolved in the instantiating scope, with
+/// each struct or union member typed by a name in `shadowed` (a type
+/// parameter of the child) replaced by what that name means in the
+/// instantiating scope. Inside the child the name means the child's own
+/// parameter: `sub #(.data_t(s_t))` with `s_t` a struct holding a `data_t`
+/// member read the member as `s_t` itself, and resolving it recursed
+/// without end. Other members keep their names.
+pub(super) fn inline_shadowed_member_types(
+    dt: &DataType,
+    shadowed: &std::collections::HashSet<String>,
+    typedef_types: &HashMap<String, DataType>,
+) -> DataType {
+    fn walk(
+        dt: &DataType,
+        shadowed: &std::collections::HashSet<String>,
+        typedef_types: &HashMap<String, DataType>,
+        depth: u32,
+    ) -> Option<DataType> {
+        if depth > 16 {
+            return None;
+        }
+        let DataType::Struct(su) = dt else {
+            return None;
+        };
+        let mut out = su.clone();
+        let mut changed = false;
+        for m in &mut out.members {
+            let inner = match &m.data_type {
+                DataType::TypeReference {
+                    name,
+                    dimensions,
+                    type_args,
+                    ..
+                } if name.scopes.is_empty()
+                    && dimensions.is_empty()
+                    && type_args.is_empty()
+                    && shadowed.contains(&name.name.name) =>
+                {
+                    typedef_types
+                        .get(&name.name.name)
+                        .map(|t| resolve_typedef_chain(t, typedef_types).clone())
+                }
+                _ => None,
+            };
+            let base = inner.as_ref().unwrap_or(&m.data_type);
+            if let Some(deep) = walk(base, shadowed, typedef_types, depth + 1) {
+                m.data_type = deep;
+                changed = true;
+            } else if let Some(t) = inner {
+                m.data_type = t;
+                changed = true;
+            }
+        }
+        changed.then(|| DataType::Struct(out))
+    }
+    if shadowed.is_empty() {
+        return dt.clone();
+    }
+    walk(dt, shadowed, typedef_types, 0).unwrap_or_else(|| dt.clone())
+}
+
 /// Whether `scope_local_typerefs` would change `dt`: it names a typedef the
 /// instance declares itself, directly or in a member or an enum base.
 fn names_local_typedef(dt: &DataType, local_names: &std::collections::HashSet<String>) -> bool {
