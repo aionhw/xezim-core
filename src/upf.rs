@@ -1477,25 +1477,30 @@ fn generate(
         }
     }
     for (sig, active, ports) in &by_signal {
-        items.push_str(&format!(
-            "  always @({sig}) begin\n    if ({sig} === {active}) begin\n"
-        ));
+        // Build the clamp/release body once and use it in both the initial
+        // block and the always block. `always @(sig)` does not fire for a
+        // variable's time-0 initializer, so an isolation signal that is
+        // already active at time 0 would never clamp (IEEE 1801 §6.41:
+        // isolation is enabled whenever the signal matches its sense).
+        let mut body = format!("    if ({sig} === {active}) begin\n");
         for p in ports {
-            items.push_str(&format!("      force {} = {};\n", p.parent, p.clamp));
-            items.push_str(&format!(
+            body.push_str(&format!("      force {} = {};\n", p.parent, p.clamp));
+            body.push_str(&format!(
                 "      $display(\"[UPF] Time: %0t, Isolation enabled (strategy {}) on port '{}', clamp {}\", $time);\n",
                 p.strategy, p.port_path, p.clamp.trim_start_matches('\'')
             ));
         }
-        items.push_str("    end else begin\n");
+        body.push_str("    end else begin\n");
         for p in ports {
-            items.push_str(&format!("      release {};\n", p.parent));
-            items.push_str(&format!(
+            body.push_str(&format!("      release {};\n", p.parent));
+            body.push_str(&format!(
                 "      $display(\"[UPF] Time: %0t, Isolation disabled (strategy {}) on port '{}'\", $time);\n",
                 p.strategy, p.port_path
             ));
         }
-        items.push_str("    end\n  end\n");
+        body.push_str("    end\n");
+        items.push_str(&format!("  initial begin\n{body}  end\n"));
+        items.push_str(&format!("  always @({sig}) begin\n{body}  end\n"));
     }
 
     // Power domains: state, corruption, messages.
@@ -2072,6 +2077,48 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
         ] {
             assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
         }
+    }
+
+    /// IEEE 1801 §6.41: isolation must clamp whenever the control matches its
+    /// sense, including at time 0. `always @(sig)` does not fire for a
+    /// variable's time-0 initializer, so an initial block is also required.
+    #[test]
+    fn isolation_active_at_time_zero_is_clamped() {
+        let design = "
+module core(input logic iso, output logic q);
+  assign q = 1'b1;
+endmodule
+module tb;
+  logic iso = 1'b1;
+  logic q;
+  core dut(.iso(iso), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top core
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_for(design, "tb", upf, Some("/tb/dut"));
+        // The initial block must apply the same clamps as the always block.
+        let init = glue
+            .items
+            .split("  initial begin\n")
+            .find(|seg| seg.contains("force q = '0;"))
+            .expect("isolation force must appear inside an initial block");
+        assert!(
+            init.contains("iso === 1'b1"),
+            "initial block must test the isolation signal:\n{}",
+            init
+        );
+        assert!(
+            glue.items.contains("always @(dut.iso) begin"),
+            "the always block must remain for later changes:\n{}",
+            glue.items
+        );
     }
 
     /// IEEE 1801 §6.48 (core#329): a leaf variable named by `set_retention
