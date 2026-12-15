@@ -415,7 +415,9 @@ pub use value::Value;
 ///         and element part-select folding (§7.4.6, §13.4.3, §20.6.2, §23.9).
 ///         v0x8c: wildcard extern headers preserve declared parameters and port expressions,
 ///         and package or unit typedefs fold constants at their declared width (§6.20.2, §23.5).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8c";
+///         v0x8d: packed-struct constant-function patterns and instance clockvar names
+///         keep their declaration context (§10.9.2, §13.4.3, §14.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8d";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
