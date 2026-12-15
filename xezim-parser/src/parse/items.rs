@@ -441,6 +441,7 @@ impl<'a> Parser<'a> {
 
         InterfaceDeclaration {
             default_net_type: self.default_net_type_at(start),
+            lexical_parent: None,
             attrs: Vec::new(),
             lifetime,
             name,

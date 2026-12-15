@@ -52,7 +52,7 @@ pub(super) fn inline_instantiation_items(
     items: &[ModuleItem],
     mut bind_state: Option<&mut BindWorklistState>,
 ) -> Result<(), String> {
-    let has_header_elements = matches!(source_def, Definition::Module(m) if m.lexical_parent.is_some())
+    let has_header_elements = source_def.lexical_parent().is_some()
         || source_def.params().iter().any(|p| matches!(&p.kind, ParameterKind::Data { assignments, .. }
             if assignments.iter().any(|a| !a.dimensions.is_empty())));
     let nonlexical_params: std::cell::OnceCell<HashMap<String, Value>> = std::cell::OnceCell::new();
@@ -1279,6 +1279,43 @@ pub(super) fn inline_instantiation_items(
                 // Internal parameter map for resolving default parameters that depend on each other.
                 // Moved (was clone): sub_params is not used after this line.
                 let mut sub_local_params = sub_params;
+                // §23.4, A.1.4: a module or interface declared inside the
+                // instantiating module sees that module's parameters, so a
+                // header default (`interface inner_if #(int ID = P)`) may
+                // name one. Visible while the header is evaluated; the body
+                // reaches them through the inherited table as before.
+                let lexical_seeds: Vec<String> =
+                    if sub_mod.lexical_parent() == Some(source_def.name()) {
+                        let own: HashSet<&str> = sub_mod
+                            .params()
+                            .iter()
+                            .flat_map(|p| -> Vec<&str> {
+                                match &p.kind {
+                                    ParameterKind::Data { assignments, .. } => assignments
+                                        .iter()
+                                        .map(|a| a.name.name.as_str())
+                                        .collect(),
+                                    ParameterKind::Type { assignments } => assignments
+                                        .iter()
+                                        .map(|a| a.name.name.as_str())
+                                        .collect(),
+                                }
+                            })
+                            .collect();
+                        let seeds: Vec<String> = local_params
+                            .keys()
+                            .filter(|k| {
+                                !own.contains(k.as_str()) && !sub_local_params.contains_key(*k)
+                            })
+                            .cloned()
+                            .collect();
+                        for k in &seeds {
+                            sub_local_params.insert(k.clone(), local_params[k].clone());
+                        }
+                        seeds
+                    } else {
+                        Vec::new()
+                    };
 
                 // Bind collected TYPE parameter overrides as scoped typedefs
                 // for the duration of this instance's inlining (including the
@@ -1357,8 +1394,7 @@ pub(super) fn inline_instantiation_items(
                 // instance's own bindings installed below. A nested module
                 // (§23.4) sees its enclosing module's types, so it keeps them.
                 // The actuals above were resolved in the instantiating scope.
-                let hidden_parent_typedefs = if matches!(sub_mod, Definition::Module(m)
-                    if m.lexical_parent.is_some())
+                let hidden_parent_typedefs = if sub_mod.lexical_parent().is_some()
                 {
                     Vec::new()
                 } else {
@@ -2433,6 +2469,9 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
 
+                for k in &lexical_seeds {
+                    sub_local_params.remove(k);
+                }
                 // The header's type-parameter bindings: step 1b installs its
                 // own per-round overlay and must see the design's table.
                 for (name, (old_w, old_dt)) in header_type_saves {
@@ -2898,8 +2937,7 @@ pub(super) fn inline_instantiation_items(
                 // parent's array element names. Its other children can still
                 // use them in their actual parameters above. Share the compact
                 // inherited table among siblings of an array-bearing parent.
-                let lexical_child = matches!(sub_mod, Definition::Module(m)
-                    if m.lexical_parent.as_deref() == Some(source_def.name()));
+                let lexical_child = sub_mod.lexical_parent() == Some(source_def.name());
                 let inherited = if has_header_elements && !lexical_child {
                     nonlexical_params.get_or_init(|| local_params.iter()
                         .filter(|(key, _)| key.split_once('[').is_none_or(|(base, _)| base.contains("::") || base.contains('.')))
@@ -7173,7 +7211,7 @@ pub(super) fn inline_instantiation_items(
                 // the bare tables that keep the top module's entry. A nested
                 // module (§23.4) sees the top module's type, and a package
                 // import may supply the name, so neither is bound here.
-                if !matches!(sub_mod, Definition::Module(m) if m.lexical_parent.is_some())
+                if sub_mod.lexical_parent().is_none()
                     && !prepared_sub
                         .effective_items
                         .iter()

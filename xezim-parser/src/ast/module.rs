@@ -10,6 +10,11 @@ use super::{AttributeInstance, Identifier, Span};
 pub enum ModuleKind {
     Module,
     Macromodule,
+    /// An `interface ... endinterface` declared inside a module (A.1.4
+    /// `non_port_module_item ::= interface_declaration`). It is carried as a
+    /// `ModuleItem::NestedModule` until the nested-definition pass hoists it
+    /// into the definitions map as an interface.
+    Interface,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +41,10 @@ pub struct ModuleDeclaration {
 pub struct InterfaceDeclaration {
     /// The active `default_nettype (§22.8). `None` forbids implicit nets.
     pub default_net_type: Option<NetType>,
+    /// Enclosing module when a nested interface declaration is hoisted
+    /// (§23.4, A.1.4).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lexical_parent: Option<String>,
     pub attrs: Vec<AttributeInstance>,
     pub lifetime: Option<Lifetime>,
     pub name: Identifier,

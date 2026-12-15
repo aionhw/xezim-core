@@ -4218,6 +4218,16 @@ pub enum Definition<'a> {
 }
 
 impl<'a> Definition<'a> {
+    /// The enclosing module of a nested module or interface declaration
+    /// (§23.4, A.1.4).
+    pub fn lexical_parent(self) -> Option<&'a str> {
+        match self {
+            Self::Module(m) => m.lexical_parent.as_deref(),
+            Self::Interface(i) => i.lexical_parent.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn default_net_type(self) -> Option<NetType> {
         match self {
             Self::Module(m) => m.default_net_type,
