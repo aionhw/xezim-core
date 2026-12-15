@@ -1033,7 +1033,7 @@ fn pattern_leaves(
         }
     } else {
         // §10.9.1/§10.9.2: a `type:` key fills the whole element this level
-        // leaves unset by an explicit index or `default:`. For an unpacked
+        // leaves unset by an explicit index, ahead of `default:`. For an unpacked
         // subarray whose WHOLE type the key names (`typedef int row_t[2];
         // row_t m[2] = '{row_t: '{7, 8}}`), the key must match the element
         // type with its own unpacked dimensions, not just a leaf scalar.
@@ -1070,35 +1070,26 @@ fn pattern_leaves(
         // A `type:` key matches level `k` when its typedef's unpacked shape
         // equals the remaining (sub-element) dimensions at that level.
         let matched_type = local_types.iter().rev().find_map(|(kt, v)| match elab {
-            Some(e) if !dims[1..].is_empty() && type_key_matches_rest(kt, &dims[1..], e, params) => {
+            Some(e) if !dims[1..].is_empty()
+                && element_dt.is_some_and(|dt| type_key_matches_rest(kt, dt, &dims[1..], e, params)) =>
+            {
                 Some(*v)
             }
             _ => None,
         });
         for (k, x) in elems.into_iter().enumerate() {
             idx.push(index_at(k));
-            match (x, default, matched_type) {
-                (Some(x), _, _) => {
-                    pattern_leaves(x, &dims[1..], idx, out, params, element_dt, elab)?
+            if let Some(item) = x.or(matched_type) {
+                pattern_leaves(item, &dims[1..], idx, out, params, element_dt, elab)?;
+            } else if let Some(d) = default {
+                // §10.9.1: only unmatched slots reach `default:`.
+                if matches!(peel_unpacked_typed_pattern(d).kind, ExprKind::AssignmentPattern(_)) {
+                    pattern_leaves(d, &dims[1..], idx, out, params, element_dt, elab)?;
+                } else {
+                    default_leaves(d, &dims[1..], idx, out);
                 }
-                // §10.9.1: `default:` reaches every leaf of a missing element.
-                (None, Some(d), _)
-                    if !matches!(
-                        peel_unpacked_typed_pattern(d).kind,
-                        ExprKind::AssignmentPattern(_)
-                    ) =>
-                {
-                    default_leaves(d, &dims[1..], idx, out)
-                }
-                (None, Some(d), _) => {
-                    pattern_leaves(d, &dims[1..], idx, out, params, element_dt, elab)?
-                }
-                (None, _, Some(tv)) => {
-                    // The matched type key's value is the whole sub-element's
-                    // pattern; recurse over the element below this level.
-                    pattern_leaves(tv, &dims[1..], idx, out, params, element_dt, elab)?
-                }
-                (None, None, None) => return None,
+            } else {
+                return None;
             }
             idx.pop();
         }
@@ -1132,6 +1123,7 @@ fn pattern_leaves(
 /// first.
 fn type_key_matches_rest(
     key_dt: &DataType,
+    element_dt: &DataType,
     rest: &[(i64, i64)],
     elab: &ElaboratedModule,
     params: Option<&HashMap<String, Value>>,
@@ -1142,11 +1134,10 @@ fn type_key_matches_rest(
     else {
         return false;
     };
-    if !dimensions.is_empty() || !name.scopes.is_empty() {
+    if !dimensions.is_empty() {
         return false;
     }
-    let key = &name.name.name;
-    let Some(unpacked) = elab.typedef_unpacked_dims.get(key) else {
+    let Some(unpacked) = lookup_scoped_type(name, &elab.typedef_unpacked_dims) else {
         return false;
     };
     if unpacked.len() != rest.len() {
@@ -1173,7 +1164,18 @@ fn type_key_matches_rest(
             return false;
         }
     }
-    true
+    let Some(leaf) = lookup_scoped_type(name, &elab.typedef_types) else {
+        return false;
+    };
+    let empty = HashMap::default();
+    let params: &dyn ParamLookup = params.unwrap_or(&empty);
+    match (
+        pattern_type_signature(leaf, &elab.typedef_types, params),
+        pattern_type_signature(element_dt, &elab.typedef_types, params),
+    ) {
+        (Some(key), Some(element)) => key == element,
+        _ => false,
+    }
 }
 
 /// Every leaf below index prefix `idx` takes the `default:` value `d`.
