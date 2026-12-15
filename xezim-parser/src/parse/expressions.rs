@@ -636,7 +636,9 @@ impl<'a> Parser<'a> {
             // `pkg::type_t'{...}` (the bare `type_t'{...}` form is folded in
             // the primary). Only a scoped NAME can be a type: `f(x)'{...}`
             // or `a[0]'{...}` stays an error, as for scoped casts.
-            if self.at(TokenKind::ApostropheLBrace) && Self::scoped_name_expr(&lhs) {
+            if self.at(TokenKind::ApostropheLBrace)
+                && (Self::scoped_name_expr(&lhs) || Self::is_type_op_expr(&lhs))
+            {
                 self.bump();
                 let items = self.parse_assignment_pattern_items();
                 self.expect(TokenKind::RBrace);
@@ -1151,8 +1153,9 @@ impl<'a> Parser<'a> {
             // in the primary; the scoped name only exists here, as a member
             // access chain.
             if self.at(TokenKind::ApostropheLBrace)
-                && matches!(lhs.kind, ExprKind::MemberAccess { .. })
-                && Self::scoped_name_expr(&lhs)
+                && ((matches!(lhs.kind, ExprKind::MemberAccess { .. })
+                    && Self::scoped_name_expr(&lhs))
+                    || Self::is_type_op_expr(&lhs))
             {
                 self.bump();
                 let items = self.parse_assignment_pattern_items();
@@ -1182,9 +1185,17 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// §10.9: `T'{...}` with `ty_expr` the scoped name `T`. The pattern
-    /// keeps `T` as its type (a `TypedPattern`); a name that is not a pure
-    /// scoped name leaves the plain pattern.
+    fn is_type_op_expr(e: &Expression) -> bool {
+        matches!(
+            &e.kind,
+            ExprKind::SystemCall { name, args }
+                if name == "$__xz_type_op" && args.len() == 1
+        )
+    }
+
+    /// §10.9: `T'{...}` with `ty_expr` the scoped name `T` or `type(...)`.
+    /// The pattern keeps `T` as its type (a `TypedPattern`); a name that is
+    /// not a pure scoped name or type operator leaves the plain pattern.
     fn typed_pattern(
         ty_expr: &Expression,
         items: Vec<crate::ast::expr::AssignmentPatternItem>,
@@ -1192,6 +1203,32 @@ impl<'a> Parser<'a> {
     ) -> Expression {
         use crate::ast::types::{DataType, TypeName, TypeScope};
         let pattern = Expression::new(ExprKind::AssignmentPattern(items), span);
+        if let ExprKind::SystemCall { name, args } = &ty_expr.kind
+            && name == "$__xz_type_op"
+            && args.len() == 1
+        {
+            let ty = DataType::TypeReference {
+                name: Box::new(TypeName {
+                    scopes: Vec::new(),
+                    name: crate::ast::Identifier {
+                        name: "$__xz_type_op".to_string(),
+                        span: ty_expr.span,
+                    },
+                    span: ty_expr.span,
+                    bound: Default::default(),
+                }),
+                dimensions: Vec::new(),
+                type_args: vec![args[0].clone()],
+                span: ty_expr.span,
+            };
+            return Expression::new(
+                ExprKind::TypedPattern {
+                    ty: Box::new(ty),
+                    pattern: Box::new(pattern),
+                },
+                span,
+            );
+        }
         let mut links = Vec::new();
         let mut cur = ty_expr;
         loop {
@@ -1569,6 +1606,22 @@ impl<'a> Parser<'a> {
                         self.span_from(start),
                     )
                 } else {
+                    self.pos = save_pos;
+                    self.diagnostics.truncate(save_diags);
+                    let dt = self.parse_data_type();
+                    if self.at(TokenKind::RParen) && self.diagnostics.len() == save_diags {
+                        self.bump();
+                        return Expression::new(
+                            ExprKind::SystemCall {
+                                name: "$__xz_type_op".to_string(),
+                                args: vec![Expression::new(
+                                    ExprKind::TypeLiteral(Box::new(dt)),
+                                    self.span_from(start),
+                                )],
+                            },
+                            self.span_from(start),
+                        );
+                    }
                     self.pos = save_pos;
                     self.diagnostics.truncate(save_diags);
                     let mut depth = 1i32;
