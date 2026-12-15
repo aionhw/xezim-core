@@ -1304,7 +1304,7 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
     Ok(())
 }
 
-pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Result<(), String> {
+pub(super) fn validate_process_controls(elab: &ElaboratedModule) -> Result<(), String> {
     use crate::ast::decl::AlwaysKind;
     use crate::ast::expr::{ExprKind, NumberLiteral};
     use crate::ast::stmt::{JoinType, Statement, StatementKind, TimingControl};
@@ -1318,28 +1318,34 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
         }
     }
 
-    // §9.2.2.2/§9.2.2.3/§9.2.2.4: no delay/event/wait control anywhere in the
-    // body (for always_ff this is called on the body AFTER its single leading
-    // event control has been peeled off).
-    fn walk_forbid(s: &Statement, k: AlwaysKind) -> Result<(), String> {
+    // §9.2.2 and §9.2.3: reject a control directly executing in a
+    // structured procedure that must finish without suspending.
+    fn walk_forbid(s: &Statement, k: Option<AlwaysKind>) -> Result<(), String> {
+        let error = |control: &str| {
+            let (procedure, section) = match k {
+                Some(k) => (format!("an {} process", kw(k)), "IEEE 1800-2017 §9.2.2"),
+                None => ("a final procedure".to_string(), "IEEE 1800-2023 §9.2.3"),
+            };
+            Err(format!(
+                "error: {control} is not allowed in {procedure} ({section})"
+            ))
+        };
         match &s.kind {
             StatementKind::TimingControl { control, .. } => match control {
-                TimingControl::Delay(_) => Err(format!(
-                    "error: a blocking delay is not allowed in an {} process \
-                     (IEEE 1800-2017 §9.2.2)",
-                    kw(k)
-                )),
-                TimingControl::Event(_) => Err(format!(
-                    "error: an event control is not allowed in an {} process \
-                     (IEEE 1800-2017 §9.2.2)",
-                    kw(k)
-                )),
+                TimingControl::Delay(_) => error("a blocking delay"),
+                TimingControl::Event(_) => error("an event control"),
             },
-            StatementKind::Wait { .. } | StatementKind::WaitFork => Err(format!(
-                "error: a wait statement is not allowed in an {} process \
-                 (IEEE 1800-2017 §9.2.2)",
-                kw(k)
-            )),
+            StatementKind::Wait { .. } | StatementKind::WaitFork => error("a wait statement"),
+            StatementKind::WaitOrder { .. } if k.is_none() => error("a wait statement"),
+            StatementKind::BlockingAssign { rvalue, .. }
+                if k.is_none()
+                    && matches!(&rvalue.kind, ExprKind::SystemCall { name, .. }
+                        if matches!(name.as_str(), "$__xz_intra_delay" | "$__xz_intra_ev" | "$__xz_intra_evl" | "$__xz_intra_cycle")) =>
+            {
+                error("an intra-assignment timing control")
+            }
+            StatementKind::ParBlock { join_type: JoinType::JoinNone, .. } if k.is_none() => Ok(()),
+            StatementKind::ParBlock { .. } if k.is_none() => error("a blocking fork"),
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
                 for st in stmts {
                     walk_forbid(st, k)?;
@@ -1588,7 +1594,7 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                         control: TimingControl::Event(_),
                         stmt,
                     } => {
-                        walk_forbid(stmt, AlwaysKind::AlwaysFf)?;
+                        walk_forbid(stmt, Some(AlwaysKind::AlwaysFf))?;
                     }
                     StatementKind::SeqBlock { stmts, .. }
                         if matches!(
@@ -1622,10 +1628,10 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                             if !peeled {
                                 peeled = true;
                                 if let StatementKind::TimingControl { stmt, .. } = &st.kind {
-                                    walk_forbid(stmt, AlwaysKind::AlwaysFf)?;
+                                    walk_forbid(stmt, Some(AlwaysKind::AlwaysFf))?;
                                 }
                             } else {
-                                walk_forbid(st, AlwaysKind::AlwaysFf)?;
+                                walk_forbid(st, Some(AlwaysKind::AlwaysFf))?;
                             }
                         }
                     }
@@ -1639,10 +1645,10 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                 }
             }
             AlwaysKind::AlwaysComb => {
-                walk_forbid(&ab.stmt, AlwaysKind::AlwaysComb)?;
+                walk_forbid(&ab.stmt, Some(AlwaysKind::AlwaysComb))?;
             }
             AlwaysKind::AlwaysLatch => {
-                walk_forbid(&ab.stmt, AlwaysKind::AlwaysLatch)?;
+                walk_forbid(&ab.stmt, Some(AlwaysKind::AlwaysLatch))?;
                 if !stmt_reads_ident(&ab.stmt) {
                     return Err(
                         "error: always_latch process has no event control — its inferred \
@@ -1660,6 +1666,14 @@ pub(super) fn validate_always_ff_event_controls(elab: &ElaboratedModule) -> Resu
                     );
                 }
             }
+        }
+    }
+    if sv_parser::strict_checks() {
+        for final_block in &elab.final_blocks {
+            if stmt_contains_nonblocking(&final_block.stmt) {
+                return Err("final procedures cannot contain nonblocking assignments (IEEE 1800-2023 §9.2.3)".to_string());
+            }
+            walk_forbid(&final_block.stmt, None)?;
         }
     }
     Ok(())

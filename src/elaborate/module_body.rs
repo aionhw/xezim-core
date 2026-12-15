@@ -5601,7 +5601,7 @@ pub fn elaborate_module_with_defs(
     // IEEE 1800-2017 §9.2.2.4: `always_ff` admits exactly one event
     // control, applied at the outermost level. Nested event/timing
     // control in the body is illegal.
-    validate_always_ff_event_controls(&elab)?;
+    validate_process_controls(&elab)?;
     validate_constant_part_select_bounds(&elab)?;
 
     // IEEE 1800-2017 §13.5.2: arguments to `ref` formals must be
