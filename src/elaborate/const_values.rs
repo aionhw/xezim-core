@@ -1367,8 +1367,19 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             }
             if lo >= 0 && hi >= lo && (hi as u32) < base_val.width {
                 base_val.range_select(hi as usize, lo as usize)
+            } else if hi >= lo {
+                // §11.5.1 partial/full overrun: keep the in-range low bits and
+                // read x in the out-of-range bits. `Value::zero` here had
+                // zeroed the WHOLE result — even the in-range bits — so a
+                // 4-state base `localparam P = V[8:6]` was 0 instead of the
+                // reference's `0x10`. `range_select_signed` fills only the OOB
+                // positions with x; a 2-state base value already coerces its
+                // own OOB region to 0, and a 2-state parameter target's
+                // downstream `to_two_state` maps the marker back to 0, so a
+                // `bit` base/target reads 0 in the OOB bits (issue #2028 #2).
+                base_val.range_select_signed(hi, lo)
             } else {
-                Value::zero(((hi - lo + 1).max(1)) as u32)
+                Value::zero(0)
             }
         }
         // §13.4.3: a user constant-function call in a value context — e.g. a
