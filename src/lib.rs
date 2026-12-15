@@ -419,7 +419,9 @@ pub use value::Value;
 ///         keep their declaration context (§10.9.2, §13.4.3, §14.3).
 ///         v0x8e: a clocking event inside a sequence (`a ##1 @(posedge c2) b`) is kept as an
 ///         `SvaClocked` operand instead of being dropped (§16.13.1).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8e";
+///         v0x8f: `$global_clock` in an event expression resolves to the event of the
+///         design element's global clocking (§14.14).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8f";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
