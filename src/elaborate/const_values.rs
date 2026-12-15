@@ -143,12 +143,23 @@ pub(super) fn const_real_math_arity(name: &str) -> Option<usize> {
     }
 }
 
+/// Evaluate `expr` to a constant against a name→`Value` environment, with
+/// no caller-provided context width and a fresh inference cache.
+///
+/// This is the single canonical entry: every sibling convenience signed/
+/// width/inner-cache entry points below funnel through it, so the four
+/// engines (elaborator, bytecode compiler, simulator, lint) all read the
+/// same width/signedness model. The `&HashMap` variant is the common case
+/// (`ParamLookup::get` on a plain table); the generic one accepts any
+/// [`ParamLookup`] (an overlay, the bytecode compiler's resolution, …).
 pub fn eval_const_expr_val_env<P: ParamLookup>(expr: &Expression, params: &P) -> Value {
     eval_const_expr_val_with_ctx(expr, params, None, &mut const_context::Types::default())
 }
 
+/// The `&HashMap` specialization of [`eval_const_expr_val_env`]: identical
+/// semantics, the callers with a plain parameter table read it directly.
 pub(super) fn eval_const_expr_val(expr: &Expression, params: &HashMap<String, Value>) -> Value {
-    eval_const_expr_val_with_ctx(expr, params, None, &mut const_context::Types::default())
+    eval_const_expr_val_env(expr, params)
 }
 
 #[inline]
