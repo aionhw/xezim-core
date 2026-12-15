@@ -417,7 +417,9 @@ pub use value::Value;
 ///         and package or unit typedefs fold constants at their declared width (§6.20.2, §23.5).
 ///         v0x8d: packed-struct constant-function patterns and instance clockvar names
 ///         keep their declaration context (§10.9.2, §13.4.3, §14.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8d";
+///         v0x8f: `$global_clock` in an event expression resolves to the event of the
+///         design element's global clocking (§14.14).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8f";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
