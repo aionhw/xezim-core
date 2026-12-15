@@ -1430,6 +1430,8 @@ impl ParamLookup for ChainedParams<'_> {
     }
 }
 
+impl super::type_props::ConstEnv for ChainedParams<'_> {}
+
 /// `specialized_class_scope_width` after `depth` rewrites of the name, with
 /// the arguments read in `scope` first when one is given.
 fn specialized_class_scope_width_at(

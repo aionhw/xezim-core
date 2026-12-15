@@ -72,6 +72,8 @@ impl ParamLookup for ArrayShapeEnv<'_> {
     }
 }
 
+impl super::type_props::ConstEnv for ArrayShapeEnv<'_> {}
+
 fn needs_elab_fallback(
     elab: &ElaboratedModule,
     dims: &[UnpackedDimension],
