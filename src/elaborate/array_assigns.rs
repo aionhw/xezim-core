@@ -140,6 +140,7 @@ pub struct UnpackedArrayTables<'a> {
     pub descending: &'a HashSet<String>,
     pub decl_dims: &'a crate::shared_names::SharedSliceMap<(i64, i64)>,
     pub params: &'a HashMap<String, Value>,
+    typedef_types: &'a HashMap<String, DataType>,
     /// Whether a name is a dynamic array, a queue or an associative array.
     pub other_array: &'a dyn Fn(&str) -> bool,
 }
@@ -162,6 +163,7 @@ impl ElaboratedModule {
             descending: &self.descending_arrays,
             decl_dims: &self.unpacked_decl_dims,
             params: &self.parameters,
+            typedef_types: &self.typedef_types,
             other_array: &other,
         })
     }
@@ -278,15 +280,21 @@ pub fn concat_array_assign_parts(
             // elements it contributes.
             ExprKind::TypedPattern { ty, .. } => {
                 let n = super::instance_arrays::ai_typedef_unpacked_dims(ty, t.params)
-                    .map(|dims| dims.iter().map(|&(l, r)| (l - r).abs() + 1).product::<i64>());
-                let Some(n) = n.filter(|&n| n > 0) else {
+                    .and_then(|dims| {
+                        dims.iter().try_fold(1usize, |n, &(l, r)| {
+                            let len = usize::try_from(l.abs_diff(r)).ok()?.checked_add(1)?;
+                            n.checked_mul(len)
+                        })
+                    })?;
+                if n > lhs_elems.len().saturating_sub(rhs_elems.len()) || n > 4096 {
                     return None;
-                };
+                }
+                let elem_type = resolve_typedef_chain(ty, t.typedef_types);
                 let pat = peel_unpacked_typed_pattern(item);
                 let ExprKind::AssignmentPattern(its) = &pat.kind else {
                     return None;
                 };
-                let mut elems: Vec<&Expression> = Vec::with_capacity(n as usize);
+                let mut elems: Vec<&Expression> = Vec::with_capacity(n);
                 let mut default: Option<&Expression> = None;
                 for it in its {
                     match it {
@@ -295,17 +303,25 @@ pub fn concat_array_assign_parts(
                         _ => return None,
                     }
                 }
-                if elems.len() > n as usize {
+                if elems.len() > n {
                     return None;
                 }
-                for i in 0..n as usize {
-                    match elems.get(i) {
-                        Some(e) => rhs_elems.push((*e).clone()),
-                        None => match default {
-                            Some(d) => rhs_elems.push(d.clone()),
-                            None => return None,
+                for i in 0..n {
+                    let value = elems.get(i).copied().or(default)?;
+                    let span = value.span;
+                    // The operand converts each expression to its own element
+                    // type before the concatenation assigns it to the target.
+                    let target = Expression::new(
+                        ExprKind::TypeLiteral(Box::new(elem_type.clone())),
+                        span,
+                    );
+                    rhs_elems.push(Expression::new(
+                        ExprKind::SystemCall {
+                            name: "$__xz_type_cast".to_string(),
+                            args: vec![target, value.clone()],
                         },
-                    }
+                        span,
+                    ));
                 }
             }
             ExprKind::AssignmentPattern(_) | ExprKind::MemberAccess { .. } => return None,
