@@ -86,103 +86,132 @@ pub fn upf_configured() -> bool {
 // Tcl-subset reader
 // ---------------------------------------------------------------------------
 
-/// Split UPF text into commands (word lists). Handles `#` comments, `;` and
-/// newline separators, backslash continuations, `{...}` (nested) and
-/// `"..."` words, and `$var` substitution from `set`.
-fn read_commands(text: &str, vars: &HashMap<String, String>) -> Vec<Vec<String>> {
-    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
-    let chars: Vec<char> = joined.chars().collect();
-    let mut out: Vec<Vec<String>> = Vec::new();
-    let mut cur: Vec<String> = Vec::new();
-    let mut i = 0;
-    let n = chars.len();
-    while i < n {
-        let c = chars[i];
-        if c == '\n' || c == ';' {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            i += 1;
-            continue;
+/// Incremental Tcl-subset reader. One command is tokenized at a time so that
+/// a `set` executed by an earlier command is visible to `$var` in the next.
+/// Handles `#` comments, `;` and newline separators, backslash continuations,
+/// `{...}` (nested), `"..."` words, and `$var` substitution from `set`.
+struct CommandReader {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl CommandReader {
+    fn new(text: &str) -> Self {
+        let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
+        Self {
+            chars: joined.chars().collect(),
+            pos: 0,
         }
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if c == '#' && cur.is_empty() {
-            while i < n && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == '{' {
-            let mut depth = 0;
-            let start = i + 1;
-            let mut j = i;
-            while j < n {
-                match chars[j] {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
+    }
+
+    /// Read the next command, substituting `$var` with the *current* `vars`.
+    /// Returns `None` once the input is exhausted.
+    fn next_command(&mut self, vars: &HashMap<String, String>) -> Option<Vec<String>> {
+        let chars = &self.chars;
+        let n = chars.len();
+        let mut cur: Vec<String> = Vec::new();
+        while self.pos < n {
+            let c = chars[self.pos];
+            if c == '\n' || c == ';' {
+                self.pos += 1;
+                if !cur.is_empty() {
+                    return Some(cur);
                 }
-                j += 1;
+                continue;
             }
-            let word: String = chars[start..j.min(n)].iter().collect();
-            cur.push(word);
-            i = j + 1;
-            continue;
-        }
-        if c == '"' {
-            let mut j = i + 1;
-            let mut word = String::new();
-            while j < n && chars[j] != '"' {
-                if chars[j] == '\\' && j + 1 < n {
+            if c.is_whitespace() {
+                self.pos += 1;
+                continue;
+            }
+            if c == '#' && cur.is_empty() {
+                while self.pos < n && chars[self.pos] != '\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if c == '{' {
+                let mut depth = 0;
+                let start = self.pos + 1;
+                let mut j = self.pos;
+                while j < n {
+                    match chars[j] {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
                     j += 1;
                 }
+                let word: String = chars[start..j.min(n)].iter().collect();
+                cur.push(word);
+                self.pos = j + 1;
+                continue;
+            }
+            if c == '"' {
+                let mut j = self.pos + 1;
+                let mut word = String::new();
+                while j < n && chars[j] != '"' {
+                    if chars[j] == '\\' && j + 1 < n {
+                        j += 1;
+                    }
+                    word.push(chars[j]);
+                    j += 1;
+                }
+                cur.push(substitute_vars(&word, vars));
+                self.pos = j + 1;
+                continue;
+            }
+            if c == '[' {
+                let mut depth = 0;
+                let start = self.pos;
+                let mut j = self.pos;
+                while j < n {
+                    match chars[j] {
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let word: String = chars[start..(j + 1).min(n)].iter().collect();
+                cur.push(word);
+                self.pos = j + 1;
+                continue;
+            }
+            let mut j = self.pos;
+            let mut word = String::new();
+            while j < n && !chars[j].is_whitespace() && chars[j] != ';' {
                 word.push(chars[j]);
                 j += 1;
             }
             cur.push(substitute_vars(&word, vars));
-            i = j + 1;
-            continue;
+            self.pos = j;
         }
-        if c == '[' {
-            let mut depth = 0;
-            let mut j = i;
-            while j < n {
-                match chars[j] {
-                    '[' => depth += 1,
-                    ']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            let word: String = chars[i..(j + 1).min(n)].iter().collect();
-            cur.push(word);
-            i = j + 1;
-            continue;
+        if cur.is_empty() {
+            None
+        } else {
+            Some(cur)
         }
-        let mut j = i;
-        let mut word = String::new();
-        while j < n && !chars[j].is_whitespace() && chars[j] != ';' {
-            word.push(chars[j]);
-            j += 1;
-        }
-        cur.push(substitute_vars(&word, vars));
-        i = j;
     }
-    if !cur.is_empty() {
-        out.push(cur);
+}
+
+/// Tokenize the whole file at once with a fixed `vars` snapshot. Used by
+/// `list()` for option values; `parse_upf_file` drives `CommandReader`
+/// directly so each command sees the variables set so far.
+fn read_commands(text: &str, vars: &HashMap<String, String>) -> Vec<Vec<String>> {
+    let mut reader = CommandReader::new(text);
+    let mut out = Vec::new();
+    while let Some(words) = reader.next_command(vars) {
+        out.push(words);
     }
     out
 }
@@ -377,7 +406,10 @@ fn parse_upf_file(
         std::fs::read_to_string(path).map_err(|e| format!("UPF: cannot read '{}': {}", path, e))?;
     let dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
     let file_label = path.to_string();
-    for words in read_commands(&text, vars) {
+    // Tokenize one command at a time: a `set` executed by an earlier command
+    // must be visible to `$var` in the commands that follow (IEEE 1801 §8.1).
+    let mut reader = CommandReader::new(&text);
+    while let Some(words) = reader.next_command(vars) {
         let Some(cmd) = words.first() else { continue };
         let a = parse_args(&words[1..]);
         let name = a.positional.first().cloned().unwrap_or_default();
@@ -1812,6 +1844,34 @@ create_supply_net VDD -domain PD_TOP
 create_supply_net VSS -domain PD_TOP
 set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
 ";
+
+    /// IEEE 1801 §8.1: UPF commands take effect immediately when executed by
+    /// a Tcl interpreter, so a `set` must be visible to `$var` in the commands
+    /// that follow in the same file. Regression: the whole file used to be
+    /// tokenized before any command ran, leaving `$var` literal.
+    #[test]
+    fn set_expands_variable_for_later_commands_in_same_file() {
+        let upf = "
+set_design_top top
+set PWR VDD
+set GND VSS
+create_power_domain PD_TOP -elements {.}
+create_supply_net $PWR -domain PD_TOP
+create_supply_net $GND -domain PD_TOP
+set_domain_supply_net PD_TOP -primary_power_net $PWR -primary_ground_net $GND
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.package.contains("\"/top/VDD\""),
+            "$PWR must expand to VDD in the generated supply package:\n{}",
+            glue.package
+        );
+        assert!(
+            !glue.package.contains("$PWR"),
+            "literal $PWR must not leak into the generated package:\n{}",
+            glue.package
+        );
+    }
 
     /// IEEE 1801 §6.11: `-elements {.}` names the scope instance. When the
     /// scope is the root module the glue sits in that module, so its signals
