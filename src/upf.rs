@@ -580,22 +580,22 @@ fn parse_upf_file(
                         l.get(1).map(|s| model.scoped(s)).unwrap_or_default(),
                     )
                 };
-                let controls: Vec<(String, String)> = {
-                    let l = lst("control_port");
-                    let mut v = Vec::new();
-                    let mut it = l.into_iter();
-                    while let (Some(p), Some(s)) = (it.next(), it.next()) {
-                        v.push((p, s));
-                    }
-                    v
-                };
+                let mut controls = Vec::new();
                 let mut on_states = Vec::new();
                 let mut off_states = Vec::new();
-                // Several -on_state/-off_state may appear: parse_args keeps
-                // only the last per key, so rescan the raw words.
+                // Repeated -control_port/-on_state/-off_state may appear:
+                // parse_args keeps only the last value per key, so rescan the
+                // raw words to collect every one (IEEE 1801 §6.22).
                 let mut i = 0;
                 while i + 1 < words.len() {
                     match words[i].as_str() {
+                        "-control_port" => {
+                            let l = list(&words[i + 1]);
+                            if let (Some(p), Some(s)) = (l.first(), l.get(1)) {
+                                controls.push((p.clone(), s.clone()));
+                            }
+                            i += 2;
+                        }
                         "-on_state" => {
                             let l = list(&words[i + 1]);
                             on_states.push((
@@ -1812,6 +1812,44 @@ create_supply_net VDD -domain PD_TOP
 create_supply_net VSS -domain PD_TOP
 set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
 ";
+
+    /// IEEE 1801 §6.22: multiple -control_port options declare multiple
+    /// control ports, and an -on_state Boolean may reference any of them.
+    /// Regression: only the last -control_port survived option parsing, so
+    /// the first on_state's control became 1'bx and the switch never turned on.
+    #[test]
+    fn all_power_switch_control_ports_are_collected() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {a clk} -control_port {b d} -on_state {s1 vin {a}} -on_state {s2 vin {b}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            !glue
+                .report
+                .iter()
+                .any(|r| r.contains("unknown control port")),
+            "both controls should resolve; report:\n{:#?}",
+            glue.report
+        );
+        assert!(
+            glue.items.contains("((clk) || (d))"),
+            "on_state condition must OR both controls (clk, d), not 1'bx:\n{}",
+            glue.items
+        );
+        let sw_report = glue
+            .report
+            .iter()
+            .find(|r| r.starts_with("power switch SW1:"))
+            .expect("power switch report");
+        assert!(
+            sw_report.contains("a=clk,b=d"),
+            "report must list both control ports: {sw_report}"
+        );
+    }
 
     /// IEEE 1801 §6.11: `-elements {.}` names the scope instance. When the
     /// scope is the root module the glue sits in that module, so its signals
