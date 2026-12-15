@@ -1477,11 +1477,13 @@ fn generate(
         }
     }
     for (sig, active, ports) in &by_signal {
-        // Build the clamp/release body once and use it in both the initial
-        // block and the always block. `always @(sig)` does not fire for a
-        // variable's time-0 initializer, so an isolation signal that is
-        // already active at time 0 would never clamp (IEEE 1801 §6.41:
-        // isolation is enabled whenever the signal matches its sense).
+        // Build the clamp/corrupt/release body once and use it in both the
+        // initial block and the always block. Two IEEE 1801 rules:
+        //  - `always @(sig)` does not fire for a variable's time-0 initializer,
+        //    so a signal already active at time 0 must be handled by `initial`.
+        //  - §9.8: an unknown isolation_signal produces the corrupted value
+        //    (x), not the driver value. Only a known inactive level releases.
+        let inactive = if *active == "1'b1" { "1'b0" } else { "1'b1" };
         let mut body = format!("    if ({sig} === {active}) begin\n");
         for p in ports {
             body.push_str(&format!("      force {} = {};\n", p.parent, p.clamp));
@@ -1490,13 +1492,18 @@ fn generate(
                 p.strategy, p.port_path, p.clamp.trim_start_matches('\'')
             ));
         }
-        body.push_str("    end else begin\n");
+        body.push_str(&format!("    end else if ({sig} === {inactive}) begin\n"));
         for p in ports {
             body.push_str(&format!("      release {};\n", p.parent));
             body.push_str(&format!(
                 "      $display(\"[UPF] Time: %0t, Isolation disabled (strategy {}) on port '{}'\", $time);\n",
                 p.strategy, p.port_path
             ));
+        }
+        // x/z control: corrupt the isolated net to x (IEEE 1801 §9.8).
+        body.push_str("    end else begin\n");
+        for p in ports {
+            body.push_str(&format!("      force {} = 'x;\n", p.parent));
         }
         body.push_str("    end\n");
         items.push_str(&format!("  initial begin\n{body}  end\n"));
@@ -2117,6 +2124,44 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
         assert!(
             glue.items.contains("always @(dut.iso) begin"),
             "the always block must remain for later changes:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §9.8: an unknown isolation_signal corrupts the isolated
+    /// output (x), rather than passing through the driver value.
+    #[test]
+    fn unknown_isolation_signal_corrupts_output() {
+        let design = "
+module core(input logic iso, output logic q);
+  assign q = 1'b1;
+endmodule
+module tb;
+  logic iso = 1'bx;
+  logic q;
+  core dut(.iso(iso), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top core
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_for(design, "tb", upf, Some("/tb/dut"));
+        assert!(
+            glue.items.contains("dut.iso === 1'b0"),
+            "a known-inactive level must release:\n{}",
+            glue.items
+        );
+        // The x branch must force the isolated parent net to x (the domain
+        // block also forces dut.q, so match the plain `force q` from the
+        // isolation body specifically).
+        assert!(
+            glue.items.contains("force q = 'x;"),
+            "unknown isolation signal must corrupt the output to x:\n{}",
             glue.items
         );
     }
