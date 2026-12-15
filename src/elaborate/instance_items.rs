@@ -6679,6 +6679,26 @@ pub(super) fn inline_instantiation_items(
                     {
                         no_subst_ports.insert(pname.clone());
                     }
+                    // §7.4.1, §23.3.3: more generally, a select inside the
+                    // body follows the FORMAL's packed dimensions. A formal
+                    // `[1:0][0:0]` bound to a `[0:0][1:0]` net, or a `[27:0]`
+                    // formal bound to the element `a[k]` of a `[1:0][31:4]`
+                    // array, has the actual's bits but not its dimensions:
+                    // substituted, `p[1]` picked the actual's 2-bit element
+                    // `[1]` (out of range, x) and `din[3:0]` the labels 3:0
+                    // of a `[31:4]` element. Keep the formal whenever the two
+                    // packed shapes differ.
+                    if is_input
+                        && let Some(actual_dims) = actual_packed_shape(actual, elab)
+                        && actual_dims
+                            != normalized_packed_shape(
+                                elab.packed_full_dims
+                                    .get(&cat2(&inst_prefix, &pname))
+                                    .map(|d| d.as_slice()),
+                            )
+                    {
+                        no_subst_ports.insert(pname.clone());
+                    }
                     // §5.7.1/§23.3.3: a fill literal (`'0`, `'1`, `'x`, `'z`)
                     // has no width of its own; it takes the FORMAL's width
                     // through the connection assign. Substituting it hands

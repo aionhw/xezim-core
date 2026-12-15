@@ -559,3 +559,64 @@ pub(super) fn port_actual_may_carry_xz(
         _ => true,
     }
 }
+
+/// §7.4.1: a packed shape as `packed_full_dims` records it, with the
+/// unrecorded default (one `[N:0]` dimension, or none) as the empty list.
+pub(super) fn normalized_packed_shape(dims: Option<&[(i64, i64)]>) -> Vec<(i64, i64)> {
+    match dims {
+        Some([(l, 0)]) if *l >= 0 => Vec::new(),
+        Some(d) => d.to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// §7.4.1, §23.3.3: the packed dimensions a port actual still has: a whole
+/// net's own, or what is left of a packed multi-dimensional net's after its
+/// leading element selects (`a[k]` of `logic [1:0][31:4] a` is `[31:4]`).
+/// `None` when that is not known here (a part-select, an unpacked array, an
+/// expression).
+pub(super) fn actual_packed_shape(
+    actual: &Expression,
+    elab: &ElaboratedModule,
+) -> Option<Vec<(i64, i64)>> {
+    let mut e = actual;
+    let mut selects = 0usize;
+    while let ExprKind::Index { expr, .. } = &e.kind {
+        selects += 1;
+        e = expr;
+    }
+    let ExprKind::Ident(h) = &e.kind else {
+        return None;
+    };
+    let (last, head) = h.path.split_last()?;
+    if head.iter().any(|s| !s.selects.is_empty())
+        || last
+            .selects
+            .iter()
+            .any(|s| matches!(s.kind, ExprKind::Range(..) | ExprKind::RangeSelect { .. }))
+    {
+        return None;
+    }
+    selects += last.selects.len();
+    let name = h
+        .path
+        .iter()
+        .map(|s| s.name.name.as_str())
+        .collect::<Vec<_>>()
+        .join(".");
+    if !elab.signals.contains_key(&name) {
+        return None;
+    }
+    let dims = elab.packed_full_dims.get(&name).map(|d| d.as_slice());
+    if selects == 0 {
+        return Some(normalized_packed_shape(dims));
+    }
+    if elab.arrays.contains_key(&name) {
+        return None;
+    }
+    let dims = dims?;
+    if dims.len() <= selects {
+        return None;
+    }
+    Some(normalized_packed_shape(Some(&dims[selects..])))
+}
