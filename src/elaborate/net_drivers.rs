@@ -1625,8 +1625,118 @@ fn normalize_net_cell_drivers(elab: &mut ElaboratedModule) -> HashMap<String, u3
 mod selected_port_drivers;
 use selected_port_drivers::project_selected_port_drivers;
 
+/// §23.3.3, §10.3.2: a continuous assignment, or an output port connection,
+/// whose left-hand side is a concatenation drives each of its nets. When one
+/// of those nets has another driver, the drivers are resolved per net
+/// (§6.6.1, wired nets §6.6.3), but the resolver only knows drivers that name
+/// a single net, so the concatenation's write was not one of them and the
+/// last writer won (`drv d(.O({P, Q})); assign P = 2'bzz;` read `zz`).
+/// Stage such a concatenation through a hidden vector and drive each net from
+/// its part of the stage, so every net sees an ordinary driver.
+fn split_shared_concat_drivers(elab: &mut ElaboratedModule) {
+    fn parts_of(e: &Expression) -> Option<&[Expression]> {
+        match &e.kind {
+            ExprKind::Paren(x) => parts_of(x),
+            ExprKind::Concatenation(parts) => Some(parts),
+            _ => None,
+        }
+    }
+    let plain_net = |e: &Expression, elab: &ElaboratedModule| -> Option<(String, u32)> {
+        let ExprKind::Ident(h) = &e.kind else {
+            return None;
+        };
+        if !h.path.iter().all(|s| s.selects.is_empty()) {
+            return None;
+        }
+        let n = ident_flat_name(e)?;
+        if !elab.nets.contains(&n) || elab.arrays.contains_key(&n) {
+            return None;
+        }
+        let w = elab.signals.get(&n).map(|s| s.width).filter(|&w| w > 0)?;
+        Some((n, w))
+    };
+    let mut concat_ids = Vec::new();
+    for (i, ca) in elab.continuous_assigns.iter().enumerate() {
+        if let Some(f) = ca.as_full()
+            && let Some(parts) = parts_of(&f.lhs)
+            && parts.len() > 1
+            && parts.iter().all(|p| plain_net(p, elab).is_some())
+        {
+            concat_ids.push(i);
+        }
+    }
+    if concat_ids.is_empty() {
+        return;
+    }
+    let mut drivers: HashMap<String, u32> = HashMap::default();
+    for ca in &elab.continuous_assigns {
+        if let Some(n) = ca.lhs_ident_name() {
+            *drivers.entry(n.into_owned()).or_insert(0) += 1;
+        }
+    }
+    for p in &elab.pending_cont_assign {
+        if let Some(n) = ident_flat_name(&p.materialize_lhs()) {
+            *drivers.entry(n).or_insert(0) += 1;
+        }
+    }
+    for &i in &concat_ids {
+        let f = elab.continuous_assigns[i].as_full().expect("full");
+        for p in parts_of(&f.lhs).expect("concat") {
+            if let Some((n, _)) = plain_net(p, elab) {
+                *drivers.entry(n).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut extra = Vec::new();
+    for (k, &i) in concat_ids.iter().enumerate() {
+        let f = elab.continuous_assigns[i].as_full().expect("full");
+        let nets: Vec<(String, u32)> = parts_of(&f.lhs)
+            .expect("concat")
+            .iter()
+            .filter_map(|p| plain_net(p, elab))
+            .collect();
+        if !nets.iter().any(|(n, _)| drivers.get(n).is_some_and(|&c| c > 1)) {
+            continue;
+        }
+        let total: u32 = nets.iter().map(|(_, w)| *w).sum();
+        let stage = format!("{}$cat{k}", nets[0].0);
+        let Some(mut sig) = elab.signals.get(&nets[0].0).cloned() else {
+            continue;
+        };
+        sig.name = stage.clone().into();
+        sig.direction = None;
+        sig.width = total;
+        sig.value = Value::all_x(total).into();
+        elab.signals.insert(stage.clone(), sig);
+        let span = f.lhs.span;
+        let mut hi = total as i64 - 1;
+        for (n, w) in &nets {
+            let lo = hi - *w as i64 + 1;
+            let rhs = Expression::new(
+                ExprKind::RangeSelect {
+                    expr: Box::new(make_ident_expr(&stage)),
+                    kind: RangeKind::Constant,
+                    left: Box::new(make_udp_int_expr(hi)),
+                    right: Box::new(make_udp_int_expr(lo)),
+                },
+                span,
+            );
+            extra.push(ContinuousAssignment::plain(
+                Expression::new(make_ident_expr(n).kind, span),
+                rhs,
+            ));
+            hi = lo - 1;
+        }
+        if let ContinuousAssignment::Full(f) = &mut elab.continuous_assigns[i] {
+            f.lhs = Expression::new(make_ident_expr(&stage).kind, span);
+        }
+    }
+    elab.continuous_assigns.extend(extra);
+}
+
 pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
     let resolved_cells = normalize_net_cell_drivers(elab);
+    split_shared_concat_drivers(elab);
     // A selected port carries even a terminal's only driver onto the other net.
     let selected: HashSet<String> = elab
         .selected_port_connections
