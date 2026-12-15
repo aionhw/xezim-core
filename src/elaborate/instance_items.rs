@@ -1304,6 +1304,19 @@ pub(super) fn inline_instantiation_items(
                             &elab.typedef_types,
                         );
                         let resolved = resolve_typedef_chain(&scoped, &elab.typedef_types).clone();
+                        // §6.20.3, §23.9: a struct member or enum base named
+                        // by a typedef or type parameter of the instantiating
+                        // scope means that scope's type. The child does not
+                        // see those names (they are hidden below), so put
+                        // their declarations in place now.
+                        let resolved =
+                            inline_scope_typedefs(
+                                &resolved,
+                                &parent_scope_types,
+                                &elab.typedef_types,
+                                &|n| elab.typedefs.get(n).copied(),
+                            )
+                            .unwrap_or(resolved);
                         let (shape, dims) = type_param_shape(&dt, resolved, scoped_eval_params);
                         let width = resolve_type_width(
                             &shape,

@@ -1186,3 +1186,95 @@ pub(super) fn register_resolved_interface_typedef(
     type_trace_tls_refresh("interface_typedef", &elab.typedefs);
     sync_typedefs_tls(&elab.typedefs);
 }
+
+/// §6.20.3, §23.9: `dt` (a type actual) with each bare reference to one of
+/// the instantiating scope's own type names (`names`: its typedefs and type
+/// parameters) replaced by that type's declaration, through struct members.
+/// `hide_local_typedefs` hides those names while the instance is inlined, so
+/// a member left as a bare `idx_t` resolved in the child's scope instead: to
+/// nothing (a 32-bit default) or to an unrelated type of the same name.
+/// `None` when nothing is replaced.
+/// A member's packed range that sizes itself with `$bits` of such a type
+/// (`logic [$bits(bp_t)-1:0] bp`) takes that type's width (`widths`) now too.
+pub(super) fn inline_scope_typedefs(
+    dt: &DataType,
+    names: &std::collections::HashSet<String>,
+    typedef_types: &HashMap<String, DataType>,
+    widths: &dyn Fn(&str) -> Option<u32>,
+) -> Option<DataType> {
+    if names.is_empty() || !matches!(dt, DataType::Struct(_)) {
+        return None;
+    }
+    let local: HashMap<String, DataType> = names
+        .iter()
+        .filter_map(|n| typedef_types.get(n).map(|t| (n.clone(), t.clone())))
+        .collect();
+    let inlined = inline_body_typedefs(dt, &local);
+    let mut out = inlined.clone().unwrap_or_else(|| dt.clone());
+    let folded = fold_scope_type_bits(&mut out, names, widths);
+    (inlined.is_some() || folded).then_some(out)
+}
+
+/// `$bits(T)` of a scope type `T` (one of `names`) in the packed ranges of
+/// `dt` and its struct members, replaced by `T`'s width. Whether any was.
+fn fold_scope_type_bits(
+    dt: &mut DataType,
+    names: &std::collections::HashSet<String>,
+    widths: &dyn Fn(&str) -> Option<u32>,
+) -> bool {
+    let mut changed = false;
+    let mut fold = |e: &mut Expression| {
+        for_each_sub_expr_mut(e, &mut |x| {
+            let ExprKind::SystemCall { name, args } = &x.kind else {
+                return;
+            };
+            if name != "$bits" || args.len() != 1 {
+                return;
+            }
+            let tn = match &args[0].kind {
+                ExprKind::Ident(h)
+                    if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
+                {
+                    h.path[0].name.name.as_str()
+                }
+                ExprKind::TypeLiteral(t) => match &**t {
+                    DataType::TypeReference {
+                        name, dimensions, ..
+                    } if name.scopes.is_empty() && dimensions.is_empty() => name.name.name.as_str(),
+                    _ => return,
+                },
+                _ => return,
+            };
+            if !names.contains(tn) {
+                return;
+            }
+            if let Some(w) = widths(tn).filter(|&w| w > 0) {
+                *x = make_i64_literal(w as i64, x.span);
+                changed = true;
+            }
+        });
+    };
+    match dt {
+        DataType::Struct(su) => {
+            for d in su.dimensions.iter_mut() {
+                if let PackedDimension::Range { left, right, .. } = d {
+                    fold(left);
+                    fold(right);
+                }
+            }
+            for m in su.members.iter_mut() {
+                changed |= fold_scope_type_bits(&mut m.data_type, names, widths);
+            }
+        }
+        DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } => {
+            for d in dimensions.iter_mut() {
+                if let PackedDimension::Range { left, right, .. } = d {
+                    fold(left);
+                    fold(right);
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
