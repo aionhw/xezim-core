@@ -13,9 +13,8 @@
 //! The rules are currently additive: the engines still call their own
 //! hand-rolled per-operator arms. Wiring each engine's signedness onto
 //! [`expression_signedness`] (its operator-shape arms are byte-identical to
-//! the simulator's) removes that duplication; the `allow(dead_code)` below
-//! is dropped once the first engine routes through it.
-#![allow(dead_code)]
+//! the simulator's) removes that duplication.
+
 
 use super::*;
 
