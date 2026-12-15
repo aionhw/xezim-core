@@ -1755,24 +1755,36 @@ fn generate(
         report.push(format!("warning: {}", w));
     }
 
-    // UPF package: supply functions write the top module's state hierarchically.
-    let known_supplies = if nets.is_empty() {
+    // A supply port connected to a net names the same supply state.
+    let mut supply_paths: Vec<(&str, &str)> = nets
+        .iter()
+        .map(|net| (net.as_str(), net.as_str()))
+        .collect();
+    for (port, _) in &model.ports {
+        if let Some(net) = model.net_of_port.get(port)
+            && !nets.contains(port)
+            && !supply_paths.iter().any(|(name, _)| *name == port)
+        {
+            supply_paths.push((port, net));
+        }
+    }
+    let known_supplies = if supply_paths.is_empty() {
         "none".to_string()
     } else {
-        nets.join(", ")
+        supply_paths.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ")
     };
     let mut pkg = String::new();
     pkg.push_str("package UPF;\n");
     pkg.push_str(
         "  function automatic int upf_apply(string fn_name, string path, bit on, real v);\n    case (path)\n",
     );
-    for n in &nets {
-        let s = sup(n);
+    for &(path, net) in &supply_paths {
+        let s = sup(net);
         pkg.push_str(&format!(
             "      \"{}\", \"{}\", \"{}\": begin\n        {t}.{s}_v = on ? v : 0.0;\n        {t}.{s} = on ? 1'b1 : 1'b0;\n      end\n",
-            sv_str(&slash_path(n)),
-            sv_str(&slash_path(n).trim_start_matches('/').replace('/', ".")),
-            sv_str(n),
+            sv_str(&slash_path(path)),
+            sv_str(&slash_path(path).trim_start_matches('/').replace('/', ".")),
+            sv_str(path),
             t = top_name,
             s = s
         ));
@@ -1785,26 +1797,26 @@ fn generate(
     pkg.push_str("  function automatic int supply_partial_on(string path, real value = 1.0);\n    if (!upf_apply(\"supply_partial_on\", path, 1'b1, value)) return 0;\n    $display(\"[UPF] Time: %0t, Supply PARTIAL_ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return 1;\n  endfunction\n");
     pkg.push_str("  function automatic int supply_off(string path);\n    if (!upf_apply(\"supply_off\", path, 1'b0, 0.0)) return 0;\n    $display(\"[UPF] Time: %0t, Supply OFF applied on '%s'\", $time, path);\n    return 1;\n  endfunction\n");
     pkg.push_str("  function automatic int get_supply_on_state(string path);\n    case (path)\n");
-    for n in &nets {
+    for &(path, net) in &supply_paths {
         pkg.push_str(&format!(
             "      \"{}\", \"{}\", \"{}\": return ({t}.{s} === 1'b1) ? 1 : 0;\n",
-            sv_str(&slash_path(n)),
-            sv_str(&slash_path(n).trim_start_matches('/').replace('/', ".")),
-            sv_str(n),
+            sv_str(&slash_path(path)),
+            sv_str(&slash_path(path).trim_start_matches('/').replace('/', ".")),
+            sv_str(path),
             t = top_name,
-            s = sup(n)
+            s = sup(net)
         ));
     }
     pkg.push_str("      default: return 0;\n    endcase\n  endfunction\n");
     pkg.push_str("  function automatic real get_supply_voltage(string path);\n    case (path)\n");
-    for n in &nets {
+    for &(path, net) in &supply_paths {
         pkg.push_str(&format!(
             "      \"{}\", \"{}\", \"{}\": return {t}.{s}_v;\n",
-            sv_str(&slash_path(n)),
-            sv_str(&slash_path(n).trim_start_matches('/').replace('/', ".")),
-            sv_str(n),
+            sv_str(&slash_path(path)),
+            sv_str(&slash_path(path).trim_start_matches('/').replace('/', ".")),
+            sv_str(path),
             t = top_name,
-            s = sup(n)
+            s = sup(net)
         ));
     }
     pkg.push_str("      default: return 0.0;\n    endcase\n  endfunction\n");
