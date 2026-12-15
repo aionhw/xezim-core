@@ -715,6 +715,105 @@ pub(super) fn validate_expr_idents(
     validate_expr_idents_as(expr, elab, locals, HeadRole::Value)
 }
 
+/// Segment names of a hierarchical identifier, for the automatic-scope check.
+fn hier_names(h: &crate::ast::expr::HierarchicalIdentifier) -> Vec<&str> {
+    h.path.iter().map(|s| s.name.name.as_str()).collect()
+}
+
+/// Flatten a `MemberAccess` chain (base `.member`) into dotted segment names:
+/// `top.t.loc` → `["top", "t", "loc"]`. The base may itself be a chain or
+/// a dotted `Ident` path.
+fn member_chain_names<'a>(expr: &'a Expression, member: &'a str) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    let tail = member;
+    let mut inner: Vec<&'a str> = Vec::new();
+    let mut cur: &'a Expression = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::MemberAccess { expr, member } => {
+                inner.push(member.name.as_str());
+                cur = expr;
+            }
+            ExprKind::Ident(h) => {
+                for s in &h.path {
+                    out.push(s.name.name.as_str());
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    inner.reverse();
+    out.extend(inner);
+    out.push(tail);
+    out
+}
+
+/// §23.8: a hierarchical reference may not descend into an AUTOMATIC
+/// subroutine's frame to read or assign its data. Automatic locals have no
+/// stable identity across calls, so `top.t.loc` (t an `automatic` task, loc
+/// one of its locals) is illegal — the reference simulator rejects it with
+/// "Hierarchical access to item loc in automatic task (t) not allowed".
+/// Calling the subroutine (`top.t()`) or naming a static subroutine local
+/// (`top.s.loc`, static subroutine `s`) is legal.
+///
+/// Only the case where the path descends PAST the subroutine name is flagged
+/// (`path.len() >= 3`): `top.t`/`top.t()` ends at the subroutine name and is
+/// the subroutine or its call.
+fn check_automatic_hier_seg(
+    path: &[&str],
+    elab: &ElaboratedModule,
+    span: Span,
+) -> Result<(), String> {
+    use crate::ast::types::Lifetime;
+    if path.len() < 3 {
+        return Ok(());
+    }
+    // The module whose members the second segment names: `$root.` adds one
+    // leading scope segment (stripped below); otherwise the root is the first
+    // segment, which must be the current design unit for this static check to
+    // have its subroutine tables (sub-interface/sub-module subroutines reach
+    // other modules' frames, which this per-module pass does not model).
+    let body: &[&str] = match (path[0], path.get(1)) {
+        ("$root", Some(_)) => &path[2..],
+        (first, _) if first == elab.name => &path[1..],
+        _ => return Ok(()),
+    };
+    if body.len() < 2 {
+        return Ok(());
+    }
+    let sub = body[0];
+    let item = body[1];
+    // The second path segment names a subroutine of THIS module. Only reject
+    // when it is explicitly AUTOMATIC (static subroutine locals are
+    // referenceable hierarchically). Functions and tasks both apply.
+    let (automatic, kind) = elab
+        .tasks
+        .get(sub)
+        .filter(|t| t.lifetime == Some(Lifetime::Automatic))
+        .map(|_| (true, "task"))
+        .or_else(|| {
+            elab
+                .functions
+                .get(sub)
+                .filter(|f| f.lifetime == Some(Lifetime::Automatic))
+                .map(|_| (true, "function"))
+        })
+        .unwrap_or((false, ""));
+    if !automatic {
+        return Ok(());
+    }
+    Err(span_error(
+        elab,
+        span,
+        &format!(
+            "Hierarchical access to item '{}' in automatic {} '{}' is illegal (§23.8): \
+             an automatic variable has no stable identity across calls",
+            item, kind, sub
+        ),
+    ))
+}
+
 /// `validate_expr_idents` for an expression whose head is written as `role`.
 fn validate_expr_idents_as(
     expr: &Expression,
@@ -821,6 +920,12 @@ fn validate_expr_idents_as(
                     &format!("Undeclared identifier '{}'", hier.path[0].name.name),
                 ));
             }
+            // §23.8: a hierarchical reference may not reach DATA inside an
+            // automatic subroutine's frame (that data has no stable identity
+            // across calls). `top.t.loc` where `t` is `task automatic t` is
+            // illegal (the reference simulator rejects it); calling it
+            // (`top.t()`, path ends at the subroutine name) is fine.
+            check_automatic_hier_seg(&hier_names(hier), elab, expr.span)?;
         }
         ExprKind::Unary { operand, .. } => validate_expr_idents(operand, elab, locals)?,
         ExprKind::Binary { left, right, .. } => { validate_expr_idents(left, elab, locals)?; validate_expr_idents(right, elab, locals)?; }
@@ -916,12 +1021,17 @@ fn validate_expr_idents_as(
                 for a in args { validate_expr_idents(a, elab, locals)?; }
             }
         }
-        ExprKind::MemberAccess { expr, .. } => {
+        ExprKind::MemberAccess { expr, member } => {
             // Skip validation for package scopes (`pkg::name`) and for
             // hierarchical references rooted at the current top module name
-            // (e.g. `tb.x_soc...` inside the testbench).
+            // (e.g. `tb.x_soc...` inside the testbench) ... but still enforce
+            // §23.8: a root-module path may not descend into an automatic
+            // subroutine's data frame (`top.t.loc`).
             if let Some(root) = root_ident_name(expr) {
                 if root == elab.name || elab.packages.contains(root) {
+                    if root == elab.name {
+                        check_automatic_hier_seg(&member_chain_names(expr, member.name.as_str()), elab, expr.span)?;
+                    }
                     // scope / hierarchy reference, not a value lookup
                 } else {
                     validate_expr_idents_as(expr, elab, locals, HeadRole::Path)?;
