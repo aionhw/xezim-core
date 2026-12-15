@@ -1609,7 +1609,36 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwBegin => {
                 let s = self.current_span().start;
-                let items = self.parse_generate_branch_items();
+                let (items, label, _) = self.parse_generate_branch_items_named();
+                // IEEE 1364-2001 §12.1.3: a named block written directly in a
+                // generate region (`generate begin : g ... end endgenerate`)
+                // is a generate scope named `g`: `g.u` names its instance
+                // `u`. Kept as an always-true conditional generate with that
+                // label; dropping the label renamed `g.u` to `u`, and a
+                // `defparam g.u.P` then matched nothing.
+                if let Some(label) = label {
+                    let span = self.span_from(s);
+                    let always = crate::ast::expr::Expression::new(
+                        crate::ast::expr::ExprKind::Number(
+                            crate::ast::expr::NumberLiteral::Integer {
+                                size: None,
+                                signed: false,
+                                base: crate::ast::expr::NumberBase::Decimal,
+                                value: "1".to_string(),
+                                cached_val: crate::ast::cache::LiteralCache::new(None),
+                            },
+                        ),
+                        span,
+                    );
+                    return Some(ModuleItem::GenerateIf(Box::new(GenerateIf {
+                        branches: vec![(Some(always), items)],
+                        branch_labels: vec![Some(label)],
+                        branch_label_decls: Vec::new(),
+                        branch_direct: vec![false],
+                        implicit_name: String::new(),
+                        span,
+                    })));
+                }
                 Some(ModuleItem::GenerateRegion(GenerateRegion {
                     items,
                     span: self.span_from(s),
