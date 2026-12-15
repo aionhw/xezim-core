@@ -83,7 +83,9 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
             real: true,
         },
         ExprKind::StringLiteral(text) => Type {
-            width: text.len() as u32 * 8,
+            // An empty literal `""` is a single NUL byte, width 8 (§6.16 /
+            // issue #2029 #2).
+            width: text.len().max(1) as u32 * 8,
             signed: false,
             integral: false,
             real: false,

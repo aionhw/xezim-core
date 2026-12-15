@@ -1165,6 +1165,19 @@ impl Value {
         }
     }
 
+    /// Build a packed string `Value` from an SV string literal (the source
+    /// text between double quotes, macros already expanded). Per §6.16 an
+    /// empty literal `""` is a single NUL byte, width 8 (`Value::zero(8)`),
+    /// not a zero-width value. Non-empty literals map to bytes via
+    /// `from_string` (issue #2029 #2).
+    pub fn from_sv_string_literal(s: &str) -> Self {
+        if s.is_empty() {
+            Value::zero(8)
+        } else {
+            Value::from_string(s)
+        }
+    }
+
     pub fn from_string(s: &str) -> Self {
         // A SystemVerilog string is a BYTE string. ASCII maps 1:1; any char
         // above 0x7F is taken as its Latin-1 byte (one byte per char, the
@@ -4236,10 +4249,19 @@ impl Value {
 
     #[inline]
     pub fn shift_left(&self, amount: &Value) -> Value {
-        let amt = amount.to_u64().unwrap_or(0) as u32;
+        let amt_u64 = amount.shift_magnitude();
         if amount.has_xz() {
             return Value::new(self.width);
         }
+        // `as u32` used to wrap shift amounts >= 2^32 (e.g. `64'd1 << 32`)
+        // to 0, turning an overshift into a no-op instead of the all-zero
+        // result a shift by >= width mandates (issue #2026 #7). Compare in
+        // u64 and clamp before the storage-specific work, which only ever
+        // runs with amt < width.
+        if amt_u64 >= self.width as u64 {
+            return Value::zero(self.width);
+        }
+        let amt = amt_u64 as u32;
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 let mask = Self::mask(self.width);
@@ -4275,10 +4297,17 @@ impl Value {
 
     #[inline]
     pub fn shift_right(&self, amount: &Value) -> Value {
-        let amt = amount.to_u64().unwrap_or(0) as u32;
+        let amt_u64 = amount.shift_magnitude();
         if amount.has_xz() {
             return Value::new(self.width);
         }
+        // Overshift by >= width yields all zeros for a logical right shift;
+        // compare in u64 so a shift amount >= 2^32 isn't truncated (issue
+        // #2026 #7).
+        if amt_u64 >= self.width as u64 {
+            return Value::zero(self.width);
+        }
+        let amt = amt_u64 as u32;
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 if amt >= self.width {
@@ -4317,12 +4346,16 @@ impl Value {
         if !self.is_signed {
             return self.shift_right(amount);
         }
-        let amt = amount.to_u64().unwrap_or(0) as u32;
+        let amt_u64 = amount.shift_magnitude();
         if amount.has_xz() {
             let mut result = Value::new(self.width);
             result.is_signed = true;
             return result;
         }
+        // For an arithmetic shift any amount >= width produces full sign
+        // replication, so clamp to width (as u32) without losing the
+        // overshift outcome. The `>= width` branches below then fire.
+        let amt = amt_u64.min(self.width as u64) as u32;
         let sign = self.get_bit(self.width.saturating_sub(1) as usize);
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
@@ -4415,6 +4448,47 @@ impl Value {
 
     // === Comparison ===
 
+    /// The non-negative magnitude of `self` as a shift amount, collapsing any
+    /// set bit at position >= 64 to `u64::MAX`. A shift amount that huge is an
+    /// overshift for any realistic (<= 2^32) width; callers only need "at least
+    /// u64::MAX". High stored X/Z bits are ignored because the calling shift
+    /// methods return the all-X result for any X/Z amount *before* reaching
+    /// here. (issue #2026 #7: `to_u64()` truncates amounts wider than 64 bits,
+    /// e.g. `128'd1 << 64` read as shift amount 0 instead of an overshift.)
+    fn shift_magnitude(&self) -> u64 {
+        match &self.storage {
+            ValueStorage::Inline { val_bits, xz_bits } => val_bits & !xz_bits,
+            ValueStorage::Wide2State(w) => {
+                for &v in &w[1..] {
+                    if v != 0 {
+                        return u64::MAX;
+                    }
+                }
+                w.first().copied().unwrap_or(0)
+            }
+            ValueStorage::Wide4State(buf) => {
+                let n = buf.len() / 2;
+                let (val, xz) = buf.split_at(n);
+                for (i, v) in val.iter().enumerate().skip(1) {
+                    if v & !xz[i] != 0 {
+                        return u64::MAX;
+                    }
+                }
+                val.first().copied().unwrap_or(0) & !xz.first().copied().unwrap_or(0)
+            }
+            ValueStorage::Bytes(bytes) => {
+                // bytes[0] is MSB (big-endian); the low 64 bits are the last
+                // 8 bytes. Any set byte above them means magnitude >= 2^64.
+                let low = bytes.len().saturating_sub(8);
+                for &b in &bytes[..low] {
+                    if b != 0 {
+                        return u64::MAX;
+                    }
+                }
+                ValueStorage::bytes_word(bytes, 0)
+            }
+        }
+    }
     #[inline]
     pub fn is_equal(&self, other: &Value) -> Value {
         if let Some((a, b)) = self.fill_pair(other) {
@@ -6178,6 +6252,31 @@ mod tests {
         let v = Value::from_u64(0x0F, 8);
         assert_eq!(v.shift_left(&Value::from_u64(4, 8)).to_u64(), Some(0xF0));
         assert_eq!(v.shift_right(&Value::from_u64(2, 8)).to_u64(), Some(3));
+    }
+
+    /// issue #2026 #7: shift amounts >= 2^32 (and amounts stored wider than
+    /// 64 bits) must overshift to 0 (logical) / sign-fill (arithmetic), not
+    /// wrap mod 64 or truncate to the low 64 bits. `8'hFF << 2^32` is an
+    /// overshift -> 0; `8'hFF >> (128'd1 << 64)` (amount = 2^64) is likewise
+    /// an overshift -> 0.
+    #[test]
+    fn shift_amounts_huge_do_not_wrap() {
+        let a = Value::from_u64(0xFF, 8);
+        // 8-bit value shifted left by 2^32 (as a 64-bit amount) -> 0.
+        let big = Value::from_u64(1u64 << 32, 64);
+        assert_eq!(a.shift_left(&big).to_u64(), Some(0));
+        assert_eq!(a.shift_right(&big).to_u64(), Some(0));
+        // Shift amount 2^64 stored in a 128-bit value (high word nonzero).
+        let wid = Value::from_u128(1u128 << 64, 128);
+        assert_eq!(a.shift_right(&wid).to_u64(), Some(0));
+        assert_eq!(a.shift_left(&wid).to_u64(), Some(0));
+        // Arithmetic right shift of a signed value by a huge amount fills the
+        // sign bit rather than wrapping. -8 (8'hF8) >> huge == -1 (8'hFF).
+        let mut s = Value::from_u64(0xF8, 8);
+        s.is_signed = true;
+        assert_eq!(s.arith_shift_right(&big).to_u64(), Some(0xFF));
+        // Unsigned arithmetic right shift is a logical shift: huge -> 0.
+        assert_eq!(a.arith_shift_right(&big).to_u64(), Some(0));
     }
 
     /// Build the `code`-th 4-state pattern of `width` bits (2 bits per

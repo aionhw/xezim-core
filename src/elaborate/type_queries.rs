@@ -855,8 +855,10 @@ pub fn untyped_param_width(e: &Expression, params: &HashMap<String, Value>) -> O
             // than re-inlining `unsized_integer_width`.
             Some(number_literal_width(num))
         }
-        ExprKind::StringLiteral(t) if !t.is_empty() && !t.contains('\\') => {
-            Some(8 * t.len() as u32)
+        ExprKind::StringLiteral(t) if !t.contains('\\') => {
+            // An empty literal `""` is a single NUL byte, width 8 (§6.16 /
+            // issue #2029 #2), so never report a zero-width string.
+            Some(8 * t.len().max(1) as u32)
         }
         ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
             if !h.path[0].selects.is_empty() {

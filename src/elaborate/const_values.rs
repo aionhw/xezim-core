@@ -191,6 +191,23 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             }
         }
     }
+    // §6.16 / issue #2029 #2: a concatenation is BIT concatenation here
+    // whenever it is consumed by a sized integral context (`ctx_w` is Some).
+    // The general `eval_const_expr_val_inner` treats an all-string-literal
+    // concatenation as TEXT concatenation — right for a `string` parameter,
+    // but wrong for `bit[15:0] C = {"A",""}`, which must be the 16-bit
+    // 8'h41 || 8'h00 = 16'h4100, not the 8-bit string "A". `string` targets
+    // never reach this function (`eval_param_init` returns `string_param_value`
+    // up front), so a Some width here means the concat is integral.
+    if let ExprKind::Concatenation(parts) = &expr.kind
+        && ctx_w.is_some()
+    {
+        let mut r = Value::zero(0);
+        for p in parts.iter().rev() {
+            r = eval_const_expr_val_inner(p, params, types).concat_with(&r);
+        }
+        return r;
+    }
     // §25.5: a parameter reached through an interface PORT formal
     // (`c.DEPTH`) parses as MemberAccess; the child's param map carries
     // it under the dotted spelling (seeded at inlining). Resolve the two
@@ -252,7 +269,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 NumberLiteral::UnbasedUnsized(c) => Value::fill_of(*c),
             }
         }
-        ExprKind::StringLiteral(s) => Value::from_string(s),
+        ExprKind::StringLiteral(s) => Value::from_sv_string_literal(s),
         ExprKind::Ident(hier) => {
             // Multi-segment hierarchical ident: `pt.FIELD` (a struct parameter's
             // field, parsed as a path rather than MemberAccess). Slice the field
@@ -629,6 +646,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                         None => 0,
                     }
                 }
+                ExprKind::StringLiteral(s) => 8 * s.len().max(1) as u32,
                 _ => 0,
             };
             Value::from_u64(w as u64, 32)
