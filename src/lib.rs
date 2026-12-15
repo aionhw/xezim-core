@@ -78,7 +78,6 @@ pub mod oom_trace;
 pub mod bits2;
 pub mod decl_types;
 pub mod elaborate;
-pub mod packed_value;
 mod body_type_params;
 mod duplicate_definitions;
 mod param_override_lists;
