@@ -516,6 +516,8 @@ struct Binder<'a> {
     /// scope declares (by the label's span). Inside the block such a label
     /// names that declaration, so it is not hidden like a nested label.
     process_labels: Vec<Span>,
+    /// §27.4, §27.5: each hidden genvar and the scope its loop is in.
+    genvar_scopes: Vec<(String, ScopeId)>,
 }
 
 /// §26.7, Annex G: the classes of `std`, wildcard imported into every
@@ -531,6 +533,23 @@ impl<'a> Binder<'a> {
 
     fn hide(&mut self, name: &str, why: Hide) {
         self.hidden.push((name.to_string(), why, None));
+    }
+
+    /// A declaration of `name` in a scope inside the innermost generate loop
+    /// whose genvar is `name`, searching from the current scope outwards.
+    fn genvar_shadow(&self, name: &str) -> Option<DeclId> {
+        let (_, loop_scope) = self.genvar_scopes.iter().rev().find(|(n, _)| n == name)?;
+        let mut at = Some(self.scope);
+        while let Some(s) = at
+            && s != *loop_scope
+        {
+            let scope = &self.tree.scopes[s.0 as usize];
+            if let Some(d) = scope.by_name.get(name) {
+                return Some(*d);
+            }
+            at = scope.parent;
+        }
+        None
     }
 
     fn hide_typed(&mut self, name: &str, why: Hide, dt: &DataType) {
@@ -575,6 +594,14 @@ impl<'a> Binder<'a> {
         }
         if !module_scoped {
             if let Some((_, why, _)) = self.hidden.find(name) {
+                // §27.5: a generate block nested in the loop that declares
+                // the genvar's name (`localparam i = 5;`) hides the genvar
+                // there.
+                if *why == Hide::Genvar
+                    && let Some(d) = self.genvar_shadow(name)
+                {
+                    return Outcome::Decl(d);
+                }
                 return Outcome::None(*why);
             }
             if self.unknown_members > 0 && self.names.any_member.contains(name) {
@@ -1165,12 +1192,14 @@ impl<'a> Binder<'a> {
                     .map_or(Bound::UNSET, |l| self.own_label(l));
                 let mark = self.hidden.len();
                 self.hide(&g.var, Hide::Genvar);
+                self.genvar_scopes.push((g.var.clone(), self.scope));
                 if let Some(i) = &mut g.init {
                     self.expr(i);
                 }
                 self.expr(&mut g.cond);
                 self.expr(&mut g.incr);
                 self.block(&mut g.items);
+                self.genvar_scopes.pop();
                 self.hidden.truncate(mark);
             }
             ModuleItem::FunctionDeclaration(f) => {
@@ -1307,6 +1336,7 @@ impl<'a> Binder<'a> {
             pos: self.pos,
             mentions,
             process_labels: Vec::new(),
+            genvar_scopes: Vec::new(),
         };
         inner.definition(params, ports, items);
         self.mentions = inner.mentions.take();
@@ -2515,6 +2545,7 @@ fn run<'a>(
         pos: "process",
         mentions: record.then(Vec::new),
         process_labels: Vec::new(),
+        genvar_scopes: Vec::new(),
     }
 }
 
