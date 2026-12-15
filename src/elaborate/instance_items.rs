@@ -7940,6 +7940,7 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                     if let ModuleItem::FinalConstruct(fc) = sub_item {
+                        validate_final_procedure(&fc.stmt)?;
                         // §9.2.3: a submodule's `final` blocks run at
                         // simulation end just like the top module's, but
                         // inlining dropped them — only top-level finals ever

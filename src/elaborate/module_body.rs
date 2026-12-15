@@ -5084,14 +5084,7 @@ pub fn elaborate_module_with_defs(
                 // LRM §9.2.3 — `final` executes once after the event loop
                 // exits (e.g. on $finish). Collected here; the simulator drains
                 // `final_blocks` before VCD/coverage flush.
-                // §24.9 — a final block runs like a function: nonblocking
-                // assignments are illegal inside it. Reject at elaboration.
-                if stmt_contains_nonblocking(&fc.stmt) {
-                    return Err(
-                        "final procedures cannot contain nonblocking assignments (LRM §24.9)"
-                            .to_string(),
-                    );
-                }
+                validate_final_procedure(&fc.stmt)?;
                 // §9.2.3, §27.6: a final procedure of a generate block runs
                 // in the block's scope, as an initial procedure does.
                 let mut stmt = fc.stmt.clone();

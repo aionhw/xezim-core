@@ -1304,80 +1304,93 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
     Ok(())
 }
 
+fn process_keyword(k: crate::ast::decl::AlwaysKind) -> &'static str {
+    use crate::ast::decl::AlwaysKind;
+    match k {
+        AlwaysKind::AlwaysComb => "always_comb",
+        AlwaysKind::AlwaysLatch => "always_latch",
+        AlwaysKind::AlwaysFf => "always_ff",
+        AlwaysKind::Always => "always",
+    }
+}
+
+// §9.2.2 and §9.2.3: reject a control directly executing in a
+// structured procedure that must finish without suspending.
+fn walk_forbid(s: &Statement, k: Option<crate::ast::decl::AlwaysKind>) -> Result<(), String> {
+    use crate::ast::stmt::{JoinType, TimingControl};
+    let error = |control: &str| {
+        let (procedure, section) = match k {
+            Some(k) => (format!("an {} process", process_keyword(k)), "IEEE 1800-2017 §9.2.2"),
+            None => ("a final procedure".to_string(), "IEEE 1800-2023 §9.2.3"),
+        };
+        Err(format!(
+            "error: {control} is not allowed in {procedure} ({section})"
+        ))
+    };
+    match &s.kind {
+        StatementKind::TimingControl { control, .. } => match control {
+            TimingControl::Delay(_) => error("a blocking delay"),
+            TimingControl::Event(_) => error("an event control"),
+        },
+        StatementKind::Wait { .. } | StatementKind::WaitFork => error("a wait statement"),
+        StatementKind::WaitOrder { .. } if k.is_none() => error("a wait statement"),
+        StatementKind::BlockingAssign { rvalue, .. }
+            if k.is_none()
+                && matches!(&rvalue.kind, ExprKind::SystemCall { name, .. }
+                    if matches!(name.as_str(), "$__xz_intra_delay" | "$__xz_intra_ev" | "$__xz_intra_evl" | "$__xz_intra_cycle")) =>
+        {
+            error("an intra-assignment timing control")
+        }
+        StatementKind::ParBlock { join_type: JoinType::JoinNone, .. } if k.is_none() => Ok(()),
+        StatementKind::ParBlock { .. } if k.is_none() => error("a blocking fork"),
+        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+            for st in stmts {
+                walk_forbid(st, k)?;
+            }
+            Ok(())
+        }
+        StatementKind::If {
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
+            walk_forbid(then_stmt, k)?;
+            if let Some(e) = else_stmt {
+                walk_forbid(e, k)?;
+            }
+            Ok(())
+        }
+        StatementKind::Case { items, .. } => {
+            for it in items {
+                walk_forbid(&it.stmt, k)?;
+            }
+            Ok(())
+        }
+        StatementKind::For { body, .. }
+        | StatementKind::While { body, .. }
+        | StatementKind::DoWhile { body, .. }
+        | StatementKind::Forever { body }
+        | StatementKind::Repeat { body, .. }
+        | StatementKind::Foreach { body, .. } => walk_forbid(body, k),
+        _ => Ok(()),
+    }
+}
+
+
+pub(super) fn validate_final_procedure(stmt: &Statement) -> Result<(), String> {
+    if stmt_contains_nonblocking(stmt) {
+        return Err("final procedures cannot contain nonblocking assignments (IEEE 1800-2023 §9.2.3)".to_string());
+    }
+    if sv_parser::strict_checks() {
+        walk_forbid(stmt, None)?;
+    }
+    Ok(())
+}
+
 pub(super) fn validate_process_controls(elab: &ElaboratedModule) -> Result<(), String> {
     use crate::ast::decl::AlwaysKind;
     use crate::ast::expr::{ExprKind, NumberLiteral};
     use crate::ast::stmt::{JoinType, Statement, StatementKind, TimingControl};
-
-    fn kw(k: AlwaysKind) -> &'static str {
-        match k {
-            AlwaysKind::AlwaysComb => "always_comb",
-            AlwaysKind::AlwaysLatch => "always_latch",
-            AlwaysKind::AlwaysFf => "always_ff",
-            AlwaysKind::Always => "always",
-        }
-    }
-
-    // §9.2.2 and §9.2.3: reject a control directly executing in a
-    // structured procedure that must finish without suspending.
-    fn walk_forbid(s: &Statement, k: Option<AlwaysKind>) -> Result<(), String> {
-        let error = |control: &str| {
-            let (procedure, section) = match k {
-                Some(k) => (format!("an {} process", kw(k)), "IEEE 1800-2017 §9.2.2"),
-                None => ("a final procedure".to_string(), "IEEE 1800-2023 §9.2.3"),
-            };
-            Err(format!(
-                "error: {control} is not allowed in {procedure} ({section})"
-            ))
-        };
-        match &s.kind {
-            StatementKind::TimingControl { control, .. } => match control {
-                TimingControl::Delay(_) => error("a blocking delay"),
-                TimingControl::Event(_) => error("an event control"),
-            },
-            StatementKind::Wait { .. } | StatementKind::WaitFork => error("a wait statement"),
-            StatementKind::WaitOrder { .. } if k.is_none() => error("a wait statement"),
-            StatementKind::BlockingAssign { rvalue, .. }
-                if k.is_none()
-                    && matches!(&rvalue.kind, ExprKind::SystemCall { name, .. }
-                        if matches!(name.as_str(), "$__xz_intra_delay" | "$__xz_intra_ev" | "$__xz_intra_evl" | "$__xz_intra_cycle")) =>
-            {
-                error("an intra-assignment timing control")
-            }
-            StatementKind::ParBlock { join_type: JoinType::JoinNone, .. } if k.is_none() => Ok(()),
-            StatementKind::ParBlock { .. } if k.is_none() => error("a blocking fork"),
-            StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-                for st in stmts {
-                    walk_forbid(st, k)?;
-                }
-                Ok(())
-            }
-            StatementKind::If {
-                then_stmt,
-                else_stmt,
-                ..
-            } => {
-                walk_forbid(then_stmt, k)?;
-                if let Some(e) = else_stmt {
-                    walk_forbid(e, k)?;
-                }
-                Ok(())
-            }
-            StatementKind::Case { items, .. } => {
-                for it in items {
-                    walk_forbid(&it.stmt, k)?;
-                }
-                Ok(())
-            }
-            StatementKind::For { body, .. }
-            | StatementKind::While { body, .. }
-            | StatementKind::DoWhile { body, .. }
-            | StatementKind::Forever { body }
-            | StatementKind::Repeat { body, .. }
-            | StatementKind::Foreach { body, .. } => walk_forbid(body, k),
-            _ => Ok(()),
-        }
-    }
 
     // §9.2.2.3: does the body read at least one identifier (its inferred
     // sensitivity)? A latch with an empty sensitivity list is illegal.
@@ -1666,14 +1679,6 @@ pub(super) fn validate_process_controls(elab: &ElaboratedModule) -> Result<(), S
                     );
                 }
             }
-        }
-    }
-    if sv_parser::strict_checks() {
-        for final_block in &elab.final_blocks {
-            if stmt_contains_nonblocking(&final_block.stmt) {
-                return Err("final procedures cannot contain nonblocking assignments (IEEE 1800-2023 §9.2.3)".to_string());
-            }
-            walk_forbid(&final_block.stmt, None)?;
         }
     }
     Ok(())
