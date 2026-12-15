@@ -601,6 +601,14 @@ pub(super) fn lower_udp_instances(
                     local_names,
                     interface_map,
                 )),
+                // §29.7, §23.3.2.2: an empty INPUT terminal (`lat u (q, d, g, , p, gnd)`)
+                // is left unconnected and reads z, as an unconnected module input
+                // does. Skipping the whole instance left its output undriven: every
+                // sky130 flop and latch model leaves its notifier terminal empty.
+                // The output terminal (the first) must still be connected.
+                PortConnection::Ordered(None) if !terms.is_empty() => {
+                    terms.push(make_z_expr(hi.name.span))
+                }
                 _ => {
                     bad = true;
                     break;
