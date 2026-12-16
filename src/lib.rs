@@ -421,7 +421,6 @@ pub use value::Value;
 ///         `SvaClocked` operand instead of being dropped (§16.13.1).
 ///         v0x8f: `$global_clock` in an event expression resolves to the event of the
 ///         design element's global clocking (§14.14).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x90";
 ///         v0x90: a name in an out-of-block class method body that the class neither declares
 ///         nor inherits resolves through the enclosing package's imports (§8.24, §26.3).
 pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x90";
