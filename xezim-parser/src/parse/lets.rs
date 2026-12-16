@@ -26,11 +26,20 @@ pub(super) type LetScope = HashMap<String, Option<Arc<LetDeclaration>>>;
 impl<'a> Parser<'a> {
     pub(super) fn push_let_scope(&mut self) {
         self.let_scopes.push(LetScope::new());
+        self.let_scope_is_design.push(false);
+    }
+
+    /// Design-element (module / interface / program / package) body scope: a
+    /// `let` declared here binds free identifiers here, not at a call site.
+    pub(super) fn push_design_let_scope(&mut self) {
+        self.let_scopes.push(LetScope::new());
+        self.let_scope_is_design.push(true);
     }
 
     pub(super) fn pop_let_scope(&mut self) {
         if let Some(sc) = self.let_scopes.pop() {
             self.let_live -= sc.values().filter(|v| v.is_some()).count();
+            self.let_scope_is_design.pop();
         }
     }
 
@@ -161,6 +170,11 @@ impl<'a> Parser<'a> {
         let name = self.parse_identifier();
         let ports = self.parse_let_port_list();
         self.expect(TokenKind::Assign);
+        // The scope this let is declared in: free identifiers in its body bind
+        // there (§11.13), not at a call site. A design-element (module /
+        // interface / program / package) declaration marks its bar idents so
+        // the runtimes route them to the module/package scope.
+        let declaring_is_design = self.let_scope_is_design.last().copied().unwrap_or(false);
         // The formals hide same-named outer lets inside the body; the body's
         // other references to visible lets are expanded here, in the scope of
         // the declaration (§11.13).
@@ -172,9 +186,20 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let expr = self.parse_expression();
+        let mut expr = self.parse_expression();
         self.pop_let_scope();
         self.expect(TokenKind::Semicolon);
+        if declaring_is_design {
+            let formal_names: std::collections::HashSet<String> = match &ports {
+                PortList::NonAnsi(ids) => ids.iter().map(|p| p.name.clone()).collect(),
+                PortList::Ansi(ps) => ps
+                    .iter()
+                    .map(|p| p.name.name.clone())
+                    .collect(),
+                PortList::Empty => std::collections::HashSet::new(),
+            };
+            mark_free_ident_scopes(&mut expr, &formal_names, 0);
+        }
         let ld = LetDeclaration {
             name,
             ports,
@@ -281,5 +306,143 @@ impl<'a> Parser<'a> {
             self.tokens.get(i).map(|t| t.kind),
             Some(TokenKind::Identifier | TokenKind::EscapedIdentifier)
         )
+    }
+}
+
+/// §11.13: mark every FREE bare identifier in a design-element `let` body as
+/// `module_scoped = true`, so the binder and both runtimes resolve it in the
+/// let's declaring (design) scope rather than at a call site. A formal's name
+/// is not free; selects on a free (`x[i]`) are walked but stay on the same
+/// (already-marked) head. Plain single-segment subroutine callees are left
+/// alone (they dispatch to the subroutine, not a module read).
+fn mark_free_ident_scopes(e: &mut Expression, formals: &std::collections::HashSet<String>, _depth: usize) {
+    use crate::ast::expr::{AssignmentPatternItem, ExprKind};
+    match &mut e.kind {
+        ExprKind::Ident(h) => {
+            let head_is_formal = h.path
+                .first()
+                .is_some_and(|s| formals.contains(&s.name.name));
+            if h.root.is_none() && !h.module_scoped && !head_is_formal {
+                h.module_scoped = true;
+            }
+            for seg in &mut h.path {
+                for sel in &mut seg.selects {
+                    mark_free_ident_scopes(sel, formals, 0);
+                }
+            }
+        }
+        ExprKind::Unary { operand, .. } => mark_free_ident_scopes(operand, formals, 0),
+        ExprKind::Binary { left, right, .. } => {
+            mark_free_ident_scopes(left, formals, 0);
+            mark_free_ident_scopes(right, formals, 0);
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            mark_free_ident_scopes(condition, formals, 0);
+            mark_free_ident_scopes(then_expr, formals, 0);
+            mark_free_ident_scopes(else_expr, formals, 0);
+        }
+        ExprKind::Concatenation(parts) => {
+            parts.iter_mut().for_each(|p| mark_free_ident_scopes(p, formals, 0));
+        }
+        ExprKind::Replication { count, exprs } => {
+            mark_free_ident_scopes(count, formals, 0);
+            exprs.iter_mut().for_each(|p| mark_free_ident_scopes(p, formals, 0));
+        }
+        ExprKind::AssignmentPattern(items) => {
+            for it in items {
+                match it {
+                    AssignmentPatternItem::Ordered(x)
+                    | AssignmentPatternItem::Named(_, x)
+                    | AssignmentPatternItem::Typed(_, x)
+                    | AssignmentPatternItem::Default(x) => mark_free_ident_scopes(x, formals, 0),
+                    AssignmentPatternItem::Keyed(k, x) => {
+                        mark_free_ident_scopes(k, formals, 0);
+                        mark_free_ident_scopes(x, formals, 0);
+                    }
+                }
+            }
+        }
+        ExprKind::Call { func, args } => {
+            // A plain single-segment callee is a subroutine, not a module read.
+            if !matches!(&func.kind, ExprKind::Ident(h) if h.path.len() == 1) {
+                mark_free_ident_scopes(func, formals, 0);
+            }
+            args.iter_mut().for_each(|a| mark_free_ident_scopes(a, formals, 0));
+        }
+        ExprKind::SystemCall { args, .. } => {
+            args.iter_mut().for_each(|a| mark_free_ident_scopes(a, formals, 0));
+        }
+        ExprKind::NamedArg { expr, .. } => {
+            if let Some(x) = expr {
+                mark_free_ident_scopes(x, formals, 0);
+            }
+        }
+        ExprKind::Inside { expr, ranges } => {
+            mark_free_ident_scopes(expr, formals, 0);
+            ranges.iter_mut().for_each(|r| mark_free_ident_scopes(r, formals, 0));
+        }
+        ExprKind::Matches { expr, .. } => mark_free_ident_scopes(expr, formals, 0),
+        ExprKind::MemberAccess { expr, .. } => mark_free_ident_scopes(expr, formals, 0),
+        ExprKind::Specialization { base, .. } => mark_free_ident_scopes(base, formals, 0),
+        ExprKind::Index { expr, index } => {
+            mark_free_ident_scopes(expr, formals, 0);
+            mark_free_ident_scopes(index, formals, 0);
+        }
+        ExprKind::RangeSelect {
+            expr, left, right, ..
+        } => {
+            mark_free_ident_scopes(expr, formals, 0);
+            mark_free_ident_scopes(left, formals, 0);
+            mark_free_ident_scopes(right, formals, 0);
+        }
+        ExprKind::Range(l, r) => {
+            mark_free_ident_scopes(l, formals, 0);
+            mark_free_ident_scopes(r, formals, 0);
+        }
+        ExprKind::Paren(inner) => mark_free_ident_scopes(inner, formals, 0),
+        ExprKind::WithClause { expr, filter } => {
+            mark_free_ident_scopes(expr, formals, 0);
+            mark_free_ident_scopes(filter, formals, 0);
+        }
+        ExprKind::RandomizeWith { call, .. } => mark_free_ident_scopes(call, formals, 0),
+        ExprKind::AssignExpr { lvalue, rvalue } => {
+            mark_free_ident_scopes(lvalue, formals, 0);
+            mark_free_ident_scopes(rvalue, formals, 0);
+        }
+        ExprKind::StreamOp {
+            slice_size, exprs, ..
+        } => {
+            if let Some(s) = slice_size {
+                mark_free_ident_scopes(s, formals, 0);
+            }
+            exprs.iter_mut().for_each(|x| mark_free_ident_scopes(x, formals, 0));
+        }
+        ExprKind::Tagged { inner, .. } => {
+            if let Some(x) = inner {
+                mark_free_ident_scopes(x, formals, 0);
+            }
+        }
+        ExprKind::SvaClocked { events, body } => {
+            for event in events {
+                mark_free_ident_scopes(&mut event.expr, formals, 0);
+                if let Some(guard) = &mut event.iff {
+                    mark_free_ident_scopes(guard, formals, 0);
+                }
+            }
+            mark_free_ident_scopes(body, formals, 0);
+        }
+        ExprKind::ShallowCopy { source } => mark_free_ident_scopes(source, formals, 0),
+        ExprKind::TypedPattern { pattern, .. } => mark_free_ident_scopes(pattern, formals, 0),
+        ExprKind::Number(_)
+        | ExprKind::StringLiteral(_)
+        | ExprKind::TypeLiteral(_)
+        | ExprKind::Dollar
+        | ExprKind::Null
+        | ExprKind::This
+        | ExprKind::Empty => {}
     }
 }

@@ -18,6 +18,7 @@ fn ident(name: &str) -> Expression {
     Expression::new(
         ExprKind::Ident(HierarchicalIdentifier {
             root: None,
+            module_scoped: false,
             path: vec![HierPathSegment {
                 name: Identifier {
                     name: name.into(),

@@ -392,6 +392,7 @@ pub(super) fn member_ref_expr(base: &Expression, member: &Identifier) -> Express
             return Expression::new(
                 ExprKind::Ident(HierarchicalIdentifier {
                     root: None,
+                    module_scoped: false,
                     path: segs,
                     span: base.span,
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),

@@ -154,6 +154,10 @@ pub(super) fn rewrite_expr_impl(
                 return Expression::new(ExprKind::Ident(h), Span::dummy());
             }
             if let Some(mapped) = port_map.get(name).filter(|_| !genvar_hidden(hier.bound)) {
+                // §11.13: a free identifier of a design-element `let` body
+                // binds in its declaring scope — the caller's shadow-renamed
+                // local of the same bare name must NOT substitute it.
+                if !hier.module_scoped {
                 // §25.5.4: `p.b` through a modport-typed port whose actual is
                 // an interface instance — a modport EXPRESSION member
                 // substitutes its registered expression (see
@@ -345,6 +349,7 @@ pub(super) fn rewrite_expr_impl(
                     }
                 }
                 return acc;
+                }
             }
             if local_names.contains(name) {
                 let mut new_hier = hier.clone();

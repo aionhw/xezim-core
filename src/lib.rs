@@ -4017,6 +4017,7 @@ fn parse_and_elaborate(
                     let span = x.span;
                     let pkg = ast::expr::HierarchicalIdentifier {
                         root: None,
+                        module_scoped: false,
                         path: vec![ast::expr::HierPathSegment {
                             name: ast::Identifier {
                                 name: scope.name.to_string(),

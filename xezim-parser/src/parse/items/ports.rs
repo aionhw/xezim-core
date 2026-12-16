@@ -466,6 +466,7 @@ impl<'a> Parser<'a> {
         let port_ref = Expression::new(
             ExprKind::Ident(HierarchicalIdentifier {
                 root: None,
+                module_scoped: false,
                 path: vec![HierPathSegment {
                     name: port.clone(),
                     selects: Vec::new(),

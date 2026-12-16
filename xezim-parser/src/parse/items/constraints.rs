@@ -100,6 +100,7 @@ impl<'a> Parser<'a> {
             Expression::new(
                 ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                     root: None,
+                    module_scoped: false,
                     path,
                     span,
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),

@@ -1619,6 +1619,7 @@ fn ident_expr(name: String, span: crate::ast::Span) -> Expression {
     Expression::new(
         ExprKind::Ident(HierarchicalIdentifier {
             root: None,
+            module_scoped: false,
             path: vec![HierPathSegment {
                 name: crate::ast::Identifier { name, span },
                 selects: Vec::new(),

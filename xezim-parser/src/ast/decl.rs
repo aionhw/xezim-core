@@ -288,7 +288,12 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
     let span = e.span;
     match &mut e.kind {
         ExprKind::Ident(h) => {
+            // A free identifier already marked as bound in the let's declaring
+            // design scope (§11.13) is not a formal reference — never substitute
+            // it with a caller actual (e.g. `let inner(a) = a + x; let outer(x)
+            // = inner(x);` inside another design-scope let body).
             let hit = h.root.is_none()
+                && !h.module_scoped
                 && h.path
                     .first()
                     .is_some_and(|s| map.contains_key(&s.name.name));
@@ -1478,6 +1483,7 @@ impl PortConnection {
         Expression::new(
             super::expr::ExprKind::Ident(super::expr::HierarchicalIdentifier {
                 root: None,
+                module_scoped: false,
                 path: vec![super::expr::HierPathSegment {
                     name: actual.clone(),
                     selects: Vec::new(),

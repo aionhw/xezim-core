@@ -1886,6 +1886,7 @@ impl<'a> Parser<'a> {
                 };
                 let hier = HierarchicalIdentifier {
                     root: None,
+                    module_scoped: false,
                     path: vec![HierPathSegment {
                         name: id,
                         selects: Vec::new(),
@@ -1960,6 +1961,7 @@ impl<'a> Parser<'a> {
                 };
                 let hier = HierarchicalIdentifier {
                     root: None,
+                    module_scoped: false,
                     path: vec![HierPathSegment {
                         name: id,
                         selects: Vec::new(),
@@ -2182,6 +2184,7 @@ impl<'a> Parser<'a> {
                 };
                 let hier = HierarchicalIdentifier {
                     root: None,
+                    module_scoped: false,
                     path: vec![HierPathSegment {
                         name: name_id,
                         selects: Vec::new(),
@@ -2887,6 +2890,7 @@ impl<'a> Parser<'a> {
                 let span = self.token_span(tok);
                 let ident = HierarchicalIdentifier {
                     root: None,
+                    module_scoped: false,
                     path: vec![HierPathSegment {
                         name: Identifier {
                             name: self.token_text(tok).into_owned(),
@@ -3187,6 +3191,7 @@ impl<'a> Parser<'a> {
         }
         HierarchicalIdentifier {
             root: None,
+            module_scoped: false,
             path,
             span: self.span_from(start),
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -3212,6 +3217,7 @@ impl<'a> Parser<'a> {
                 let id = self.parse_identifier();
                 let hier = HierarchicalIdentifier {
                     root: None,
+                    module_scoped: false,
                     path: vec![HierPathSegment {
                         name: id,
                         selects: Vec::new(),
@@ -3233,6 +3239,7 @@ impl<'a> Parser<'a> {
         let id = self.parse_identifier();
         let hier = HierarchicalIdentifier {
             root: None,
+            module_scoped: false,
             path: vec![HierPathSegment {
                 name: id,
                 selects: Vec::new(),
