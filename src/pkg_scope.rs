@@ -1813,7 +1813,7 @@ impl Rw<'_> {
             }
             let inherited = f.inherits
                 && (f.bases.is_empty()
-                    || f.bases.iter().any(|base| {
+                    || f.cls.iter().chain(&f.bases).any(|base| {
                         self.info
                             .classes
                             .get(base)
@@ -1821,9 +1821,6 @@ impl Rw<'_> {
                     }));
             if f.values.contains(n) || inherited {
                 return Ok(None);
-            }
-            if !colliding && (f.pkg.is_none() || depth == 0) {
-                continue;
             }
             if let Some(q) = f.explicit.get(n).or(f.bound.borrow().get(n)) {
                 return Ok(owner(q));
@@ -2113,7 +2110,25 @@ impl Rw<'_> {
     }
 
     fn value_shadowed(&self, n: &str) -> bool {
-        self.frames.iter().any(|f| f.values.contains(n))
+        for f in self.frames.iter().rev() {
+            if f.values.contains(n) {
+                return true;
+            }
+            if f.types.contains(n) {
+                return false;
+            }
+            for class in f.cls.iter().chain(&f.bases) {
+                if let Some(info) = self.info.classes.get(class) {
+                    if info.values.contains(n) {
+                        return true;
+                    }
+                    if info.types.contains(n) {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn is_package(&self, n: &str) -> bool {
@@ -3157,7 +3172,6 @@ impl Rw<'_> {
     }
 
     fn function(&mut self, f: &mut FunctionDeclaration) {
-        let method = !f.name.scopes.is_empty();
         self.subroutine_name(&mut f.name);
         // The return type and formals are sized after the package pass, so
         // they need a frame nested in the package's for `resolve_value` to
@@ -3165,7 +3179,7 @@ impl Rw<'_> {
         self.frames.push(Frame::default());
         self.dtype(&mut f.return_type);
         let pushed = self.push_method_class(&f.name);
-        self.subroutine_body(&mut f.ports, &mut f.items, method);
+        self.subroutine_body(&mut f.ports, &mut f.items);
         if pushed {
             self.frames.pop();
         }
@@ -3173,12 +3187,11 @@ impl Rw<'_> {
     }
 
     fn task(&mut self, t: &mut TaskDeclaration) {
-        let method = !t.name.scopes.is_empty();
         self.subroutine_name(&mut t.name);
         // A nested frame for the formals, as in `function`.
         self.frames.push(Frame::default());
         let pushed = self.push_method_class(&t.name);
-        self.subroutine_body(&mut t.ports, &mut t.items, method);
+        self.subroutine_body(&mut t.ports, &mut t.items);
         if pushed {
             self.frames.pop();
         }
@@ -3197,7 +3210,8 @@ impl Rw<'_> {
         };
         let bases = self.class_bases(&c);
         self.frames.push(Frame {
-            inherits: true,
+            inherits: self.info.classes.get(&c).is_some_and(|ci| ci.base.is_some()),
+            values: self.info.classes.get(&c).map(|ci| ci.values.clone()).unwrap_or_default(),
             cls: Some(c),
             bases,
             ..Frame::default()
@@ -3226,19 +3240,13 @@ impl Rw<'_> {
         bases
     }
 
-    /// `method`: the body of an out-of-block class method, which sees the
-    /// class's members (not tracked here) before any import.
     fn subroutine_body(
         &mut self,
         ports: &mut [FunctionPort],
         items: &mut [Statement],
-        method: bool,
     ) {
         self.ports(ports);
-        let mut f = Frame {
-            inherits: method,
-            ..Frame::default()
-        };
+        let mut f = Frame::default();
         f.values.extend(ports.iter().map(|p| p.name.name.clone()));
         for s in items.iter() {
             stmt_locals(s, &mut f);

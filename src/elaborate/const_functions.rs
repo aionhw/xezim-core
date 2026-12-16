@@ -546,9 +546,6 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         packed_elems.bind(&d.name.name, data_type, &geom, elab);
                     }
                 }
-                SK::SeqBlock { stmts, .. } => {
-                    bind_decls(stmts, layouts, packed_elems, geom, elab)
-                }
                 _ => {}
             }
         }
@@ -917,13 +914,49 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         match &stmt.kind {
             SK::Null => Some(Flow::Normal),
             SK::SeqBlock { stmts, .. } => {
-                for st in stmts {
-                    match exec_stmt(st, locals, fd, geom, elab, depth, fuel)? {
-                        Flow::Returned => return Some(Flow::Returned),
-                        Flow::Normal => {}
+                let execute = |locals: &mut HashMap<String, Value>, fuel: &mut u32| {
+                    for st in stmts {
+                        if let Flow::Returned = exec_stmt(st, locals, fd, geom, elab, depth, fuel)? {
+                            return Some(Flow::Returned);
+                        }
                     }
+                    Some(Flow::Normal)
+                };
+                // §9.3.4: hide declarations shadowed by this block while
+                // keeping assignments to the enclosing scope.
+                let names: HashSet<&str> = stmts
+                    .iter()
+                    .flat_map(|st| match &st.kind {
+                        SK::VarDecl { declarators, .. } | SK::ParamDecl { declarators, .. } => {
+                            declarators.as_slice()
+                        }
+                        _ => &[],
+                    })
+                    .map(|d| d.name.name.as_str())
+                    .collect();
+                if names.is_empty() {
+                    return execute(locals, fuel);
                 }
-                Some(Flow::Normal)
+                let is_local = |key: &str| names.contains(key.split('[').next().unwrap_or(key));
+                let saved: Vec<_> = locals.extract_if(|key, _| is_local(key)).collect();
+                let saved_shapes: Vec<_> = CONST_FN_ARRAY_LOCALS.with(|shapes| {
+                    shapes
+                        .borrow_mut()
+                        .extract_if(|name, _| names.contains(name.as_str()))
+                        .collect()
+                });
+                let mut layouts = ScopedStructLayouts::default();
+                let mut packed_elems = ConstFnPackedElems::default();
+                bind_decls(stmts, &mut layouts, &mut packed_elems, geom, elab);
+                let outcome = execute(locals, fuel);
+                locals.retain(|key, _| !is_local(key));
+                locals.extend(saved);
+                CONST_FN_ARRAY_LOCALS.with(|shapes| {
+                    let mut shapes = shapes.borrow_mut();
+                    shapes.retain(|name, _| !names.contains(name.as_str()));
+                    shapes.extend(saved_shapes);
+                });
+                outcome
             }
             SK::VarDecl {
                 data_type,

@@ -592,7 +592,7 @@ pub(super) fn lower_udp_instances(
         // Positional terminals only (§29.7).
         let mut terms: Vec<Expression> = Vec::with_capacity(n_ports);
         let mut bad = false;
-        for conn in &hi.connections {
+        for (index, conn) in hi.connections.iter().enumerate() {
             match conn {
                 PortConnection::Ordered(Some(e)) => terms.push(rewrite_expr(
                     e,
@@ -601,6 +601,9 @@ pub(super) fn lower_udp_instances(
                     local_names,
                     interface_map,
                 )),
+                PortConnection::Ordered(None) if index != 0 => {
+                    terms.push(make_z_expr(hi.name.span));
+                }
                 _ => {
                     bad = true;
                     break;

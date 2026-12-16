@@ -1458,6 +1458,14 @@ pub fn packed_full_dims_chained(
     params: &HashMap<String, Value>,
     typedef_types: &HashMap<String, DataType>,
 ) -> Option<Vec<(i64, i64)>> {
+    packed_vector_dims_chained(dt, params, typedef_types).filter(|dims| dims.len() > 1)
+}
+
+pub(super) fn packed_vector_dims_chained(
+    dt: &DataType,
+    params: &HashMap<String, Value>,
+    typedef_types: &HashMap<String, DataType>,
+) -> Option<Vec<(i64, i64)>> {
     let mut out: Vec<(i64, i64)> = Vec::new();
     let mut cur: DataType = dt.clone();
     for _ in 0..32 {
@@ -1475,7 +1483,7 @@ pub fn packed_full_dims_chained(
                     let r = const_eval_i64_with_params(right, Some(params))?;
                     out.push((l, r));
                 }
-                let next = typedef_types.get(&name.name.name)?.clone();
+                let next = lookup_scoped_type(name, typedef_types)?.clone();
                 cur = next;
             }
             _ => {
@@ -1530,7 +1538,5 @@ pub fn packed_full_dims_chained(
             }
         }
     }
-    // A single dimension is an ordinary vector, not a packed ARRAY — same
-    // convention as `packed_full_dims_of`.
-    if out.len() < 2 { None } else { Some(out) }
+    (!out.is_empty()).then_some(out)
 }

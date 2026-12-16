@@ -348,10 +348,10 @@ struct Isolation {
 
 #[derive(Debug, Clone)]
 struct Retention {
-    #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     name: String,
     domain: String,
     elements: Vec<String>,
+    exclude_elements: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -676,8 +676,11 @@ fn parse_upf_file(
                         if let Some(v) = a.opts.get("applies_to") {
                             st.applies_to = Some(v.clone());
                         }
-                        if !elements.is_empty() {
-                            st.elements = elements;
+                        // IEEE 1801 §6.41: -update adds to the selection.
+                        for element in elements {
+                            if !st.elements.contains(&element) {
+                                st.elements.push(element);
+                            }
                         }
                         if let Some(v) = a.opts.get("clamp_value") {
                             st.clamp = v.clone();
@@ -739,11 +742,23 @@ fn parse_upf_file(
                 }
             }
             "set_retention" => {
-                model.retentions.push(Retention {
+                let mut strategy = Retention {
                     name: name.clone(),
                     domain: a.opts.get("domain").cloned().unwrap_or_default(),
                     elements: lst("elements").iter().map(|e| model.scoped(e)).collect(),
-                });
+                    exclude_elements: lst("exclude_elements").iter().map(|e| model.scoped(e)).collect(),
+                };
+                if a.flags.iter().any(|f| f == "update")
+                    && let Some(existing) = model.retentions.iter_mut().find(|r| {
+                        r.name == strategy.name
+                            && (strategy.domain.is_empty() || r.domain == strategy.domain)
+                    })
+                {
+                    existing.elements.append(&mut strategy.elements);
+                    existing.exclude_elements.append(&mut strategy.exclude_elements);
+                } else {
+                    model.retentions.push(strategy);
+                }
             }
             "set_retention_control" => {}
             "set_level_shifter" => {
@@ -840,25 +855,71 @@ fn unpacked_elem_names(name: &str, dims: &[UnpackedDimension]) -> Option<Vec<Str
     Some(names)
 }
 
-/// Unpacked dimensions contributed by a typedef'd array type
-/// (`typedef logic [3:0] arr_t [0:3]; arr_t a;`), following a chain of
-/// typedefs in the same module. `None` when the type adds no dimensions.
-fn typedef_unpacked_dims(m: &ModuleDeclaration, dt: &DataType) -> Option<Vec<UnpackedDimension>> {
-    let mut cur = dt;
-    for _ in 0..8 {
-        let DataType::TypeReference { name, .. } = cur else {
-            return None;
-        };
-        let td = m.items.iter().find_map(|it| match it {
-            ModuleItem::TypedefDeclaration(td) if td.name.name == name.name.name => Some(&**td),
-            _ => None,
-        })?;
-        if !td.dimensions.is_empty() {
-            return Some(td.dimensions.clone());
-        }
-        cur = &td.data_type;
+struct CorruptSignal {
+    path: String,
+    value: &'static str,
+}
+
+/// IEEE 1801 §4.4: corrupt each storage element using the HDL default for
+/// its type. Unpacked arrays and structs have independent element storage.
+fn corrupt_decl(
+    m: &ModuleDeclaration,
+    path: &str,
+    dims: &[UnpackedDimension],
+    dt: Option<&DataType>,
+    skip: &[String],
+    out: &mut Vec<CorruptSignal>,
+    depth: usize,
+) {
+    if depth > 32 || skip.iter().any(|element| within_element(path, element)) {
+        return;
     }
-    None
+    if !dims.is_empty() {
+        if let Some(elements) = unpacked_elem_names(path, dims) {
+            for element in elements {
+                corrupt_decl(m, &element, &[], dt, skip, out, depth + 1);
+            }
+        }
+        return;
+    }
+    let value = match dt {
+        Some(DataType::TypeReference { name, .. }) => {
+            if let Some(td) = m.items.iter().find_map(|item| match item {
+                ModuleItem::TypedefDeclaration(td) if name.scopes.is_empty()
+                    && td.name.name == name.name.name => Some(td),
+                _ => None,
+            }) {
+                corrupt_decl(m, path, &td.dimensions, Some(&td.data_type), skip, out, depth + 1);
+                return;
+            }
+            "'x"
+        }
+        Some(DataType::Struct(su)) => {
+            if !su.packed {
+                for member in &su.members {
+                    for decl in &member.declarators {
+                        let field = format!("{path}.{}", decl.name.name);
+                        corrupt_decl(m, &field, &decl.dimensions, Some(&member.data_type), skip, out, depth + 1);
+                    }
+                }
+                return;
+            }
+            "'x"
+        }
+        Some(DataType::Real { .. }) => "0.0",
+        Some(DataType::Simple { kind: SimpleType::String, .. }) => "\"\"",
+        Some(DataType::Simple { kind: SimpleType::Event | SimpleType::Chandle, .. }) => return,
+        _ => "'x",
+    };
+    if !out.iter().any(|signal| signal.path == path) {
+        out.push(CorruptSignal { path: path.to_string(), value });
+    }
+}
+
+fn within_element(signal: &str, element: &str) -> bool {
+    element.is_empty()
+        || signal == element
+        || signal.strip_prefix(element).is_some_and(|tail| tail.starts_with(['.', '[']))
 }
 
 struct Design<'a> {
@@ -1002,74 +1063,23 @@ impl<'a> Design<'a> {
         }
     }
 
-    /// Hierarchical names (relative to `prefix`) of everything in `m` that a
-    /// power-down corrupts: scalar/vector variables, nets and outputs,
-    /// unpacked-array elements, and the same inside sub-instances. Inputs are
-    /// the parent's nets and are left alone; non-integral types are skipped.
+    /// Storage in this instance and its descendants. An input remains
+    /// driven by the enclosing power domain.
     fn corruptible(
         &self,
         m: &'a ModuleDeclaration,
         prefix: &str,
         skip: &[String],
-        out: &mut Vec<String>,
+        out: &mut Vec<CorruptSignal>,
         depth: usize,
     ) {
-        if depth > 32 || skip.iter().any(|s| s == prefix) {
+        if depth > 32 || skip.iter().any(|element| within_element(prefix, element)) {
             return;
         }
         let inputs = Self::input_ports(m);
-        let ok_type = |dt: &DataType| {
-            !matches!(
-                dt,
-                DataType::Real { .. }
-                    | DataType::Simple {
-                        kind: SimpleType::String,
-                        ..
-                    }
-                    | DataType::Simple {
-                        kind: SimpleType::Event,
-                        ..
-                    }
-                    | DataType::Simple {
-                        kind: SimpleType::Chandle,
-                        ..
-                    }
-            )
-        };
-        let push = |name: &str, out: &mut Vec<String>| {
+        let push_decl = |name: &str, dims: &[UnpackedDimension], dt: Option<&DataType>, out: &mut Vec<CorruptSignal>| {
             if !inputs.iter().any(|i| i == name) {
-                let full = Self::child_path(prefix, name);
-                // IEEE 1801 §6.48: skip individual retained variables/signals as
-                // well as whole excluded instances, including elements of a
-                // retained unpacked array (`u.arr[0]`).
-                let skipped = skip.iter().any(|s| {
-                    s == &full
-                        || (full.len() > s.len()
-                            && full.starts_with(s.as_str())
-                            && matches!(full.as_bytes()[s.len()], b'.' | b'['))
-                });
-                if !skipped && !out.contains(&full) {
-                    out.push(full);
-                }
-            }
-        };
-        // A declaration is corrupted element-wise when it is an unpacked
-        // array: the corrupt value of an array is an array of X (IEEE 1801
-        // §4.4 / §9.8 default-initial-value rule). Dimensions may live on the
-        // declarator or come from a typedef'd array type.
-        let push_decl = |name: &str, dims: &[UnpackedDimension], dt: Option<&DataType>, out: &mut Vec<String>| {
-            let mut all: Vec<UnpackedDimension> = dims.to_vec();
-            if let Some(td) = dt.and_then(|d| typedef_unpacked_dims(m, d)) {
-                all.extend(td);
-            }
-            if all.is_empty() {
-                push(name, out);
-                return;
-            }
-            if let Some(elems) = unpacked_elem_names(name, &all) {
-                for e in elems {
-                    push(&e, out);
-                }
+                corrupt_decl(m, &Self::child_path(prefix, name), dims, dt, skip, out, 0);
             }
         };
         if let PortList::Ansi(ps) = &m.ports {
@@ -1086,17 +1096,13 @@ impl<'a> Design<'a> {
         for it in &m.items {
             match it {
                 ModuleItem::NetDeclaration(nd) => {
-                    if ok_type(&nd.data_type) {
-                        for d in &nd.declarators {
-                            push_decl(&d.name.name, &d.dimensions, Some(&nd.data_type), out);
-                        }
+                    for d in &nd.declarators {
+                        push_decl(&d.name.name, &d.dimensions, Some(&nd.data_type), out);
                     }
                 }
                 ModuleItem::DataDeclaration(dd) => {
-                    if ok_type(&dd.data_type) {
-                        for d in &dd.declarators {
-                            push_decl(&d.name.name, &d.dimensions, Some(&dd.data_type), out);
-                        }
+                    for d in &dd.declarators {
+                        push_decl(&d.name.name, &d.dimensions, Some(&dd.data_type), out);
                     }
                 }
                 ModuleItem::PortDeclaration(pd) if pd.direction == PortDirection::Output => {
@@ -1117,9 +1123,8 @@ impl<'a> Design<'a> {
         }
     }
 
-    /// Parent-side net an instance's output port drives, when the actual is
-    /// a plain identifier.
-    fn output_actual(
+    /// Parent-side net connected to an instance port.
+    fn port_actual(
         m: &ModuleDeclaration,
         hi: &crate::ast::decl::HierarchicalInstance,
         sub: &ModuleDeclaration,
@@ -1410,16 +1415,12 @@ fn generate(
         ));
     }
 
-    // Retention: elements exempt from corruption.
-    let retained: Vec<String> = model
-        .retentions
-        .iter()
-        .flat_map(|r| {
-            r.elements
-                .iter()
-                .map(|e| format!("{}{}", scope_dot, e.replace('/', ".")))
-        })
-        .collect();
+    // Each strategy subtracts its own exclusions from its selected storage.
+    let retention: Vec<_> = model.retentions.iter().map(|r| {
+        let includes: Vec<_> = r.elements.iter().map(|e| hier(e)).collect();
+        let excludes: Vec<_> = r.exclude_elements.iter().map(|e| hier(e)).collect();
+        (&r.domain, includes, excludes)
+    }).collect();
 
     // Isolation: resolve ports to parent nets.
     struct IsoPort {
@@ -1468,46 +1469,38 @@ fn generate(
             ));
             continue;
         };
-        // (element instance path, port) pairs
-        let mut targets: Vec<(String, String)> = Vec::new();
-        if !iso.elements.is_empty() {
-            for e in &iso.elements {
-                match e.rsplit_once('/') {
-                    Some((inst, port)) => targets.push((inst.to_string(), port.to_string())),
-                    None => {
-                        // whole element: all its outputs
-                        let segs: Vec<String> = e
-                            .split('/')
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .collect();
-                        if let Some(m) = design.module_at(scope_mod, &segs) {
-                            for p in Design::output_ports(m) {
-                                targets.push((e.clone(), p));
-                            }
-                        }
-                    }
-                }
+        let applies = iso.applies_to.as_deref().unwrap_or("outputs");
+        if !matches!(applies, "inputs" | "outputs" | "both") {
+            warnings.push(format!(
+                "isolation strategy '{}': -applies_to {} not simulated",
+                iso.name, applies
+            ));
+            continue;
+        }
+        let selected_ports = |m: &ModuleDeclaration| {
+            let mut ports = Vec::new();
+            if applies != "outputs" {
+                ports.extend(Design::input_ports(m));
             }
-        } else {
-            let applies = iso.applies_to.clone().unwrap_or_else(|| "outputs".into());
-            if applies != "outputs" && applies != "both" {
-                warnings.push(format!(
-                    "isolation strategy '{}': -applies_to {} not simulated (outputs only)",
-                    iso.name, applies
-                ));
-                continue;
+            if applies != "inputs" {
+                ports.extend(Design::output_ports(m));
             }
-            for e in &dom.elements {
-                let segs: Vec<String> = e
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
-                if let Some(m) = design.module_at(scope_mod, &segs) {
-                    for p in Design::output_ports(m) {
-                        targets.push((e.clone(), p));
-                    }
+            ports
+        };
+        let path = |name: &str| -> Vec<String> {
+            name.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect()
+        };
+        let mut targets = Vec::new();
+        let elements = if iso.elements.is_empty() { &dom.elements } else { &iso.elements };
+        for element in elements {
+            if let Some(m) = design.module_at(scope_mod, &path(element)) {
+                targets.extend(selected_ports(m).into_iter().map(|port| (element.clone(), port)));
+            } else if !iso.elements.is_empty() {
+                let (instance, port) = element.rsplit_once('/').unwrap_or(("", element));
+                if let Some(m) = design.module_at(scope_mod, &path(instance))
+                    && selected_ports(m).iter().any(|name| name == port)
+                {
+                    targets.push((instance.to_owned(), port.to_owned()));
                 }
             }
         }
@@ -1545,7 +1538,7 @@ fn generate(
             else {
                 continue;
             };
-            let Some(actual) = Design::output_actual(parent_mod, hi, sub_mod, &port) else {
+            let Some(actual) = Design::port_actual(parent_mod, hi, sub_mod, &port) else {
                 warnings.push(format!("isolation strategy '{}': port '{}' actual is not a plain net; not simulated", iso.name, key));
                 continue;
             };
@@ -1637,30 +1630,9 @@ fn generate(
             sup(pw),
             sup(gd)
         ));
-        let mut dom_skip = retained.clone();
-        let mut dom_exclude = Vec::new();
-        for ex in &dom.exclude_elements {
-            let ex_h = hier(ex);
-            if !dom_skip.contains(&ex_h) {
-                dom_skip.push(ex_h.clone());
-            }
-            if !dom_exclude.contains(&ex_h) {
-                dom_exclude.push(ex_h);
-            }
-        }
-        // Only this domain's retention strategies.
-        let mine: Vec<String> = model
-            .retentions
-            .iter()
-            .filter(|r| r.domain == dom.name)
-            .flat_map(|r| {
-                r.elements
-                    .iter()
-                    .map(|e| format!("{}{}", scope_dot, e.replace('/', ".")))
-            })
-            .collect();
-        let mut targets: Vec<String> = Vec::new();
-        let mut ret_targets: Vec<String> = Vec::new();
+        let domain_exclusions: Vec<_> = dom.exclude_elements.iter().map(|e| hier(e)).collect();
+        let mut targets = Vec::new();
+        let mut ret_targets = Vec::new();
         for e in &dom.elements {
             let segs: Vec<String> = e
                 .split('/')
@@ -1671,27 +1643,7 @@ fn generate(
             match design.module_at(scope_mod, &segs) {
                 Some(m) => {
                     let prefix = hier(e);
-                    design.corruptible(m, &prefix, &dom_skip, &mut targets, 0);
-                    // IEEE 1801 §6.49 (core#337): retained elements in this
-                    // domain keep their power-down value and must not accept
-                    // writes while the domain is powered down.
-                    if !mine.is_empty() {
-                        let mut all_in_dom = Vec::new();
-                        design.corruptible(m, &prefix, &dom_exclude, &mut all_in_dom, 0);
-                        for sig in all_in_dom {
-                            if !targets.contains(&sig)
-                                && mine.iter().any(|r| {
-                                    sig == *r
-                                        || (sig.len() > r.len()
-                                            && sig.starts_with(r.as_str())
-                                            && matches!(sig.as_bytes()[r.len()], b'.' | b'['))
-                                })
-                                && !ret_targets.contains(&sig)
-                            {
-                                ret_targets.push(sig);
-                            }
-                        }
-                    }
+                    design.corruptible(m, &prefix, &domain_exclusions, &mut targets, 0);
                 }
                 None => warnings.push(format!(
                     "power domain '{}': element '{}' not found",
@@ -1699,6 +1651,24 @@ fn generate(
                 )),
             }
         }
+        // §6.49: freeze storage retained by this domain and corrupt
+        // only storage outside the union of the retention strategies.
+        targets.retain(|signal| {
+            let mut kept = false;
+            let mut owned = false;
+            for (domain, includes, excludes) in &retention {
+                if includes.iter().any(|e| within_element(&signal.path, e))
+                    && !excludes.iter().any(|e| within_element(&signal.path, e))
+                {
+                    kept = true;
+                    owned |= *domain == &dom.name;
+                }
+            }
+            if owned {
+                ret_targets.push(signal.path.clone());
+            }
+            !kept
+        });
         let iso_checks: Vec<String> = iso_ports
             .iter()
             .filter(|p| model.isolations.iter().any(|s| s.name == p.strategy && s.domain == dom.name))
@@ -1713,9 +1683,9 @@ fn generate(
         let mut forces = String::new();
         let mut holds = String::new();
         let mut releases = String::new();
-        for t in &targets {
-            forces.push_str(&format!("      force {} = 'x;\n", t));
-            releases.push_str(&format!("      release {};\n", t));
+        for target in &targets {
+            forces.push_str(&format!("      force {} = {};\n", target.path, target.value));
+            releases.push_str(&format!("      release {};\n", target.path));
         }
         for r in &ret_targets {
             holds.push_str(&format!("        force {r} = {r};\n"));
@@ -1734,10 +1704,10 @@ fn generate(
             pw,
             gd,
             targets.len(),
-            if mine.is_empty() {
+            if ret_targets.is_empty() {
                 String::new()
             } else {
-                format!(", retention exempt: {}", mine.join(","))
+                format!(", retention exempt: {}", ret_targets.join(","))
             }
         ));
     }

@@ -2431,6 +2431,16 @@ pub(super) fn inline_instantiation_items(
                 // localparams computed below may be revised as local typedef
                 // widths converge.
                 let frozen_params: HashSet<String> = sub_local_params.keys().cloned().collect();
+                // §26.3, §27: bring the child's visible package constants
+                // into scope before expanding its generates and evaluating
+                // localparams. The imported entries are not instance members.
+                let mut inherited_constants = Vec::new();
+                for (name, value) in param_scope.top_scope(sub_mod, definitions) {
+                    if !sub_local_params.contains_key(&name) {
+                        inherited_constants.push(name.clone());
+                        sub_local_params.insert(name, value);
+                    }
+                }
                 // 1b+2 fixed point: a local typedef's field widths can use
                 // body LOCALPARAMS (LP1 = A*B; logic [LP1-1:0] f2;) and a
                 // localparam can use $bits(<local typedef>) — registering the
@@ -2675,6 +2685,20 @@ pub(super) fn inline_instantiation_items(
                     param_scope,
                 );
                 iprof_since("prepare_module_items", __tp);
+                if !inherited_constants.is_empty() {
+                    let mut declared = HashSet::default();
+                    for pd in item_param_decls(&prepared_sub.effective_items) {
+                        if let ParameterKind::Data { assignments, .. } = &pd.kind {
+                            declared.extend(assignments.iter().map(|a| a.name.name.as_str()));
+                        }
+                    }
+                    for name in inherited_constants {
+                        let base = name.split_once('[').map_or(name.as_str(), |(base, _)| base);
+                        if !declared.contains(base) && !declared.contains(name.as_str()) {
+                            sub_local_params.remove(&name);
+                        }
+                    }
+                }
 
                 // §6.20.2 / §23.10 / §25: an unpacked-array BODY parameter or
                 // localparam of this instance (`localparam int unsigned LA [3]
@@ -3905,6 +3929,17 @@ pub(super) fn inline_instantiation_items(
                             let is_signed = is_type_signed_resolved(eff_pd_dt, &elab.typedef_types);
                             for decl in &pd.declarators {
                                 let sig_name = cat2(&inst_prefix, &decl.name.name);
+                                if decl.dimensions.is_empty()
+                                    && let Some(ranges) = packed_vector_dims_chained(eff_pd_dt, &sub_merged_params, &elab.typedef_types)
+                                    && let &[(left, right)] = ranges.as_slice()
+                                {
+                                    if left < right {
+                                        elab.ascending_packed.insert(sig_name.clone(), (left, right));
+                                    }
+                                    if left < right || right != 0 {
+                                        elab.packed_full_dims.insert_if_absent(sig_name.clone(), || ranges);
+                                    }
+                                }
                                 let mut dims = if decl.dimensions.is_empty() {
                                     if let Some(spec) = &pd_spec {
                                         spec.unpacked_dims.clone()

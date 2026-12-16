@@ -1843,8 +1843,83 @@ fn split_strength_concat_drivers(elab: &mut ElaboratedModule) {
     }
 }
 
+/// §10.3.1, §23.3.3: every net named by a concatenated output actual
+/// receives its own contribution to resolution. Stage the complete RHS at
+/// the concatenation width so that it is evaluated and delayed only once.
+fn split_net_concat_drivers(elab: &mut ElaboratedModule) {
+    if !elab.continuous_assigns.iter().any(|ca| {
+        ca.as_full().is_some_and(|f| matches!(f.lhs.kind, ExprKind::Concatenation(_)))
+    }) {
+        return;
+    }
+    let assignments = std::mem::take(&mut elab.continuous_assigns);
+    elab.continuous_assigns.reserve(assignments.len());
+    for (index, ca) in assignments.into_iter().enumerate() {
+        let Some(f) = ca.as_full() else {
+            elab.continuous_assigns.push(ca);
+            continue;
+        };
+        let ExprKind::Concatenation(parts) = &f.lhs.kind else {
+            elab.continuous_assigns.push(ca);
+            continue;
+        };
+        let mut leaves = Vec::new();
+        let mut pending: Vec<_> = parts.iter().rev().collect();
+        while let Some(part) = pending.pop() {
+            if let ExprKind::Concatenation(members) = &part.kind {
+                pending.extend(members.iter().rev());
+            } else {
+                leaves.push(part);
+            }
+        }
+        let widths: Option<Vec<_>> = leaves.iter().map(|part| {
+            let (_, lo, hi) = cont_assign_driver_span(part, elab)?;
+            Some(hi - lo + 1)
+        }).collect();
+        let Some(widths) = widths.filter(|w| !w.is_empty()) else {
+            elab.continuous_assigns.push(ca);
+            continue;
+        };
+        let width = widths.iter().sum();
+        let mut name = format!("$__concat_driver_{index}");
+        while elab.signals.contains_key(&name) {
+            name.push('_');
+        }
+        elab.signals.insert(name.clone(), Signal {
+            name: name.clone().into(),
+            width,
+            is_signed: false,
+            is_real: false,
+            is_const: false,
+            direction: None,
+            type_name: None,
+            value: Value::all_x(width).into(),
+        });
+        let staged = make_ident_expr(&name);
+        let mut offset = width;
+        for (part, width) in leaves.into_iter().zip(widths) {
+            let upper = offset - 1;
+            offset -= width;
+            let rhs = Expression::new(
+                ExprKind::RangeSelect {
+                    expr: Box::new(staged.clone()),
+                    left: Box::new(make_udp_int_expr(i64::from(upper))),
+                    right: Box::new(make_udp_int_expr(i64::from(offset))),
+                    kind: crate::ast::expr::RangeKind::Constant,
+                },
+                part.span,
+            );
+            elab.continuous_assigns.push(ContinuousAssignment::plain(part.clone(), rhs));
+        }
+        let mut ca = ca;
+        ca.make_full_mut().lhs = staged;
+        elab.continuous_assigns.push(ca);
+    }
+}
+
 pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
     split_strength_concat_drivers(elab);
+    split_net_concat_drivers(elab);
     let resolved_cells = normalize_net_cell_drivers(elab);
     // A selected port carries even a terminal's only driver onto the other net.
     let selected: HashSet<String> = elab

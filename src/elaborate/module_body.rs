@@ -1787,6 +1787,17 @@ pub fn elaborate_module_with_defs(
                     // struct) type needs the same element/field registrations
                     // a variable declaration gets.
                     register_port_packed_shape(&mut elab, &decl.name.name, eff_pd_dt);
+                    if decl.dimensions.is_empty()
+                        && let Some(ranges) = packed_vector_dims_chained(eff_pd_dt, &elab.parameters, &elab.typedef_types)
+                        && let &[(left, right)] = ranges.as_slice()
+                    {
+                        if left < right {
+                            elab.ascending_packed.insert(decl.name.name.clone(), (left, right));
+                        }
+                        if left < right || right != 0 {
+                            elab.packed_full_dims.insert_if_absent(decl.name.name.clone(), || ranges);
+                        }
+                    }
                     // §6.18/§7.4: a PORT declared with an ARRAY typedef
                     // (`typedef logic [A-1:0] T[B]; input T x;`) inherits the
                     // typedef's UNPACKED dimensions — the Data path has always
