@@ -19,12 +19,17 @@ fn a_qualified_typedef_matches_its_unqualified_declaration() {
         r#"
 package original;
   typedef logic signed [63:0] field_t;
+  typedef class payload;
   class base;
     virtual function field_t pack(input field_t value);
       return value;
     endfunction
     virtual task write(input field_t value);
     endtask
+    virtual function void bind_payload(input payload value);
+    endfunction
+  endclass
+  class payload;
   endclass
 endpackage
 package extension;
@@ -34,6 +39,8 @@ package extension;
     endfunction
     task write(input original::field_t value);
     endtask
+    function void bind_payload(input original::payload value);
+    endfunction
   endclass
 endpackage
 module top;
