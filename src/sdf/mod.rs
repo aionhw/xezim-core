@@ -29,6 +29,9 @@ pub struct SdfCell {
     pub cell_type: String,
     pub instance: String, // hierarchical instance path
     pub delays: Vec<SdfDelay>,
+    /// DELAY constructs read and not annotated (`PATHPULSE`, a `DEVICE`
+    /// without a port, ...), by keyword, so the caller can say so.
+    pub skipped: Vec<String>,
 }
 
 /// A single delay specification.
@@ -42,7 +45,9 @@ pub enum SdfDelay {
         increment: bool,
         ifnone: bool,
     },
-    /// INTERCONNECT: source → destination wire delay.
+    /// INTERCONNECT: source → destination wire delay. `PORT` and `NETDELAY`
+    /// name only the load: their `source` is empty, standing for every
+    /// source on the net (IEEE 1800-2023 §32.4.4).
     Interconnect {
         source: String,
         dest: String,
@@ -412,6 +417,7 @@ impl<'a> SdfParser<'a> {
             cell_type: String::new(),
             instance: String::new(),
             delays: Vec::new(),
+            skipped: Vec::new(),
         };
 
         loop {
@@ -540,7 +546,43 @@ impl<'a> SdfParser<'a> {
                                 increment,
                             });
                         }
+                        // §32.4.4: an interconnect delay to the load port from
+                        // every source on its net.
+                        "PORT" | "NETDELAY" => {
+                            let dest = self.read_path();
+                            let values = self.parse_delay_list()?;
+                            cell.delays.push(SdfDelay::Interconnect {
+                                source: String::new(),
+                                dest,
+                                values,
+                                increment,
+                            });
+                        }
+                        // §32.4.1, Table 32-1: `(DEVICE port values)` delays
+                        // every path into that output, from any input.
+                        "DEVICE" => {
+                            self.skip_ws();
+                            if self.peek() == Some('(') {
+                                cell.skipped.push(kw);
+                                self.skip_to_close_paren();
+                            } else {
+                                let output = self.read_path();
+                                let values = self.parse_delay_list()?;
+                                cell.delays.push(SdfDelay::IoPath {
+                                    input: SdfTimingPort {
+                                        port: String::new(),
+                                        edge: None,
+                                        cond: None,
+                                    },
+                                    output,
+                                    values,
+                                    increment,
+                                    ifnone: false,
+                                });
+                            }
+                        }
                         _ => {
+                            cell.skipped.push(kw);
                             self.skip_to_close_paren();
                         }
                     }
@@ -827,7 +869,10 @@ pub fn annotate_sdf(sdf: &SdfFile, sim_timescale: f64, delay_select: DelaySelect
                 } => {
                     let dst = name(&cell.instance, output);
                     let mut input = input.clone();
-                    input.port = name(&cell.instance, &input.port);
+                    // An empty input (DEVICE) stands for every input.
+                    if !input.port.is_empty() {
+                        input.port = name(&cell.instance, &input.port);
+                    }
                     annotation
                         .pin_delays
                         .entry(dst)
@@ -847,7 +892,12 @@ pub fn annotate_sdf(sdf: &SdfFile, sim_timescale: f64, delay_select: DelaySelect
                 } => {
                     let dst = name(&cell.instance, dest);
                     let input = SdfTimingPort {
-                        port: name(&cell.instance, source),
+                        // An empty source (PORT, NETDELAY) stands for every source.
+                        port: if source.is_empty() {
+                            String::new()
+                        } else {
+                            name(&cell.instance, source)
+                        },
                         edge: None,
                         cond: None,
                     };
@@ -1043,5 +1093,39 @@ mod tests {
         }
         let ann = annotate_sdf(&sdf, 1e-9, DelaySelect::Typ);
         assert_eq!(ann.get_delay("g.u[0].b.X"), 3);
+    }
+
+    /// IEEE 1800-2023 §32.4.4 (Table 32-3), §32.4.1 (Table 32-1): `PORT` and
+    /// `NETDELAY` are interconnect delays to a load from every source, and
+    /// `DEVICE port` delays every path into the output. They were skipped.
+    #[test]
+    fn test_port_netdelay_and_device_are_annotated() {
+        let sdf_content = r#"
+(DELAYFILE (SDFVERSION "4.0") (DESIGN "t") (TIMESCALE 1ns)
+  (CELL (CELLTYPE "buf1") (INSTANCE u1)
+    (DELAY (ABSOLUTE
+      (PORT a (4:4:4))
+      (NETDELAY b (2:2:2))
+      (DEVICE y (3:3:3))
+      (DEVICE (5:5:5))
+      (PATHPULSE a y (1) (2))
+    ))
+  )
+)
+"#;
+        let sdf = parse_sdf(sdf_content).unwrap();
+        let cell = &sdf.cells[0];
+        assert_eq!(cell.delays.len(), 3, "{:?}", cell.delays);
+        assert_eq!(cell.skipped, ["DEVICE", "PATHPULSE"]);
+        let ann = annotate_sdf(&sdf, 1e-9, DelaySelect::Typ);
+        for (load, delay) in [("u1.a", 4), ("u1.b", 2)] {
+            let arcs = &ann.interconnect_delays[load];
+            assert_eq!(arcs.len(), 1);
+            assert_eq!(arcs[0].input.port, "", "every source");
+            assert_eq!(ann.get_delay(load), delay);
+        }
+        let arcs = &ann.pin_delays["u1.y"];
+        assert_eq!(arcs[0].input.port, "", "every input");
+        assert_eq!(ann.get_delay("u1.y"), 3);
     }
 }
