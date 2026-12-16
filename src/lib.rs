@@ -425,7 +425,9 @@ pub use value::Value;
 ///         v0x91: retain structural timing options for user-written artifacts.
 ///         v0x92: sequences and properties declared in a clocking block are kept as
 ///         `cb::name`, clocked by the block's event (§14.3, §16.14.6).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x92";
+///         v0x94: the global clocking past sampled value functions are the sampled value
+///         functions clocked by the global clock (§16.9.4).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x94";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
