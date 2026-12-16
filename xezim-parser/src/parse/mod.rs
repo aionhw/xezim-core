@@ -100,6 +100,9 @@ pub struct Parser<'a> {
     /// §18.17.7: the productions of the randsequence rule being parsed. A
     /// code block of the rule reads each as an implicit variable.
     pub(super) rs_values: Vec<String>,
+    /// §18.17.7: the randsequence production with a return type whose rule
+    /// is being parsed; its `return expr;` sets the production's value.
+    pub(super) rs_typed_prod: Option<String>,
     /// §23.5: extern headers by name and whether they declare an interface.
     extern_headers: std::collections::HashMap<(String, bool), DesignHeader>,
 }
@@ -266,6 +269,7 @@ impl<'a> Parser<'a> {
             let_scopes: Vec::new(),
             let_live: 0,
             rs_values: Vec::new(),
+            rs_typed_prod: None,
             extern_headers: std::collections::HashMap::new(),
         }
     }

@@ -2461,16 +2461,20 @@ impl<'a> Parser<'a> {
             "main".to_string()
         };
 
-        let mut prods: HashMap<String, (Vec<(DataType, String)>, RsAlt)> = HashMap::new();
+        let mut prods: ProdMap = HashMap::new();
         let mut first_name: Option<String> = None;
         while !self.at(TokenKind::KwEndsequence) && !self.at(TokenKind::Eof) {
             // production: [data_type] name [( param_list )] [: production_item] ;
-            // Skip optional return type.
-            if self.is_data_type_keyword() && self.peek_kind() == TokenKind::Identifier {
-                let _ = self.parse_data_type();
-            } else if self.at(TokenKind::KwVoid) {
-                self.bump();
-            }
+            // §18.17.7: a return type makes the production a value, read
+            // through its name in a code block of a production that uses it.
+            let ret_ty = if self.is_data_type_keyword() && self.peek_kind() == TokenKind::Identifier {
+                Some(self.parse_data_type())
+            } else {
+                if self.at(TokenKind::KwVoid) {
+                    self.bump();
+                }
+                None
+            };
             if !self.at(TokenKind::Identifier) {
                 // Skip unknown token to avoid infinite loop
                 self.bump();
@@ -2515,10 +2519,14 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(TokenKind::RParen);
             }
+            let typed = ret_ty.as_ref().map(|_| pname.clone());
+            let saved_typed = std::mem::replace(&mut self.rs_typed_prod, typed);
             let alt = if self.eat(TokenKind::Colon).is_some() {
                 let a = self.parse_rs_alt();
+                self.rs_typed_prod = saved_typed;
                 a
             } else {
+                self.rs_typed_prod = saved_typed;
                 RsAlt {
                     alts: vec![(RsSeq { items: Vec::new() }, None)],
                 }
@@ -2527,7 +2535,7 @@ impl<'a> Parser<'a> {
             if first_name.is_none() {
                 first_name = Some(pname.clone());
             }
-            prods.insert(pname, (params, alt));
+            prods.insert(pname, (params, alt, ret_ty));
         }
         self.expect(TokenKind::KwEndsequence);
         let span = self.span_from(start);
@@ -2627,8 +2635,9 @@ impl<'a> Parser<'a> {
                     stmts.push(self.parse_statement());
                 }
                 self.expect(TokenKind::RBrace);
+                let typed = self.rs_typed_prod.clone();
                 for s in &mut stmts {
-                    rs_rewrite_return_as_rsreturn(s);
+                    rs_rewrite_return_as_rsreturn(s, typed.as_deref());
                 }
                 let span = self.span_from(start);
                 let inner = Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span);
@@ -2785,14 +2794,36 @@ enum RsProd {
 /// `break` so it exits just the production rather than the enclosing
 /// subroutine. Stops at nested loops (where `break` would already be
 /// captured), so only bare returns in the straight-line body are touched.
-fn rs_rewrite_return_as_rsreturn(s: &mut Statement) {
+fn rs_rewrite_return_as_rsreturn(s: &mut Statement, typed: Option<&str>) {
     match &mut s.kind {
         StatementKind::Return(None) => {
             s.kind = StatementKind::RsReturn;
         }
+        // §18.17.7: `return expr;` in a production with a return type sets
+        // the production's value, then leaves the production.
+        StatementKind::Return(Some(_)) if typed.is_some() => {
+            let span = s.span;
+            let StatementKind::Return(Some(value)) =
+                std::mem::replace(&mut s.kind, StatementKind::RsReturn)
+            else {
+                unreachable!()
+            };
+            let assign = Statement::new(
+                StatementKind::BlockingAssign {
+                    lvalue: rs_value_ident(typed.unwrap_or_default(), span),
+                    rvalue: value,
+                },
+                span,
+            );
+            let leave = Statement::new(StatementKind::RsReturn, span);
+            s.kind = StatementKind::SeqBlock {
+                name: None,
+                stmts: vec![assign, leave].into(),
+            };
+        }
         StatementKind::SeqBlock { stmts, .. } => {
             for c in stmts {
-                rs_rewrite_return_as_rsreturn(c);
+                rs_rewrite_return_as_rsreturn(c, typed);
             }
         }
         StatementKind::If {
@@ -2800,24 +2831,83 @@ fn rs_rewrite_return_as_rsreturn(s: &mut Statement) {
             else_stmt,
             ..
         } => {
-            rs_rewrite_return_as_rsreturn(then_stmt);
+            rs_rewrite_return_as_rsreturn(then_stmt, typed);
             if let Some(e) = else_stmt {
-                rs_rewrite_return_as_rsreturn(e);
+                rs_rewrite_return_as_rsreturn(e, typed);
             }
         }
         StatementKind::Case { items, .. } => {
             for it in items {
-                rs_rewrite_return_as_rsreturn(&mut it.stmt);
+                rs_rewrite_return_as_rsreturn(&mut it.stmt, typed);
             }
         }
         StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
-            rs_rewrite_return_as_rsreturn(stmt);
+            rs_rewrite_return_as_rsreturn(stmt, typed);
         }
         _ => {}
     }
 }
 
-type ProdMap = HashMap<String, (Vec<(DataType, String)>, RsAlt)>;
+/// Each production: its formals, its rule, and its return type (§18.17.7).
+type ProdMap = HashMap<String, (Vec<(DataType, String)>, RsAlt, Option<DataType>)>;
+
+/// §18.17.7: the implicit variable holding a production's value.
+fn rs_value_ident(name: &str, span: crate::ast::Span) -> Expression {
+    use crate::ast::expr::{HierPathSegment, HierarchicalIdentifier};
+    Expression::new(
+        ExprKind::Ident(HierarchicalIdentifier {
+            root: None,
+            path: vec![HierPathSegment {
+                name: crate::ast::Identifier {
+                    name: name.to_string(),
+                    span,
+                },
+                selects: Vec::new(),
+            }],
+            span,
+            cached_signal_id: crate::ast::cache::SignalCache::new(None),
+            cached_resolved_name: crate::ast::cache::NameCache::new(),
+            bound: crate::ast::binding::Bound::NO_TARGET,
+        }),
+        span,
+    )
+}
+
+/// §18.17.7: the productions with a return type that `items` use, directly
+/// or inside an `if`, `case`, `repeat` or `rand join`, in order.
+fn rs_value_refs<'a>(prods: &ProdMap, items: &'a [RsProd], out: &mut Vec<&'a str>) {
+    let alt_refs = |alt: &'a RsAlt, out: &mut Vec<&'a str>| {
+        for (seq, _) in &alt.alts {
+            rs_value_refs(prods, &seq.items, out);
+        }
+    };
+    for item in items {
+        match item {
+            RsProd::Ref(name, _) => {
+                if prods.get(name).is_some_and(|p| p.2.is_some()) && !out.contains(&name.as_str()) {
+                    out.push(name);
+                }
+            }
+            RsProd::If(_, t, e) => {
+                alt_refs(t, out);
+                if let Some(e) = e {
+                    alt_refs(e, out);
+                }
+            }
+            RsProd::Case(_, arms, d) => {
+                for (_, a) in arms {
+                    alt_refs(a, out);
+                }
+                if let Some(d) = d {
+                    alt_refs(d, out);
+                }
+            }
+            RsProd::Repeat(_, a) => alt_refs(a, out),
+            RsProd::RandJoin(ps) => rs_value_refs(prods, ps, out),
+            _ => {}
+        }
+    }
+}
 
 fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut u32, span: crate::ast::Span) -> Statement {
     // §18.17.1: one alternative is chosen at RUNTIME, weighted by its `:= w`
@@ -2853,11 +2943,35 @@ fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut u32, span: crate::ast::S
 }
 
 fn expand_seq(prods: &ProdMap, seq: &RsSeq, depth: &mut u32, span: crate::ast::Span) -> Statement {
-    let stmts: Vec<Statement> = seq
-        .items
+    // §18.17.7: the value of each production with a return type that this
+    // rule uses lives in a variable named after it, which the production's
+    // `return expr;` sets and the rule's code blocks read.
+    let mut values = Vec::new();
+    rs_value_refs(prods, &seq.items, &mut values);
+    let mut stmts: Vec<Statement> = values
         .iter()
-        .map(|p| expand_prod(prods, p, depth, span))
+        .filter_map(|name| {
+            let dt = prods.get(*name)?.2.clone()?;
+            Some(Statement::new(
+                StatementKind::VarDecl {
+                    data_type: dt,
+                    lifetime: Some(Lifetime::Automatic),
+                    declarators: vec![VarDeclarator {
+                        decl: crate::ast::binding::Bound::UNSET,
+                        name: crate::ast::Identifier {
+                            name: (*name).to_string(),
+                            span,
+                        },
+                        dimensions: Vec::new(),
+                        init: None,
+                        span,
+                    }],
+                },
+                span,
+            ))
+        })
         .collect();
+    stmts.extend(seq.items.iter().map(|p| expand_prod(prods, p, depth, span)));
     Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span)
 }
 
@@ -2869,7 +2983,7 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
         RsProd::Block(s) => s.clone(),
         RsProd::Ref(name, args) => {
             let body = expand_rs_ref(prods, name, depth, span);
-            let params = prods.get(name).map(|(p, _)| p.clone()).unwrap_or_default();
+            let params = prods.get(name).map(|(p, _, _)| p.clone()).unwrap_or_default();
             if params.is_empty() && args.is_empty() {
                 return body;
             }
@@ -2984,7 +3098,7 @@ fn expand_rs_ref(
     if *depth > 64 {
         return Statement::new(StatementKind::Null, span);
     }
-    if let Some((_params, alt)) = prods.get(name) {
+    if let Some((_params, alt, _)) = prods.get(name) {
         *depth += 1;
         let s = expand_alt(prods, alt, depth, span);
         *depth -= 1;

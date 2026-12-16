@@ -417,7 +417,9 @@ pub use value::Value;
 ///         and package or unit typedefs fold constants at their declared width (§6.20.2, §23.5).
 ///         v0x8d: packed-struct constant-function patterns and instance clockvar names
 ///         keep their declaration context (§10.9.2, §13.4.3, §14.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8d";
+///         v0x90: a typed randsequence production keeps its value: `return expr;`
+///         assigns a production-local value variable and leaves the production (§18.17.7).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x90";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
