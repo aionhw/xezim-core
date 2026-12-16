@@ -1751,7 +1751,7 @@ fn the_audit_marks_callees_and_the_assign_and_port_positions() {
 }
 
 #[test]
-fn a_randsequence_production_value_has_no_target() {
+fn a_randsequence_production_value_has_a_local_result_slot() {
     // §18.17.7: a code block reads each production of its rule as a
     // variable. A production of another rule is not one.
     let src = "module top; int n, k;
@@ -1763,8 +1763,12 @@ fn a_randsequence_production_value_has_no_target() {
         endsequence
       endmodule";
     let l = audit(src);
-    assert_eq!(why(at(&l, "r1", 0)), Hide::Qualified);
-    assert_eq!(why(at(&l, "r2", 0)), Hide::Qualified);
+    // Each generated store binds to an automatic result slot. The source
+    // reference denotes that production's value without an outer target.
+    for name in ["r1", "r2"] {
+        assert_eq!(why(at(&l, name, 0)), Hide::Local);
+        assert_eq!(why(at(&l, name, 1)), Hide::Qualified);
+    }
     assert_eq!(at(&l, "r3", 0).outcome, Outcome::Upward);
     assert_eq!(at(&l, "k", 0).binding, "Decl(top, Data)");
 }
