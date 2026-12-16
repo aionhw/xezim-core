@@ -797,6 +797,17 @@ impl<'a> Parser<'a> {
                 // legacy skip path for forms we don't recognise.
                 let mut clock_signal_id: Option<crate::ast::Identifier> = None;
                 let mut clock_edge: Option<crate::ast::stmt::Edge> = None;
+                // §16.14.6 b): the whole clocking event, which every property
+                // and sequence declared in the block takes as its leading
+                // clock. Read ahead, then read again by the capture below.
+                let mut cb_events: Vec<crate::ast::stmt::EventExpr> = Vec::new();
+                if self.at(TokenKind::At) {
+                    let (save_pos, save_diag) = (self.pos, self.diagnostics.len());
+                    self.bump();
+                    cb_events = self.parse_sva_clock_event();
+                    self.pos = save_pos;
+                    self.diagnostics.truncate(save_diag);
+                }
                 if self.at(TokenKind::At) {
                     self.bump();
                     if self.at(TokenKind::LParen) {
@@ -836,6 +847,7 @@ impl<'a> Parser<'a> {
                 let mut default_input_skew: Option<crate::ast::expr::Expression> = None;
                 let mut default_output_skew: Option<crate::ast::expr::Expression> = None;
                 let mut default_output_edge: Option<crate::ast::stmt::Edge> = None;
+                let mut declared: Vec<ModuleItem> = Vec::new();
                 while !self.at(TokenKind::KwEndclocking) && !self.at(TokenKind::Eof) {
                     // `default input #d output #d;` (§14.4) — capture the skew
                     // expressions; anything unrecognized is skipped to the `;`
@@ -927,6 +939,12 @@ impl<'a> Parser<'a> {
                                 self.bump();
                             }
                         }
+                        // §14.3 clocking_item: an assertion_item_declaration.
+                        TokenKind::KwProperty | TokenKind::KwSequence => {
+                            if let Some(item) = self.parse_module_item() {
+                                declared.push(item);
+                            }
+                        }
                         _ => {
                             self.bump();
                         }
@@ -942,6 +960,7 @@ impl<'a> Parser<'a> {
                     name: "default".to_string(),
                     span: self.span_from(start),
                 });
+                self.hoist_clocking_block_declarations(&id.name, &cb_events, declared);
                 Some(ModuleItem::ClockingDeclaration(Box::new(ClockingDeclaration {
                     name: id,
                     clock_signal: clock_signal_id,
@@ -1607,6 +1626,47 @@ impl<'a> Parser<'a> {
             resolver_scopes,
             resolver,
             span: self.span_from(start),
+        }
+    }
+
+    /// §14.3, §16.14.6 b): the sequences and properties declared in clocking
+    /// block `cb` join the enclosing scope as `cb::name`, the key a reference
+    /// `cb.name` looks up, each clocked by the block's event.
+    fn hoist_clocking_block_declarations(
+        &mut self,
+        cb: &str,
+        events: &[crate::ast::stmt::EventExpr],
+        declared: Vec<ModuleItem>,
+    ) {
+        let clocked = |body: &mut Option<Expression>| {
+            if let Some(b) = body.take() {
+                let span = b.span;
+                *body = Some(if events.is_empty() || matches!(b.kind, ExprKind::SvaClocked { .. }) {
+                    b
+                } else {
+                    Expression::new(
+                        ExprKind::SvaClocked {
+                            events: events.to_vec(),
+                            body: Box::new(b),
+                        },
+                        span,
+                    )
+                });
+            }
+        };
+        for mut item in declared {
+            match &mut item {
+                ModuleItem::PropertyDeclaration(p) => {
+                    p.name.name = format!("{cb}::{}", p.name.name);
+                    clocked(&mut p.body);
+                }
+                ModuleItem::SequenceDeclaration(sq) => {
+                    sq.name.name = format!("{cb}::{}", sq.name.name);
+                    clocked(&mut sq.body);
+                }
+                _ => continue,
+            }
+            self.pending_module_items.push(item);
         }
     }
 }
