@@ -344,6 +344,9 @@ fn resolve_typedef_alias<'a>(
                 && elab.packages.contains(&scope.name)
                 && !name.has_specialized_scope()
                 && let Some(target) = elab.typedef_types.get(&name.qualified())
+                // A forward class declaration occupies the typedef table
+                // with a void placeholder. Keep the class reference.
+                && !matches!(target, DataType::Void(_))
             {
                 dt = target;
                 continue;
