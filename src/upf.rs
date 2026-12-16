@@ -676,8 +676,12 @@ fn parse_upf_file(
                         if let Some(v) = a.opts.get("applies_to") {
                             st.applies_to = Some(v.clone());
                         }
-                        if !elements.is_empty() {
-                            st.elements = elements;
+                        // IEEE 1801 §6.41 example c): with -update, -elements
+                        // adds to the strategy; it does not replace it.
+                        for e in elements {
+                            if !st.elements.contains(&e) {
+                                st.elements.push(e);
+                            }
                         }
                         if let Some(v) = a.opts.get("clamp_value") {
                             st.clamp = v.clone();
@@ -2278,6 +2282,47 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
         assert!(
             glue.items.contains("always @(dut.iso) begin"),
             "the always block must remain for later changes:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.41 example c): `set_isolation -update -elements` adds
+    /// elements to the strategy; it must not replace the earlier set.
+    #[test]
+    fn isolation_update_elements_are_additive() {
+        let design = "
+module dut(input logic iso, output logic a, output logic b);
+  assign a = 1'b1;
+  assign b = 1'b1;
+endmodule
+module tb;
+  logic iso = 1'b1;
+  logic a, b;
+  dut u(.iso(iso), .a(a), .b(b));
+endmodule
+";
+        let upf = "
+set_design_top tb
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {u}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -elements {u/a} -clamp_value 0 -isolation_signal iso -isolation_sense high
+set_isolation iso0 -domain PD -update -elements {u/b}
+";
+        let glue = glue_for(design, "tb", upf, None);
+        assert!(
+            glue.items.contains("force a = '0;"),
+            "-update must keep the original element (a):\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force b = '0;"),
+            "-update must add the new element (b):\n{}",
             glue.items
         );
     }
