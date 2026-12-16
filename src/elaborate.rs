@@ -33,7 +33,7 @@ mod net_drivers;
 use net_drivers::{cont_assign_has_own_delay, cont_assign_net_span, fixed_net_cell};
 pub use net_drivers::{
     apply_alias_overlays, apply_net_delays, continuous_assign_delay_select, resolve_bidirectional_switches,
-    resolve_multi_driver_nets, unify_alias_nets,
+    resolve_multi_driver_nets, stage_delayed_sdf_inputs, unify_alias_nets,
 };
 mod param_prefix_index;
 mod param_scope;
@@ -68,6 +68,7 @@ mod defparams;
 mod delays;
 mod dpi_covergroups;
 mod driver_conflicts;
+pub(crate) use driver_conflicts::validate_inlined_procedural_drivers;
 mod enums;
 mod expr_rewrite;
 mod fork_checks;
@@ -2907,6 +2908,10 @@ pub struct ElaboratedModule {
     /// pre-scaled to this unit at elaboration; the simulator counts ticks of it.
     #[serde(default = "default_tick_s")]
     pub tick_s: f64,
+    /// Default structural-delay mode carried by a user-written artifact.
+    pub artifact_delay_mode: Option<u8>,
+    /// Whether the compile command disabled specify paths and checks.
+    pub artifact_nospecify: bool,
     pub signals: SharedNameMap<Signal>,
     /// Transient elaboration bookkeeping (not serialized): names that already
     /// received a type-bearing declaration, mapped to whether that type was
@@ -3822,6 +3827,8 @@ impl ElaboratedModule {
             default_net_type: Some(NetType::Wire),
             default_net_types: HashMap::default(),
             tick_s: default_tick_s(),
+            artifact_delay_mode: None,
+            artifact_nospecify: false,
             signals: SharedNameMap::default(),
             typed_decls: HashMap::default(),
             completed_ports: HashSet::default(),

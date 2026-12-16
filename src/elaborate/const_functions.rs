@@ -1934,6 +1934,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// §26.3: an unqualified nested call starts in the function's package.
+pub(super) fn const_fn_lexical_key(name: &str) -> Option<String> {
+    CONST_FN_PACKAGE.with(|c| {
+        c.borrow().as_ref().map(|pkg| format!("{pkg}::{name}"))
+    })
+}
+
 /// The package that declares `fd`, found through its qualified registration
 /// (`pkg::f`), so a module function that happens to share a package
 /// function's name is not attributed to the package.
@@ -2392,6 +2399,7 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                     return None;
                 }
             };
+            let scoped_key = scoped_key.or_else(|| const_fn_lexical_key(&fname));
             // §13.4.3: a call the instance declares at its own scope is that
             // declaration, not whichever same-named function registered
             // first design-wide (`calcBaseAddrs` in verilog-axi's

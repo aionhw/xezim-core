@@ -23,6 +23,63 @@ use super::*;
 /// target, a UDP, a vector net) the drivers are moved onto a hidden
 /// driver-side net `<net>$netdrv` of the same kind, and the net follows it
 /// through delayed continuous assignments — one, or one per bit of a
+/// §10.3.3, §32.4.4: keep each explicitly delayed vector input connection
+/// ahead of potential per-bit SDF interconnect delays. The simulator can
+/// annotate the receiver at run time, after its combinational plan is built.
+pub fn stage_delayed_sdf_inputs(elab: &mut ElaboratedModule) {
+    let is_receiver = |elab: &ElaboratedModule, name: &str| {
+        elab.signals.get(name).is_some_and(|signal| {
+            signal.width > 1
+                && matches!(signal.direction, Some(PortDirection::Input | PortDirection::Inout))
+        })
+    };
+    let pending = std::mem::take(&mut elab.pending_cont_assign);
+    for recipe in pending {
+        if recipe.extras.as_deref().is_some_and(|extra| {
+            extra.delay_source.is_some() || extra.delay_fall_source.is_some() || extra.delay_off_source.is_some()
+        }) && ident_flat_name(&recipe.materialize_lhs())
+                .is_some_and(|name| is_receiver(elab, &name))
+        {
+            elab.continuous_assigns.push(recipe.materialize(&elab.parameters));
+        } else {
+            elab.pending_cont_assign.push(recipe);
+        }
+    }
+    let mut stages = Vec::new();
+    for (index, ca) in elab.continuous_assigns.iter_mut().enumerate() {
+        if !cont_assign_has_own_delay(ca) && ca.delay_exprs().is_none() {
+            continue;
+        }
+        let Some(receiver) = ca.lhs_ident_name().map(|name| name.into_owned()) else {
+            continue;
+        };
+        let Some(signal) = elab.signals.get(&receiver).filter(|signal| {
+            signal.width > 1
+                && matches!(signal.direction, Some(PortDirection::Input | PortDirection::Inout))
+        }) else {
+            continue;
+        };
+        // Distinct from names used by elaboration's net-delay and driver stages.
+        let driver = format!("{receiver}$sdf_driver{index}");
+        let mut new_signal = signal.clone();
+        new_signal.name = driver.clone().into();
+        new_signal.direction = None;
+        let lhs = &mut ca.make_full_mut().lhs;
+        let span = lhs.span;
+        *lhs = make_ident_expr(&driver);
+        lhs.span = span;
+        stages.push((receiver, driver, new_signal));
+    }
+    for (receiver, driver, signal) in stages {
+        elab.signals.insert(driver.clone(), signal);
+        elab.nets.insert(driver.clone());
+        elab.continuous_assigns.push(ContinuousAssignment::plain(
+            make_ident_expr(&receiver),
+            make_ident_expr(&driver),
+        ));
+    }
+}
+
 /// §10.11 bit-overlay (constant_select / concatenation) net aliases.
 ///
 /// Each alias statement overlays a flat W-bit integer across every operand's
@@ -38,6 +95,21 @@ pub fn apply_alias_overlays(elab: &mut ElaboratedModule) {
         return;
     }
     let groups = std::mem::take(&mut elab.alias_slice_groups);
+    // Child drivers normally remain recipes until simulator initialization.
+    // Only the drivers that touch participating nets need to be expanded.
+    let alias_nets: HashSet<&str> = groups.iter()
+        .flat_map(|group| group.operands.iter().flatten().map(|(name, _, _)| name.as_str()))
+        .collect();
+    for pending in std::mem::take(&mut elab.pending_cont_assign) {
+        let lhs = pending.materialize_lhs();
+        let mut targets = Vec::new();
+        lvalue_nets(&lhs, &|name| alias_nets.contains(name), &mut targets);
+        if targets.is_empty() {
+            elab.pending_cont_assign.push(pending);
+        } else {
+            elab.continuous_assigns.push(pending.materialize(&elab.parameters));
+        }
+    }
 
     // Union-find over concrete (net, bit) slots. Within a statement, every
     // slot at overlay bit k (0 = overlay LSB) is the same wire. Across
@@ -111,11 +183,10 @@ pub fn apply_alias_overlays(elab: &mut ElaboratedModule) {
 
     // Canonical cell name per component representative, and (net, bit) ->
     // (cell, 0) for every aliased bit.
-    let mut canon_of: std::collections::HashMap<(String, i64), String> =
-        std::collections::HashMap::new();
+    let mut canon_of: HashMap<(String, i64), String> = HashMap::default();
     let mut bit_alias: std::collections::HashMap<(String, i64), (String, i64)> =
         std::collections::HashMap::new();
-    let mut participating: std::collections::HashSet<String> = Default::default();
+    let mut participating: HashSet<String> = HashSet::default();
     let mut next_canon = 0usize;
     for group in &groups {
         for op in &group.operands {
@@ -142,6 +213,9 @@ pub fn apply_alias_overlays(elab: &mut ElaboratedModule) {
                             },
                         );
                         elab.nets.insert(c.clone());
+                        if let Some(kind) = elab.resolved_net_kinds.get(base).cloned() {
+                            elab.resolved_net_kinds.insert(c.clone(), kind);
+                        }
                         canon_of.insert(r, c.clone());
                         c
                     };
@@ -160,7 +234,7 @@ pub fn apply_alias_overlays(elab: &mut ElaboratedModule) {
 /// continuous-assignment driver of a participating net bit to its cell.
 fn apply_alias_overlay_to_nets(
     elab: &mut ElaboratedModule,
-    participating: &std::collections::HashSet<String>,
+    participating: &HashSet<String>,
     bit_alias: &std::collections::HashMap<(String, i64), (String, i64)>,
 ) {
     // Non-aliased net bit k -> its own 1-bit cell `{net}$al${k}`.
@@ -189,6 +263,9 @@ fn apply_alias_overlay_to_nets(
                 },
             );
             elab.nets.insert(cell.clone());
+            if let Some(kind) = elab.resolved_net_kinds.get(net).cloned() {
+                elab.resolved_net_kinds.insert(cell.clone(), kind);
+            }
             own_bit.insert((net.clone(), key), cell);
         }
     }
@@ -218,7 +295,10 @@ fn apply_alias_overlay_to_nets(
     let reassembly_cas = elab.continuous_assigns[orig_len..].to_vec();
     let mut new_cas: Vec<ContinuousAssignment> = Vec::new();
     for i in 0..orig_len {
-        let ca = elab.continuous_assigns[i].clone();
+        let mut ca = elab.continuous_assigns[i].clone();
+        if ca.lhs_ident_name().is_some_and(|name| participating.contains(name.as_ref())) {
+            ca.make_full_mut();
+        }
         if let ContinuousAssignment::Full(f) = &ca {
             let Some(parts) =
                 split_lvalue_bits(elab, &f.lhs, participating, bit_alias, &own_bit)
@@ -229,7 +309,7 @@ fn apply_alias_overlay_to_nets(
             for part in parts {
                 let rhs = bit_of_expr(&f.rhs, part.bit_idx, part.total);
                 new_cas.push(ContinuousAssignment::with_same_metadata(
-                    make_bit_sel_lvalue(&part.cell, part.cell_bit),
+                    part.lhs,
                     rhs,
                     &ca,
                 ));
@@ -270,9 +350,14 @@ fn bit_of_expr(e: &Expression, j: u32, total: u32) -> Expression {
     if total == 1 && j == 0 {
         return e.clone();
     }
+    let sized = make_syscall(
+        "$__xz_size_cast",
+        vec![make_udp_int_expr(total as i64), e.clone()],
+        e.span,
+    );
     Expression::new(
         ExprKind::Index {
-            expr: Box::new(e.clone()),
+            expr: Box::new(sized),
             index: Box::new(make_udp_int_expr(j as i64)),
         },
         e.span,
@@ -281,8 +366,7 @@ fn bit_of_expr(e: &Expression, j: u32, total: u32) -> Expression {
 
 /// One per-bit write of a contact assignment lvalue.
 struct WriteBit {
-    cell: String,
-    cell_bit: i64,
+    lhs: Expression,
     bit_idx: u32,
     total: u32,
 }
@@ -290,7 +374,7 @@ struct WriteBit {
 fn split_lvalue_bits(
     elab: &ElaboratedModule,
     lhs: &Expression,
-    participating: &std::collections::HashSet<String>,
+    participating: &HashSet<String>,
     bit_alias: &std::collections::HashMap<(String, i64), (String, i64)>,
     own_bit: &std::collections::HashMap<(String, i64), String>,
 ) -> Option<Vec<WriteBit>> {
@@ -302,22 +386,16 @@ fn split_lvalue_bits(
     }
     let mut out = Vec::with_capacity(total as usize);
     for (p, (net, k)) in bits.into_iter().enumerate() {
-        let src_bit = (total - 1 - p as u32) as u64;
-        if let Some((c, b)) = bit_alias.get(&(net.clone(), k)) {
-            out.push(WriteBit {
-                cell: c.clone(),
-                cell_bit: *b,
-                bit_idx: src_bit as u32,
-                total,
-            });
-        } else if let Some(cell) = own_bit.get(&(net, k)) {
-            out.push(WriteBit {
-                cell: cell.clone(),
-                cell_bit: 0,
-                bit_idx: src_bit as u32,
-                total,
-            });
-        }
+        let src_bit = total - 1 - p as u32;
+        let lhs = if let Some((cell, bit)) = bit_alias.get(&(net.clone(), k)) {
+            make_bit_sel_lvalue(cell, *bit)
+        } else if let Some(cell) = own_bit.get(&(net.clone(), k)) {
+            make_ident_expr(cell)
+        } else {
+            let label = alias_packed_label(elab, &net, k);
+            make_bit_sel_lvalue(&net, label)
+        };
+        out.push(WriteBit { lhs, bit_idx: src_bit, total });
     }
     (!out.is_empty()).then_some(out)
 }
@@ -357,7 +435,8 @@ fn collect_lvalue_bits(
         ExprKind::Index { expr: base, index } => {
             let k = const_eval_i64_with_params(index, Some(&elab.parameters))?;
             let (name, _w) = packed_select_base(elab, base)?;
-            out.push((name, k));
+            let bit = alias_packed_offset(elab, &name, k);
+            out.push((name, bit));
             Some(())
         }
         ExprKind::RangeSelect {
@@ -375,8 +454,10 @@ fn collect_lvalue_bits(
                 _ => return None,
             };
             let (name, _w) = packed_select_base(elab, base)?;
-            for k in (lo..=hi).rev() {
-                out.push((name.clone(), k));
+            let a = alias_packed_offset(elab, &name, lo);
+            let b = alias_packed_offset(elab, &name, hi);
+            for bit in (a.min(b)..=a.max(b)).rev() {
+                out.push((name.clone(), bit));
             }
             Some(())
         }
@@ -597,7 +678,14 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
         // instead and let the runtime's element path apply it (the same path
         // a `#d` on `assign w[i] = e` already takes). A driver that targets
         // the whole array (`assign w = {…}`) is also delayed here.
-        if elab.unpacked_decl_dims.get_shared(&net).is_some() {
+        let unpacked = elab.unpacked_decl_dims.get_shared(&net).is_some();
+        let array_stage = unpacked
+            && elab.arrays.contains_key(&net)
+            && drivers[&net]
+                .iter()
+                .any(|&i| cont_assign_has_own_delay(&elab.continuous_assigns[i])
+                    || elab.continuous_assigns[i].delay_exprs().is_some());
+        if unpacked && !array_stage {
             if gate_staged.contains(&net) || drivers.get(&net).is_some_and(|v| !v.is_empty()) {
                 for &i in drivers.get(&net).map(Vec::as_slice).unwrap_or(&[]) {
                     let ca = &mut elab.continuous_assigns[i];
@@ -653,6 +741,9 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
         if let Some(dims) = elab.unpacked_decl_dims.get_shared(&net).cloned() {
             elab.unpacked_decl_dims.insert(drv.clone(), dims);
         }
+        if array_stage {
+            elab.arrays.insert(drv.clone(), elab.arrays[&net]);
+        }
         if elab.descending_arrays.contains(&net) {
             elab.descending_arrays.insert(drv.clone());
         }
@@ -693,6 +784,24 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
         }
         for u in elab.udp_instances.iter_mut() {
             retarget_lvalue_net(&mut u.output, &net, &drv);
+        }
+        if array_stage {
+            let (lo, hi, elem_width) = elab.arrays[&net];
+            for i in lo.min(hi)..=lo.max(hi) {
+                elab.continuous_assigns.push(ContinuousAssignment::with_extras(
+                    make_bit_sel_lvalue(&net, i),
+                    make_bit_sel_idx(&drv, i),
+                    rise,
+                    false,
+                    fall,
+                    off,
+                    None,
+                    delay_exprs.clone(),
+                    Some((0, elem_width, false)),
+                    None,
+                ));
+            }
+            continue;
         }
         if !per_bit {
             elab.continuous_assigns.push(ContinuousAssignment::with_extras(

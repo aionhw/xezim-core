@@ -422,7 +422,8 @@ pub use value::Value;
 ///         v0x8f: `$global_clock` in an event expression resolves to the event of the
 ///         design element's global clocking (§14.14).
 ///         v0x90: preserve nettype element drivers, typed patterns and structured-process checks.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x90";
+///         v0x91: retain structural timing options for user-written artifacts.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x91";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -1728,6 +1729,7 @@ fn parse_and_elaborate_multi_traced(
         crate::hasher::HashMap::default();
     let mut pp = new_design_preprocessor(include_dirs, defines);
     let mut duplicate_definitions = duplicate_definitions::DuplicateDefinitions::default();
+    let mut externs = sv_parser::parse::ExternDesignHeaders::default();
 
     for i in 0..file_count {
         let source_bytes = sources
@@ -1810,7 +1812,7 @@ fn parse_and_elaborate_multi_traced(
             ],
         );
         let mut parser = sv_parser::parse::Parser::new(tokens);
-        let mut source_ast = parser.parse_source_text();
+        let mut source_ast = parser.parse_source_text_with_externs(&mut externs);
         let diags = parser.diagnostics().to_vec();
         drop(parser);
 
@@ -4618,6 +4620,7 @@ fn parse_and_elaborate(
             }
         }
     }
+    elaborate::validate_inlined_procedural_drivers(&elab)?;
     elab_phase("inline instantiations", &mut phase_t);
     // §26.3: a bare `$unit` enum member that a package also declares reads
     // the `$unit` value at run time, not the last package registered.

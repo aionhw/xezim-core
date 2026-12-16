@@ -121,12 +121,12 @@ fn lvalue_write_spans(
             }
         }
         ExprKind::Ident(_) => {
-            if let Some(n) = simple_lhs_name(lv) {
+            if let Some(n) = ident_flat_name(lv) {
                 out.push((n, None));
             }
         }
         ExprKind::Index { expr, index } => {
-            if let Some(n) = simple_lhs_name(expr).filter(|n| plain_vector(n)) {
+            if let Some(n) = ident_flat_name(expr).filter(|n| plain_vector(n)) {
                 if let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters)) {
                     out.push((n, Some((i, i))));
                 } else {
@@ -142,7 +142,7 @@ fn lvalue_write_spans(
             // continuous/procedural writes of the same element conflict but
             // writes of disjoint elements do not. Overlap is judged on the
             // LSB offset of the element within the array's packed layout.
-            if let Some(n) = simple_lhs_name(expr) {
+            if let Some(n) = ident_flat_name(expr) {
                 if let Some(&(lo, hi, width)) = elab.arrays.get(&n)
                     && let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters))
                 {
@@ -161,7 +161,7 @@ fn lvalue_write_spans(
             left,
             right,
         } => {
-            if let Some(n) = simple_lhs_name(expr).filter(|n| plain_vector(n)) {
+            if let Some(n) = ident_flat_name(expr).filter(|n| plain_vector(n)) {
                 let a = const_eval_i64_with_params(left, Some(&elab.parameters));
                 let b = const_eval_i64_with_params(right, Some(&elab.parameters));
                 if let (Some(a), Some(b)) = (a, b) {
@@ -183,7 +183,11 @@ fn lvalue_write_spans(
         // the parent's storage), so overlapping writes of the same member or
         // element conflict while disjoint members do not.
         ExprKind::MemberAccess { expr, member } => {
-            if let Some(base) = simple_lhs_name(expr) {
+            if let Some(name) = ident_flat_name(lv)
+                && elab.signals.contains_key(&name)
+            {
+                out.push((name, None));
+            } else if let Some(base) = ident_flat_name(expr) {
                 // Packed struct: the member's bit offset within `base`.
                 if let Some(fields) = elab.packed_struct_fields.get(&base) {
                     if let Some((_, off, width)) =
@@ -314,62 +318,11 @@ pub(super) fn validate_driver_conflicts(
     module: Definition,
     all_defs: Option<&HashMap<String, Definition>>,
 ) -> Result<(), String> {
-    // A container (unpacked array / struct) is registered in BOTH `signals`
-    // and `nets` by the flattening machinery, so `!nets.contains(n)` alone
-    // would classify a VARIABLE array/struct as a net and skip the §6.5
-    // one-driver rule that a `logic arr[0:1]` element is still subject to.
-    // A real net has a declared type that resolves to `Implicit` (the
-    // ``wire`` style); a variable (`logic`/`reg`/`bit`/...) array resolves to
-    // an `IntegerVector`/variable type and must enforce the rule.
-    let decl_type_is_net = |n: &str| -> bool {
-        // Reachable only when `nets.contains(n)` (a plain variable that never
-        // entered `nets` is handled by the `!nets` path). Classify whether a
-        // net-tracked container is a genuine NET or a §6.5 variable that the
-        // continuous-assignment machinery staged as an implicit "net"
-        // container (`create_implicit_nets`):
-        //  - a net with no recorded declared type is an implicit net -> net;
-        //  - ``wire``/„tri“ style built-in type -> net;
-        //  - a user-defined nettype declared type (`enet n;`, `lwr a[2];`)
-        //    -> net, whether genuine or staged;
-        //  - any other declared (variable) type is a net only if it was
-        //    genuinely declared as one (`wire logic wl;`) and NOT staged as
-        //    an implicit container (`logic arr[0:1]` IS staged -> variable).
-        match elab.var_decl_types.get(n) {
-            None => true,
-            Some(DataType::Implicit { .. }) => true,
-            Some(DataType::TypeReference { name, .. }) => {
-                elab.nettype_resolvers.contains_key(&name.qualified())
-            }
-            Some(_) => !elab.implicit_nets.contains(n),
-        }
-    };
     let is_var = |n: &str| {
         elab.signals.contains_key(n)
-            && (!elab.nets.contains(n) || !decl_type_is_net(n))
+            && (!elab.nets.contains(n) || !declared_driver_net(elab, n))
     };
-    // A compound driver key (`arr[2]`, `s.a`) names an element or member of a
-    // VARIABLE; its base name is the signal. A net element is still multi-
-    // drivable, so only the variable base admits the single-driver check.
-    //
-    // Written as an `fn` (not a closure) so the elided output lifetime is
-    // returned from the input `&str`, avoiding a closure-lifetime error.
-    fn compound_base(n: &str) -> &str {
-        match n.find(['[', '.']) {
-            Some(p) => &n[..p],
-            None => n,
-        }
-    }
-    // An unpacked-array variable lives in `elab.arrays`, not `elab.signals`,
-    // so a compound base that is an array is also a variable (an unpacked-
-    // array VARIABLE cannot be a net — §6.8 nets are packed), and an element
-    // of it is a single driver.
-    let is_var_any = |n: &str| {
-        let base = compound_base(n);
-        is_var(base) || elab.arrays.contains_key(base)
-    };
-    // (writer index, kind, span) per variable.
-    let mut writers: HashMap<String, Vec<(usize, WriterKind, Option<(i64, i64)>)>> =
-        HashMap::default();
+    let mut writers = DriverWriters::default();
     let mut next = 0usize;
     for ca in &elab.continuous_assigns {
         let mut spans = Vec::new();
@@ -454,50 +407,138 @@ pub(super) fn validate_driver_conflicts(
             }
         }
     }
-    let mut add_process = |stmt: &Statement, kind: WriterKind, next: &mut usize| {
-        let mut spans = Vec::new();
-        collect_stmt_write_spans(stmt, elab, &mut spans);
-        if !spans.is_empty() {
-            let mut local = HashSet::default();
-            collect_stmt_declared_names(stmt, &mut local);
-            let mut seen: HashSet<(String, Option<(i64, i64)>)> = HashSet::default();
-            for (n, sp) in spans {
-                // Driver keys may be whole variables (`arr`) or compound
-                // element/member keys (`arr[2]`, `s.a`). Accept both, but only
-                // for an underlying variable (a net element stays multi-
-                // drivable).
-                if is_var_any(&n) && !local.contains(&n) && seen.insert((n.clone(), sp)) {
-                    writers.entry(n).or_default().push((*next, kind, sp));
-                }
-            }
-        }
-        *next += 1;
-    };
     for ab in &elab.always_blocks {
-        let kind = match ab.kind {
-            AlwaysKind::AlwaysComb | AlwaysKind::AlwaysLatch => WriterKind::Comb,
-            AlwaysKind::AlwaysFf => WriterKind::Ff,
-            AlwaysKind::Always => WriterKind::Other,
-        };
-        add_process(&ab.stmt, kind, &mut next);
+        add_procedural_writer(elab, &mut writers, &ab.stmt, always_writer_kind(ab.kind), &mut next);
     }
     for ib in elab.initial_blocks.iter().chain(&elab.final_blocks) {
-        // §6.8/§10.9: a declaration initializer on an UNPACKED variable is
-        // elaborated by `module_body.rs` as a synthetic `initial` block
-        // (`a = '{...};` built with `make_ident_expr`/`Span::dummy`), because
-        // unlike a scalar there is no stored initial value to seed. Such a
-        // block is a declaration INITIALIZATION, exempt from the §9.2.2
-        // single-writer rules exactly like a scalar's stored initializer —
-        // an `always_ff`/`always_comb` may drive a variable that is also
-        // declaration-initialized (matches the reference simulator). A
-        // user-written `initial a = ...;` (real source span) is a genuine
-        // competing process and must still conflict.
-        if let Some(_) = synthetic_decl_init_name(&ib.stmt) {
-            add_process(&ib.stmt, WriterKind::Initialization, &mut next);
+        // A synthesized unpacked declaration initializer has the same
+        // single-writer exemption as a scalar declaration initializer.
+        let kind = if synthetic_decl_init_name(&ib.stmt).is_some() {
+            WriterKind::Initialization
         } else {
-            add_process(&ib.stmt, WriterKind::Other, &mut next);
+            WriterKind::Other
+        };
+        add_procedural_writer(elab, &mut writers, &ib.stmt, kind, &mut next);
+    }
+    check_driver_writers(elab, &writers)
+}
+
+type DriverWriters = HashMap<String, Vec<(usize, WriterKind, Option<(i64, i64)>)>>;
+
+fn always_writer_kind(kind: AlwaysKind) -> WriterKind {
+    match kind {
+        AlwaysKind::AlwaysComb | AlwaysKind::AlwaysLatch => WriterKind::Comb,
+        AlwaysKind::AlwaysFf => WriterKind::Ff,
+        AlwaysKind::Always => WriterKind::Other,
+    }
+}
+
+// A container (unpacked array / struct) is registered in BOTH `signals`
+// and `nets` by the flattening machinery, so `!nets.contains(n)` alone
+// would classify a VARIABLE array/struct as a net and skip the §6.5
+// one-driver rule that a `logic arr[0:1]` element is still subject to.
+// A real net has a declared type that resolves to `Implicit` (the
+// ``wire`` style); a variable (`logic`/`reg`/`bit`/...) array resolves to
+// an `IntegerVector`/variable type and must enforce the rule.
+fn declared_driver_net(elab: &ElaboratedModule, n: &str) -> bool {
+    // Reachable only when `nets.contains(n)` (a plain variable that never
+    // entered `nets` is handled by the `!nets` path). Classify whether a
+    // net-tracked container is a genuine NET or a §6.5 variable that the
+    // continuous-assignment machinery staged as an implicit "net"
+    // container (`create_implicit_nets`):
+    //  - a net with no recorded declared type is an implicit net -> net;
+    //  - ``wire``/„tri“ style built-in type -> net;
+    //  - a user-defined nettype declared type (`enet n;`, `lwr a[2];`)
+    //    -> net, whether genuine or staged;
+    //  - any other declared (variable) type is a net only if it was
+    //    genuinely declared as one (`wire logic wl;`) and NOT staged as
+    //    an implicit container (`logic arr[0:1]` IS staged -> variable).
+    match elab.var_decl_types.get(n) {
+        None => true,
+        Some(DataType::Implicit { .. }) => true,
+        Some(DataType::TypeReference { name, .. }) => {
+            elab.nettype_resolvers.contains_key(&name.qualified())
+        }
+        Some(_) => !elab.implicit_nets.contains(n),
+    }
+}
+
+
+fn add_procedural_writer(
+    elab: &ElaboratedModule,
+    writers: &mut DriverWriters,
+    stmt: &Statement,
+    kind: WriterKind,
+    next: &mut usize,
+) {
+    let mut spans = Vec::new();
+    collect_stmt_write_spans(stmt, elab, &mut spans);
+    if !spans.is_empty() {
+        let mut locally_declared = HashSet::default();
+        collect_stmt_declared_names(stmt, &mut locally_declared);
+        let mut seen = HashSet::default();
+        for (name, span) in spans {
+            // A dotted or indexed generate name may itself be a signal. If
+            // it denotes a member or an element, test its declared base.
+            let mut base = name.as_str();
+            let is_variable = loop {
+                if elab.arrays.contains_key(base) {
+                    break true;
+                }
+                if elab.signals.contains_key(base) {
+                    break !elab.nets.contains(base) || !declared_driver_net(elab, base);
+                }
+                let Some(end) = base.rfind(['[', '.']) else { break false; };
+                base = &base[..end];
+            };
+            if is_variable && !locally_declared.contains(&name) && seen.insert((name.clone(), span)) {
+                writers.entry(name).or_default().push((*next, kind, span));
+            }
         }
     }
+    *next += 1;
+}
+
+/// §9.2.2: instantiated processes have been rewritten by this point.
+pub(crate) fn validate_inlined_procedural_drivers(elab: &ElaboratedModule) -> Result<(), String> {
+    let exclusive = |kind| matches!(kind, AlwaysKind::AlwaysComb | AlwaysKind::AlwaysLatch | AlwaysKind::AlwaysFf);
+    let mut scopes: HashSet<&str> = elab.pending_always.iter()
+        .filter(|p| exclusive(p.kind))
+        .map(|p| p.ctx.prefix.trim_end_matches('.'))
+        .collect();
+    scopes.extend(elab.always_blocks.iter()
+        .filter(|p| !p.scope.is_empty() && exclusive(p.kind))
+        .map(|p| p.scope.as_str()));
+    if scopes.is_empty() {
+        return Ok(());
+    }
+
+    let mut writers = DriverWriters::default();
+    let mut next = 0;
+    for p in &elab.pending_always {
+        if scopes.contains(p.ctx.prefix.trim_end_matches('.')) {
+            add_procedural_writer(elab, &mut writers, &p.materialize_ref().stmt, always_writer_kind(p.kind), &mut next);
+        }
+    }
+    for p in &elab.pending_initial {
+        if scopes.contains(p.ctx.prefix.trim_end_matches('.')) {
+            add_procedural_writer(elab, &mut writers, &p.materialize_ref().stmt, WriterKind::Other, &mut next);
+        }
+    }
+    for p in &elab.always_blocks {
+        if scopes.contains(p.scope.as_str()) {
+            add_procedural_writer(elab, &mut writers, &p.stmt, always_writer_kind(p.kind), &mut next);
+        }
+    }
+    for p in elab.initial_blocks.iter().chain(&elab.final_blocks) {
+        if scopes.contains(p.scope.as_str()) && synthetic_decl_init_name(&p.stmt).is_none() {
+            add_procedural_writer(elab, &mut writers, &p.stmt, WriterKind::Other, &mut next);
+        }
+    }
+    check_driver_writers(elab, &writers)
+}
+
+fn check_driver_writers(elab: &ElaboratedModule, writers: &DriverWriters) -> Result<(), String> {
     let overlap = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| match (a, b) {
         (Some((al, ah)), Some((bl, bh))) => al <= bh && bl <= ah,
         _ => true,

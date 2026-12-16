@@ -25,10 +25,10 @@ pub(super) fn apply_child_alias_groups(
         let ModuleItem::AliasDecl(terms) = item else {
             continue;
         };
+        // Slices are resolved once the child's declared nets and
+        // parameter values have been registered.
         let Ok(names) = alias_term_names(terms) else {
-            return Err(
-                "alias operands must be plain nets (IEEE 1800-2017 \u{00a7}10.11)".to_string(),
-            );
+            continue;
         };
         // The child's OWN nets the statement names: they carry the instance
         // prefix (`u.x`), so the group stays inside the instance's scope.
@@ -159,18 +159,70 @@ pub(super) fn alias_term_slices(
     Ok(out)
 }
 
+/// Physical packed bit corresponding to a source-level label.
+pub(super) fn alias_packed_offset(elab: &ElaboratedModule, net: &str, label: i64) -> i64 {
+    match elab.packed_full_dims.get_shared(net).and_then(|dims| dims.first()) {
+        Some(&(left, right)) if left < right => right.saturating_sub(label),
+        Some(&(_, right)) => label.saturating_sub(right),
+        None => label,
+    }
+}
+
+pub(super) fn alias_packed_label(elab: &ElaboratedModule, net: &str, bit: i64) -> i64 {
+    match elab.packed_full_dims.get_shared(net).and_then(|dims| dims.first()) {
+        Some(&(left, right)) if left < right => right.saturating_sub(bit),
+        Some(&(_, right)) => right.saturating_add(bit),
+        None => bit,
+    }
+}
+
+pub(super) fn record_alias_slices(
+    elab: &mut ElaboratedModule,
+    terms: &[Expression],
+) -> Result<(), String> {
+    let mut operands = Vec::with_capacity(terms.len());
+    let mut bases = HashSet::default();
+    let mut width = None;
+    for term in terms {
+        let slices = alias_term_slices(elab, term).map_err(|()| {
+            "alias operands must be plain nets or constant net selects (IEEE 1800-2017 §10.11)"
+                .to_owned()
+        })?;
+        let size: u64 = slices.iter().map(|s| s.2).sum();
+        if let Some(first) = width.replace(size)
+            && first != size
+        {
+            return Err(format!(
+                "alias operands must have identical widths (one has {first} bits, another {size} bits) — IEEE 1800-2017 §10.11"
+            ));
+        }
+        for (name, _, _) in &slices {
+            if bases.contains(name) {
+                return Err(format!(
+                    "aliasing a net to itself is not allowed ('{name}') — IEEE 1800-2017 §10.11"
+                ));
+            }
+        }
+        bases.extend(slices.iter().map(|s| s.0.clone()));
+        operands.push(slices);
+    }
+    if operands.len() < 2 {
+        return Err("an alias statement requires at least two net operands (IEEE 1800-2017 §10.11)".to_owned());
+    }
+    let canon = (operands[0][0].0.clone(), operands[0][0].1);
+    elab.alias_slice_groups.push(AliasSliceGroup { operands, canon });
+    Ok(())
+}
+
 fn collect_alias_slices(
     elab: &ElaboratedModule,
     expr: &Expression,
     out: &mut Vec<(String, i64, u64)>,
 ) -> Result<(), ()> {
     match &expr.kind {
-        ExprKind::Ident(h) if h.path.iter().all(|p| p.selects.is_empty()) => {
-            // A whole net. Must be a plain, non-hierarchical net name.
-            if h.path.len() != 1 {
-                return Err(());
-            }
-            let flat = h.path[0].name.name.as_str();
+        ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+            let name = ident_flat_name(expr).ok_or(())?;
+            let flat = name.as_str();
             let width = match elab.signals.get(flat) {
                 Some(s) if s.width > 0 => s.width,
                 _ => return Err(()),
@@ -184,8 +236,9 @@ fn collect_alias_slices(
         }
         ExprKind::Index { expr: base, index } => {
             // Constant bit-select of a planar packed net: slice (net, i, 1).
-            let i = const_eval_i64_with_params(index, None).ok_or(())?;
+            let label = const_eval_i64_with_params(index, Some(&elab.parameters)).ok_or(())?;
             let (flat, width) = packed_net_base(elab, base).ok_or(())?;
+            let i = alias_packed_offset(elab, &flat, label);
             if width == 1 && i == 0 {
                 out.push((flat, 0, 1));
             } else {
@@ -203,15 +256,18 @@ fn collect_alias_slices(
             kind,
         } => {
             let (flat, width) = packed_net_base(elab, base).ok_or(())?;
-            let l = const_eval_i64_with_params(left, None).ok_or(())?;
-            let r = const_eval_i64_with_params(right, None).ok_or(())?;
+            let l = const_eval_i64_with_params(left, Some(&elab.parameters)).ok_or(())?;
+            let r = const_eval_i64_with_params(right, Some(&elab.parameters)).ok_or(())?;
             let (lo, hi) = match kind {
                 RangeKind::Constant => (l.min(r), l.max(r)),
                 RangeKind::IndexedUp if r > 0 => (l, l + r - 1),
                 RangeKind::IndexedDown if r > 0 => (l - r + 1, l),
                 _ => return Err(()),
             };
-            if lo < 0 || hi >= width as i64 || hi < lo {
+            let a = alias_packed_offset(elab, &flat, lo);
+            let b = alias_packed_offset(elab, &flat, hi);
+            let (lo, hi) = (a.min(b), a.max(b));
+            if lo < 0 || hi >= width {
                 return Err(());
             }
             out.push((flat, lo, (hi - lo + 1) as u64));
@@ -231,21 +287,14 @@ fn collect_alias_slices(
 /// packed net (not an unpacked array element, not a variable). Returns
 /// `None` when the base is not an eligible plain net.
 fn packed_net_base(elab: &ElaboratedModule, base: &Expression) -> Option<(String, i64)> {
-    let ExprKind::Ident(h) = &base.kind else {
-        return None;
-    };
-    if h.path.len() != 1 || !h.path[0].selects.is_empty() {
-        return None;
-    }
-    let flat = h.path[0].name.name.as_str();
-    let sig = elab.signals.get(flat)?;
-    if !elab.nets.contains(flat) {
+    let flat = ident_flat_name(base)?;
+    let sig = elab.signals.get(&flat)?;
+    if !elab.nets.contains(&flat) || elab.unpacked_decl_dims.get_shared(&flat).is_some()
+        || elab.packed_signal_elem_widths.contains_key(&flat)
+    {
         return None;
     }
-    if elab.arrays.contains_key(flat) {
-        return None;
-    }
-    Some((flat.to_owned(), sig.width as i64))
+    Some((flat, sig.width as i64))
 }
 
 pub(super) fn make_ident_expr(name: &str) -> Expression {

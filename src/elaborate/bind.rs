@@ -24,7 +24,7 @@ use crate::ast::types::{DataType, PackedDimension, UnpackedDimension};
 use crate::ast::{Description, Identifier, Span};
 use crate::hasher::{HashMap, HashSet};
 use crate::scope_tree::{
-    ScopeKind, ScopeTree, class_type_name, for_each_block_label, for_each_enum_member,
+    ScopeKind, ScopeTree, class_type_name, for_each_block_label, for_each_enum_member, named_ports,
 };
 
 pub fn audit_enabled() -> bool {
@@ -88,16 +88,7 @@ impl DesignNames {
                 Description::Program(m) => (&m.name, &m.ports),
                 _ => continue,
             };
-            let ports = match ports {
-                PortList::Ansi(ports) => ports.iter().map(|p| p.name.name.clone()).collect(),
-                PortList::NonAnsi(names) => names
-                    .iter()
-                    .filter(|n| !super::is_unnamed_port_placeholder(&n.name))
-                    .map(|n| n.name.clone())
-                    .collect(),
-                PortList::Empty => Vec::new(),
-            };
-            n.ports.insert(name.name.clone(), ports);
+            n.ports.insert(name.name.clone(), named_ports(ports));
         }
         n.tops.retain(|t| !instantiated.contains(t));
         for d in descs {
@@ -784,7 +775,17 @@ impl<'a> Binder<'a> {
         if !wildcard || self.tree.root == self.scope {
             return;
         }
-        let Some(ports) = self.names.ports.get(module) else {
+        // §23.4: a nested definition shadows any top-level definition of
+        // the same name and can be declared in a lexically enclosing scope.
+        let nested = std::iter::once((self.tree, self.scope))
+            .chain(self.outer.iter().rev().copied())
+            .find_map(|(tree, scope)| {
+                let decl = &tree.decls[tree.lookup(scope, module)?.0 as usize];
+                (decl.kind == crate::ast::binding::DeclKind::Module)
+                    .then(|| tree.nested_def(decl.scope, module))
+            })
+            .and_then(|def| self.others.iter().find(|tree| tree.def == def));
+        let Some(ports) = nested.map(|tree| &tree.ports).or_else(|| self.names.ports.get(module)) else {
             return;
         };
         for port in ports {

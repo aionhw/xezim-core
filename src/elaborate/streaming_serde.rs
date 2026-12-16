@@ -181,6 +181,8 @@ impl Serialize for ElaboratedModule {
             default_net_type,
             default_net_types,
             tick_s,
+            artifact_delay_mode,
+            artifact_nospecify,
             signals,
             typed_decls: _,
             completed_ports: _,
@@ -333,11 +335,13 @@ impl Serialize for ElaboratedModule {
             adopted_libs,
         } = self;
 
-        let mut st = serializer.serialize_struct("ElaboratedModule", 125)?;
+        let mut st = serializer.serialize_struct("ElaboratedModule", 127)?;
         st.serialize_field("name", name)?;
         st.serialize_field("default_net_type", default_net_type)?;
         st.serialize_field("default_net_types", default_net_types)?;
         st.serialize_field("tick_s", tick_s)?;
+        st.serialize_field("artifact_delay_mode", artifact_delay_mode)?;
+        st.serialize_field("artifact_nospecify", artifact_nospecify)?;
         st.serialize_field("signals", signals)?;
         st.serialize_field("wildcard_shadowed", wildcard_shadowed)?;
         st.serialize_field("port_order", port_order)?;

@@ -7902,6 +7902,20 @@ pub(super) fn inline_instantiation_items(
                             );
                         }
                     }
+                    if let ModuleItem::AliasDecl(terms) = sub_item
+                        && alias_term_names(terms).is_err()
+                    {
+                        let operands: Vec<_> = terms.iter().map(|term| {
+                            rewrite_expr(
+                                term,
+                                &pend_ctx.prefix,
+                                &pend_ctx.port_map,
+                                &pend_ctx.local_names,
+                                &pend_ctx.interface_map,
+                            )
+                        }).collect();
+                        record_alias_slices(elab, &operands)?;
+                    }
                     if matches!(sub_item, ModuleItem::AlwaysConstruct(_)) {
                         if let BodySource::Always(kind, stmt_rc, gen_scope) = body_src {
                             elab.pending_always.push(PendingAlways {

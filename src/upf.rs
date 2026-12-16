@@ -1632,7 +1632,11 @@ fn generate(
             continue;
         };
         let pd = format!("upf_pd__{}", mangle(&dom.name));
-        items.push_str(&format!("  wire {} = {} & {};\n", pd, sup(pw), sup(gd)));
+        items.push_str(&format!(
+            "  wire {pd} = {} & {};\n  bit {pd}__startup_done = 0;\n",
+            sup(pw),
+            sup(gd)
+        ));
         let mut dom_skip = retained.clone();
         let mut dom_exclude = Vec::new();
         for ex in &dom.exclude_elements {
@@ -1717,8 +1721,10 @@ fn generate(
             holds.push_str(&format!("        force {r} = {r};\n"));
             releases.push_str(&format!("      release {r};\n"));
         }
+        // Wait for active-region supply calls before corrupting a domain
+        // that may already power up in the first simulation slot.
         items.push_str(&format!(
-            "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else begin\n      if ($time != 0) begin\n{iso}{hold}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
+            "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else if ({pd}__startup_done) begin\n      if ($time != 0) begin\n{iso}{hold}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    #0;\n    {pd}__startup_done = 1;\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
             pd = pd, d = dom.name, rel = releases, frc = forces, iso = iso_checks.concat(), hold = holds
         ));
         report.push(format!(

@@ -214,6 +214,7 @@ pub(super) fn const_eval_user_call(
         }
         _ => return None,
     };
+    let scoped_key = scoped_key.or_else(|| const_fn_lexical_key(&fname));
     let funcs = FUNCS_TLS.with(|cell| {
         cell.borrow()
             .as_ref()

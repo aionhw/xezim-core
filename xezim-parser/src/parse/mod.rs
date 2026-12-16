@@ -36,6 +36,10 @@ struct DesignHeader {
     port_exprs: Vec<(usize, crate::ast::expr::Expression)>,
 }
 
+/// Extern design headers recorded while parsing one compilation unit.
+#[derive(Default)]
+pub struct ExternDesignHeaders(std::collections::HashMap<(String, bool), DesignHeader>);
+
 pub struct Parser<'a> {
     // §22.8 directive transitions in source order, consumed outside the grammar.
     default_net_types: Vec<(u32, Option<crate::ast::types::NetType>)>,
@@ -293,6 +297,15 @@ impl<'a> Parser<'a> {
     }
 
     /// source_text ::= { description }
+    /// Parse one source of a compilation unit, keeping preceding extern
+    /// headers visible while spans still refer to this file.
+    pub fn parse_source_text_with_externs(&mut self, externs: &mut ExternDesignHeaders) -> SourceText {
+        std::mem::swap(&mut self.extern_headers, &mut externs.0);
+        let source = self.parse_source_text();
+        std::mem::swap(&mut self.extern_headers, &mut externs.0);
+        source
+    }
+
     pub fn parse_source_text(&mut self) -> SourceText {
         let start = self.current_span().start;
         let mut descriptions = Vec::new();

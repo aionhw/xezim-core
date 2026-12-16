@@ -74,8 +74,22 @@ pub struct ScopeTree {
     pub root: ScopeId,
     pub scopes: Vec<Scope>,
     pub decls: Vec<Decl>,
+    pub(crate) ports: Vec<String>,
     /// The class a data or port declaration's type may name (§8.3).
     pub decl_types: HashMap<DeclId, String>,
+}
+
+/// Names eligible for implicit instance port connections.
+pub(crate) fn named_ports(ports: &PortList) -> Vec<String> {
+    match ports {
+        PortList::Ansi(ports) => ports.iter().map(|p| p.name.name.clone()).collect(),
+        PortList::NonAnsi(names) => names
+            .iter()
+            .filter(|n| !crate::elaborate::is_unnamed_port_placeholder(&n.name))
+            .map(|n| n.name.clone())
+            .collect(),
+        PortList::Empty => Vec::new(),
+    }
 }
 
 impl ScopeTree {
@@ -94,6 +108,7 @@ impl ScopeTree {
                 root: ScopeId(0),
                 scopes: Vec::new(),
                 decls: Vec::new(),
+                ports: named_ports(ports),
                 decl_types: HashMap::default(),
             },
             groups: 0,
