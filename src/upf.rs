@@ -861,6 +861,90 @@ fn typedef_unpacked_dims(m: &ModuleDeclaration, dt: &DataType) -> Option<Vec<Unp
     None
 }
 
+/// Resolve a typedef chain in the same module to its base data type. Used to
+/// inspect the underlying type of a declared variable (e.g. a `typedef`'d
+/// real or unpacked struct), whose declaration site only holds a
+/// `TypeReference`.
+fn typedef_base_type<'b>(m: &'b ModuleDeclaration, dt: &'b DataType) -> &'b DataType {
+    let mut cur = dt;
+    for _ in 0..8 {
+        let DataType::TypeReference { name, .. } = cur else {
+            break;
+        };
+        let Some(td) = m.items.iter().find_map(|it| match it {
+            ModuleItem::TypedefDeclaration(td) if td.name.name == name.name.name => Some(&**td),
+            _ => None,
+        }) else {
+            break;
+        };
+        cur = &td.data_type;
+    }
+    cur
+}
+
+/// IEEE 1801 §4.4: the corrupted value is the HDL's default initial value for
+/// the type. For integral / enum / packed-aggregate values that is `x`; real
+/// types are 0.0 and strings are the empty string. Event/chandle handles have
+/// no meaningful corrupted value and are excluded before this point.
+fn corrupt_force_value(m: &ModuleDeclaration, dt: &DataType) -> &'static str {
+    match typedef_base_type(m, dt) {
+        DataType::Real { .. } => "0.0",
+        DataType::Simple {
+            kind: SimpleType::String,
+            ..
+        } => "\"\"",
+        _ => "'x",
+    }
+}
+
+/// Expand an unpacked struct (`typedef struct {logic a; real r; ...} s_t; s_t s;`)
+/// into `(member path, force value)` pairs. Whole-struct `force s = 'x` does
+/// not corrupt unpacked-struct members in the simulator (they read as 0), so
+/// each leaf must be forced individually with its own default value. Returns
+/// `None` when `dt` is not an unpacked struct (packed structs are a single
+/// integral vector and are corrupted as a whole).
+fn unpacked_struct_leaves(
+    m: &ModuleDeclaration,
+    name: &str,
+    dt: &DataType,
+    depth: usize,
+) -> Option<Vec<(String, &'static str)>> {
+    if depth > 8 {
+        return None;
+    }
+    let DataType::Struct(su) = typedef_base_type(m, dt) else {
+        return None;
+    };
+    if su.packed {
+        return None;
+    }
+    let mut out = Vec::new();
+    for member in &su.members {
+        for d in &member.declarators {
+            let leaf = format!("{}.{}", name, d.name.name);
+            // A struct member may itself be an unpacked array or an unpacked
+            // struct; expand those recursively so every leaf is forced.
+            let mut dims = d.dimensions.clone();
+            if let Some(td) = typedef_unpacked_dims(m, &member.data_type) {
+                dims.extend(td);
+            }
+            let paths: Vec<String> = if dims.is_empty() {
+                vec![leaf]
+            } else {
+                unpacked_elem_names(&leaf, &dims)?
+            };
+            for p in paths {
+                if let Some(sub) = unpacked_struct_leaves(m, &p, &member.data_type, depth + 1) {
+                    out.extend(sub);
+                } else {
+                    out.push((p, corrupt_force_value(m, &member.data_type)));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 struct Design<'a> {
     modules: HashMap<String, &'a ModuleDeclaration>,
 }
@@ -1002,16 +1086,18 @@ impl<'a> Design<'a> {
         }
     }
 
-    /// Hierarchical names (relative to `prefix`) of everything in `m` that a
-    /// power-down corrupts: scalar/vector variables, nets and outputs,
-    /// unpacked-array elements, and the same inside sub-instances. Inputs are
-    /// the parent's nets and are left alone; non-integral types are skipped.
+    /// Hierarchical names (relative to `prefix`), paired with the SV force
+    /// value of their corrupted state, of everything in `m` that a power-down
+    /// corrupts: scalar/vector variables, nets and outputs, unpacked-array
+    /// elements, unpacked-struct leaves, real/string variables, and the same
+    /// inside sub-instances. Inputs are the parent's nets and are left alone;
+    /// event/chandle handles have no corrupted value and are skipped.
     fn corruptible(
         &self,
         m: &'a ModuleDeclaration,
         prefix: &str,
         skip: &[String],
-        out: &mut Vec<String>,
+        out: &mut Vec<(String, String)>,
         depth: usize,
     ) {
         if depth > 32 || skip.iter().any(|s| s == prefix) {
@@ -1020,23 +1106,17 @@ impl<'a> Design<'a> {
         let inputs = Self::input_ports(m);
         let ok_type = |dt: &DataType| {
             !matches!(
-                dt,
-                DataType::Real { .. }
-                    | DataType::Simple {
-                        kind: SimpleType::String,
-                        ..
-                    }
-                    | DataType::Simple {
-                        kind: SimpleType::Event,
-                        ..
-                    }
-                    | DataType::Simple {
-                        kind: SimpleType::Chandle,
-                        ..
-                    }
+                typedef_base_type(m, dt),
+                DataType::Simple {
+                    kind: SimpleType::Event,
+                    ..
+                } | DataType::Simple {
+                    kind: SimpleType::Chandle,
+                    ..
+                }
             )
         };
-        let push = |name: &str, out: &mut Vec<String>| {
+        let push = |name: &str, value: &str, out: &mut Vec<(String, String)>| {
             if !inputs.iter().any(|i| i == name) {
                 let full = Self::child_path(prefix, name);
                 // IEEE 1801 §6.48: skip individual retained variables/signals as
@@ -1048,27 +1128,45 @@ impl<'a> Design<'a> {
                             && full.starts_with(s.as_str())
                             && matches!(full.as_bytes()[s.len()], b'.' | b'['))
                 });
-                if !skipped && !out.contains(&full) {
-                    out.push(full);
+                if !skipped && !out.iter().any(|(p, _)| p == &full) {
+                    out.push((full, value.to_string()));
                 }
             }
         };
         // A declaration is corrupted element-wise when it is an unpacked
         // array: the corrupt value of an array is an array of X (IEEE 1801
         // §4.4 / §9.8 default-initial-value rule). Dimensions may live on the
-        // declarator or come from a typedef'd array type.
-        let push_decl = |name: &str, dims: &[UnpackedDimension], dt: Option<&DataType>, out: &mut Vec<String>| {
+        // declarator or come from a typedef'd array type. unpacked structs are
+        // expanded to leaves because whole-aggregate force does not corrupt
+        // their members. Every leaf carries its own default force value.
+        let push_decl = |name: &str, dims: &[UnpackedDimension], dt: Option<&DataType>, out: &mut Vec<(String, String)>| {
             let mut all: Vec<UnpackedDimension> = dims.to_vec();
             if let Some(td) = dt.and_then(|d| typedef_unpacked_dims(m, d)) {
                 all.extend(td);
             }
             if all.is_empty() {
-                push(name, out);
+                if let Some(d) = dt {
+                    if let Some(leaves) = unpacked_struct_leaves(m, name, d, 0) {
+                        for (p, v) in leaves {
+                            push(&p, v, out);
+                        }
+                        return;
+                    }
+                }
+                push(name, dt.map(|d| corrupt_force_value(m, d)).unwrap_or("'x"), out);
                 return;
             }
             if let Some(elems) = unpacked_elem_names(name, &all) {
                 for e in elems {
-                    push(&e, out);
+                    if let Some(d) = dt {
+                        if let Some(leaves) = unpacked_struct_leaves(m, &e, d, 0) {
+                            for (p, v) in leaves {
+                                push(&p, v, out);
+                            }
+                            continue;
+                        }
+                    }
+                    push(&e, dt.map(|d| corrupt_force_value(m, d)).unwrap_or("'x"), out);
                 }
             }
         };
@@ -1100,8 +1198,10 @@ impl<'a> Design<'a> {
                     }
                 }
                 ModuleItem::PortDeclaration(pd) if pd.direction == PortDirection::Output => {
-                    for d in &pd.declarators {
-                        push_decl(&d.name.name, &d.dimensions, Some(&pd.data_type), out);
+                    if ok_type(&pd.data_type) {
+                        for d in &pd.declarators {
+                            push_decl(&d.name.name, &d.dimensions, Some(&pd.data_type), out);
+                        }
                     }
                 }
                 _ => {}
@@ -1655,7 +1755,7 @@ fn generate(
                     .map(|e| format!("{}{}", scope_dot, e.replace('/', ".")))
             })
             .collect();
-        let mut targets: Vec<String> = Vec::new();
+        let mut targets: Vec<(String, String)> = Vec::new();
         let mut ret_targets: Vec<String> = Vec::new();
         for e in &dom.elements {
             let segs: Vec<String> = e
@@ -1674,8 +1774,8 @@ fn generate(
                     if !mine.is_empty() {
                         let mut all_in_dom = Vec::new();
                         design.corruptible(m, &prefix, &dom_exclude, &mut all_in_dom, 0);
-                        for sig in all_in_dom {
-                            if !targets.contains(&sig)
+                        for (sig, _) in all_in_dom {
+                            if !targets.iter().any(|(p, _)| p == &sig)
                                 && mine.iter().any(|r| {
                                     sig == *r
                                         || (sig.len() > r.len()
@@ -1709,8 +1809,8 @@ fn generate(
         let mut forces = String::new();
         let mut holds = String::new();
         let mut releases = String::new();
-        for t in &targets {
-            forces.push_str(&format!("      force {} = 'x;\n", t));
+        for (t, value) in &targets {
+            forces.push_str(&format!("      force {} = {};\n", t, value));
             releases.push_str(&format!("      release {};\n", t));
         }
         for r in &ret_targets {
@@ -2489,5 +2589,60 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
         ] {
             assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
         }
+    }
+
+    /// IEEE 1801 §4.4: the corrupted value is the HDL default initial value
+    /// for the type. Reals corrupt to 0.0 and strings to "" — not x, which
+    /// the simulator silently coerces on a real/string variable. An unpacked
+    /// struct must be corrupted member-by-member: whole-aggregate force
+    /// leaves its 4-state members reading as 0.
+    #[test]
+    fn non_integral_and_unpacked_struct_corrupted_with_default_values() {
+        let design = "
+module blk(output logic [3:0] q);
+  real rv;
+  shortreal srv;
+  string sv;
+  logic [3:0] packed_v;
+  typedef struct { logic [3:0] a; logic b; } s_t;
+  s_t s;
+  typedef struct { real r; string str; logic [1:0] v; } mixed_t;
+  mixed_t mx;
+  assign q = packed_v;
+endmodule
+module top;
+  logic [3:0] q;
+  blk u_b(.q(q));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_b}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        for want in [
+            "force u_b.rv = 0.0;",
+            "force u_b.srv = 0.0;",
+            "force u_b.sv = \"\";",
+            "force u_b.packed_v = 'x;",
+            // unpacked struct: each leaf forced individually
+            "force u_b.s.a = 'x;",
+            "force u_b.s.b = 'x;",
+            // mixed-type struct leaves use their own default value
+            "force u_b.mx.r = 0.0;",
+            "force u_b.mx.str = \"\";",
+            "force u_b.mx.v = 'x;",
+        ] {
+            assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
+        }
+        // There must be no attempt to force the whole unpacked struct.
+        assert!(
+            !glue.items.contains("force u_b.s = 'x;") && !glue.items.contains("force u_b.mx = 'x;"),
+            "unpacked structs must be corrupted leaf-by-leaf:\n{}",
+            glue.items
+        );
     }
 }
