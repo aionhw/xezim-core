@@ -3282,7 +3282,9 @@ impl Value {
         let a = self.arith_words(w, signed);
         let b = other.arith_words(w, signed);
         if Self::words_is_zero(&b) {
-            return Value::new(w);
+            let mut v = Value::new(w);
+            v.is_signed = signed;
+            return v;
         }
         let an = signed && Self::words_msb(&a, w);
         let bn = signed && Self::words_msb(&b, w);
@@ -3596,14 +3598,19 @@ impl Value {
             return Value::from_f64(self.to_f64() / other.to_f64());
         }
         if self.has_xz() || other.has_xz() {
-            return Value::new(self.width.max(other.width));
+            // §11.8.1: a divided X result retains the both-signed signedness.
+            let mut v = Value::new(self.width.max(other.width));
+            v.is_signed = self.is_signed && other.is_signed;
+            return v;
         }
         let w = self.width.max(other.width);
         if w <= 64 {
             let a = self.to_u64().unwrap_or(0);
             let b = other.to_u64().unwrap_or(0);
             if b == 0 {
-                return Value::new(w);
+                let mut v = Value::new(w);
+                v.is_signed = self.is_signed && other.is_signed;
+                return v;
             }
             // IEEE 1800 §11.6.1: signed only when BOTH operands are signed;
             // the result then carries that signedness.
@@ -3625,7 +3632,9 @@ impl Value {
             let a = self.to_u128();
             let b = other.to_u128();
             if b == 0 {
-                return Value::new(w);
+                let mut v = Value::new(w);
+                v.is_signed = self.is_signed && other.is_signed;
+                return v;
             }
             // §11.6.1: signed only when BOTH operands are signed — the WIDE
             // path ignored signedness entirely, so a 128-bit `-5 / 3` divided
@@ -3635,7 +3644,9 @@ impl Value {
                 let sa = Self::i128_at_width(a, self.width);
                 let sb = Self::i128_at_width(b, other.width);
                 if sb == 0 {
-                    return Value::new(w);
+                    let mut v = Value::new(w);
+                    v.is_signed = true;
+                    return v;
                 }
                 let q = sa.wrapping_div(sb);
                 let mut r = Value::from_u128(q as u128, w);
@@ -3668,20 +3679,26 @@ impl Value {
             return Value::from_f64(self.to_f64() % other.to_f64());
         }
         if self.has_xz() || other.has_xz() {
-            return Value::new(self.width.max(other.width));
+            let mut v = Value::new(self.width.max(other.width));
+            v.is_signed = self.is_signed && other.is_signed;
+            return v;
         }
         let w = self.width.max(other.width);
         if w <= 64 {
             let b = other.to_u64().unwrap_or(0);
             if b == 0 {
-                return Value::new(w);
+                let mut v = Value::new(w);
+                v.is_signed = self.is_signed && other.is_signed;
+                return v;
             }
             // IEEE 1800 §11.6.1: signed only when BOTH operands are signed.
             if self.is_signed && other.is_signed {
                 let sa = self.to_i64().unwrap_or(0);
                 let sb = other.to_i64().unwrap_or(0);
                 if sb == 0 {
-                    return Value::new(w);
+                    let mut v = Value::new(w);
+                    v.is_signed = true;
+                    return v;
                 }
                 let mut r = Value::from_u64(sa.wrapping_rem(sb) as u64, w);
                 r.is_signed = true;
@@ -3696,7 +3713,9 @@ impl Value {
             let a = self.to_u128();
             let b = other.to_u128();
             if b == 0 {
-                return Value::new(w);
+                let mut v = Value::new(w);
+                v.is_signed = self.is_signed && other.is_signed;
+                return v;
             }
             // §11.6.1: signed remainder in the wide path too (sign follows
             // the FIRST operand, as in the 64-bit arm).
@@ -3704,7 +3723,9 @@ impl Value {
                 let sa = Self::i128_at_width(a, self.width);
                 let sb = Self::i128_at_width(b, other.width);
                 if sb == 0 {
-                    return Value::new(w);
+                    let mut v = Value::new(w);
+                    v.is_signed = true;
+                    return v;
                 }
                 let q = sa.wrapping_rem(sb);
                 let mut r = Value::from_u128(q as u128, w);
@@ -4314,7 +4335,9 @@ impl Value {
     pub fn shift_left(&self, amount: &Value) -> Value {
         let amt_u64 = amount.shift_magnitude();
         if amount.has_xz() {
-            return Value::new(self.width);
+            let mut v = Value::new(self.width);
+            v.is_signed = self.is_signed;
+            return v;
         }
         // `as u32` used to wrap shift amounts >= 2^32 (e.g. `64'd1 << 32`)
         // to 0, turning an overshift into a no-op instead of the all-zero
@@ -4322,14 +4345,20 @@ impl Value {
         // u64 and clamp before the storage-specific work, which only ever
         // runs with amt < width.
         if amt_u64 >= self.width as u64 {
-            return Value::zero(self.width);
+            // §11.8.1: a shift result retains the left operand's signedness,
+            // even when overshifted to all-zero.
+            let mut v = Value::zero(self.width);
+            v.is_signed = self.is_signed;
+            return v;
         }
         let amt = amt_u64 as u32;
         match &self.storage {
             ValueStorage::Inline { val_bits, xz_bits } => {
                 let mask = Self::mask(self.width);
                 if amt >= self.width {
-                    return Value::zero(self.width);
+                    let mut v = Value::zero(self.width);
+                    v.is_signed = self.is_signed;
+                    return v;
                 }
                 Value {
                     storage: ValueStorage::Inline {
@@ -4362,13 +4391,17 @@ impl Value {
     pub fn shift_right(&self, amount: &Value) -> Value {
         let amt_u64 = amount.shift_magnitude();
         if amount.has_xz() {
-            return Value::new(self.width);
+            let mut v = Value::new(self.width);
+            v.is_signed = self.is_signed;
+            return v;
         }
         // Overshift by >= width yields all zeros for a logical right shift;
         // compare in u64 so a shift amount >= 2^32 isn't truncated (issue
         // #2026 #7).
         if amt_u64 >= self.width as u64 {
-            return Value::zero(self.width);
+            let mut v = Value::zero(self.width);
+            v.is_signed = self.is_signed;
+            return v;
         }
         let amt = amt_u64 as u32;
         match &self.storage {
@@ -6420,6 +6453,48 @@ mod tests {
         assert_eq!(s.arith_shift_right(&big).to_u64(), Some(0xFF));
         // Unsigned arithmetic right shift is a logical shift: huge -> 0.
         assert_eq!(a.arith_shift_right(&big).to_u64(), Some(0));
+    }
+
+    /// #2028 #2 / #2026 (is_signed preservation): the result of a division,
+    /// remainder, or shift is signed whenever both (or for a shift, the left)
+    /// operand is signed — §11.8.1 — EVEN when the operation yields X (an
+    /// x/z operand or a divide/remainder by zero) or an overshifted all-zero.
+    /// A dropped `is_signed` makes a downstream `>>>` zero-fill instead of
+    /// sign-filling the X, diverging from the reference simulator.
+    #[test]
+    fn signedness_preserved_on_div0_x_and_shift_x_overshift() {
+        let x = { let mut v = Value::new(8); v.is_signed = true; v }; // 8'bx, signed
+        let sig = { let mut v = Value::from_u64(0xFE, 8); v.is_signed = true; v }; // -2
+        let uns = Value::from_u64(0xFE, 8); // unsigned
+        let sd2 = { let mut v = Value::from_u64(2, 8); v.is_signed = true; v }; // signed 8'sd2
+
+        // signed X / 2 and X % 2 stay signed -> a subsequent >>> sign-fills X.
+        // (Both operands are signed, so the X result keeps that signedness.)
+        let xd = x.div(&sd2);
+        assert!(xd.is_signed, "signed X / n must stay signed");
+        // The signedness is what makes `xd >>> 4` an ARITHMETIC shift: it
+        // sign-fills the shifted-in X from the all-x value.
+        assert!(xd.arith_shift_right(&Value::from_u64(4, 8)).is_signed);
+        assert!(x.modulo(&sd2).is_signed);
+
+        // Signed divide-by-zero is a signed X (when the zero is signed).
+        let z0 = { let mut v = Value::from_u64(0, 8); v.is_signed = true; v }; // signed 8'sd0
+        let z = sig.div(&z0);
+        assert!(z.is_signed, "signed divide-by-zero must stay signed");
+        assert!(sig.modulo(&z0).is_signed, "signed mod-by-zero must stay signed");
+
+        // Unsigned operands never become signed via div/mod div0/X.
+        assert!(x.modulo(&z0).is_signed, "signed X mod 0 stays signed");
+        assert!(!uns.div(&Value::new(8)).is_signed);
+
+        // A shift keeps the LEFT operand's signedness on an x/z amount and on
+        // an overshift to all-zero.
+        let xamt = Value::new(1); // 1'bx shift amount
+        assert!(sig.shift_left(&xamt).is_signed, "shift-left-by-x keeps signed");
+        assert!(sig.shift_right(&xamt).is_signed);
+        assert!(sig.shift_left(&Value::from_u64(8, 8)).is_signed, "overshift keeps signed");
+        assert!(sig.shift_right(&Value::from_u64(8, 8)).is_signed);
+        assert!(!uns.shift_right(&xamt).is_signed, "unsigned stays unsigned");
     }
 
     /// Build the `code`-th 4-state pattern of `width` bits (2 bits per
