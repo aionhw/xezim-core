@@ -171,6 +171,31 @@ pub(super) fn eval_const_expr_val_inner<P: ParamLookup>(
     eval_const_expr_val_with_ctx(expr, params, None, types)
 }
 
+/// §11.13 (issue #2029 #6): fold a zero-arity package/unit `let` referenced as
+/// a bare identifier in a constant expression (`localparam int C = ZERO`).
+/// Expands the empty formal list and re-enters const-eval on the body within
+/// the caller's parameter scope. `LET_FOLD_CHAIN_TLS` guards a recursive body
+/// so a `let` (mutually) naming itself folds to the 0 default instead of
+/// overflowing the stack.
+fn const_fold_zero_arg_let<P: ParamLookup>(
+    ld: LetDeclaration,
+    name: &str,
+    params: &P,
+    types: &mut const_context::Types,
+) -> Option<Value> {
+    if LET_FOLD_CHAIN_TLS.with(|c| c.borrow().iter().any(|n| n == name)) {
+        return None;
+    }
+    let span = ld.span;
+    let e = ld.expand(&[], span).ok()?;
+    LET_FOLD_CHAIN_TLS.with(|c| c.borrow_mut().push(name.to_string()));
+    let v = eval_const_expr_val_with_ctx(&e, params, None, types);
+    LET_FOLD_CHAIN_TLS.with(|c| {
+        c.borrow_mut().pop();
+    });
+    Some(v)
+}
+
 pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
     expr: &Expression,
     params: &P,
@@ -336,6 +361,14 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     })
                     .or_else(|| param_fallback_get(name));
                 resolved.unwrap_or_else(|| {
+                    // §11.13 (issue #2029 #6): a zero-arity package/unit `let`
+                    // used bare in a constant (`localparam int C = ZERO`) is
+                    // not a parameter; expand and fold its body in this scope.
+                    if let Some(ld) = let_fallback_get(name) {
+                        if let Some(v) = const_fold_zero_arg_let(ld, name, params, types) {
+                            return v;
+                        }
+                    }
                     // XEZIM_TRACE_PARAM: this silent zero-default is the
                     // classic seed of a `[N-1:0]` underflow (`LOG_X - 6`
                     // with `LOG_X` unresolved → −6). Loud only when traced.

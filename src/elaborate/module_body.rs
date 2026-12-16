@@ -1488,7 +1488,15 @@ pub fn elaborate_module_with_defs(
                     // (`pkg::SIZE`) is not bound until the walk reaches the
                     // import, so seeding it here would store a wrong value
                     // that any declaration sized from it would then pick up.
-                    if expr_refs_are_all_local(init) {
+                    if expr_refs_are_all_local(init)
+                        // §11.13 / issue #2029 #6: a bare package-let reference
+                        // (`localparam int C = ZERO;` with `import p::*`) is only
+                        // registered in `elab.lets` under its qualified `p::ZERO`
+                        // key at pre-seed time; the bare name does not land until
+                        // the walk reaches the import. Seeding `C` here would fold
+                        // the missing name to 0, so defer it to the walk.
+                        && !init_refers_to_deferred_pkg_let(init, &elab.parameters, &elab.lets)
+                    {
                         decls.push((name, data_type, init));
                     }
                 }
@@ -4421,6 +4429,10 @@ pub fn elaborate_module_with_defs(
                                     via_signals
                                 }
                             });
+                        // §11.13 / issue #2029 #6: refresh the const-eval let
+                        // registry (package `let`s imported under bare names so
+                        // far) before resolving this parameter's value.
+                        crate::elaborate::set_let_fallback(&elab.lets);
                         let res = resolve_param_decl_value(
                             &mut elab,
                             data_type,
@@ -5641,6 +5653,57 @@ pub fn elaborate_module_with_defs(
     Ok(elab)
 }
 
+/// §11.13 / issue #2029 #6: whether a parameter initializer references (only)
+/// bare identifier(s) that name a package `let` not yet visible by the bare
+/// name during the pre-seed pass. A package let is registered under its
+/// qualified `pkg::name` key by the package hoist, but the bare `name` (which
+/// `import p::*` exposes) only lands when the walk reaches the import. Such an
+/// initializer must not be folded to 0 pre-import; defer it to the main walk.
+fn init_refers_to_deferred_pkg_let(
+    init: &Expression,
+    params: &HashMap<String, Value>,
+    lets: &HashMap<String, LetDeclaration>,
+) -> bool {
+    let mut deferred = false;
+    fn walk(
+        e: &Expression,
+        params: &HashMap<String, Value>,
+        lets: &HashMap<String, LetDeclaration>,
+        deferred: &mut bool,
+    ) {
+        if *deferred {
+            return;
+        }
+        match &e.kind {
+            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                let bare = h.path[0].name.name.as_str();
+                if !params.contains_key(bare)
+                    && lets.keys().any(|k| {
+                        k.ends_with(&format!("::{bare}"))
+                            && start_of_qualified_let_key(k)
+                    })
+                {
+                    *deferred = true;
+                }
+            }
+            ExprKind::Paren(i) => walk(i, params, lets, deferred),
+            ExprKind::Unary { operand, .. } => walk(operand, params, lets, deferred),
+            ExprKind::Binary { left, right, .. } => {
+                walk(left, params, lets, deferred);
+                walk(right, params, lets, deferred);
+            }
+            _ => {}
+        }
+    }
+    walk(init, params, lets, &mut deferred);
+    deferred
+}
+
+/// §13.4: a `Name::foo`-shaped let key is a package-qualified `pkg::let`
+/// (exactly one `::`).
+fn start_of_qualified_let_key(k: &str) -> bool {
+    k.split("::").count() == 2
+}
 /// §6.20: resolve the module's own parameter declarations to a fixpoint (at
 /// most eight passes), recording each name whose seeded value changed.
 fn preseed_param_fixpoint(
