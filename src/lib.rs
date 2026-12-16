@@ -421,7 +421,6 @@ pub use value::Value;
 ///         `SvaClocked` operand instead of being dropped (§16.13.1).
 ///         v0x8f: `$global_clock` in an event expression resolves to the event of the
 ///         design element's global clocking (§14.14).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x90";
 ///         v0x90: a concatenation driver of a multi-driven net is staged per net and joins
 ///         that net's resolution (§10.3.2, §23.3.3).
 pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x90";
