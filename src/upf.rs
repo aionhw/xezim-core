@@ -40,11 +40,13 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::ast::Description;
-use crate::ast::decl::{ModuleItem, PortConnection};
+use crate::ast::decl::{
+    ImportDeclaration, ModuleItem, PackageItem, PortConnection, TypedefDeclaration,
+};
 use crate::ast::expr::ExprKind;
-use crate::ast::module::{ModuleDeclaration, PortList};
+use crate::ast::module::{ModuleDeclaration, PackageDeclaration, PortList};
 use crate::ast::types::PortDirection;
-use crate::ast::types::{DataType, SimpleType, UnpackedDimension};
+use crate::ast::types::{DataType, SimpleType, TypeName, UnpackedDimension};
 
 #[derive(Default)]
 struct Config {
@@ -926,11 +928,13 @@ struct CorruptSignal {
 
 /// IEEE 1801 §4.4: corrupt each storage element using the HDL default for
 /// its type. Unpacked arrays and structs have independent element storage.
-fn corrupt_decl(
-    m: &ModuleDeclaration,
+fn corrupt_decl<'a>(
+    design: &Design<'a>,
+    m: &'a ModuleDeclaration,
+    pkg: Option<&'a PackageDeclaration>,
     path: &str,
-    dims: &[UnpackedDimension],
-    dt: Option<&DataType>,
+    dims: &'a [UnpackedDimension],
+    dt: Option<&'a DataType>,
     skip: &[String],
     out: &mut Vec<CorruptSignal>,
     depth: usize,
@@ -941,19 +945,25 @@ fn corrupt_decl(
     if !dims.is_empty() {
         if let Some(elements) = unpacked_elem_names(path, dims) {
             for element in elements {
-                corrupt_decl(m, &element, &[], dt, skip, out, depth + 1);
+                corrupt_decl(design, m, pkg, &element, &[], dt, skip, out, depth + 1);
             }
         }
         return;
     }
     let value = match dt {
         Some(DataType::TypeReference { name, .. }) => {
-            if let Some(td) = m.items.iter().find_map(|item| match item {
-                ModuleItem::TypedefDeclaration(td) if name.scopes.is_empty()
-                    && td.name.name == name.name.name => Some(td),
-                _ => None,
-            }) {
-                corrupt_decl(m, path, &td.dimensions, Some(&td.data_type), skip, out, depth + 1);
+            if let Some(td) = design.resolve_typedef(m, pkg, name) {
+                corrupt_decl(
+                    design,
+                    m,
+                    pkg,
+                    path,
+                    &td.dimensions,
+                    Some(&td.data_type),
+                    skip,
+                    out,
+                    depth + 1,
+                );
                 return;
             }
             "'x"
@@ -963,7 +973,17 @@ fn corrupt_decl(
                 for member in &su.members {
                     for decl in &member.declarators {
                         let field = format!("{path}.{}", decl.name.name);
-                        corrupt_decl(m, &field, &decl.dimensions, Some(&member.data_type), skip, out, depth + 1);
+                        corrupt_decl(
+                            design,
+                            m,
+                            pkg,
+                            &field,
+                            &decl.dimensions,
+                            Some(&member.data_type),
+                            skip,
+                            out,
+                            depth + 1,
+                        );
                     }
                 }
                 return;
@@ -986,11 +1006,105 @@ fn within_element(signal: &str, element: &str) -> bool {
         || signal.strip_prefix(element).is_some_and(|tail| tail.starts_with(['.', '[']))
 }
 
+/// Whether `child` is a strict hierarchical descendant of `parent` in the
+/// slash-separated scope-relative path form used for domain elements.
+fn hierarchical_descendant(child: &str, parent: &str) -> bool {
+    if parent.is_empty() {
+        return !child.is_empty();
+    }
+    child
+        .strip_prefix(parent)
+        .is_some_and(|tail| tail.starts_with('/'))
+}
+
 struct Design<'a> {
     modules: HashMap<String, &'a ModuleDeclaration>,
+    packages: HashMap<String, &'a PackageDeclaration>,
+    unit_imports: Vec<&'a ImportDeclaration>,
+    unit_typedefs: Vec<&'a TypedefDeclaration>,
+}
+
+fn module_typedef<'a>(m: &'a ModuleDeclaration, name: &str) -> Option<&'a TypedefDeclaration> {
+    m.items.iter().find_map(|item| match item {
+        ModuleItem::TypedefDeclaration(td) if !td.forward && td.name.name == name => {
+            Some(td.as_ref())
+        }
+        _ => None,
+    })
+}
+
+fn package_typedef<'a>(p: &'a PackageDeclaration, name: &str) -> Option<&'a TypedefDeclaration> {
+    p.items.iter().find_map(|item| match item {
+        PackageItem::Typedef(td) if !td.forward && td.name.name == name => Some(td.as_ref()),
+        _ => None,
+    })
 }
 
 impl<'a> Design<'a> {
+    fn resolve_from_imports<'b>(
+        &self,
+        imports: impl Iterator<Item = &'b ImportDeclaration>,
+        name: &str,
+    ) -> Option<&'a TypedefDeclaration> {
+        for imp in imports {
+            for item in &imp.items {
+                if item.item.as_ref().is_none_or(|i| i.name == name)
+                    && let Some(p) = self.packages.get(&item.package.name)
+                    && let Some(td) = package_typedef(p, name)
+                {
+                    return Some(td);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a typedef reference in module (`pkg = None`) or package scope,
+    /// including `import pkg::*` / `import pkg::name` and `pkg::name`.
+    fn resolve_typedef(
+        &self,
+        m: &'a ModuleDeclaration,
+        pkg: Option<&'a PackageDeclaration>,
+        name: &TypeName,
+    ) -> Option<&'a TypedefDeclaration> {
+        if let Some(first) = name.scopes.first() {
+            if name.scopes.len() == 1
+                && let Some(p) = self.packages.get(&first.name.name)
+            {
+                return package_typedef(p, &name.name.name);
+            }
+            return None;
+        }
+        if let Some(p) = pkg {
+            if let Some(td) = package_typedef(p, &name.name.name) {
+                return Some(td);
+            }
+            let imports = p.items.iter().filter_map(|it| match it {
+                PackageItem::Import(imp) => Some(imp),
+                _ => None,
+            });
+            return self.resolve_from_imports(imports, &name.name.name);
+        }
+        if let Some(td) = module_typedef(m, &name.name.name) {
+            return Some(td);
+        }
+        let imports = m.items.iter().filter_map(|it| match it {
+            ModuleItem::ImportDeclaration(imp) => Some(imp),
+            _ => None,
+        });
+        if let Some(td) = self.resolve_from_imports(imports, &name.name.name) {
+            return Some(td);
+        }
+        if let Some(td) = self
+            .unit_typedefs
+            .iter()
+            .copied()
+            .find(|td| !td.forward && td.name.name == name.name.name)
+        {
+            return Some(td);
+        }
+        self.resolve_from_imports(self.unit_imports.iter().copied(), &name.name.name)
+    }
     fn instances(
         m: &'a ModuleDeclaration,
     ) -> Vec<(String, String, &'a crate::ast::decl::HierarchicalInstance)> {
@@ -1141,9 +1255,9 @@ impl<'a> Design<'a> {
             return;
         }
         let inputs = Self::input_ports(m);
-        let push_decl = |name: &str, dims: &[UnpackedDimension], dt: Option<&DataType>, out: &mut Vec<CorruptSignal>| {
+        let push_decl = |name: &str, dims: &'a [UnpackedDimension], dt: Option<&'a DataType>, out: &mut Vec<CorruptSignal>| {
             if !inputs.iter().any(|i| i == name) {
-                corrupt_decl(m, &Self::child_path(prefix, name), dims, dt, skip, out, 0);
+                corrupt_decl(self, m, None, &Self::child_path(prefix, name), dims, dt, skip, out, 0);
             }
         };
         if let PortList::Ansi(ps) = &m.ports {
@@ -1694,7 +1808,29 @@ fn generate(
             sup(pw),
             sup(gd)
         ));
-        let domain_exclusions: Vec<_> = dom.exclude_elements.iter().map(|e| hier(e)).collect();
+        let mut domain_exclusions: Vec<_> =
+            dom.exclude_elements.iter().map(|e| hier(e)).collect();
+        // IEEE 1801 §6.17: an instance already in another power domain is not
+        // part of this domain's extent, even when it is a descendant of one
+        // of this domain's elements. A child domain's storage must not be
+        // corrupted (or released) by the parent domain.
+        for other in &model.domains {
+            if other.name == dom.name {
+                continue;
+            }
+            for oe in &other.elements {
+                if dom
+                    .elements
+                    .iter()
+                    .any(|own| hierarchical_descendant(oe, own))
+                {
+                    let h = hier(oe);
+                    if !domain_exclusions.contains(&h) {
+                        domain_exclusions.push(h);
+                    }
+                }
+            }
+        }
         let mut targets = Vec::new();
         let mut ret_targets = Vec::new();
         for e in &dom.elements {
@@ -1903,12 +2039,28 @@ pub fn inject(
         parse_upf_file(f, &mut model, &mut vars, 0)?;
     }
     let mut modules: HashMap<String, &ModuleDeclaration> = HashMap::new();
+    let mut packages: HashMap<String, &PackageDeclaration> = HashMap::new();
+    let mut unit_imports: Vec<&ImportDeclaration> = Vec::new();
+    let mut unit_typedefs: Vec<&TypedefDeclaration> = Vec::new();
     for d in descriptions.iter() {
-        if let Description::Module(m) = d {
-            modules.entry(m.name.name.clone()).or_insert(m);
+        match d {
+            Description::Module(m) => {
+                modules.entry(m.name.name.clone()).or_insert(m);
+            }
+            Description::Package(p) => {
+                packages.entry(p.name.name.clone()).or_insert(p);
+            }
+            Description::ImportDecl(imp) => unit_imports.push(imp),
+            Description::TypedefDecl(td) => unit_typedefs.push(td),
+            _ => {}
         }
     }
-    let design = Design { modules };
+    let design = Design {
+        modules,
+        packages,
+        unit_imports,
+        unit_typedefs,
+    };
     let top = *design
         .modules
         .get(top_name)
@@ -1972,9 +2124,20 @@ mod tests {
         let parsed = crate::sv_parser::parse(design_src);
         assert!(parsed.errors.is_empty(), "design failed to parse");
         let mut modules: HashMap<String, &ModuleDeclaration> = HashMap::new();
+        let mut packages: HashMap<String, &PackageDeclaration> = HashMap::new();
+        let mut unit_imports: Vec<&ImportDeclaration> = Vec::new();
+        let mut unit_typedefs: Vec<&TypedefDeclaration> = Vec::new();
         for d in &parsed.source.descriptions {
-            if let Description::Module(m) = d {
-                modules.entry(m.name.name.clone()).or_insert(m);
+            match d {
+                Description::Module(m) => {
+                    modules.entry(m.name.name.clone()).or_insert(m);
+                }
+                Description::Package(p) => {
+                    packages.entry(p.name.name.clone()).or_insert(p);
+                }
+                Description::ImportDecl(imp) => unit_imports.push(imp),
+                Description::TypedefDecl(td) => unit_typedefs.push(td),
+                _ => {}
             }
         }
         // A file per call: the tests run in parallel and may share a top.
@@ -1990,7 +2153,12 @@ mod tests {
         let mut model = Model::default();
         parse_upf_file(path.to_str().unwrap(), &mut model, &mut HashMap::new(), 0).unwrap();
         std::fs::remove_file(&path).ok();
-        let design = Design { modules };
+        let design = Design {
+            modules,
+            packages,
+            unit_imports,
+            unit_typedefs,
+        };
         let top_m = *design.modules.get(top).unwrap();
         generate(&model, &design, top, top_m, top_override).unwrap()
     }
@@ -2774,5 +2942,94 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
         assert_eq!(m.scoped("/iso"), "u_sub/iso");
         assert_eq!(m.scoped("iso"), "u_sub/iso");
         assert_eq!(m.scoped("leaf/iso"), "u_sub/leaf/iso");
+    }
+
+    /// IEEE 1801 §4.4: corruption uses the HDL default initial value; types
+    /// must resolve through package typedefs (`import pkg::*`, `pkg::t`) as
+    /// they do for module-local typedefs.
+    #[test]
+    fn package_typedefs_drive_corrupt_values() {
+        let design = "
+package types_pkg;
+  typedef real real_t;
+  typedef string str_t;
+  typedef struct { logic a; real b; } unpacked_s;
+  typedef logic [3:0] arr_t [0:1];
+endpackage
+module blk;
+  import types_pkg::*;
+  real_t r;
+  str_t s;
+  unpacked_s u;
+  types_pkg::arr_t ar;
+endmodule
+module top;
+  blk u_b();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_b}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        for want in [
+            "force u_b.r = 0.0;",
+            "force u_b.s = \"\";",
+            "force u_b.u.a = 'x;",
+            "force u_b.u.b = 0.0;",
+            "force u_b.ar[0] = 'x;",
+            "force u_b.ar[1] = 'x;",
+        ] {
+            assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
+        }
+    }
+
+    /// IEEE 1801 §6.17: a descendant instance that is already in another
+    /// power domain is not in this domain's extent. Powering down the parent
+    /// domain must not corrupt storage owned by the child domain.
+    #[test]
+    fn nested_child_domain_is_not_corrupted_by_parent() {
+        let design = "
+module leaf(output logic cq);
+  assign cq = 1'b1;
+endmodule
+module mid;
+  logic mreg;
+  assign mreg = 1'b1;
+  leaf u_leaf(.cq());
+endmodule
+module top;
+  mid u_mid();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_supply_net VDD_P
+create_supply_net VDD_C
+create_supply_net VSS
+create_supply_port VDD_P
+create_supply_port VDD_C
+create_supply_port VSS
+connect_supply_net VDD_P -ports {VDD_P}
+connect_supply_net VDD_C -ports {VDD_C}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD_PARENT -elements {u_mid}
+set_domain_supply_net PD_PARENT -primary_power_net VDD_P -primary_ground_net VSS
+create_power_domain PD_CHILD -elements {u_mid/u_leaf}
+set_domain_supply_net PD_CHILD -primary_power_net VDD_C -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("power domain PD_PARENT: elements [u_mid], power VDD_P, ground VSS, 1 corruptible signals"),
+            "parent domain extent must exclude the child domain:\n{report}"
+        );
+        assert!(
+            report.contains("power domain PD_CHILD: elements [u_mid/u_leaf], power VDD_C, ground VSS, 1 corruptible signals"),
+            "child domain keeps its own corruptible signal:\n{report}"
+        );
     }
 }
