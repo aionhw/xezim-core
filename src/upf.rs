@@ -1471,19 +1471,40 @@ fn generate(
         // (element instance path, port) pairs
         let mut targets: Vec<(String, String)> = Vec::new();
         if !iso.elements.is_empty() {
+            // IEEE 1801 §6.41: -applies_to filters the effective element list
+            // by port direction even for element-specific strategies. A whole
+            // instance element therefore expands to inputs/outputs/both per
+            // the filter; an explicit `inst/port` names that port directly.
+            let applies = iso.applies_to.clone().unwrap_or_else(|| "outputs".into());
+            if applies != "outputs" && applies != "inputs" && applies != "both" {
+                warnings.push(format!(
+                    "isolation strategy '{}': -applies_to {} not simulated (inputs/outputs/both)",
+                    iso.name, applies
+                ));
+                continue;
+            }
+            let want_inputs = applies == "inputs" || applies == "both";
+            let want_outputs = applies == "outputs" || applies == "both";
             for e in &iso.elements {
                 match e.rsplit_once('/') {
                     Some((inst, port)) => targets.push((inst.to_string(), port.to_string())),
                     None => {
-                        // whole element: all its outputs
+                        // whole element: ports selected by -applies_to
                         let segs: Vec<String> = e
                             .split('/')
                             .filter(|s| !s.is_empty())
                             .map(String::from)
                             .collect();
                         if let Some(m) = design.module_at(scope_mod, &segs) {
-                            for p in Design::output_ports(m) {
-                                targets.push((e.clone(), p));
+                            if want_outputs {
+                                for p in Design::output_ports(m) {
+                                    targets.push((e.clone(), p));
+                                }
+                            }
+                            if want_inputs {
+                                for p in Design::input_ports(m) {
+                                    targets.push((e.clone(), p));
+                                }
                             }
                         }
                     }
@@ -2238,6 +2259,48 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
         ] {
             assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
         }
+    }
+
+    /// IEEE 1801 §6.41: -applies_to filters the effective element list by
+    /// port direction. For an element-specific whole-instance strategy,
+    /// `inputs` must isolate the instance's input port (the parent net that
+    /// drives it), not its output port.
+    #[test]
+    fn isolation_element_applies_to_inputs_clamps_input_net() {
+        let design = "
+module dut(input logic i, output logic o);
+  assign o = ~i;
+endmodule
+module tb;
+  logic iso = 1'b1;
+  logic i = 1'b1;
+  logic o;
+  dut u(.i(i), .o(o));
+endmodule
+";
+        let upf = "
+set_design_top tb
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {u}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -elements {u} -applies_to inputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_for(design, "tb", upf, None);
+        assert!(
+            glue.items.contains("force i = '0;"),
+            "input net i must be clamped:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("force o = '0;"),
+            "output net o must not be clamped for -applies_to inputs:\n{}",
+            glue.items
+        );
     }
 
     /// IEEE 1801 §6.41: isolation must clamp whenever the control matches its
