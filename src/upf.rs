@@ -352,6 +352,9 @@ struct Retention {
     name: String,
     domain: String,
     elements: Vec<String>,
+    /// IEEE 1801 §6.49: `-exclude_elements` removes storage elements from
+    /// the strategy; additive across `-update` calls.
+    exclude_elements: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -739,10 +742,41 @@ fn parse_upf_file(
                 }
             }
             "set_retention" => {
+                let domain = a.opts.get("domain").cloned().unwrap_or_default();
+                let elements: Vec<String> = lst("elements")
+                    .iter()
+                    .map(|e| model.scoped(e))
+                    .collect();
+                let excludes: Vec<String> = lst("exclude_elements")
+                    .iter()
+                    .map(|e| model.scoped(e))
+                    .collect();
+                if a.flags.iter().any(|f| f == "update") {
+                    if let Some(st) = model
+                        .retentions
+                        .iter_mut()
+                        .find(|s| s.name == name && (domain.is_empty() || s.domain == domain))
+                    {
+                        // IEEE 1801 §6.49: with -update both lists are
+                        // additive (union), not replacements.
+                        for e in elements {
+                            if !st.elements.contains(&e) {
+                                st.elements.push(e);
+                            }
+                        }
+                        for e in excludes {
+                            if !st.exclude_elements.contains(&e) {
+                                st.exclude_elements.push(e);
+                            }
+                        }
+                        continue;
+                    }
+                }
                 model.retentions.push(Retention {
                     name: name.clone(),
-                    domain: a.opts.get("domain").cloned().unwrap_or_default(),
-                    elements: lst("elements").iter().map(|e| model.scoped(e)).collect(),
+                    domain,
+                    elements,
+                    exclude_elements: excludes,
                 });
             }
             "set_retention_control" => {}
@@ -1410,16 +1444,54 @@ fn generate(
         ));
     }
 
-    // Retention: elements exempt from corruption.
-    let retained: Vec<String> = model
-        .retentions
-        .iter()
-        .flat_map(|r| {
-            r.elements
-                .iter()
-                .map(|e| format!("{}{}", scope_dot, e.replace('/', ".")))
-        })
-        .collect();
+    // Retention: elements exempt from corruption. IEEE 1801 §6.49:
+    // -exclude_elements removes storage elements from the strategy, so they
+    // must be corrupted like any other domain signal. When an excluded
+    // element is a child of a retained instance, expand that instance to its
+    // leaf signals and keep only the retained ones.
+    let is_under = |p: &str, x: &str| {
+        p == x
+            || p.starts_with(&format!("{x}."))
+            || p.starts_with(&format!("{x}["))
+    };
+    let mut retained: Vec<String> = Vec::new();
+    for r in &model.retentions {
+        let excluded: Vec<String> = r
+            .exclude_elements
+            .iter()
+            .map(|e| format!("{}{}", scope_dot, e.replace('/', ".")))
+            .collect();
+        for e in &r.elements {
+            let elem = format!("{}{}", scope_dot, e.replace('/', "."));
+            if excluded.iter().any(|x| x == &elem) {
+                // Whole element excluded: nothing retained here.
+                continue;
+            }
+            if excluded.iter().any(|x| is_under(x, &elem)) {
+                // Partial exclusion of an instance: retain each leaf that is
+                // not itself excluded.
+                let segs: Vec<String> = e
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                if let Some(m) = design.module_at(scope_mod, &segs) {
+                    let prefix = hier(e);
+                    let mut leaves = Vec::new();
+                    design.corruptible(m, &prefix, &excluded, &mut leaves, 0);
+                    for sig in leaves {
+                        if !retained.contains(&sig) {
+                            retained.push(sig);
+                        }
+                    }
+                }
+                continue;
+            }
+            if !retained.contains(&elem) {
+                retained.push(elem);
+            }
+        }
+    }
 
     // Isolation: resolve ports to parent nets.
     struct IsoPort {
@@ -2375,6 +2447,44 @@ set_retention ret0 -domain PD_SW -elements {u_ret/r}
         assert!(
             sw_report.contains("2 corruptible signals, retention exempt: u.u_ret.r"),
             "{sw_report}"
+        );
+    }
+
+    /// IEEE 1801 §6.49: `-exclude_elements` removes a storage element from a
+    /// retention strategy, so it is corrupted like any other domain signal.
+    #[test]
+    fn retention_exclude_elements_are_corrupted() {
+        let design = "
+module dut;
+  logic r, n;
+endmodule
+module tb;
+  dut u_dut();
+endmodule
+";
+        let upf = "
+set_design_top tb
+create_power_domain PD -elements {u_dut}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention RET -domain PD -elements {u_dut} -exclude_elements {u_dut/n}
+";
+        let glue = glue_for(design, "tb", upf, None);
+        assert!(
+            glue.items.contains("force u_dut.n = 'x;"),
+            "excluded n must be corrupted:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("force u_dut.n = u_dut.n;"),
+            "excluded n must not be frozen:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force u_dut.r = u_dut.r;"),
+            "included r must stay retained:\n{}",
+            glue.items
         );
     }
 
