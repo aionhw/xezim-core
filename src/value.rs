@@ -3213,6 +3213,27 @@ impl Value {
         out
     }
 
+    /// Product modulo 2^(64·len) into a caller-owned buffer. `out` must not
+    /// alias `a` or `b` and is zeroed first. The square-and-multiply in
+    /// `words_pow_into` reuses fixed scratch buffers instead of returning a
+    /// fresh Vec per step, so a wide `**` allocates O(width) once rather than
+    /// twice per exponent bit (issue #2026 Part 2.1: zero-alloc Value::power).
+    fn words_mul_into(out: &mut [u64], a: &[u64], b: &[u64]) {
+        out.fill(0);
+        let n = a.len();
+        for (i, &ai) in a.iter().enumerate() {
+            if ai == 0 {
+                continue;
+            }
+            let mut carry = 0u128;
+            for j in 0..n - i {
+                let t = (ai as u128) * (b[j] as u128) + out[i + j] as u128 + carry;
+                out[i + j] = t as u64;
+                carry = t >> 64;
+            }
+        }
+    }
+
     fn words_neg(a: &[u64]) -> Vec<u64> {
         let mut out = a.to_vec();
         Self::words_neg_into(&mut out);
@@ -3761,6 +3782,43 @@ impl Value {
         acc
     }
 
+    /// In-place square-and-multiply `base ** exp` (mod 2^(64·n)) over four
+    /// fixed-size n-word buffers: `acc` (result, starts as the identity) and
+    /// `base` are both mutated, with `scratch1`/`scratch2` as the multiply
+    /// targets that are then swapped back into place. The generic `pow_words`
+    /// used by wide powers allocated a fresh Vec per multiply; with every
+    /// word dropped and multiplied in these reused buffers the whole `**`
+    /// allocates only the exponent/base reads up front, not per exponent bit
+    /// (issue #2026 Part 2.1: zero-alloc Value::power).
+    fn words_pow_into(
+        acc: &mut [u64],
+        base: &mut [u64],
+        scratch1: &mut [u64],
+        scratch2: &mut [u64],
+        exp: &[u64],
+    ) {
+        let Some(top) = exp.iter().rposition(|&w| w != 0) else {
+            return;
+        };
+        for (i, &word) in exp[..=top].iter().enumerate() {
+            let bits = if i == top {
+                64 - word.leading_zeros()
+            } else {
+                64
+            };
+            for b in 0..bits {
+                if (word >> b) & 1 == 1 {
+                    Self::words_mul_into(scratch1, acc, base);
+                    scratch1.swap_with_slice(acc);
+                }
+                if i != top || b + 1 != bits {
+                    Self::words_mul_into(scratch2, base, base);
+                    scratch2.swap_with_slice(base);
+                }
+            }
+        }
+    }
+
     pub fn power(&self, other: &Value) -> Value {
         if self.is_real || other.is_real {
             return Value::from_f64(self.to_f64().powf(other.to_f64()));
@@ -3808,10 +3866,18 @@ impl Value {
         // bits alone made `2 ** (128'd1 << 64)` read 1. A u128 accumulator
         // keeps wide results like `2**100` for widths <= 128.
         if self.width > 128 {
-            let mut one = vec![0u64; ValueStorage::wide_nwords(self.width)];
-            one[0] = 1;
-            let base = self.arith_words(self.width, false);
-            let acc = Self::pow_words(base, one, &exp_words, |a, b| Self::words_mul(a, b));
+            let n = ValueStorage::wide_nwords(self.width);
+            // Four fixed buffers — acc (identity), base, and two multiply
+            // scratch targets — are reused across every step, so the whole
+            // `**` allocates only these and the exponent read, not a fresh
+            // Vec per exponent bit (issue #2026 Part 2.1: zero-alloc
+            // Value::power).
+            let mut acc = vec![0u64; n];
+            acc[0] = 1;
+            let mut base = self.arith_words(self.width, false);
+            let mut scratch1 = vec![0u64; n];
+            let mut scratch2 = vec![0u64; n];
+            Self::words_pow_into(&mut acc, &mut base, &mut scratch1, &mut scratch2, &exp_words);
             let mut v = Value::from_words(&acc, self.width);
             v.is_signed = result_signed;
             return v;
