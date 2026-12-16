@@ -423,7 +423,9 @@ pub use value::Value;
 ///         design element's global clocking (§14.14).
 ///         v0x90: preserve nettype element drivers, typed patterns and structured-process checks.
 ///         v0x91: retain structural timing options for user-written artifacts.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x91";
+///         v0x92: sequences and properties declared in a clocking block are kept as
+///         `cb::name`, clocked by the block's event (§14.3, §16.14.6).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x92";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
