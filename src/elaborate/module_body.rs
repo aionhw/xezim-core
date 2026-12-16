@@ -4958,14 +4958,28 @@ pub fn elaborate_module_with_defs(
             // AssertionStatement handler then registers it (for
             // is_property: true → SvaClocked, the executor adds a
             // clocked-site that fires every clock cycle).
+            // §16.4.3 (#1997): a static deferred assertion instead
+            // re-evaluates whenever its expression changes — lower it to
+            // an always_comb-kinded block, whose implicit sensitivity
+            // (expression reads, function bodies included) is the
+            // "implicit always-like process" the clause requires.
             ModuleItem::AssertionItem(a) => {
-                elab.initial_blocks.push(InitialBlock {
-                    stmt: crate::ast::stmt::Statement::new(
-                        crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
-                        a.span,
-                    ),
-                    scope: String::new(),
-                });
+                let stmt = crate::ast::stmt::Statement::new(
+                    crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
+                    a.span,
+                );
+                if a.deferred.is_some() && !a.is_property {
+                    elab.always_blocks.push(AlwaysBlock {
+                        kind: crate::ast::decl::AlwaysKind::AlwaysComb,
+                        stmt,
+                        scope: String::new(),
+                    });
+                } else {
+                    elab.initial_blocks.push(InitialBlock {
+                        stmt,
+                        scope: String::new(),
+                    });
+                }
             }
             ModuleItem::FinalConstruct(fc) => {
                 // LRM §9.2.3 — `final` executes once after the event loop
