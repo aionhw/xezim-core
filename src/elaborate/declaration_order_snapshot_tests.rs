@@ -9,7 +9,7 @@ fn early(source: &str) -> Vec<String> {
     let crate::ast::Description::Module(module) = &parsed.source.descriptions[0] else {
         panic!("module expected");
     };
-    check_module_use_before_decl(&Definition::Module(module), None, &[], false)
+    check_module_use_before_decl(&Definition::Module(module), None, &[], false).0
 }
 
 #[test]

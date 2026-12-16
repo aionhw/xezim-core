@@ -421,7 +421,8 @@ pub use value::Value;
 ///         `SvaClocked` operand instead of being dropped (§16.13.1).
 ///         v0x8f: `$global_clock` in an event expression resolves to the event of the
 ///         design element's global clocking (§14.14).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x8f";
+///         v0x90: preserve nettype element drivers, typed patterns and structured-process checks.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x90";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -4733,6 +4734,7 @@ fn parse_and_elaborate(
     }
     // Every class is registered now (the hoists above included).
     elaborate::drop_forward_class_placeholders(&mut elab);
+    elaborate::validate_class_fork_rules(&elab)?;
     // §8.25: a property typed through a specialization, sized now that every
     // class it may name is registered.
     elaborate::size_specialized_scope_properties(&mut elab);

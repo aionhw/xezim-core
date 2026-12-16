@@ -1045,7 +1045,13 @@ fn pattern_leaves(
     elab: Option<&ElaboratedModule>,
 ) -> Option<()> {
     let Some(&(l, r)) = dims.first() else {
-        if matches!(e.kind, ExprKind::AssignmentPattern(_)) {
+        if matches!(e.kind, ExprKind::AssignmentPattern(_))
+            && !element_dt.is_some_and(|dt| {
+                elab.is_some_and(|el| {
+                    pattern_slot_is_aggregate(dt, &el.typedef_types) == Some(true)
+                })
+            })
+        {
             return None;
         }
         out.push((idx.clone(), e.clone(), false));

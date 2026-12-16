@@ -169,6 +169,7 @@ pub fn elaborate_module_with_defs(
                             crate::ast::decl::PackageItem::Function(f)
                                 if f.name.scopes.is_empty() =>
                             {
+                                fork_checks::check_function_fork_rules(&f.ports, &f.items)?;
                                 elab.functions.insert_if_absent_with(
                                     f.name.name.name.clone(),
                                     || f.as_ref().clone(),
@@ -185,6 +186,7 @@ pub fn elaborate_module_with_defs(
                                     .or_insert_with(|| p.name.name.clone());
                             }
                             crate::ast::decl::PackageItem::Task(t) if t.name.scopes.is_empty() => {
+                                fork_checks::check_task_fork_rules(&t.ports, &t.items)?;
                                 elab.tasks
                                     .entry(t.name.name.name.clone())
                                     .or_insert_with(|| t.as_ref().clone());
@@ -4612,61 +4614,28 @@ pub fn elaborate_module_with_defs(
                         check_void_return(it)?;
                     }
                 }
-                fn check_fn_fork(s: &crate::ast::stmt::Statement) -> Result<(), String> {
-                    use crate::ast::stmt::StatementKind as SK;
-                    match &s.kind {
-                        SK::ParBlock {
-                            join_type, stmts, ..
-                        } => {
-                            if !matches!(join_type, crate::ast::stmt::JoinType::JoinNone) {
-                                return Err(
-                                    "only fork-join_none is permitted inside a function".into()
-                                );
-                            }
-                            for st in stmts {
-                                check_fn_fork(st)?;
-                            }
-                            Ok(())
+                fork_checks::check_function_fork_rules(&fd.ports, &fd.items)?;
+                check_non_class_null_return(fd)?;
+                // A `ref` formal requires an automatic subroutine (vlog-13300),
+                // matching the task check and the reference simulator.
+                if sub_default_static
+                    && fd.lifetime != Some(Lifetime::Automatic)
+                    && fd.name.scopes.is_empty()
+                {
+                    if let Some(first) = fd.ports.iter().find_map(|p| {
+                        if matches!(p.direction, crate::ast::types::PortDirection::Ref) {
+                            Some(p.name.name.clone())
+                        } else {
+                            None
                         }
-                        SK::SeqBlock { stmts, .. } => {
-                            for st in stmts {
-                                check_fn_fork(st)?;
-                            }
-                            Ok(())
-                        }
-                        SK::If {
-                            then_stmt,
-                            else_stmt,
-                            ..
-                        } => {
-                            check_fn_fork(then_stmt)?;
-                            if let Some(eb) = else_stmt {
-                                check_fn_fork(eb)?;
-                            }
-                            Ok(())
-                        }
-                        SK::For { body, .. }
-                        | SK::While { body, .. }
-                        | SK::DoWhile { body, .. }
-                        | SK::Repeat { body, .. }
-                        | SK::Forever { body }
-                        | SK::Foreach { body, .. } => check_fn_fork(body),
-                        SK::TimingControl { stmt, .. } | SK::Wait { stmt, .. } => {
-                            check_fn_fork(stmt)
-                        }
-                        SK::Case { items, .. } => {
-                            for it in items {
-                                check_fn_fork(&it.stmt)?;
-                            }
-                            Ok(())
-                        }
-                        _ => Ok(()),
+                    }) {
+                        return Err(format!(
+                            "subroutine '{}' with ref argument '{}' must be automatic \
+                             (IEEE 1800-2023 §13.5.2)",
+                            fd.name.name.name, first
+                        ));
                     }
                 }
-                for it in &fd.items {
-                    check_fn_fork(it)?;
-                }
-                check_non_class_null_return(fd)?;
                 if sub_default_static
                     && fd.lifetime != Some(Lifetime::Automatic)
                     && fd.name.scopes.is_empty()
@@ -4713,57 +4682,39 @@ pub fn elaborate_module_with_defs(
                         },
                     )?;
                 }
-                fn check_no_return_in_fork(
-                    s: &crate::ast::stmt::Statement,
-                    in_fork: bool,
-                ) -> Result<(), String> {
-                    use crate::ast::stmt::StatementKind as SK;
-                    match &s.kind {
-                        SK::Return(_) if in_fork => Err("illegal return from fork".into()),
-                        SK::ParBlock { stmts, .. } => {
-                            for st in stmts {
-                                check_no_return_in_fork(st, true)?;
-                            }
-                            Ok(())
-                        }
-                        SK::SeqBlock { stmts, .. } => {
-                            for st in stmts {
-                                check_no_return_in_fork(st, in_fork)?;
-                            }
-                            Ok(())
-                        }
-                        SK::If {
-                            then_stmt,
-                            else_stmt,
-                            ..
-                        } => {
-                            check_no_return_in_fork(then_stmt, in_fork)?;
-                            if let Some(eb) = else_stmt {
-                                check_no_return_in_fork(eb, in_fork)?;
-                            }
-                            Ok(())
-                        }
-                        SK::For { body, .. }
-                        | SK::While { body, .. }
-                        | SK::DoWhile { body, .. }
-                        | SK::Repeat { body, .. }
-                        | SK::Forever { body }
-                        | SK::Foreach { body, .. } => check_no_return_in_fork(body, in_fork),
-                        SK::TimingControl { stmt, .. } | SK::Wait { stmt, .. } => {
-                            check_no_return_in_fork(stmt, in_fork)
-                        }
-                        SK::Case { items, .. } => {
-                            for it in items {
-                                check_no_return_in_fork(&it.stmt, in_fork)?;
-                            }
-                            Ok(())
-                        }
-                        _ => Ok(()),
-                    }
-                }
                 for it in &td.items {
-                    check_no_return_in_fork(it, false)?;
+                    fork_checks::check_no_return_in_fork(it, false)?;
                 }
+
+                // §9.3.2: a `ref` formal of the enclosing task may not be used
+                // inside a fork..join_any / fork..join_none block (the fork can
+                // outlive the call frame, leaving the reference dangling). The
+                // reference simulator rejects this with vlog-13219.
+                let ref_formals: std::collections::HashSet<String> = td
+                    .ports
+                    .iter()
+                    .filter(|p| matches!(p.direction, crate::ast::types::PortDirection::Ref))
+                    .map(|p| p.name.name.clone())
+                    .collect();
+                // A `ref` formal requires an automatic subroutine: a static
+                // task/function's `ref` formals share storage that can be
+                // captured, so the reference rejects it with vlog-13300.
+                if !ref_formals.is_empty()
+                    && sub_default_static
+                    && td.lifetime != Some(Lifetime::Automatic)
+                    && td.name.scopes.is_empty()
+                {
+                    let first = ref_formals
+                        .iter()
+                        .next()
+                        .cloned()
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "subroutine '{}' with ref argument '{}' must be automatic (IEEE 1800-2023 §13.5.2)",
+                        td.name.name.name, first
+                    ));
+                }
+                fork_checks::check_ref_in_fork(&td.ports, &td.items)?;
                 // Out-of-class method definitions (`task Class::method`) have
                 // `scope.is_some()` — they belong in the class, not in the
                 // module's free-task namespace. Inserting them here silently
@@ -5582,6 +5533,7 @@ pub fn elaborate_module_with_defs(
     // IEEE 1800-2017 §8.21/§8.26: class instantiation legality.
     let scope_typedefs = all_defs.map(|defs| non_class_typedef_names(defs, &module));
     validate_class_usage(&elab, scope_typedefs.as_ref())?;
+    fork_checks::validate_class_fork_rules(&elab)?;
 
     // IEEE 1800-2023 §8.20.5: a derived class may not override a `final`
     // method of any ancestor class; `:extends`/`:initial` markers must

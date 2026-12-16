@@ -500,7 +500,21 @@ pub(super) fn unpacked_connection_elements(
     // shape to place its items and keeps the element-wise fallback.
     match &peel_unpacked_typed_pattern(expr).kind {
         ExprKind::Concatenation(items) if !items.is_empty() => {
-            return Some(items.clone());
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let is_nested_concat_or_untyped_pat = matches!(
+                    item.kind,
+                    ExprKind::Concatenation(_) | ExprKind::AssignmentPattern(_)
+                );
+                if !is_nested_concat_or_untyped_pat
+                    && let Some(sub) = unpacked_connection_elements(item, elab, params)
+                {
+                    out.extend(sub);
+                } else {
+                    out.push(item.clone());
+                }
+            }
+            return Some(out);
         }
         ExprKind::AssignmentPattern(items)
             if !items.is_empty()

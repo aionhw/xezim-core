@@ -129,6 +129,12 @@ fn lvalue_write_spans(
             if let Some(n) = simple_lhs_name(expr).filter(|n| plain_vector(n)) {
                 if let Some(i) = const_eval_i64_with_params(index, Some(&elab.parameters)) {
                     out.push((n, Some((i, i))));
+                } else {
+                    // A variable-indexed write `v[i]` (runtime `i`) touches a
+                    // bit we cannot pin down statically, so it may conflict
+                    // with ANY other write to `v` (matches the reference
+                    // simulator, which rejects `v[i]` beside `v[0]`).
+                    out.push((n, None));
                 }
             }
             // §6.5: an unpacked ARRAY element `arr[i]` is a write of the
@@ -222,8 +228,29 @@ fn collect_stmt_write_spans(
             lvalue, ..
         }) => lvalue_write_spans(lvalue, elab, out),
         K::Expr(e) => {
-            if let ExprKind::AssignExpr { lvalue, .. } = &e.kind {
-                lvalue_write_spans(lvalue, elab, out);
+            match &e.kind {
+                ExprKind::AssignExpr { lvalue, .. } => {
+                    lvalue_write_spans(lvalue, elab, out);
+                }
+                // `v++` / `v--` / `++v` / `--v` statement: the operand is a
+                // written lvalue (the increment is a read-modify-write). It
+                // writes the whole variable, so emit a bare-name span that
+                // overlaps any other write to that variable (matches the
+                // reference simulator, which rejects `always_comb v = a;`
+                // beside `always_comb v++;`).
+                ExprKind::Unary {
+                    op:
+                        crate::ast::expr::UnaryOp::PreIncr
+                        | crate::ast::expr::UnaryOp::PreDecr
+                        | crate::ast::expr::UnaryOp::PostIncr
+                        | crate::ast::expr::UnaryOp::PostDecr,
+                    operand,
+                } => {
+                    if let Some(n) = simple_lhs_name(operand) {
+                        out.push((n, None));
+                    }
+                }
+                _ => {}
             }
         }
         K::If {
@@ -416,6 +443,17 @@ pub(super) fn validate_driver_conflicts(
             }
         }
     }
+    if let PortList::Ansi(ports) = module.ports() {
+        for p in ports {
+            if p.default.is_some()
+                && is_var(&p.name.name)
+                && let Some(entries) = writers.get_mut(&p.name.name)
+            {
+                entries.push((next, WriterKind::Initialization, None));
+                next += 1;
+            }
+        }
+    }
     let mut add_process = |stmt: &Statement, kind: WriterKind, next: &mut usize| {
         let mut spans = Vec::new();
         collect_stmt_write_spans(stmt, elab, &mut spans);
@@ -544,6 +582,58 @@ pub(super) fn validate_driver_conflicts(
                     "{msg}\n  or accept it with a warning: --relax-driver-conflicts \
                      (env XEZIM_RELAX_DRIVER_CONFLICTS=1)"
                 ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// IEEE 1800-2017 §6.5: an ANSI port with a variable initializer
+/// (`output logic x = 0`) is a procedural write and cannot coexist with a
+/// continuous assignment (`assign x = a;`) in the same module. Child
+/// modules are inlined into their parent rather than run through
+/// `validate_driver_conflicts`, so check their ANSI port initializers here.
+pub(super) fn validate_child_port_init_conflicts(sub: Definition) -> Result<(), String> {
+    let PortList::Ansi(ports) = sub.ports() else {
+        return Ok(());
+    };
+    let mut init_vars: HashSet<&str> = HashSet::default();
+    for p in ports {
+        if p.default.is_some()
+            && p.net_type.is_none()
+            && p.data_type
+                .as_ref()
+                .is_some_and(|dt| !matches!(dt, DataType::Implicit { .. }))
+        {
+            init_vars.insert(p.name.name.as_str());
+        }
+    }
+    if init_vars.is_empty() {
+        return Ok(());
+    }
+    for item in sub.items() {
+        let ModuleItem::ContinuousAssign(ca) = item else {
+            continue;
+        };
+        for (lhs, _) in &ca.assignments {
+            if let Some(n) = simple_lhs_name(lhs)
+                && init_vars.contains(n.as_str())
+            {
+                let msg = format!(
+                    "Variable '{n}' has both continuous and procedural drivers (IEEE 1800-2017 §6.5)"
+                );
+                if relax_driver_conflicts() {
+                    crate::log_eprintln(&format!(
+                        "[xezim][warning] {msg} in module '{}'; accepted because \
+                         --relax-driver-conflicts is in effect",
+                        sub.name()
+                    ));
+                } else {
+                    return Err(format!(
+                        "{msg}\n  or accept it with a warning: --relax-driver-conflicts \
+                         (env XEZIM_RELAX_DRIVER_CONFLICTS=1)"
+                    ));
+                }
             }
         }
     }

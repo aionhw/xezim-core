@@ -20,7 +20,7 @@ pub(super) fn check_module_use_before_decl(
     all_defs: Option<&HashMap<String, Definition>>,
     top_level_imports: &[ImportDeclaration],
     design_has_classes: bool,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     #[derive(Clone, Default)]
     struct Scope {
         declared: DeclaredModuleNames,
@@ -29,10 +29,21 @@ pub(super) fn check_module_use_before_decl(
         constraint_caller: Option<HashSet<String>>,
         unknown_constraint_scope: bool,
         owner: String,
+        /// Let constructs declared so far in this lexical chain, in source
+        /// order. A let is visible only from its declaration point onward
+        /// (§23.11.1); a name in `let_names` that is not yet here is a
+        /// forward reference.
+        lets: HashSet<String>,
     }
     struct Check<'a, 'b> {
         data: HashSet<String>,
         found: HashSet<String>,
+        /// Names of every `let` construct declared in this module. Used to
+        /// reject a forward reference to a let before its declaration
+        /// (§23.11.1), which — unlike functions — is illegal.
+        let_names: HashSet<String>,
+        /// Let names referenced before their declaration point.
+        let_fwd: HashSet<String>,
         defs: Option<&'a HashMap<String, Definition<'b>>>,
         root_items: &'b [ModuleItem],
         top_imports: &'a [ImportDeclaration],
@@ -112,6 +123,13 @@ pub(super) fn check_module_use_before_decl(
                 && !scope.locals.contains(name)
             {
                 self.found.insert(name.to_string());
+            }
+            // §23.11.1: a let construct is visible only from its declaration
+            // onward. Referencing one before its declaration point (a
+            // forward reference) is illegal; unlike functions, lets do not
+            // enjoy forward-declaration privilege.
+            if self.let_names.contains(name) && !scope.lets.contains(name) {
+                self.let_fwd.insert(name.to_string());
             }
         }
 
@@ -238,6 +256,12 @@ pub(super) fn check_module_use_before_decl(
                     // Member receivers and hierarchy selects still read data.
                     match &func.kind {
                         ExprKind::Ident(h) if h.path.len() == 1 => {
+                            // §23.11.1: a bare callee that is a `let` (not a
+                            // forward-referenceable function/task) is still a
+                            // declaration-order check target.
+                            if let Some(first) = h.path.first() {
+                                self.name(&first.name.name, scope);
+                            }
                             for s in &h.path[0].selects {
                                 self.expr(s, scope);
                             }
@@ -1250,6 +1274,10 @@ pub(super) fn check_module_use_before_decl(
                             }
                         }
                         self.expr(&l.expr, &inner);
+                        // §23.11.1: the let is visible only after its own
+                        // declaration is reached. Insert it last so a
+                        // reference to it (self- or forward-) is caught.
+                        scope.lets.insert(l.name.name.clone());
                     }
                     ModuleItem::NettypeDeclaration(n) => self.ty(&n.data_type, scope),
                     ModuleItem::ModportDeclaration(m) => {
@@ -1772,6 +1800,33 @@ pub(super) fn check_module_use_before_decl(
             }
         }
     }
+    fn collect_lets(items: &[ModuleItem], names: &mut HashSet<String>) {
+        for it in items {
+            match it {
+                ModuleItem::LetDeclaration(l) => {
+                    names.insert(l.name.name.clone());
+                }
+                ModuleItem::GenerateRegion(g) => collect_lets(&g.items, names),
+                ModuleItem::GenerateIf(g) => {
+                    for (_, items) in &g.branches {
+                        collect_lets(items, names);
+                    }
+                }
+                ModuleItem::GenerateFor(g) => collect_lets(&g.items, names),
+                ModuleItem::GenerateCase(g) => {
+                    for arm in &g.arms {
+                        collect_lets(&arm.items, names);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn collect_lets_set(items: &[ModuleItem]) -> HashSet<String> {
+        let mut names = HashSet::default();
+        collect_lets(items, &mut names);
+        names
+    }
     let mut data = HashSet::default();
     collect_data(module.items(), &mut data);
     let ports = match module {
@@ -1785,12 +1840,15 @@ pub(super) fn check_module_use_before_decl(
             data.insert(p.name.name.clone());
         }
     }
-    if data.is_empty() {
-        return Vec::new();
+    if data.is_empty() && collect_lets_set(module.items()).is_empty() {
+        return (Vec::new(), Vec::new());
     }
+    let let_names = collect_lets_set(module.items());
     let mut check = Check {
         data,
         found: HashSet::default(),
+        let_names,
+        let_fwd: HashSet::default(),
         defs: all_defs,
         root_items: module.items(),
         top_imports: top_level_imports,
@@ -1832,9 +1890,11 @@ pub(super) fn check_module_use_before_decl(
         }
     }
     check.items(module.items(), &mut scope);
+    let mut fwd: Vec<String> = check.let_fwd.into_iter().collect();
+    fwd.sort();
     let mut out: Vec<String> = check.found.into_iter().collect();
     out.sort();
-    out
+    (out, fwd)
 }
 
 #[derive(Default)]
@@ -1961,12 +2021,26 @@ pub(crate) fn validate_module_data_declarations(
         }) {
             continue;
         }
-        let early = check_module_use_before_decl(
+        let (early, let_fwd) = check_module_use_before_decl(
             &definition,
             all_defs,
             top_level_imports,
             design_has_classes,
         );
+        // §23.11.1: unlike functions, a let construct cannot be referenced
+        // before its declaration point in the enclosing scope. Report the
+        // first one as a hard error (no relax toggle: ordering is not a
+        // soft data-ordering matter).
+        if let Some(name) = let_fwd.first() {
+            return Err(format!(
+                "Forward reference to let declaration '{}' in module '{}' is illegal \
+                 (IEEE 1800-2023 §23.11.1: a let construct is visible only from its \
+                 declaration point onward).\n  \
+                 fix: move the let declaration ahead of its first use.",
+                name,
+                definition.name()
+            ));
+        }
         if crate::sv_parser::RELAX_USE_BEFORE_DECL.get() {
             // Deduplicate per definition in this run, not across independent
             // designs compiled through the public library API in one process.

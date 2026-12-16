@@ -878,6 +878,7 @@ pub(super) fn process_import(
                             if &fd.name.name.name == sym_name
                                 && fd.name.scopes.is_empty() =>
                         {
+                            fork_checks::check_function_fork_rules(&fd.ports, &fd.items)?;
                             elab.functions
                                 .insert(fd.name.name.name.clone(), fd.as_ref().clone());
                             elab.functions.insert(
@@ -894,6 +895,7 @@ pub(super) fn process_import(
                             if &td.name.name.name == sym_name
                                 && td.name.scopes.is_empty() =>
                         {
+                            fork_checks::check_task_fork_rules(&td.ports, &td.items)?;
                             elab.tasks
                                 .insert(td.name.name.name.clone(), td.as_ref().clone());
                             elab.tasks.insert(
@@ -1165,6 +1167,7 @@ pub(super) fn process_import(
                     if let PackageItem::Function(fd) = pi
                         && fd.name.scopes.is_empty()
                     {
+                        fork_checks::check_function_fork_rules(&fd.ports, &fd.items)?;
                         elab.functions.insert_if_absent_with(
                             fd.name.name.name.clone(),
                             || fd.as_ref().clone(),
@@ -1332,6 +1335,7 @@ pub(super) fn process_import(
                             }
                         }
                         PackageItem::Function(fd) if fd.name.scopes.is_empty() && !inline_only => {
+                            fork_checks::check_function_fork_rules(&fd.ports, &fd.items)?;
                             elab.func_decl_scope
                                 .insert(fd.name.name.name.clone(), pkg_name.clone());
                             elab.functions
@@ -1344,6 +1348,7 @@ pub(super) fn process_import(
                                 .insert(fd.name.name.name.clone(), pkg_name.clone());
                         }
                         PackageItem::Task(td) if td.name.scopes.is_empty() && !inline_only => {
+                            fork_checks::check_task_fork_rules(&td.ports, &td.items)?;
                             elab.func_decl_scope
                                 .insert(td.name.name.name.clone(), pkg_name.clone());
                             elab.tasks

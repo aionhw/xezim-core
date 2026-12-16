@@ -840,7 +840,7 @@ impl<'a> Parser<'a> {
         &mut self,
         items: &mut Vec<super::super::ast::stmt::Statement>,
     ) {
-        if crate::RELAX_DUPLICATE_DECLS.get() {
+        if crate::strict_checks() || crate::RELAX_DUPLICATE_DECLS.get() {
             self.redeclarations(&[], items, "block");
         }
     }

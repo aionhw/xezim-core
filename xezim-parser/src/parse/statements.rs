@@ -1004,7 +1004,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                     // §9.4.5 intra-assignment timing (only on plain `=`).
                     if op_kind == TokenKind::Assign {
-                        self.skip_intra_assignment_timing();
+                        self.skip_intra_assignment_timing(true);
                     }
                     let rhs = self.parse_expression();
                     self.expect(TokenKind::Semicolon);
@@ -1131,7 +1131,7 @@ impl<'a> Parser<'a> {
                             self.parse_delay_value()
                         })
                     } else {
-                        self.skip_intra_assignment_timing();
+                        self.skip_intra_assignment_timing(false);
                         None
                     };
                     let mut rvalue = self.parse_expression();
@@ -1939,7 +1939,19 @@ impl<'a> Parser<'a> {
     /// `repeat(N) @event`. Parsed and discarded (the value is assigned; the
     /// wait/repeat is not modeled), so `a = repeat(3) @(posedge clk) b;`
     /// parses instead of erroring on the leading `repeat`.
-    pub(super) fn skip_intra_assignment_timing(&mut self) {
+    pub(super) fn skip_intra_assignment_timing(&mut self, blocking: bool) {
+        let atom = self.current_kind();
+        let timing = matches!(
+            atom,
+            TokenKind::KwRepeat | TokenKind::At | TokenKind::Hash
+        );
+        if blocking && timing && self.always_comb_latch_depth > 0 {
+            // A blocking intra-assignment control suspends the procedure.
+            self.error(
+                "timing control is not allowed in an always_comb or always_latch process \
+                 (IEEE 1800-2017 §9.2.2.2/§9.2.2.3)",
+            );
+        }
         match self.current_kind() {
             TokenKind::KwRepeat => {
                 self.bump();

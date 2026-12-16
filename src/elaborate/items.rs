@@ -1632,60 +1632,7 @@ pub(super) fn elaborate_items(
                         check_void_return(it)?;
                     }
                 }
-                fn check_fn_fork(s: &crate::ast::stmt::Statement) -> Result<(), String> {
-                    use crate::ast::stmt::StatementKind as SK;
-                    match &s.kind {
-                        SK::ParBlock {
-                            join_type, stmts, ..
-                        } => {
-                            if !matches!(join_type, crate::ast::stmt::JoinType::JoinNone) {
-                                return Err(
-                                    "only fork-join_none is permitted inside a function".into()
-                                );
-                            }
-                            for st in stmts {
-                                check_fn_fork(st)?;
-                            }
-                            Ok(())
-                        }
-                        SK::SeqBlock { stmts, .. } => {
-                            for st in stmts {
-                                check_fn_fork(st)?;
-                            }
-                            Ok(())
-                        }
-                        SK::If {
-                            then_stmt,
-                            else_stmt,
-                            ..
-                        } => {
-                            check_fn_fork(then_stmt)?;
-                            if let Some(eb) = else_stmt {
-                                check_fn_fork(eb)?;
-                            }
-                            Ok(())
-                        }
-                        SK::For { body, .. }
-                        | SK::While { body, .. }
-                        | SK::DoWhile { body, .. }
-                        | SK::Repeat { body, .. }
-                        | SK::Forever { body }
-                        | SK::Foreach { body, .. } => check_fn_fork(body),
-                        SK::TimingControl { stmt, .. } | SK::Wait { stmt, .. } => {
-                            check_fn_fork(stmt)
-                        }
-                        SK::Case { items, .. } => {
-                            for it in items {
-                                check_fn_fork(&it.stmt)?;
-                            }
-                            Ok(())
-                        }
-                        _ => Ok(()),
-                    }
-                }
-                for it in &fd.items {
-                    check_fn_fork(it)?;
-                }
+                fork_checks::check_function_fork_rules(&fd.ports, &fd.items)?;
                 // Same scope filter as above: out-of-class method definitions
                 // must not override free functions.
                 if fd.name.scopes.is_empty() {
@@ -1697,57 +1644,7 @@ pub(super) fn elaborate_items(
                 }
             }
             ModuleItem::TaskDeclaration(td) => {
-                fn check_no_return_in_fork(
-                    s: &crate::ast::stmt::Statement,
-                    in_fork: bool,
-                ) -> Result<(), String> {
-                    use crate::ast::stmt::StatementKind as SK;
-                    match &s.kind {
-                        SK::Return(_) if in_fork => Err("illegal return from fork".into()),
-                        SK::ParBlock { stmts, .. } => {
-                            for st in stmts {
-                                check_no_return_in_fork(st, true)?;
-                            }
-                            Ok(())
-                        }
-                        SK::SeqBlock { stmts, .. } => {
-                            for st in stmts {
-                                check_no_return_in_fork(st, in_fork)?;
-                            }
-                            Ok(())
-                        }
-                        SK::If {
-                            then_stmt,
-                            else_stmt,
-                            ..
-                        } => {
-                            check_no_return_in_fork(then_stmt, in_fork)?;
-                            if let Some(eb) = else_stmt {
-                                check_no_return_in_fork(eb, in_fork)?;
-                            }
-                            Ok(())
-                        }
-                        SK::For { body, .. }
-                        | SK::While { body, .. }
-                        | SK::DoWhile { body, .. }
-                        | SK::Repeat { body, .. }
-                        | SK::Forever { body }
-                        | SK::Foreach { body, .. } => check_no_return_in_fork(body, in_fork),
-                        SK::TimingControl { stmt, .. } | SK::Wait { stmt, .. } => {
-                            check_no_return_in_fork(stmt, in_fork)
-                        }
-                        SK::Case { items, .. } => {
-                            for it in items {
-                                check_no_return_in_fork(&it.stmt, in_fork)?;
-                            }
-                            Ok(())
-                        }
-                        _ => Ok(()),
-                    }
-                }
-                for it in &td.items {
-                    check_no_return_in_fork(it, false)?;
-                }
+                fork_checks::check_task_fork_rules(&td.ports, &td.items)?;
                 // Same scope filter: don't let out-of-class method definitions
                 // override free tasks in the module namespace.
                 if td.name.scopes.is_empty() {

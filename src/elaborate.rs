@@ -70,6 +70,8 @@ mod dpi_covergroups;
 mod driver_conflicts;
 mod enums;
 mod expr_rewrite;
+mod fork_checks;
+pub use fork_checks::validate_class_fork_rules;
 mod gates;
 mod gen_renames;
 mod generate;
