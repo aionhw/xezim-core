@@ -365,6 +365,10 @@ struct Pst {
 struct Model {
     design_top: Option<String>,
     scope: String,
+    /// Instance path of the current design top relative to the original
+    /// design top (non-empty only while a `load_upf -scope` file is parsed,
+    /// IEEE 1801 §6.28).
+    design_top_prefix: String,
     domains: Vec<Domain>,
     supply_sets: HashMap<String, SupplySet>,
     nets: Vec<String>,
@@ -380,9 +384,23 @@ struct Model {
 }
 
 impl Model {
+    /// Resolve a name written in a UPF command. A simple or scope-relative
+    /// name is rooted in the current scope; a name with a leading `/` is
+    /// design-relative, i.e. rooted in the design top instance regardless of
+    /// the current scope (IEEE 1801 §5.3.3.3).
     fn scoped(&self, name: &str) -> String {
         if name == "." {
             return self.scope.clone();
+        }
+        if let Some(rest) = name.strip_prefix('/') {
+            let rest = rest.trim_start_matches('/');
+            if self.design_top_prefix.is_empty() {
+                return rest.to_string();
+            }
+            if rest.is_empty() {
+                return self.design_top_prefix.clone();
+            }
+            return format!("{}/{}", self.design_top_prefix, rest);
         }
         if self.scope.is_empty() {
             name.to_string()
@@ -434,6 +452,7 @@ fn parse_upf_file(
                 // carry no simulation meaning.
                 let saved_scope = model.scope.clone();
                 let saved_top = model.design_top.clone();
+                let saved_top_prefix = model.design_top_prefix.clone();
                 if let Some(sc) = a.opts.get("scope") {
                     model.scope = if sc == "." || sc == "/" {
                         model.scope.clone()
@@ -442,9 +461,11 @@ fn parse_upf_file(
                     } else {
                         model.scoped(sc)
                     };
+                    model.design_top_prefix = model.scope.clone();
                 }
                 parse_upf_file(&full, model, vars, depth + 1)?;
                 model.scope = saved_scope;
+                model.design_top_prefix = saved_top_prefix;
                 if saved_top.is_some() {
                     model.design_top = saved_top;
                 }
@@ -458,18 +479,26 @@ fn parse_upf_file(
                 }
             }
             "set_scope" => {
-                model.scope = if name == "." || name.is_empty() {
-                    String::new()
+                // IEEE 1801 §6.52: "." leaves the current scope unchanged,
+                // ".." moves to the parent, "/" returns to the design top,
+                // and a leading "/name" is design-relative.
+                if name == "." {
+                    // unchanged
                 } else if name == ".." {
-                    match model.scope.rsplit_once('/') {
-                        Some((h, _)) => h.to_string(),
-                        None => String::new(),
+                    if model.scope.is_empty() {
+                        model.warnings.push(
+                            "set_scope ..: already at the design top scope".to_string(),
+                        );
+                    } else if let Some((h, _)) = model.scope.rsplit_once('/') {
+                        model.scope = h.to_string();
+                    } else {
+                        model.scope.clear();
                     }
                 } else if let Some(rest) = name.strip_prefix('/') {
-                    rest.to_string()
-                } else {
-                    model.scoped(&name)
-                };
+                    model.scope = rest.trim_start_matches('/').to_string();
+                } else if !name.is_empty() {
+                    model.scope = model.scoped(&name);
+                }
             }
             "create_power_domain" => {
                 let mut elements: Vec<String> =
@@ -498,8 +527,35 @@ fn parse_upf_file(
                         i += 1;
                     }
                 }
+                let dom_key = model.scoped(&name);
+                // IEEE 1801 §6.17: -update adds elements/supplies to a domain
+                // already defined in this scope; it is an error during the
+                // initial creation.
+                if a.flags.iter().any(|f| f == "update") {
+                    if let Some(existing) = model.domains.iter_mut().find(|d| d.name == dom_key) {
+                        for e in elements {
+                            if !existing.elements.contains(&e) {
+                                existing.elements.push(e);
+                            }
+                        }
+                        for e in exclude_elements {
+                            if !existing.exclude_elements.contains(&e) {
+                                existing.exclude_elements.push(e);
+                            }
+                        }
+                        if primary_supply_set.is_some() {
+                            existing.primary_supply_set = primary_supply_set;
+                        }
+                    } else {
+                        model.warnings.push(format!(
+                            "create_power_domain -update: unknown power domain '{}'",
+                            dom_key
+                        ));
+                    }
+                    continue;
+                }
                 model.domains.push(Domain {
-                    name: name.clone(),
+                    name: dom_key,
                     elements,
                     exclude_elements,
                     power: None,
@@ -533,7 +589,8 @@ fn parse_upf_file(
             "set_domain_supply_net" => {
                 let pw = a.opts.get("primary_power_net").map(|s| model.scoped(s));
                 let gd = a.opts.get("primary_ground_net").map(|s| model.scoped(s));
-                match model.domains.iter_mut().find(|d| d.name == name) {
+                let dom_key = model.scoped(&name);
+                match model.domains.iter_mut().find(|d| d.name == dom_key) {
                     Some(d) => {
                         d.power = pw;
                         d.ground = gd;
@@ -585,7 +642,8 @@ fn parse_upf_file(
                     && slot == "primary"
                 {
                     let ss_key = model.scoped(&name);
-                    if let Some(d) = model.domains.iter_mut().find(|d| d.name == dom_name) {
+                    let dom_key = model.scoped(dom_name);
+                    if let Some(d) = model.domains.iter_mut().find(|d| d.name == dom_key) {
                         d.primary_supply_set = Some(ss_key);
                     }
                 }
@@ -623,7 +681,7 @@ fn parse_upf_file(
                         "-control_port" => {
                             let l = list(&words[i + 1]);
                             if let (Some(p), Some(s)) = (l.first(), l.get(1)) {
-                                controls.push((p.clone(), s.clone()));
+                                controls.push((p.clone(), model.scoped(s)));
                             }
                             i += 2;
                         }
@@ -648,8 +706,8 @@ fn parse_upf_file(
                     }
                 }
                 model.switches.push(Switch {
-                    name: name.clone(),
-                    domain: a.opts.get("domain").cloned(),
+                    name: model.scoped(&name),
+                    domain: a.opts.get("domain").map(|d| model.scoped(d)),
                     input: pair("input_supply_port"),
                     output: pair("output_supply_port"),
                     controls,
@@ -658,7 +716,8 @@ fn parse_upf_file(
                 });
             }
             "set_isolation" => {
-                let domain = a.opts.get("domain").cloned().unwrap_or_default();
+                let strat = model.scoped(&name);
+                let domain = a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default();
                 let elements: Vec<String> =
                     lst("elements").iter().map(|e| model.scoped(e)).collect();
                 if a.flags.iter().any(|f| f == "no_isolation") {
@@ -667,11 +726,14 @@ fn parse_upf_file(
                         .push(format!("set_isolation {}: -no_isolation, ignored", name));
                     continue;
                 }
+                let opt_signal = a.opts.get("isolation_signal").map(|v| model.scoped(v));
+                let opt_power = a.opts.get("isolation_power_net").map(|v| model.scoped(v));
+                let opt_ground = a.opts.get("isolation_ground_net").map(|v| model.scoped(v));
                 if a.flags.iter().any(|f| f == "update") {
                     if let Some(st) = model
                         .isolations
                         .iter_mut()
-                        .find(|st| st.name == name && (domain.is_empty() || st.domain == domain))
+                        .find(|st| st.name == strat && (domain.is_empty() || st.domain == domain))
                     {
                         if let Some(v) = a.opts.get("applies_to") {
                             st.applies_to = Some(v.clone());
@@ -685,23 +747,23 @@ fn parse_upf_file(
                         if let Some(v) = a.opts.get("clamp_value") {
                             st.clamp = v.clone();
                         }
-                        if let Some(v) = a.opts.get("isolation_signal") {
+                        if let Some(v) = &opt_signal {
                             st.signal = Some(v.clone());
                         }
                         if let Some(v) = a.opts.get("isolation_sense") {
                             st.sense = v.clone();
                         }
-                        if let Some(v) = a.opts.get("isolation_power_net") {
+                        if let Some(v) = &opt_power {
                             st.power = Some(v.clone());
                         }
-                        if let Some(v) = a.opts.get("isolation_ground_net") {
+                        if let Some(v) = &opt_ground {
                             st.ground = Some(v.clone());
                         }
                         continue;
                     }
                 }
                 model.isolations.push(Isolation {
-                    name: name.clone(),
+                    name: strat,
                     domain,
                     applies_to: a.opts.get("applies_to").cloned(),
                     elements,
@@ -710,26 +772,28 @@ fn parse_upf_file(
                         .get("clamp_value")
                         .cloned()
                         .unwrap_or_else(|| "0".into()),
-                    signal: a.opts.get("isolation_signal").cloned(),
+                    signal: opt_signal,
                     sense: a
                         .opts
                         .get("isolation_sense")
                         .cloned()
                         .unwrap_or_else(|| "high".into()),
-                    power: a.opts.get("isolation_power_net").cloned(),
-                    ground: a.opts.get("isolation_ground_net").cloned(),
+                    power: opt_power,
+                    ground: opt_ground,
                 });
             }
             "set_isolation_control" => {
-                let domain = a.opts.get("domain").cloned().unwrap_or_default();
+                let strat = model.scoped(&name);
+                let domain = a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default();
+                let sig = a.opts.get("isolation_signal").map(|v| model.scoped(v));
                 match model
                     .isolations
                     .iter_mut()
-                    .find(|s| s.name == name && (domain.is_empty() || s.domain == domain))
+                    .find(|s| s.name == strat && (domain.is_empty() || s.domain == domain))
                 {
                     Some(s) => {
-                        if let Some(sig) = a.opts.get("isolation_signal") {
-                            s.signal = Some(sig.clone());
+                        if let Some(sig) = sig {
+                            s.signal = Some(sig);
                         }
                         if let Some(sense) = a.opts.get("isolation_sense") {
                             s.sense = sense.clone();
@@ -743,8 +807,8 @@ fn parse_upf_file(
             }
             "set_retention" => {
                 let mut strategy = Retention {
-                    name: name.clone(),
-                    domain: a.opts.get("domain").cloned().unwrap_or_default(),
+                    name: model.scoped(&name),
+                    domain: a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default(),
                     elements: lst("elements").iter().map(|e| model.scoped(e)).collect(),
                     exclude_elements: lst("exclude_elements").iter().map(|e| model.scoped(e)).collect(),
                 };
@@ -763,8 +827,8 @@ fn parse_upf_file(
             "set_retention_control" => {}
             "set_level_shifter" => {
                 model.level_shifters.push((
-                    name.clone(),
-                    a.opts.get("domain").cloned().unwrap_or_default(),
+                    model.scoped(&name),
+                    a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default(),
                 ));
             }
             "add_port_state" => {
@@ -786,13 +850,13 @@ fn parse_upf_file(
             }
             "create_pst" => {
                 model.psts.push(Pst {
-                    name: name.clone(),
+                    name: model.scoped(&name),
                     supplies: lst("supplies").iter().map(|s| model.scoped(s)).collect(),
                     states: Vec::new(),
                 });
             }
             "add_pst_state" => {
-                let pst = a.opts.get("pst").cloned().unwrap_or_default();
+                let pst = a.opts.get("pst").map(|p| model.scoped(p)).unwrap_or_default();
                 let st = lst("state");
                 match model.psts.iter_mut().find(|p| p.name == pst) {
                     Some(p) => p.states.push((name.clone(), st)),
@@ -2465,5 +2529,250 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
         ] {
             assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
         }
+    }
+
+    /// IEEE 1801 §5.8 scoping: inside `set_scope` / `load_upf -scope`,
+    /// object names are relative to the current scope. An isolation signal
+    /// and a power switch control signal are HDL signals and must be
+    /// resolved below the scope instance, like elements and supply nets.
+    #[test]
+    fn scoped_isolation_signal_and_switch_control_resolve_below_scope() {
+        let design = "
+module sub(input logic iso_n, input logic sw_en, output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic iso_n = 0; logic sw_en = 0; logic q;
+  sub u_sub(.iso_n(iso_n), .sw_en(sw_en), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top top
+set_scope u_sub
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {.}
+set_domain_supply_net PD -primary_power_net VDD_SW -primary_ground_net VSS
+set_isolation iso0 -domain PD -clamp_value 0 -isolation_signal iso_n -isolation_sense high
+create_power_switch SW -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {en sw_en} -on_state {on vin {en}}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("always @(u_sub.iso_n)"),
+            "isolation signal must be resolved under the scope:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("u_sub.sw_en"),
+            "switch control signal must be resolved under the scope:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §5.3.3.3: a name starting with `/` is design-relative and
+    /// rooted in the design top instance, independent of the current scope.
+    #[test]
+    fn design_relative_names_are_rooted_at_the_design_top() {
+        let design = "
+module sub(input logic iso_n, input logic sw_en, output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic iso_n = 0; logic sw_en = 0; logic q;
+  sub u_sub(.iso_n(iso_n), .sw_en(sw_en), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {/u_sub}
+set_domain_supply_net PD -primary_power_net VDD_SW -primary_ground_net VSS
+set_isolation iso0 -domain PD -clamp_value 0 -isolation_signal /u_sub/iso_n -isolation_sense high
+create_power_switch SW -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {en /u_sub/sw_en} -on_state {on vin {en}}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("always @(u_sub.iso_n)"),
+            "design-relative isolation signal not resolved:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("u_sub.sw_en"),
+            "design-relative switch control not resolved:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.52: `set_scope .` leaves the current scope unchanged,
+    /// so names in the commands that follow stay below the scoped instance.
+    #[test]
+    fn set_scope_dot_leaves_current_scope_unchanged() {
+        let design = "
+module sub(input logic iso_n, output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic iso_n = 0; logic q;
+  sub u_sub(.iso_n(iso_n), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+set_scope u_sub
+set_scope .
+create_power_domain PD -elements {.}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -clamp_value 0 -isolation_signal iso_n -isolation_sense high
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("always @(u_sub.iso_n)"),
+            "set_scope . must keep u_sub as current scope:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force u_sub.q = 'x;"),
+            "domain element must remain u_sub:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.17 / §6.41: a power domain or strategy name is a simple
+    /// name rooted in the current scope, so two scoped UPF fragments can
+    /// each declare `PD` / `iso0` without colliding.
+    #[test]
+    fn named_upf_objects_are_scoped() {
+        let design = "
+module sub(input logic iso_n, output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic iso_n = 0; logic q1, q2;
+  sub u1(.iso_n(iso_n), .q(q1));
+  sub u2(.iso_n(iso_n), .q(q2));
+endmodule
+";
+        let upf = "
+set_design_top top
+set_scope u1
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {.}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -elements {.} -clamp_value 0
+set_isolation_control iso0 -domain PD -isolation_signal iso_n -isolation_sense high
+set_scope ..
+set_scope u2
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {.}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -elements {.} -clamp_value 0
+set_isolation_control iso0 -domain PD -isolation_signal iso_n -isolation_sense high
+";
+        let glue = glue_for(design, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("power domain u1/PD: elements [u1], power u1/VDD, ground u1/VSS"),
+            "domain u1/PD report wrong:\n{report}"
+        );
+        assert!(
+            report.contains("power domain u2/PD: elements [u2], power u2/VDD, ground u2/VSS"),
+            "domain u2/PD report wrong:\n{report}"
+        );
+        assert!(
+            report.contains("isolation u1/iso0 on u1/PD:") && report.contains("isolation u2/iso0 on u2/PD:"),
+            "scoped isolation strategies missing:\n{report}"
+        );
+        assert!(
+            glue.items.contains("upf_pd__u1_PD = upf__u1_VDD & upf__u1_VSS")
+                && glue.items.contains("upf_pd__u2_PD = upf__u2_VDD & upf__u2_VSS"),
+            "domain supplies mixed across scopes:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("always @(u1.iso_n)") && glue.items.contains("always @(u2.iso_n)"),
+            "isolation controls mixed across scopes:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.17: `create_power_domain PD -update -elements {...}` adds
+    /// to the domain defined in the same scope instead of creating a second
+    /// domain with the same name (which would silently be always-on).
+    #[test]
+    fn create_power_domain_update_adds_elements() {
+        let design = "
+module dut(output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic q1, q2;
+  dut u1(.q(q1));
+  dut u2(.q(q2));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD -elements {u1}
+create_power_domain PD -update -elements {u2}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("power domain PD: elements [u1, u2]"),
+            "-update must merge elements into PD:\n{report}"
+        );
+        assert!(
+            glue.items.contains("force u1.q = 'x;") && glue.items.contains("force u2.q = 'x;"),
+            "both updated elements must be corrupted:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.28: while a `load_upf -scope <inst>` file is parsed the
+    /// design top instance is that instance, so design-relative names there
+    /// are rooted at it rather than at the outermost design top.
+    #[test]
+    fn design_relative_names_follow_the_load_upf_scope_top() {
+        let mut m = Model::default();
+        assert_eq!(m.scoped("/u_sub/iso"), "u_sub/iso");
+        m.scope = "u_sub".to_string();
+        m.design_top_prefix = "u_sub".to_string();
+        assert_eq!(m.scoped("/iso"), "u_sub/iso");
+        assert_eq!(m.scoped("iso"), "u_sub/iso");
+        assert_eq!(m.scoped("leaf/iso"), "u_sub/leaf/iso");
     }
 }
