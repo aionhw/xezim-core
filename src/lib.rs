@@ -421,7 +421,6 @@ pub use value::Value;
 ///         `SvaClocked` operand instead of being dropped (§16.13.1).
 ///         v0x8f: `$global_clock` in an event expression resolves to the event of the
 ///         design element's global clocking (§14.14).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x90";
 ///         v0x90: a package-qualified parameter in a generate condition or generate-block
 ///         localparam of a child that does not import the package resolves (§26.3, §27.5).
 pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x90";
