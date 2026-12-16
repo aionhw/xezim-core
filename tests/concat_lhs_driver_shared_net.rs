@@ -51,13 +51,13 @@ endmodule
         "concatenation LHS should be staged"
     );
     assert!(
-        m.signals.keys().any(|k| k.contains("$cat")),
+        m.signals.keys().any(|k| k.starts_with("$__concat_driver_")),
         "stage net expected"
     );
 }
 
 #[test]
-fn unshared_concatenation_is_left_alone() {
+fn unshared_concatenation_stages_rhs_once() {
     let m = elaborate(
         r#"
 module top;
@@ -66,6 +66,12 @@ module top;
 endmodule
 "#,
     );
-    assert_eq!(concat_lhs_count(&m), 1);
-    assert!(!m.signals.keys().any(|k| k.contains("$cat")));
+    assert_eq!(concat_lhs_count(&m), 0);
+    let stages: Vec<_> = m
+        .signals
+        .iter()
+        .filter(|(name, _)| name.starts_with("$__concat_driver_"))
+        .collect();
+    assert_eq!(stages.len(), 1);
+    assert_eq!(stages[0].1.width, 4);
 }
