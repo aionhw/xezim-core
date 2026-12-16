@@ -1491,13 +1491,17 @@ fn generate(
             }
         } else {
             let applies = iso.applies_to.clone().unwrap_or_else(|| "outputs".into());
-            if applies != "outputs" && applies != "both" {
+            if applies != "outputs" && applies != "inputs" && applies != "both" {
                 warnings.push(format!(
-                    "isolation strategy '{}': -applies_to {} not simulated (outputs only)",
+                    "isolation strategy '{}': -applies_to {} not simulated (inputs/outputs/both)",
                     iso.name, applies
                 ));
                 continue;
             }
+            // IEEE 1801 §6.41: without -elements the strategy applies to all
+            // ports of the domain. -applies_to selects inputs, outputs or both.
+            let want_inputs = applies == "inputs" || applies == "both";
+            let want_outputs = applies == "outputs" || applies == "both";
             for e in &dom.elements {
                 let segs: Vec<String> = e
                     .split('/')
@@ -1505,8 +1509,15 @@ fn generate(
                     .map(String::from)
                     .collect();
                 if let Some(m) = design.module_at(scope_mod, &segs) {
-                    for p in Design::output_ports(m) {
-                        targets.push((e.clone(), p));
+                    if want_outputs {
+                        for p in Design::output_ports(m) {
+                            targets.push((e.clone(), p));
+                        }
+                    }
+                    if want_inputs {
+                        for p in Design::input_ports(m) {
+                            targets.push((e.clone(), p));
+                        }
                     }
                 }
             }
@@ -2318,6 +2329,47 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
             "unknown isolation signal must corrupt the output to x:\n{}",
             glue.items
         );
+    }
+
+    /// IEEE 1801 §6.41: `-applies_to inputs` isolates the domain's input
+    /// ports (cell at the fanin/source side) by clamping the parent net that
+    /// drives each input; `-applies_to both` does inputs and outputs. Without
+    /// this, the strategy is skipped with a "not simulated" warning.
+    #[test]
+    fn isolation_applies_to_inputs_clamps_input_nets() {
+        let design = "
+module child(input logic a, input logic b, output logic q);
+  assign q = a & b;
+endmodule
+module top;
+  logic a, b, iso, q;
+  child u_c(.a(a), .b(b), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_c}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to inputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_for(design, "top", upf, None);
+        // Both input ports' parent nets are clamped; the output is not.
+        assert!(glue.items.contains("force a = '0;"), "input a not clamped:\n{}", glue.items);
+        assert!(glue.items.contains("force b = '0;"), "input b not clamped:\n{}", glue.items);
+        assert!(
+            !glue.items.contains("force q = '0;"),
+            "outputs must not be clamped by -applies_to inputs:\n{}",
+            glue.items
+        );
+
+        // -applies_to both clamps inputs and outputs together.
+        let upf_both = upf.replace("-applies_to inputs", "-applies_to both");
+        let glue_both = glue_for(design, "top", &upf_both, None);
+        for want in ["force a = '0;", "force b = '0;", "force q = '0;"] {
+            assert!(glue_both.items.contains(want), "both missing `{want}`:\n{}", glue_both.items);
+        }
     }
 
     /// IEEE 1801 §6.48 (core#329): a leaf variable named by `set_retention
