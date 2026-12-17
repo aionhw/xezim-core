@@ -1088,6 +1088,20 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             else_expr,
         } => {
             let c = eval_const_expr_val_inner(condition, params, types);
+            // §11.4.11: an X/z condition on a STRING conditional is
+            // indeterminate; the reference resolves it to the default string
+            // value (empty) — `localparam string PS = 1'bx ? "a" : "b"` is
+            // "" (issue #2026 #9). `merge_unknown` below only merges integral
+            // bits (and real defaults), so a string operand must be caught
+            // before either branch is chosen.
+            if c.is_nonzero().is_none() {
+                let t = const_context::infer(then_expr, params, types);
+                let e = const_context::infer(else_expr, params, types);
+                // Non-integral, non-real = string (or other reference type).
+                if (!t.integral && !t.real) || (!e.integral && !e.real) {
+                    return Value::from_string("");
+                }
+            }
             let (taken, other) = if c.is_true() {
                 (then_expr, else_expr)
             } else {
