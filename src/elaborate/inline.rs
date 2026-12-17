@@ -17,7 +17,15 @@ pub fn inline_instantiations(
     elab: &mut ElaboratedModule,
     definitions: &HashMap<String, Definition>,
 ) -> Result<(), String> {
-    inline_instantiations_core(elab, definitions, None).map(|_| ())
+    inline_instantiations_with_isolation(elab, definitions, &HashSet::default())
+}
+
+pub(crate) fn inline_instantiations_with_isolation(
+    elab: &mut ElaboratedModule,
+    definitions: &HashMap<String, Definition>,
+    isolated_ports: &HashSet<String>,
+) -> Result<(), String> {
+    inline_instantiations_core(elab, definitions, isolated_ports, None).map(|_| ())
 }
 
 /// Inline the hierarchy rooted at `elab.name` and resolve any nested `bind`
@@ -27,15 +35,17 @@ pub fn inline_instantiations(
 pub(crate) fn inline_instantiations_with_binds(
     elab: &mut ElaboratedModule,
     definitions: &HashMap<String, Definition>,
+    isolated_ports: &HashSet<String>,
     unit_binds: &[crate::ast::decl::BindDirective],
     resolve_step: &mut BindResolveStep<'_>,
 ) -> Result<bool, String> {
-    inline_instantiations_core(elab, definitions, Some((unit_binds, resolve_step)))
+    inline_instantiations_core(elab, definitions, isolated_ports, Some((unit_binds, resolve_step)))
 }
 
 fn inline_instantiations_core(
     elab: &mut ElaboratedModule,
     definitions: &HashMap<String, Definition>,
+    isolated_ports: &HashSet<String>,
     bind_driver: Option<(&[crate::ast::decl::BindDirective], &mut BindResolveStep<'_>)>,
 ) -> Result<bool, String> {
     let _oom_trace = crate::oom_trace::session();
@@ -43,7 +53,7 @@ fn inline_instantiations_core(
     let _oom_inline = crate::oom_trace::scope("inline hierarchy", "", &elab.name, &elab.name);
     port_elision_setup();
     let _port_elision_guard = PortElisionGuard;
-    let needs_rebuild = inline_instantiations_inner(elab, definitions, bind_driver)?;
+    let needs_rebuild = inline_instantiations_inner(elab, definitions, isolated_ports, bind_driver)?;
     if needs_rebuild {
         return Ok(true);
     }
@@ -58,6 +68,7 @@ fn inline_instantiations_core(
 fn inline_instantiations_inner(
     elab: &mut ElaboratedModule,
     definitions: &HashMap<String, Definition>,
+    isolated_ports: &HashSet<String>,
     bind_driver: Option<(&[crate::ast::decl::BindDirective], &mut BindResolveStep<'_>)>,
 ) -> Result<bool, String> {
     let header_values: Vec<_> = definitions
@@ -1162,7 +1173,10 @@ fn inline_instantiations_inner(
     set_param_fallback(&top_params);
     set_typedef_types_tls(&elab.typedef_types);
     set_typedef_widths_tls(&elab.typedefs);
-    let mut cache = InlineCache::default();
+    let mut cache = InlineCache {
+        isolated_ports: isolated_ports.clone(),
+        ..InlineCache::default()
+    };
     let bind_driver = if let Some(binds) = bind_driver.as_ref().and_then(|(unit_binds, _)| {
         super::bind_inline::unit_module_binds(unit_binds, definitions, &elab.checker_decls)
     }) {

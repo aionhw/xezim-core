@@ -16,9 +16,9 @@
 //!   domain's elements (recursively) is corrupted to x and holds x until the
 //!   next write after power-up — modelled with `force`/`release`.
 //! * `set_isolation` (§6.41) / `set_isolation_control`: while the isolation
-//!   control is active the isolated output ports read their clamp value at
-//!   the domain boundary (the parent-side net); element-specific strategies
-//!   take precedence over `-applies_to outputs`. A domain switching OFF with
+//!   control is active the receiver reads the clamp value at the domain
+//!   boundary. Element-specific strategies take precedence over domain-wide
+//!   strategies. A domain switching OFF with
 //!   its isolation control inactive is reported (the classic missing-
 //!   isolation-enable check).
 //! * `set_retention` (§6.49): the retention elements are exempt from
@@ -924,18 +924,87 @@ fn unpacked_elem_names(name: &str, dims: &[UnpackedDimension]) -> Option<Vec<Str
 struct CorruptSignal {
     path: String,
     value: &'static str,
+    indices: Vec<ArrayIndex>,
+}
+
+#[derive(Clone)]
+struct ArrayIndex {
+    name: String,
+    array: String,
+    dimension: usize,
+}
+
+impl CorruptSignal {
+    fn statement(&self, operation: &str, guard: Option<&str>) -> String {
+        let mut text = String::new();
+        if !self.indices.is_empty() {
+            text.push_str("      begin\n");
+            for index in &self.indices {
+                text.push_str(&format!("        longint {};\n", index.name));
+            }
+            for ArrayIndex { name, array, dimension } in &self.indices {
+                text.push_str(&format!(
+                    "        for ({name} = $low({array}, {dimension}); {name} <= $high({array}, {dimension}); {name} = {name} + 1)\n"
+                ));
+            }
+        }
+        if let Some(guard) = guard {
+            text.push_str(&format!("        if ({guard})\n"));
+        }
+        text.push_str(&format!("        {operation};\n"));
+        if !self.indices.is_empty() {
+            text.push_str("      end\n");
+        }
+        text
+    }
+
+    /// An UPF selector can name one element of an array whose bounds are
+    /// only known after elaboration. Compare the loop indices against the
+    /// selector's literal indices without formatting paths in simulation.
+    fn matches(&self, element: &str) -> Option<String> {
+        if within_element(&self.path, element) {
+            return Some("1'b1".into());
+        }
+        let mut path = self.path.as_str();
+        let mut element = element;
+        let mut checks = Vec::new();
+        for index in &self.indices {
+            let marker = format!("[{}]", index.name);
+            let (prefix, rest) = path.split_once(&marker)?;
+            if within_element(prefix, element) {
+                return Some(checks.join(" && "));
+            }
+            let (value, tail) = element.strip_prefix(prefix)?.strip_prefix('[')?.split_once(']')?;
+            let value = value.parse::<i64>().ok()?;
+            checks.push(format!("({} == {})", index.name, value));
+            element = tail;
+            path = rest;
+        }
+        within_element(path, element).then(|| checks.join(" && "))
+    }
+
+    fn matches_any(&self, elements: &[String]) -> Option<String> {
+        let mut checks = Vec::new();
+        for check in elements.iter().filter_map(|element| self.matches(element)) {
+            if check == "1'b1" {
+                return Some(check);
+            }
+            checks.push(format!("({check})"));
+        }
+        (!checks.is_empty()).then(|| checks.join(" || "))
+    }
 }
 
 /// IEEE 1801 §4.4: corrupt each storage element using the HDL default for
 /// its type. Unpacked arrays and structs have independent element storage.
 fn corrupt_decl<'a>(
     design: &Design<'a>,
-    m: &'a ModuleDeclaration,
-    pkg: Option<&'a PackageDeclaration>,
+    scope: TypedefScope<'a>,
     path: &str,
     dims: &'a [UnpackedDimension],
     dt: Option<&'a DataType>,
     skip: &[String],
+    indices: &[ArrayIndex],
     out: &mut Vec<CorruptSignal>,
     depth: usize,
 ) {
@@ -945,22 +1014,33 @@ fn corrupt_decl<'a>(
     if !dims.is_empty() {
         if let Some(elements) = unpacked_elem_names(path, dims) {
             for element in elements {
-                corrupt_decl(design, m, pkg, &element, &[], dt, skip, out, depth + 1);
+                corrupt_decl(design, scope, &element, &[], dt, skip, indices, out, depth + 1);
             }
+        } else if dims.iter().all(|dim| matches!(dim,
+            UnpackedDimension::Range { .. } | UnpackedDimension::Expression { .. }
+        )) {
+            let mut resolved_path = path.to_owned();
+            let mut indices = indices.to_vec();
+            for dimension in 1..=dims.len() {
+                let name = format!("__upf_index_{}", indices.len());
+                resolved_path.push_str(&format!("[{name}]"));
+                indices.push(ArrayIndex { name, array: path.to_owned(), dimension });
+            }
+            corrupt_decl(design, scope, &resolved_path, &[], dt, skip, &indices, out, depth + 1);
         }
         return;
     }
     let value = match dt {
         Some(DataType::TypeReference { name, .. }) => {
-            if let Some(td) = design.resolve_typedef(m, pkg, name) {
+            if let Some((td, declaring_scope)) = design.resolve_typedef(scope, name) {
                 corrupt_decl(
                     design,
-                    m,
-                    pkg,
+                    declaring_scope,
                     path,
                     &td.dimensions,
                     Some(&td.data_type),
                     skip,
+                    indices,
                     out,
                     depth + 1,
                 );
@@ -975,12 +1055,12 @@ fn corrupt_decl<'a>(
                         let field = format!("{path}.{}", decl.name.name);
                         corrupt_decl(
                             design,
-                            m,
-                            pkg,
+                            scope,
                             &field,
                             &decl.dimensions,
                             Some(&member.data_type),
                             skip,
+                            indices,
                             out,
                             depth + 1,
                         );
@@ -996,7 +1076,7 @@ fn corrupt_decl<'a>(
         _ => "'x",
     };
     if !out.iter().any(|signal| signal.path == path) {
-        out.push(CorruptSignal { path: path.to_string(), value });
+        out.push(CorruptSignal { path: path.to_string(), value, indices: indices.to_vec() });
     }
 }
 
@@ -1015,6 +1095,13 @@ fn hierarchical_descendant(child: &str, parent: &str) -> bool {
     child
         .strip_prefix(parent)
         .is_some_and(|tail| tail.starts_with('/'))
+}
+
+#[derive(Clone, Copy)]
+enum TypedefScope<'a> {
+    Module(&'a ModuleDeclaration),
+    Package(&'a PackageDeclaration),
+    Unit,
 }
 
 struct Design<'a> {
@@ -1041,69 +1128,103 @@ fn package_typedef<'a>(p: &'a PackageDeclaration, name: &str) -> Option<&'a Type
 }
 
 impl<'a> Design<'a> {
+    fn new(descriptions: &'a [Description]) -> Self {
+        let mut design = Self {
+            modules: HashMap::new(),
+            packages: HashMap::new(),
+            unit_imports: Vec::new(),
+            unit_typedefs: Vec::new(),
+        };
+        for description in descriptions {
+            match description {
+                Description::Module(m) => {
+                    design.modules.entry(m.name.name.clone()).or_insert(m);
+                }
+                Description::Package(p) => {
+                    design.packages.entry(p.name.name.clone()).or_insert(p);
+                }
+                Description::ImportDecl(imp) => design.unit_imports.push(imp),
+                Description::TypedefDecl(td) => design.unit_typedefs.push(td),
+                _ => {}
+            }
+        }
+        design
+    }
+
     fn resolve_from_imports<'b>(
         &self,
         imports: impl Iterator<Item = &'b ImportDeclaration>,
         name: &str,
-    ) -> Option<&'a TypedefDeclaration> {
+    ) -> Option<(&'a TypedefDeclaration, TypedefScope<'a>)> {
+        let mut wildcard = None;
         for imp in imports {
             for item in &imp.items {
                 if item.item.as_ref().is_none_or(|i| i.name == name)
                     && let Some(p) = self.packages.get(&item.package.name)
                     && let Some(td) = package_typedef(p, name)
                 {
-                    return Some(td);
+                    let resolved = (td, TypedefScope::Package(p));
+                    if item.item.is_some() {
+                        return Some(resolved);
+                    }
+                    wildcard.get_or_insert(resolved);
                 }
             }
         }
-        None
+        wildcard
     }
 
-    /// Resolve a typedef reference in module (`pkg = None`) or package scope,
-    /// including `import pkg::*` / `import pkg::name` and `pkg::name`.
+    /// §26.3: an imported type's own members and aliases use the scope that
+    /// declared the type. The importing module can declare the same names.
     fn resolve_typedef(
         &self,
-        m: &'a ModuleDeclaration,
-        pkg: Option<&'a PackageDeclaration>,
+        scope: TypedefScope<'a>,
         name: &TypeName,
-    ) -> Option<&'a TypedefDeclaration> {
-        if let Some(first) = name.scopes.first() {
-            if name.scopes.len() == 1
-                && let Some(p) = self.packages.get(&first.name.name)
-            {
-                return package_typedef(p, &name.name.name);
+    ) -> Option<(&'a TypedefDeclaration, TypedefScope<'a>)> {
+        let name_scope = match name.scopes.as_slice() {
+            [] => scope,
+            [part] if part.name.name == "$unit" => TypedefScope::Unit,
+            [part] => {
+                let p = self.packages.get(&part.name.name)?;
+                return package_typedef(p, &name.name.name).map(|td| (td, TypedefScope::Package(p)));
             }
-            return None;
-        }
-        if let Some(p) = pkg {
-            if let Some(td) = package_typedef(p, &name.name.name) {
-                return Some(td);
+            _ => return None,
+        };
+        let name = &name.name.name;
+        match name_scope {
+            TypedefScope::Module(m) => {
+                if let Some(td) = module_typedef(m, name) {
+                    return Some((td, name_scope));
+                }
+                let imports = m.items.iter().filter_map(|it| match it {
+                    ModuleItem::ImportDeclaration(imp) => Some(imp),
+                    _ => None,
+                });
+                if let Some(td) = self.resolve_from_imports(imports, name) {
+                    return Some(td);
+                }
             }
-            let imports = p.items.iter().filter_map(|it| match it {
-                PackageItem::Import(imp) => Some(imp),
-                _ => None,
-            });
-            return self.resolve_from_imports(imports, &name.name.name);
-        }
-        if let Some(td) = module_typedef(m, &name.name.name) {
-            return Some(td);
-        }
-        let imports = m.items.iter().filter_map(|it| match it {
-            ModuleItem::ImportDeclaration(imp) => Some(imp),
-            _ => None,
-        });
-        if let Some(td) = self.resolve_from_imports(imports, &name.name.name) {
-            return Some(td);
+            TypedefScope::Package(p) => {
+                if let Some(td) = package_typedef(p, name) {
+                    return Some((td, name_scope));
+                }
+                let imports = p.items.iter().filter_map(|it| match it {
+                    PackageItem::Import(imp) => Some(imp),
+                    _ => None,
+                });
+                return self.resolve_from_imports(imports, name);
+            }
+            TypedefScope::Unit => {}
         }
         if let Some(td) = self
             .unit_typedefs
             .iter()
             .copied()
-            .find(|td| !td.forward && td.name.name == name.name.name)
+            .find(|td| !td.forward && td.name.name == *name)
         {
-            return Some(td);
+            return Some((td, TypedefScope::Unit));
         }
-        self.resolve_from_imports(self.unit_imports.iter().copied(), &name.name.name)
+        self.resolve_from_imports(self.unit_imports.iter().copied(), name)
     }
     fn instances(
         m: &'a ModuleDeclaration,
@@ -1205,21 +1326,32 @@ impl<'a> Design<'a> {
     }
 
     fn input_ports(m: &ModuleDeclaration) -> Vec<String> {
+        Self::non_output_ports(m, false)
+    }
+
+    fn non_output_ports(m: &ModuleDeclaration, inputs_only: bool) -> Vec<String> {
         let mut out = Vec::new();
+        let selected = |dir| {
+            if inputs_only {
+                matches!(dir, None | Some(PortDirection::Input))
+            } else {
+                dir != Some(PortDirection::Output)
+            }
+        };
         if let PortList::Ansi(ps) = &m.ports {
             let mut last = None;
             for p in ps {
                 if p.direction.is_some() {
                     last = p.direction;
                 }
-                if !matches!(last, Some(PortDirection::Output)) {
+                if selected(last) {
                     out.push(p.name.name.clone());
                 }
             }
         }
         for it in &m.items {
             if let ModuleItem::PortDeclaration(pd) = it {
-                if pd.direction != PortDirection::Output {
+                if selected(Some(pd.direction)) {
                     for d in &pd.declarators {
                         out.push(d.name.name.clone());
                     }
@@ -1227,6 +1359,48 @@ impl<'a> Design<'a> {
             }
         }
         out
+    }
+
+    /// The isolation force targets independent storage lanes. An unpacked
+    /// port or actual may carry its shape in a declaration or a typedef.
+    fn isolation_targets(
+        &self,
+        m: &'a ModuleDeclaration,
+        name: &str,
+        path: &str,
+    ) -> Vec<CorruptSignal> {
+        let mut shape = None;
+        if let PortList::Ansi(ports) = &m.ports {
+            let mut dt = None;
+            for port in ports {
+                if port.direction.is_some() || port.data_type.is_some() {
+                    dt = port.data_type.as_ref();
+                }
+                if port.name.name == name {
+                    shape = Some((port.dimensions.as_slice(), dt));
+                    break;
+                }
+            }
+        }
+        let shape = shape.or_else(|| {
+            m.items.iter().find_map(|item| {
+                if let ModuleItem::NetDeclaration(d) = item {
+                    let decl = d.declarators.iter().find(|decl| decl.name.name == name)?;
+                    return Some((decl.dimensions.as_slice(), Some(&d.data_type)));
+                }
+                let (declarators, dt) = match item {
+                    ModuleItem::PortDeclaration(d) => (&d.declarators, &d.data_type),
+                    ModuleItem::DataDeclaration(d) => (&d.declarators, &d.data_type),
+                    _ => return None,
+                };
+                let decl = declarators.iter().find(|decl| decl.name.name == name)?;
+                Some((decl.dimensions.as_slice(), Some(dt)))
+            })
+        });
+        let (dims, dt) = shape.unwrap_or((&[], None));
+        let mut targets = Vec::new();
+        corrupt_decl(self, TypedefScope::Module(m), path, dims, dt, &[], &[], &mut targets, 0);
+        targets
     }
 
     /// `prefix.name`, or `name` when `prefix` is empty. The glue sits in the
@@ -1257,7 +1431,7 @@ impl<'a> Design<'a> {
         let inputs = Self::input_ports(m);
         let push_decl = |name: &str, dims: &'a [UnpackedDimension], dt: Option<&'a DataType>, out: &mut Vec<CorruptSignal>| {
             if !inputs.iter().any(|i| i == name) {
-                corrupt_decl(self, m, None, &Self::child_path(prefix, name), dims, dt, skip, out, 0);
+                corrupt_decl(self, TypedefScope::Module(m), &Self::child_path(prefix, name), dims, dt, skip, &[], out, 0);
             }
         };
         if let PortList::Ansi(ps) = &m.ports {
@@ -1413,6 +1587,7 @@ struct Glue {
     package: String,
     items: String,
     report: Vec<String>,
+    isolated_ports: crate::hasher::HashSet<String>,
 }
 
 fn generate(
@@ -1604,12 +1779,13 @@ fn generate(
     struct IsoPort {
         strategy: String,
         port_path: String,
-        parent: String,
+        targets: Vec<CorruptSignal>,
         clamp: String,
         signal: String,
         active: &'static str,
     }
     let mut iso_ports: Vec<IsoPort> = Vec::new();
+    let mut isolated_ports = crate::hasher::HashSet::default();
     let mut covered: Vec<String> = Vec::new();
     let mut iso_sorted: Vec<&Isolation> = model.isolations.iter().collect();
     // Element-specific strategies first: they take precedence.
@@ -1658,10 +1834,10 @@ fn generate(
         let selected_ports = |m: &ModuleDeclaration| {
             let mut ports = Vec::new();
             if applies != "outputs" {
-                ports.extend(Design::input_ports(m));
+                ports.extend(Design::non_output_ports(m, true).into_iter().map(|p| (p, true)));
             }
             if applies != "inputs" {
-                ports.extend(Design::output_ports(m));
+                ports.extend(Design::output_ports(m).into_iter().map(|p| (p, false)));
             }
             ports
         };
@@ -1672,17 +1848,17 @@ fn generate(
         let elements = if iso.elements.is_empty() { &dom.elements } else { &iso.elements };
         for element in elements {
             if let Some(m) = design.module_at(scope_mod, &path(element)) {
-                targets.extend(selected_ports(m).into_iter().map(|port| (element.clone(), port)));
+                targets.extend(selected_ports(m).into_iter().map(|(port, input)| (element.clone(), port, input)));
             } else if !iso.elements.is_empty() {
                 let (instance, port) = element.rsplit_once('/').unwrap_or(("", element));
                 if let Some(m) = design.module_at(scope_mod, &path(instance))
-                    && selected_ports(m).iter().any(|name| name == port)
+                    && let Some((_, input)) = selected_ports(m).into_iter().find(|(name, _)| name == port)
                 {
-                    targets.push((instance.to_owned(), port.to_owned()));
+                    targets.push((instance.to_owned(), port.to_owned(), input));
                 }
             }
         }
-        for (inst_rel, port) in targets {
+        for (inst_rel, port, input) in targets {
             let key = if inst_rel.is_empty() {
                 port.clone()
             } else {
@@ -1716,20 +1892,27 @@ fn generate(
             else {
                 continue;
             };
-            let Some(actual) = Design::port_actual(parent_mod, hi, sub_mod, &port) else {
-                warnings.push(format!("isolation strategy '{}': port '{}' actual is not a plain net; not simulated", iso.name, key));
-                continue;
-            };
-            let parent_hier = if parent_segs.is_empty() {
-                actual
+            let formal = Design::child_path(&full_segs.join("."), &port);
+            let targets = if input {
+                design.isolation_targets(sub_mod, &port, &formal)
             } else {
-                format!("{}.{}", parent_segs.join("."), actual)
+                let Some(actual) = Design::port_actual(parent_mod, hi, sub_mod, &port) else {
+                    warnings.push(format!("isolation strategy '{}': port '{}' actual is not a plain net; not simulated", iso.name, key));
+                    continue;
+                };
+                let path = Design::child_path(&parent_segs.join("."), &actual);
+                design.isolation_targets(parent_mod, &actual, &path)
             };
+            if targets.is_empty() {
+                warnings.push(format!("isolation strategy '{}': port '{}' has no supported storage to clamp", iso.name, key));
+                continue;
+            }
+            isolated_ports.insert(formal);
             covered.push(key.clone());
             iso_ports.push(IsoPort {
                 strategy: iso.name.clone(),
                 port_path: slash_path(&key),
-                parent: parent_hier,
+                targets,
                 clamp: clamp.clone(),
                 signal: sig_h.clone(),
                 active,
@@ -1761,7 +1944,9 @@ fn generate(
         let inactive = if *active == "1'b1" { "1'b0" } else { "1'b1" };
         let mut body = format!("    if ({sig} === {active}) begin\n");
         for p in ports {
-            body.push_str(&format!("      force {} = {};\n", p.parent, p.clamp));
+            for target in &p.targets {
+                body.push_str(&target.statement(&format!("force {} = {}", target.path, p.clamp), None));
+            }
             body.push_str(&format!(
                 "      $display(\"[UPF] Time: %0t, Isolation enabled (strategy {}) on port '{}', clamp {}\", $time);\n",
                 p.strategy, p.port_path, p.clamp.trim_start_matches('\'')
@@ -1769,7 +1954,9 @@ fn generate(
         }
         body.push_str(&format!("    end else if ({sig} === {inactive}) begin\n"));
         for p in ports {
-            body.push_str(&format!("      release {};\n", p.parent));
+            for target in &p.targets {
+                body.push_str(&target.statement(&format!("release {}", target.path), None));
+            }
             body.push_str(&format!(
                 "      $display(\"[UPF] Time: %0t, Isolation disabled (strategy {}) on port '{}'\", $time);\n",
                 p.strategy, p.port_path
@@ -1778,7 +1965,9 @@ fn generate(
         // x/z control: corrupt the isolated net to x (IEEE 1801 §9.8).
         body.push_str("    end else begin\n");
         for p in ports {
-            body.push_str(&format!("      force {} = 'x;\n", p.parent));
+            for target in &p.targets {
+                body.push_str(&target.statement(&format!("force {} = 'x", target.path), None));
+            }
         }
         body.push_str("    end\n");
         items.push_str(&format!("  initial begin\n{body}  end\n"));
@@ -1854,6 +2043,9 @@ fn generate(
         // §6.49: freeze storage retained by this domain and corrupt
         // only storage outside the union of the retention strategies.
         targets.retain(|signal| {
+            if !signal.indices.is_empty() {
+                return true;
+            }
             let mut kept = false;
             let mut owned = false;
             for (domain, includes, excludes) in &retention {
@@ -1884,8 +2076,37 @@ fn generate(
         let mut holds = String::new();
         let mut releases = String::new();
         for target in &targets {
-            forces.push_str(&format!("      force {} = {};\n", target.path, target.value));
-            releases.push_str(&format!("      release {};\n", target.path));
+            let force = format!("force {} = {}", target.path, target.value);
+            let release = format!("release {}", target.path);
+            if target.indices.is_empty() {
+                forces.push_str(&format!("      {force};\n"));
+                releases.push_str(&format!("      {release};\n"));
+                continue;
+            }
+            let excluded = target.matches_any(&domain_exclusions).unwrap_or("1'b0".into());
+            let mut retained = vec!["1'b0".to_owned()];
+            let mut owned = vec!["1'b0".to_owned()];
+            for (domain, includes, excludes) in &retention {
+                if let Some(include) = target.matches_any(includes) {
+                    let exclude = target.matches_any(excludes).unwrap_or("1'b0".into());
+                    let selected = format!("(({include}) && !({exclude}))");
+                    if *domain == &dom.name {
+                        owned.push(selected.clone());
+                    }
+                    retained.push(selected);
+                }
+            }
+            let retained = retained.join(" || ");
+            let owned = owned.join(" || ");
+            let corrupt = format!("!({excluded}) && !({retained})");
+            forces.push_str(&target.statement(&force, Some(&corrupt)));
+            let unfreeze = format!("!({excluded}) && (!({retained}) || ({owned}))");
+            releases.push_str(&target.statement(&release, Some(&unfreeze)));
+            if owned != "1'b0" {
+                let hold = format!("force {} = {}", target.path, target.path);
+                let freeze = format!("!({excluded}) && ({owned})");
+                holds.push_str(&target.statement(&hold, Some(&freeze)));
+            }
         }
         for r in &ret_targets {
             holds.push_str(&format!("        force {r} = {r};\n"));
@@ -2015,6 +2236,7 @@ fn generate(
         package: pkg,
         items,
         report,
+        isolated_ports,
     })
 }
 
@@ -2025,11 +2247,18 @@ pub fn inject(
     descriptions: &mut Vec<Description>,
     top_module_name: Option<&str>,
 ) -> Result<(), String> {
+    inject_with_isolation(descriptions, top_module_name).map(|_| ())
+}
+
+pub(crate) fn inject_with_isolation(
+    descriptions: &mut Vec<Description>,
+    top_module_name: Option<&str>,
+) -> Result<crate::hasher::HashSet<String>, String> {
     let (files, top_override) = {
         let g = CONFIG.lock().unwrap();
         match g.as_ref() {
             Some(c) if !c.files.is_empty() => (c.files.clone(), c.top.clone()),
-            _ => return Ok(()),
+            _ => return Ok(crate::hasher::HashSet::default()),
         }
     };
     let top_name = top_module_name.ok_or("UPF: --upf requires the top module (-s <top>)")?;
@@ -2038,29 +2267,7 @@ pub fn inject(
     for f in &files {
         parse_upf_file(f, &mut model, &mut vars, 0)?;
     }
-    let mut modules: HashMap<String, &ModuleDeclaration> = HashMap::new();
-    let mut packages: HashMap<String, &PackageDeclaration> = HashMap::new();
-    let mut unit_imports: Vec<&ImportDeclaration> = Vec::new();
-    let mut unit_typedefs: Vec<&TypedefDeclaration> = Vec::new();
-    for d in descriptions.iter() {
-        match d {
-            Description::Module(m) => {
-                modules.entry(m.name.name.clone()).or_insert(m);
-            }
-            Description::Package(p) => {
-                packages.entry(p.name.name.clone()).or_insert(p);
-            }
-            Description::ImportDecl(imp) => unit_imports.push(imp),
-            Description::TypedefDecl(td) => unit_typedefs.push(td),
-            _ => {}
-        }
-    }
-    let design = Design {
-        modules,
-        packages,
-        unit_imports,
-        unit_typedefs,
-    };
+    let design = Design::new(descriptions);
     let top = *design
         .modules
         .get(top_name)
@@ -2111,7 +2318,7 @@ pub fn inject(
     for line in &glue.report {
         eprintln!("[UPF] {}", line);
     }
-    Ok(())
+    Ok(glue.isolated_ports)
 }
 
 #[cfg(test)]
@@ -2123,23 +2330,7 @@ mod tests {
     fn glue_for(design_src: &str, top: &str, upf: &str, top_override: Option<&str>) -> Glue {
         let parsed = crate::sv_parser::parse(design_src);
         assert!(parsed.errors.is_empty(), "design failed to parse");
-        let mut modules: HashMap<String, &ModuleDeclaration> = HashMap::new();
-        let mut packages: HashMap<String, &PackageDeclaration> = HashMap::new();
-        let mut unit_imports: Vec<&ImportDeclaration> = Vec::new();
-        let mut unit_typedefs: Vec<&TypedefDeclaration> = Vec::new();
-        for d in &parsed.source.descriptions {
-            match d {
-                Description::Module(m) => {
-                    modules.entry(m.name.name.clone()).or_insert(m);
-                }
-                Description::Package(p) => {
-                    packages.entry(p.name.name.clone()).or_insert(p);
-                }
-                Description::ImportDecl(imp) => unit_imports.push(imp),
-                Description::TypedefDecl(td) => unit_typedefs.push(td),
-                _ => {}
-            }
-        }
+        let design = Design::new(&parsed.source.descriptions);
         // A file per call: the tests run in parallel and may share a top.
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2153,12 +2344,6 @@ mod tests {
         let mut model = Model::default();
         parse_upf_file(path.to_str().unwrap(), &mut model, &mut HashMap::new(), 0).unwrap();
         std::fs::remove_file(&path).ok();
-        let design = Design {
-            modules,
-            packages,
-            unit_imports,
-            unit_typedefs,
-        };
         let top_m = *design.modules.get(top).unwrap();
         generate(&model, &design, top, top_m, top_override).unwrap()
     }

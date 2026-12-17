@@ -1943,9 +1943,6 @@ fn parse_and_elaborate_multi_traced(
         line_maps.push(line_map);
     }
 
-    // IEEE 1801 power intent: splice the generated UPF package and glue
-    // processes into the parsed design before elaboration.
-    upf::inject(&mut all_descriptions, top_module_name)?;
     let (source_macros, module_timescales, module_ts_own_file) = match pre {
         Some(p) => (p.macro_defines, p.module_timescales, p.module_ts_own_file),
         None => (
@@ -2379,6 +2376,9 @@ fn parse_and_elaborate(
     ),
     String,
 > {
+    // Generate the power intent after the source and relaxed library
+    // packages are available, so their types participate in corruption.
+    let isolated_ports = upf::inject_with_isolation(&mut all_descriptions, top_module_name)?;
     let _oom_prepare = oom_trace::scope("prepare definitions", "", "", "");
     // Generated text and token batches have been dropped at this boundary.
     // Return their unused pages before allocating the definition indexes.
@@ -4572,6 +4572,7 @@ fn parse_and_elaborate(
     let rebuild = elaborate::inline_instantiations_with_binds(
         &mut elab,
         &def_refs,
+        &isolated_ports,
         &top_level_binds,
         &mut |elab| bind_resolver.resolve_step(elab),
     )?;
@@ -4613,7 +4614,7 @@ fn parse_and_elaborate(
             elab.modules_without_timescale = without_timescale;
             elab.timeunit_exp = unit;
             elab.timeprecision_exp = precision;
-            elaborate::inline_instantiations(&mut elab, &def_refs)?;
+            elaborate::inline_instantiations_with_isolation(&mut elab, &def_refs, &isolated_ports)?;
             if !resolve_instance_binds(&mut elab, &top_level_binds, &unit_bind_params)? {
                 break;
             }
