@@ -77,71 +77,47 @@ impl fmt::Display for LogicBit {
     }
 }
 
-/// Storage for value bits. Values ≤64 bits use inline u64 pair.
-/// Layout is explicit (`repr(C, u8)`): the discriminant byte sits at offset
-/// 0 (`Inline` = 0) and the inline planes at offsets 8 (`val_bits`) and 16
-/// (`xz_bits`), so a native code path can read a narrow signal's value with
-/// plain loads. Keep `Inline` the first variant. The explicit layout is
-/// opt-in (`native-layout` feature): the compiler's own layout runs the
-/// interpreter about 0.8 % fewer instructions, so only native-code builds
-/// pay for the fixed offsets.
-#[cfg_attr(feature = "native-layout", repr(C, u8))]
-#[derive(Debug, Clone, Eq)]
-enum ValueStorage {
-    /// Packed: val_bits holds 0/1, xz_bits marks X/Z.
-    /// bit i: val=bit i of val_bits, xz=bit i of xz_bits
-    /// 0: val=0,xz=0  1: val=1,xz=0  X: val=0,xz=1  Z: val=1,xz=1
-    Inline { val_bits: u64, xz_bits: u64 },
-    /// Two-state wide storage (>64 bits, all X/Z implicitly 0): single heap
-    /// allocation `[0..nwords]` for `val`.
-    Wide2State(Box<[u64]>),
-    /// Four-state wide storage (>64 bits): single heap allocation holding
-    /// `val` in `[0..nwords]` followed by `xz` in `[nwords..2*nwords]`.
-    Wide4State(Box<[u64]>),
-    /// Ref-counted big-endian two-state byte storage (>8 bytes / >64 bits),
-    /// matching SV string layout (`bytes[0]` MSB, `bytes[len - 1]` LSB).
-    /// Enables O(1) clone and zero-copy byte-slice reads across string ops.
-    Bytes(Arc<[u8]>),
+const TAG_INLINE: u8 = 0;
+const TAG_WIDE2: u8 = 1;
+const TAG_WIDE4: u8 = 2;
+const TAG_BYTES: u8 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InlineBits {
+    val_bits: u64,
+    xz_bits: u64,
 }
 
-impl std::hash::Hash for ValueStorage {
-    #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            Self::Inline { val_bits, xz_bits } => {
-                0u8.hash(state);
-                val_bits.hash(state);
-                xz_bits.hash(state);
-            }
-            Self::Wide2State(val) => {
-                1u8.hash(state);
-                val.hash(state);
-            }
-            Self::Wide4State(buf) => {
-                let n = buf.len() / 2;
-                let (val, xz) = buf.split_at(n);
-                1u8.hash(state);
-                val.hash(state);
-                if xz.iter().any(|&w| w != 0) {
-                    2u8.hash(state);
-                    xz.hash(state);
-                }
-            }
-            Self::Bytes(bytes) => {
-                1u8.hash(state);
-                let n = Self::wide_nwords((bytes.len() * 8) as u32);
-                let mut stack = [0u64; 32];
-                if n <= stack.len() {
-                    for (wi, slot) in stack[..n].iter_mut().enumerate() {
-                        *slot = Self::bytes_word(bytes, wi);
-                    }
-                    stack[..n].hash(state);
-                } else {
-                    Self::bytes_to_words(bytes, (bytes.len() * 8) as u32).hash(state);
-                }
-            }
-        }
-    }
+/// 16-byte untagged payload union stored at bytes 8..24 of `Value`.
+///
+/// The active arm is selected by `Value::tag` at byte 0 (`0 = Inline`,
+/// `1 = Wide2State`, `2 = Wide4State`, `3 = Bytes`). Heap lengths for the
+/// pointer arms are derived from `Value::width` (`wide_nwords(width)` words for
+/// `Wide2State`, `2 * wide_nwords(width)` words for `Wide4State`, and
+/// `width / 8` bytes for `Bytes`), keeping the union at 16 bytes and `Value`
+/// at 24 bytes total while preserving offsets 0 / 8 / 16 for native codegen.
+#[repr(C)]
+union ValueStorage {
+    /// Packed inline 4-state planes (≤64 bits): `val_bits` at offset 8 of
+    /// `Value`, `xz_bits` at offset 16.
+    /// 0: val=0,xz=0  1: val=1,xz=0  X: val=0,xz=1  Z: val=1,xz=1
+    inline: InlineBits,
+    /// Two-word alias for `inline` (16 B).
+    #[allow(dead_code)]
+    flat: [u64; 2],
+    /// `(heap_ptr, spare)` for `Wide2State` (`Box<[u64]>`), `Wide4State`
+    /// (`Box<[u64]>`), and `Bytes` (`Arc<[u8]>`). `spare` is zeroed so all 16
+    /// bytes of `ValueStorage` remain initialized.
+    data: (*mut u64, *mut u64),
+}
+
+#[derive(Clone, Copy)]
+enum StorageView<'a> {
+    Inline { val_bits: u64, xz_bits: u64 },
+    Wide2State(&'a [u64]),
+    Wide4State(&'a [u64]),
+    Bytes(&'a [u8]),
 }
 
 struct ZeroSeqSer(usize);
@@ -231,25 +207,15 @@ enum ValueStorageDe {
     Wide(WidePlanesDe),
 }
 
-impl<'de> Deserialize<'de> for ValueStorage {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match ValueStorageDe::deserialize(deserializer)? {
-            ValueStorageDe::Inline { val_bits, xz_bits } => Ok(Self::Inline { val_bits, xz_bits }),
-            ValueStorageDe::Wide(planes) => {
-                if planes.xz.iter().all(|&w| w == 0) {
-                    Ok(Self::Wide2State(planes.val.into_boxed_slice()))
-                } else {
-                    let n = planes.val.len().max(planes.xz.len());
-                    let mut buf = vec![0u64; 2 * n].into_boxed_slice();
-                    let vn = planes.val.len().min(n);
-                    let xn = planes.xz.len().min(n);
-                    buf[..vn].copy_from_slice(&planes.val[..vn]);
-                    buf[n..n + xn].copy_from_slice(&planes.xz[..xn]);
-                    Ok(Self::Wide4State(buf))
-                }
-            }
-        }
-    }
+#[derive(Deserialize)]
+#[serde(rename = "Value")]
+struct ValueDe {
+    storage: ValueStorageDe,
+    width: u32,
+    is_signed: bool,
+    is_real: bool,
+    #[serde(default)]
+    is_fill: bool,
 }
 
 impl ValueStorage {
@@ -267,47 +233,6 @@ impl ValueStorage {
         } else {
             (1u64 << r) - 1
         }
-    }
-
-    #[inline]
-    fn wide_zeroed(width: u32) -> Self {
-        Self::Wide2State(vec![0u64; Self::wide_nwords(width)].into_boxed_slice())
-    }
-
-    #[inline]
-    fn wide_filled(width: u32, bit: LogicBit) -> Self {
-        let n = Self::wide_nwords(width);
-        let top_mask = Self::top_word_mask(width);
-        match bit {
-            LogicBit::Zero => Self::Wide2State(vec![0u64; n].into_boxed_slice()),
-            LogicBit::One => {
-                let mut val = vec![u64::MAX; n].into_boxed_slice();
-                val[n - 1] &= top_mask;
-                Self::Wide2State(val)
-            }
-            LogicBit::X => {
-                let mut buf = vec![0u64; 2 * n].into_boxed_slice();
-                buf[n..2 * n].fill(u64::MAX);
-                buf[2 * n - 1] &= top_mask;
-                Self::Wide4State(buf)
-            }
-            LogicBit::Z => {
-                let mut buf = vec![u64::MAX; 2 * n].into_boxed_slice();
-                buf[n - 1] &= top_mask;
-                buf[2 * n - 1] &= top_mask;
-                Self::Wide4State(buf)
-            }
-        }
-    }
-
-    #[inline]
-    fn wide_from_val_words(words: &[u64], width: u32) -> Self {
-        let n = Self::wide_nwords(width);
-        let mut val = vec![0u64; n].into_boxed_slice();
-        let copy_n = words.len().min(n);
-        val[..copy_n].copy_from_slice(&words[..copy_n]);
-        val[n - 1] &= Self::top_word_mask(width);
-        Self::Wide2State(val)
     }
 
     #[inline(always)]
@@ -377,60 +302,6 @@ impl ValueStorage {
         ((v_lo | v_hi) & mask, 0)
     }
 
-    #[inline]
-    fn materialize_bytes_to_wide2(&mut self, width: u32) {
-        if let Self::Bytes(bytes) = self {
-            *self = Self::Wide2State(Self::bytes_to_words(bytes, width));
-        }
-    }
-
-    #[inline(always)]
-    fn wide_planes(&self) -> Option<(&[u64], &[u64])> {
-        match self {
-            Self::Inline { .. } | Self::Bytes(_) => None,
-            Self::Wide2State(val) => Some((val, &[])),
-            Self::Wide4State(buf) => Some(buf.split_at(buf.len() / 2)),
-        }
-    }
-
-    #[inline(always)]
-    fn wide_planes_mut(&mut self) -> Option<(&mut [u64], Option<&mut [u64]>)> {
-        if let Self::Bytes(bytes) = self {
-            let width = (bytes.len() * 8) as u32;
-            *self = Self::Wide2State(Self::bytes_to_words(bytes, width));
-        }
-        match self {
-            Self::Inline { .. } | Self::Bytes(_) => None,
-            Self::Wide2State(val) => Some((val, None)),
-            Self::Wide4State(buf) => {
-                let n = buf.len() / 2;
-                let (val, xz) = buf.split_at_mut(n);
-                Some((val, Some(xz)))
-            }
-        }
-    }
-
-    #[inline]
-    fn promote_to_4state(&mut self) {
-        match self {
-            Self::Wide2State(val) => {
-                let n = val.len();
-                let mut buf = vec![0u64; 2 * n].into_boxed_slice();
-                buf[..n].copy_from_slice(val);
-                *self = Self::Wide4State(buf);
-            }
-            Self::Bytes(bytes) => {
-                let width = (bytes.len() * 8) as u32;
-                let words = Self::bytes_to_words(bytes, width);
-                let n = words.len();
-                let mut buf = vec![0u64; 2 * n].into_boxed_slice();
-                buf[..n].copy_from_slice(&words);
-                *self = Self::Wide4State(buf);
-            }
-            _ => {}
-        }
-    }
-
     #[inline(always)]
     fn wide_get(val: &[u64], xz: &[u64], i: usize) -> LogicBit {
         let w = i / 64;
@@ -442,23 +313,6 @@ impl ValueStorage {
             (1, 0) => LogicBit::One,
             (0, 1) => LogicBit::X,
             (_, _) => LogicBit::Z,
-        }
-    }
-
-    #[inline(always)]
-    fn wide_set(&mut self, i: usize, bit: LogicBit) {
-        let w = i / 64;
-        let b = i % 64;
-        let v = (bit as u8 & 1) as u64;
-        let x = ((bit as u8 >> 1) & 1) as u64;
-        if x != 0 && matches!(self, Self::Wide2State(_) | Self::Bytes(_)) {
-            self.promote_to_4state();
-        }
-        if let Some((val, xz)) = self.wide_planes_mut() {
-            val[w] = (val[w] & !(1 << b)) | (v << b);
-            if let Some(xz) = xz {
-                xz[w] = (xz[w] & !(1 << b)) | (x << b);
-            }
         }
     }
 
@@ -488,36 +342,6 @@ impl ValueStorage {
             0
         };
         (rv, (x_lo | x_hi) & mask)
-    }
-
-    #[inline]
-    fn wide_splice64(&mut self, nbits: u32, pos: usize, v: u64, x: u64, n: usize) {
-        let nb = nbits as usize;
-        if n == 0 || pos >= nb {
-            return;
-        }
-        let n = n.min(64).min(nb - pos);
-        let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
-        let (v, x) = (v & mask, x & mask);
-        if x != 0 && matches!(self, Self::Wide2State(_) | Self::Bytes(_)) {
-            self.promote_to_4state();
-        }
-        let (wi, off) = (pos / 64, pos % 64);
-        if let Some((val, mut xz)) = self.wide_planes_mut() {
-            val[wi] = (val[wi] & !(mask << off)) | (v << off);
-            if let Some(xz_slice) = xz.as_deref_mut() {
-                xz_slice[wi] = (xz_slice[wi] & !(mask << off)) | (x << off);
-            }
-            if off + n > 64 {
-                let hi_n = off + n - 64;
-                let hi_mask = (1u64 << hi_n) - 1;
-                let shift = 64 - off;
-                val[wi + 1] = (val[wi + 1] & !hi_mask) | (v >> shift);
-                if let Some(xz_slice) = xz {
-                    xz_slice[wi + 1] = (xz_slice[wi + 1] & !hi_mask) | (x >> shift);
-                }
-            }
-        }
     }
 }
 
@@ -569,73 +393,15 @@ fn gather_byte_lsbs(lanes: u64) -> u8 {
     ((lanes & LSB_OF_EACH_BYTE).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
 }
 
-#[inline(never)]
-fn storage_eq_slow(a: &ValueStorage, b: &ValueStorage) -> bool {
-    match (a, b) {
-        (ValueStorage::Bytes(ab), ValueStorage::Bytes(bb)) => Arc::ptr_eq(ab, bb) || ab == bb,
-        (ValueStorage::Bytes(ab), other) | (other, ValueStorage::Bytes(ab)) => {
-            let Some((ov, ox)) = other.wide_planes() else {
-                return false;
-            };
-            let nw = ValueStorage::wide_nwords((ab.len() * 8) as u32);
-            ov.len() == nw
-                && ox.iter().all(|&w| w == 0)
-                && (0..nw).all(|wi| ValueStorage::bytes_word(ab, wi) == ov[wi])
-        }
-        _ => match (a.wide_planes(), b.wide_planes()) {
-            (Some((av, ax)), Some((bv, bx))) => {
-                if av != bv {
-                    return false;
-                }
-                match (ax.is_empty(), bx.is_empty()) {
-                    (true, true) => true,
-                    (false, false) => ax == bx,
-                    (true, false) => bx.iter().all(|&w| w == 0),
-                    (false, true) => ax.iter().all(|&w| w == 0),
-                }
-            }
-            _ => false,
-        },
-    }
-}
-
-impl PartialEq for ValueStorage {
-    /// Same result as the previous `#[derive(PartialEq)]` (Inline compares its
-    /// two words, Wide compares its bits, mixed variants are never equal); only
-    /// the Wide arm delegates to the two packed planes.
-    ///
-    /// The two-word arm is the one `signal_table[id] != val` runs on every
-    /// signal write, so it stays in the caller; the `Wide` word-at-a-time
-    /// comparison is an out-of-line tail rather than a loop LLVM has to price
-    /// into every inlining decision about `Value::eq`.
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        if let (
-            ValueStorage::Inline {
-                val_bits: av,
-                xz_bits: ax,
-            },
-            ValueStorage::Inline {
-                val_bits: bv,
-                xz_bits: bx,
-            },
-        ) = (self, other)
-        {
-            return av == bv && ax == bx;
-        }
-        storage_eq_slow(self, other)
-    }
-}
-
 /// An arbitrary-width 4-state logic value.
-/// `repr(C)`: `storage` is at offset 0 (see `ValueStorage`), the whole value
-/// is 32 bytes; `Value::INLINE_VAL_OFFSET` / `INLINE_XZ_OFFSET` name the
-/// plane offsets for native readers (`native-layout` feature).
-#[cfg_attr(feature = "native-layout", repr(C))]
-#[derive(Debug, Clone, Eq, Hash, Deserialize)]
+/// `repr(C)`: `tag` is at offset 0 (0 = Inline, 1 = Wide2State, 2 = Wide4State,
+/// 3 = Bytes), flags in bytes 1..4, `width` at offset 4, and the 16-byte
+/// `storage` union at offsets 8..24 — the whole value is 24 bytes with zero
+/// padding. `Value::INLINE_TAG_OFFSET` / `INLINE_VAL_OFFSET` /
+/// `INLINE_XZ_OFFSET` name the inline offsets (0 / 8 / 16) for native readers.
+#[repr(C)]
 pub struct Value {
-    storage: ValueStorage,
-    pub width: u32,
+    tag: u8,
     pub is_signed: bool,
     /// When true, the inline val_bits hold f64 bits (IEEE 754).
     pub is_real: bool,
@@ -645,23 +411,596 @@ pub struct Value {
     /// (`fill_pair`), and `resize`/`resize_for_assign` replicate instead of
     /// zero/sign-extending. Cleared on every resize, so stored signal values
     /// never carry it. Serde default keeps older artifacts readable.
-    #[serde(default)]
     pub is_fill: bool,
+    pub width: u32,
+    storage: ValueStorage,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<ValueStorage>() == 16);
+    assert!(std::mem::size_of::<Value>() == 24);
+    assert!(std::mem::offset_of!(Value, tag) == Value::INLINE_TAG_OFFSET);
+    assert!(std::mem::offset_of!(Value, is_signed) == 1);
+    assert!(std::mem::offset_of!(Value, is_real) == 2);
+    assert!(std::mem::offset_of!(Value, is_fill) == 3);
+    assert!(std::mem::offset_of!(Value, width) == 4);
+    assert!(std::mem::offset_of!(Value, storage) == Value::INLINE_VAL_OFFSET);
+};
+
+// SAFETY: `Value` uniquely owns its `Box<[u64]>` payload for `TAG_WIDE2` /
+// `TAG_WIDE4` and shares its `[u8]` payload via atomic `Arc<[u8]>` refcounting
+// for `TAG_BYTES`, with no interior mutability through `&Value`.
+unsafe impl Send for Value {}
+unsafe impl Sync for Value {}
+
+impl Value {
+    #[inline(always)]
+    const fn inline_with_flags(
+        val_bits: u64,
+        xz_bits: u64,
+        width: u32,
+        is_signed: bool,
+        is_real: bool,
+        is_fill: bool,
+    ) -> Self {
+        Self {
+            tag: TAG_INLINE,
+            is_signed,
+            is_real,
+            is_fill,
+            width,
+            storage: ValueStorage {
+                inline: InlineBits { val_bits, xz_bits },
+            },
+        }
+    }
+
+    #[inline(always)]
+    const fn raw_inline(val_bits: u64, xz_bits: u64, width: u32) -> Self {
+        Self::inline_with_flags(val_bits, xz_bits, width, false, false, false)
+    }
+
+    #[inline]
+    fn raw_wide2(words: Box<[u64]>, width: u32, is_signed: bool, is_fill: bool) -> Self {
+        debug_assert_eq!(words.len(), ValueStorage::wide_nwords(width));
+        let ptr = Box::into_raw(words) as *mut u64;
+        Self {
+            tag: TAG_WIDE2,
+            is_signed,
+            is_real: false,
+            is_fill,
+            width,
+            storage: ValueStorage {
+                data: (ptr, std::ptr::null_mut()),
+            },
+        }
+    }
+
+    #[inline]
+    fn raw_wide4(buf: Box<[u64]>, width: u32, is_signed: bool, is_fill: bool) -> Self {
+        debug_assert_eq!(buf.len(), 2 * ValueStorage::wide_nwords(width));
+        let ptr = Box::into_raw(buf) as *mut u64;
+        Self {
+            tag: TAG_WIDE4,
+            is_signed,
+            is_real: false,
+            is_fill,
+            width,
+            storage: ValueStorage {
+                data: (ptr, std::ptr::null_mut()),
+            },
+        }
+    }
+
+    #[inline]
+    fn raw_bytes(arc: Arc<[u8]>) -> Self {
+        let len = arc.len();
+        let width = (len * 8) as u32;
+        debug_assert_eq!(len, (width / 8) as usize);
+        let ptr = Arc::into_raw(arc) as *const u8 as *mut u64;
+        Self {
+            tag: TAG_BYTES,
+            is_signed: false,
+            is_real: false,
+            is_fill: false,
+            width,
+            storage: ValueStorage {
+                data: (ptr, std::ptr::null_mut()),
+            },
+        }
+    }
+
+    #[inline]
+    fn new_wide_zeroed(width: u32) -> Self {
+        let words = vec![0u64; ValueStorage::wide_nwords(width)].into_boxed_slice();
+        Self::raw_wide2(words, width, false, false)
+    }
+
+    #[inline]
+    fn new_wide_filled(width: u32, bit: LogicBit, is_signed: bool) -> Self {
+        let n = ValueStorage::wide_nwords(width);
+        let top_mask = ValueStorage::top_word_mask(width);
+        match bit {
+            LogicBit::Zero => {
+                Self::raw_wide2(vec![0u64; n].into_boxed_slice(), width, is_signed, false)
+            }
+            LogicBit::One => {
+                let mut val = vec![u64::MAX; n].into_boxed_slice();
+                val[n - 1] &= top_mask;
+                Self::raw_wide2(val, width, is_signed, false)
+            }
+            LogicBit::X => {
+                let mut buf = vec![0u64; 2 * n].into_boxed_slice();
+                buf[n..2 * n].fill(u64::MAX);
+                buf[2 * n - 1] &= top_mask;
+                Self::raw_wide4(buf, width, is_signed, false)
+            }
+            LogicBit::Z => {
+                let mut buf = vec![u64::MAX; 2 * n].into_boxed_slice();
+                buf[n - 1] &= top_mask;
+                buf[2 * n - 1] &= top_mask;
+                Self::raw_wide4(buf, width, is_signed, false)
+            }
+        }
+    }
+
+    #[inline]
+    fn new_wide_from_val_words(words: &[u64], width: u32) -> Self {
+        let n = ValueStorage::wide_nwords(width);
+        let mut val = vec![0u64; n].into_boxed_slice();
+        let copy_n = words.len().min(n);
+        val[..copy_n].copy_from_slice(&words[..copy_n]);
+        val[n - 1] &= ValueStorage::top_word_mask(width);
+        Self::raw_wide2(val, width, false, false)
+    }
+
+    #[inline(always)]
+    fn as_inline(&self) -> Option<(u64, u64)> {
+        if self.tag == TAG_INLINE {
+            let b = unsafe { self.storage.inline };
+            Some((b.val_bits, b.xz_bits))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn as_inline_mut(&mut self) -> Option<(&mut u64, &mut u64)> {
+        if self.tag == TAG_INLINE {
+            let b = unsafe { &mut self.storage.inline };
+            Some((&mut b.val_bits, &mut b.xz_bits))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn as_bytes(&self) -> Option<&[u8]> {
+        if self.tag == TAG_BYTES {
+            let n = (self.width / 8) as usize;
+            Some(unsafe { std::slice::from_raw_parts(self.storage.data.0 as *const u8, n) })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn storage_view(&self) -> StorageView<'_> {
+        match self.tag {
+            TAG_INLINE => {
+                let InlineBits { val_bits, xz_bits } = unsafe { self.storage.inline };
+                StorageView::Inline { val_bits, xz_bits }
+            }
+            TAG_WIDE2 => {
+                let n = ValueStorage::wide_nwords(self.width);
+                let slice =
+                    unsafe { std::slice::from_raw_parts(self.storage.data.0 as *const u64, n) };
+                StorageView::Wide2State(slice)
+            }
+            TAG_WIDE4 => {
+                let n = 2 * ValueStorage::wide_nwords(self.width);
+                let slice =
+                    unsafe { std::slice::from_raw_parts(self.storage.data.0 as *const u64, n) };
+                StorageView::Wide4State(slice)
+            }
+            TAG_BYTES => {
+                let n = (self.width / 8) as usize;
+                let slice =
+                    unsafe { std::slice::from_raw_parts(self.storage.data.0 as *const u8, n) };
+                StorageView::Bytes(slice)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn wide_planes(&self) -> Option<(&[u64], &[u64])> {
+        match self.tag {
+            TAG_WIDE2 => {
+                let n = ValueStorage::wide_nwords(self.width);
+                let val =
+                    unsafe { std::slice::from_raw_parts(self.storage.data.0 as *const u64, n) };
+                Some((val, &[]))
+            }
+            TAG_WIDE4 => {
+                let n = ValueStorage::wide_nwords(self.width);
+                let buf =
+                    unsafe { std::slice::from_raw_parts(self.storage.data.0 as *const u64, 2 * n) };
+                Some(buf.split_at(n))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn replace_heap_with_wide2(&mut self, words: Box<[u64]>, width: u32) {
+        debug_assert_eq!(words.len(), ValueStorage::wide_nwords(width));
+        if self.tag != TAG_INLINE {
+            unsafe {
+                self.drop_heap_storage();
+            }
+        }
+        let ptr = Box::into_raw(words) as *mut u64;
+        self.tag = TAG_WIDE2;
+        self.width = width;
+        self.storage = ValueStorage {
+            data: (ptr, std::ptr::null_mut()),
+        };
+    }
+
+    #[inline]
+    fn replace_heap_with_wide4(&mut self, buf: Box<[u64]>, width: u32) {
+        debug_assert_eq!(buf.len(), 2 * ValueStorage::wide_nwords(width));
+        if self.tag != TAG_INLINE {
+            unsafe {
+                self.drop_heap_storage();
+            }
+        }
+        let ptr = Box::into_raw(buf) as *mut u64;
+        self.tag = TAG_WIDE4;
+        self.width = width;
+        self.storage = ValueStorage {
+            data: (ptr, std::ptr::null_mut()),
+        };
+    }
+
+    #[inline]
+    fn materialize_bytes_to_wide2(&mut self) {
+        if let Some(bytes) = self.as_bytes() {
+            let width = self.width;
+            let words = ValueStorage::bytes_to_words(bytes, width);
+            self.replace_heap_with_wide2(words, width);
+        }
+    }
+
+    #[inline(always)]
+    fn wide_planes_mut(&mut self) -> Option<(&mut [u64], Option<&mut [u64]>)> {
+        if self.tag == TAG_BYTES {
+            self.materialize_bytes_to_wide2();
+        }
+        match self.tag {
+            TAG_WIDE2 => {
+                let n = ValueStorage::wide_nwords(self.width);
+                let val = unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, n) };
+                Some((val, None))
+            }
+            TAG_WIDE4 => {
+                let n = ValueStorage::wide_nwords(self.width);
+                let buf = unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, 2 * n) };
+                let (val, xz) = buf.split_at_mut(n);
+                Some((val, Some(xz)))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn promote_to_4state(&mut self) {
+        let width = self.width;
+        match self.tag {
+            TAG_WIDE2 => {
+                let n = ValueStorage::wide_nwords(width);
+                let mut buf = vec![0u64; 2 * n].into_boxed_slice();
+                let val =
+                    unsafe { std::slice::from_raw_parts(self.storage.data.0 as *const u64, n) };
+                buf[..n].copy_from_slice(val);
+                self.replace_heap_with_wide4(buf, width);
+            }
+            TAG_BYTES => {
+                let n = ValueStorage::wide_nwords(width);
+                let bytes_len = (width / 8) as usize;
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(self.storage.data.0 as *const u8, bytes_len)
+                };
+                let words = ValueStorage::bytes_to_words(bytes, width);
+                let mut buf = vec![0u64; 2 * n].into_boxed_slice();
+                buf[..n].copy_from_slice(&words);
+                self.replace_heap_with_wide4(buf, width);
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(always)]
+    fn wide_set(&mut self, i: usize, bit: LogicBit) {
+        let w = i / 64;
+        let b = i % 64;
+        let v = (bit as u8 & 1) as u64;
+        let x = ((bit as u8 >> 1) & 1) as u64;
+        if x != 0 && matches!(self.tag, TAG_WIDE2 | TAG_BYTES) {
+            self.promote_to_4state();
+        }
+        if let Some((val, xz)) = self.wide_planes_mut() {
+            val[w] = (val[w] & !(1 << b)) | (v << b);
+            if let Some(xz) = xz {
+                xz[w] = (xz[w] & !(1 << b)) | (x << b);
+            }
+        }
+    }
+
+    #[inline]
+    fn wide_splice64(&mut self, pos: usize, v: u64, x: u64, n: usize) {
+        let nb = self.width as usize;
+        if n == 0 || pos >= nb {
+            return;
+        }
+        let n = n.min(64).min(nb - pos);
+        let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let (v, x) = (v & mask, x & mask);
+        if x != 0 && matches!(self.tag, TAG_WIDE2 | TAG_BYTES) {
+            self.promote_to_4state();
+        }
+        let (wi, off) = (pos / 64, pos % 64);
+        if let Some((val, mut xz)) = self.wide_planes_mut() {
+            val[wi] = (val[wi] & !(mask << off)) | (v << off);
+            if let Some(xz_slice) = xz.as_deref_mut() {
+                xz_slice[wi] = (xz_slice[wi] & !(mask << off)) | (x << off);
+            }
+            if off + n > 64 {
+                let hi_n = off + n - 64;
+                let hi_mask = (1u64 << hi_n) - 1;
+                let shift = 64 - off;
+                val[wi + 1] = (val[wi + 1] & !hi_mask) | (v >> shift);
+                if let Some(xz_slice) = xz {
+                    xz_slice[wi + 1] = (xz_slice[wi + 1] & !hi_mask) | (x >> shift);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn drop_heap_storage(&mut self) {
+        match self.tag {
+            TAG_INLINE => {}
+            TAG_WIDE2 => {
+                let n = ValueStorage::wide_nwords(self.width);
+                let ptr = unsafe { self.storage.data.0 };
+                let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, n);
+                unsafe {
+                    drop(Box::from_raw(slice_ptr));
+                }
+            }
+            TAG_WIDE4 => {
+                let n = 2 * ValueStorage::wide_nwords(self.width);
+                let ptr = unsafe { self.storage.data.0 };
+                let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, n);
+                unsafe {
+                    drop(Box::from_raw(slice_ptr));
+                }
+            }
+            TAG_BYTES => {
+                let n = (self.width / 8) as usize;
+                let ptr = unsafe { self.storage.data.0 as *const u8 };
+                let slice_ptr = std::ptr::slice_from_raw_parts(ptr, n);
+                unsafe {
+                    drop(Arc::from_raw(slice_ptr));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn clone_heap(&self) -> Self {
+        match self.tag {
+            TAG_WIDE2 => {
+                let n = ValueStorage::wide_nwords(self.width);
+                let slice =
+                    unsafe { std::slice::from_raw_parts(self.storage.data.0 as *const u64, n) };
+                let boxed: Box<[u64]> = slice.into();
+                let mut out = Self::raw_wide2(boxed, self.width, self.is_signed, self.is_fill);
+                out.is_real = self.is_real;
+                out
+            }
+            TAG_WIDE4 => {
+                let n = 2 * ValueStorage::wide_nwords(self.width);
+                let slice =
+                    unsafe { std::slice::from_raw_parts(self.storage.data.0 as *const u64, n) };
+                let boxed: Box<[u64]> = slice.into();
+                let mut out = Self::raw_wide4(boxed, self.width, self.is_signed, self.is_fill);
+                out.is_real = self.is_real;
+                out
+            }
+            TAG_BYTES => {
+                let n = (self.width / 8) as usize;
+                let ptr = unsafe { self.storage.data.0 };
+                let raw_slice = std::ptr::slice_from_raw_parts(ptr as *const u8, n);
+                unsafe {
+                    Arc::increment_strong_count(raw_slice);
+                }
+                Self {
+                    tag: TAG_BYTES,
+                    is_signed: self.is_signed,
+                    is_real: self.is_real,
+                    is_fill: self.is_fill,
+                    width: self.width,
+                    storage: ValueStorage {
+                        data: (ptr, std::ptr::null_mut()),
+                    },
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn storage_eq_slow(&self, other: &Self) -> bool {
+        match (self.storage_view(), other.storage_view()) {
+            (StorageView::Bytes(ab), StorageView::Bytes(bb)) => {
+                (ab.as_ptr() == bb.as_ptr() && ab.len() == bb.len()) || ab == bb
+            }
+            (StorageView::Bytes(ab), _) => {
+                let Some((ov, ox)) = other.wide_planes() else {
+                    return false;
+                };
+                let nw = ValueStorage::wide_nwords((ab.len() * 8) as u32);
+                ov.len() == nw
+                    && ox.iter().all(|&w| w == 0)
+                    && (0..nw).all(|wi| ValueStorage::bytes_word(ab, wi) == ov[wi])
+            }
+            (_, StorageView::Bytes(bb)) => {
+                let Some((ov, ox)) = self.wide_planes() else {
+                    return false;
+                };
+                let nw = ValueStorage::wide_nwords((bb.len() * 8) as u32);
+                ov.len() == nw
+                    && ox.iter().all(|&w| w == 0)
+                    && (0..nw).all(|wi| ValueStorage::bytes_word(bb, wi) == ov[wi])
+            }
+            _ => match (self.wide_planes(), other.wide_planes()) {
+                (Some((av, ax)), Some((bv, bx))) => {
+                    if av != bv {
+                        return false;
+                    }
+                    match (ax.is_empty(), bx.is_empty()) {
+                        (true, true) => true,
+                        (false, false) => ax == bx,
+                        (true, false) => bx.iter().all(|&w| w == 0),
+                        (false, true) => ax.iter().all(|&w| w == 0),
+                    }
+                }
+                _ => false,
+            },
+        }
+    }
+}
+
+impl Drop for Value {
+    #[inline]
+    fn drop(&mut self) {
+        if self.tag != TAG_INLINE {
+            unsafe {
+                self.drop_heap_storage();
+            }
+        }
+    }
+}
+
+impl Clone for Value {
+    #[inline]
+    fn clone(&self) -> Self {
+        if self.tag == TAG_INLINE {
+            let b = unsafe { self.storage.inline };
+            return Self {
+                tag: TAG_INLINE,
+                is_signed: self.is_signed,
+                is_real: self.is_real,
+                is_fill: self.is_fill,
+                width: self.width,
+                storage: ValueStorage { inline: b },
+            };
+        }
+        self.clone_heap()
+    }
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct StorageDbg<'a>(StorageView<'a>);
+        impl fmt::Debug for StorageDbg<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self.0 {
+                    StorageView::Inline { val_bits, xz_bits } => f
+                        .debug_struct("Inline")
+                        .field("val_bits", &val_bits)
+                        .field("xz_bits", &xz_bits)
+                        .finish(),
+                    StorageView::Wide2State(val) => {
+                        f.debug_tuple("Wide2State").field(&val).finish()
+                    }
+                    StorageView::Wide4State(buf) => {
+                        f.debug_tuple("Wide4State").field(&buf).finish()
+                    }
+                    StorageView::Bytes(bytes) => f.debug_tuple("Bytes").field(&bytes).finish(),
+                }
+            }
+        }
+        f.debug_struct("Value")
+            .field("storage", &StorageDbg(self.storage_view()))
+            .field("width", &self.width)
+            .field("is_signed", &self.is_signed)
+            .field("is_real", &self.is_real)
+            .field("is_fill", &self.is_fill)
+            .finish()
+    }
+}
+
+impl std::hash::Hash for Value {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
+                0u8.hash(state);
+                val_bits.hash(state);
+                xz_bits.hash(state);
+            }
+            StorageView::Wide2State(val) => {
+                1u8.hash(state);
+                val.hash(state);
+            }
+            StorageView::Wide4State(buf) => {
+                let n = buf.len() / 2;
+                let (val, xz) = buf.split_at(n);
+                1u8.hash(state);
+                val.hash(state);
+                if xz.iter().any(|&w| w != 0) {
+                    2u8.hash(state);
+                    xz.hash(state);
+                }
+            }
+            StorageView::Bytes(bytes) => {
+                1u8.hash(state);
+                let n = ValueStorage::wide_nwords((bytes.len() * 8) as u32);
+                let mut stack = [0u64; 32];
+                if n <= stack.len() {
+                    for (wi, slot) in stack[..n].iter_mut().enumerate() {
+                        *slot = ValueStorage::bytes_word(bytes, wi);
+                    }
+                    stack[..n].hash(state);
+                } else {
+                    ValueStorage::bytes_to_words(bytes, (bytes.len() * 8) as u32).hash(state);
+                }
+            }
+        }
+        self.width.hash(state);
+        self.is_signed.hash(state);
+        self.is_real.hash(state);
+        self.is_fill.hash(state);
+    }
 }
 
 impl Serialize for Value {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let storage = match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => ValueStorageSer::Inline {
-                val_bits: *val_bits,
-                xz_bits: *xz_bits,
-            },
-            ValueStorage::Wide2State(val) => ValueStorageSer::Wide(WidePlanesSer {
+        let storage = match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
+                ValueStorageSer::Inline { val_bits, xz_bits }
+            }
+            StorageView::Wide2State(val) => ValueStorageSer::Wide(WidePlanesSer {
                 val: ValPlaneSer::Words(val),
                 xz: XzPlaneSer::Zeros(val.len()),
                 nbits: self.width,
             }),
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let n = buf.len() / 2;
                 let (val, xz) = buf.split_at(n);
                 ValueStorageSer::Wide(WidePlanesSer {
@@ -670,7 +1009,7 @@ impl Serialize for Value {
                     nbits: self.width,
                 })
             }
-            ValueStorage::Bytes(bytes) => ValueStorageSer::Wide(WidePlanesSer {
+            StorageView::Bytes(bytes) => ValueStorageSer::Wide(WidePlanesSer {
                 val: ValPlaneSer::Bytes(bytes),
                 xz: XzPlaneSer::Zeros(ValueStorage::wide_nwords(self.width)),
                 nbits: self.width,
@@ -687,6 +1026,46 @@ impl Serialize for Value {
     }
 }
 
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let de = ValueDe::deserialize(deserializer)?;
+        match de.storage {
+            ValueStorageDe::Inline { val_bits, xz_bits } => Ok(Self::inline_with_flags(
+                val_bits,
+                xz_bits,
+                de.width,
+                de.is_signed,
+                de.is_real,
+                de.is_fill,
+            )),
+            ValueStorageDe::Wide(planes) => {
+                let n = ValueStorage::wide_nwords(de.width);
+                if planes.xz.iter().all(|&w| w == 0) {
+                    let mut val = planes.val;
+                    val.resize(n, 0);
+                    let mut v = Self::raw_wide2(
+                        val.into_boxed_slice(),
+                        de.width,
+                        de.is_signed,
+                        de.is_fill,
+                    );
+                    v.is_real = de.is_real;
+                    Ok(v)
+                } else {
+                    let mut buf = vec![0u64; 2 * n].into_boxed_slice();
+                    let vn = planes.val.len().min(n);
+                    let xn = planes.xz.len().min(n);
+                    buf[..vn].copy_from_slice(&planes.val[..vn]);
+                    buf[n..n + xn].copy_from_slice(&planes.xz[..xn]);
+                    let mut v = Self::raw_wide4(buf, de.width, de.is_signed, de.is_fill);
+                    v.is_real = de.is_real;
+                    Ok(v)
+                }
+            }
+        }
+    }
+}
+
 impl PartialEq for Value {
     /// Identical result to the previous `#[derive(PartialEq)]` — `&&` over the
     /// same field comparisons — but the scalar header (`width` and the three
@@ -695,18 +1074,23 @@ impl PartialEq for Value {
     /// the VM runs this on every signal write.
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.width == other.width
-            && self.is_signed == other.is_signed
-            && self.is_real == other.is_real
-            && self.is_fill == other.is_fill
-            && self.storage == other.storage
+        if self.width != other.width
+            || self.is_signed != other.is_signed
+            || self.is_real != other.is_real
+            || self.is_fill != other.is_fill
+        {
+            return false;
+        }
+        if (self.tag | other.tag) == TAG_INLINE {
+            let a = unsafe { self.storage.inline };
+            let b = unsafe { other.storage.inline };
+            return a.val_bits == b.val_bits && a.xz_bits == b.xz_bits;
+        }
+        self.storage_eq_slow(other)
     }
 }
 
-/// Build Wide storage with every bit set to `bit` (top clamped by width).
-fn wide_filled_bits(width: u32, bit: LogicBit) -> ValueStorage {
-    ValueStorage::wide_filled(width, bit)
-}
+impl Eq for Value {}
 
 impl Value {
     /// Byte offsets of the inline planes inside a `Value` (see the `repr`
@@ -715,11 +1099,11 @@ impl Value {
     pub const INLINE_VAL_OFFSET: usize = 8;
     pub const INLINE_XZ_OFFSET: usize = 16;
 
-    /// True when a native reader can rely on the documented layout: size 32,
+    /// True when a native reader can rely on the documented layout: size 24,
     /// `Inline` tag byte 0 at offset 0, planes at 8 and 16, non-zero tag for
-    /// wide storage.
+    /// wide/bytes storage.
     pub fn inline_layout_ok() -> bool {
-        if std::mem::size_of::<Value>() != 32 {
+        if std::mem::size_of::<Value>() != 24 || std::mem::size_of::<ValueStorage>() != 16 {
             return false;
         }
         let v = Value::from_inline(0x1234_5678_9abc_def0, 0x0f0f_0f0f_f0f0_f0f0, 64);
@@ -929,24 +1313,9 @@ impl Value {
                 LogicBit::X => (0, m),
                 LogicBit::Z => (m, m),
             };
-            Value {
-                storage: ValueStorage::Inline {
-                    val_bits: v,
-                    xz_bits: x,
-                },
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::raw_inline(v, x, width)
         } else {
-            Value {
-                storage: wide_filled_bits(width, bit),
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::new_wide_filled(width, bit, false)
         }
     }
 
@@ -1012,24 +1381,9 @@ impl Value {
         let width = Self::cap_width(width);
         if width <= 64 {
             // All X: xz_bits = all 1s for width bits, val_bits = 0
-            Self {
-                storage: ValueStorage::Inline {
-                    val_bits: 0,
-                    xz_bits: Self::mask(width),
-                },
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::raw_inline(0, Self::mask(width), width)
         } else {
-            Self {
-                storage: ValueStorage::wide_filled(width, LogicBit::X),
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::new_wide_filled(width, LogicBit::X, false)
         }
     }
 
@@ -1037,24 +1391,9 @@ impl Value {
     pub fn zero(width: u32) -> Self {
         let width = Self::cap_width(width);
         if width <= 64 {
-            Self {
-                storage: ValueStorage::Inline {
-                    val_bits: 0,
-                    xz_bits: 0,
-                },
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::raw_inline(0, 0, width)
         } else {
-            Self {
-                storage: ValueStorage::wide_zeroed(width),
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::new_wide_zeroed(width)
         }
     }
 
@@ -1063,24 +1402,9 @@ impl Value {
         let width = Self::cap_width(width);
         if width <= 64 {
             let mask = Self::mask(width);
-            Self {
-                storage: ValueStorage::Inline {
-                    val_bits: val & mask,
-                    xz_bits: 0,
-                },
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::raw_inline(val & mask, 0, width)
         } else {
-            Self {
-                storage: ValueStorage::wide_from_val_words(&[val], width),
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::new_wide_from_val_words(&[val], width)
         }
     }
 
@@ -1091,47 +1415,29 @@ impl Value {
         let width = Self::cap_width(width);
         if width <= 64 {
             let mask = Self::mask(width);
-            Self {
-                storage: ValueStorage::Inline {
-                    val_bits: (val as u64) & mask,
-                    xz_bits: 0,
-                },
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::raw_inline((val as u64) & mask, 0, width)
         } else {
-            Self {
-                storage: ValueStorage::wide_from_val_words(
-                    &[val as u64, (val >> 64) as u64],
-                    width,
-                ),
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::new_wide_from_val_words(&[val as u64, (val >> 64) as u64], width)
         }
     }
 
     /// Extract value as u128. Returns low 128 bits, treating X/Z as 0.
     #[inline]
     pub fn to_u128(&self) -> u128 {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => (*val_bits & !*xz_bits) as u128,
-            ValueStorage::Wide2State(val) => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => (val_bits & !xz_bits) as u128,
+            StorageView::Wide2State(val) => {
                 let w0 = val.first().copied().unwrap_or(0);
                 let w1 = val.get(1).copied().unwrap_or(0);
                 (w0 as u128) | ((w1 as u128) << 64)
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 let w0 = val.first().copied().unwrap_or(0) & !xz.first().copied().unwrap_or(0);
                 let w1 = val.get(1).copied().unwrap_or(0) & !xz.get(1).copied().unwrap_or(0);
                 (w0 as u128) | ((w1 as u128) << 64)
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 let w0 = ValueStorage::bytes_word(bytes, 0);
                 let w1 = ValueStorage::bytes_word(bytes, 1);
                 (w0 as u128) | ((w1 as u128) << 64)
@@ -1142,27 +1448,12 @@ impl Value {
     /// Create a Value from pre-computed inline bits (for cached number literals).
     #[inline]
     pub fn from_inline(val_bits: u64, xz_bits: u64, width: u32) -> Self {
-        Self {
-            storage: ValueStorage::Inline { val_bits, xz_bits },
-            width,
-            is_signed: false,
-            is_real: false,
-            is_fill: false,
-        }
+        Self::raw_inline(val_bits, xz_bits, width)
     }
 
     /// Create a Value holding an f64 (stored as its IEEE 754 bit pattern in a 64-bit inline).
     pub fn from_f64(f: f64) -> Self {
-        Self {
-            storage: ValueStorage::Inline {
-                val_bits: f.to_bits(),
-                xz_bits: 0,
-            },
-            width: 64,
-            is_signed: false,
-            is_real: true,
-            is_fill: false,
-        }
+        Self::inline_with_flags(f.to_bits(), 0, 64, false, true, false)
     }
 
     /// Build a packed string `Value` from an SV string literal (the source
@@ -1204,27 +1495,12 @@ impl Value {
             for (i, &b) in bytes.iter().rev().enumerate() {
                 val_bits |= (b as u64) << (i * 8);
             }
-            Self {
-                storage: ValueStorage::Inline {
-                    val_bits,
-                    xz_bits: 0,
-                },
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::raw_inline(val_bits, 0, width)
         } else {
             // §6.16: the rightmost byte occupies the least-significant bits.
             // Retain the big-endian byte slice under `Arc<[u8]>` for O(1)
             // clones and zero-copy byte reads in string operations.
-            Self {
-                storage: ValueStorage::Bytes(Arc::from(bytes)),
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::raw_bytes(Arc::from(bytes))
         }
     }
 
@@ -1241,21 +1517,19 @@ impl Value {
     /// Extract f64 from a real-typed value.
     pub fn to_f64(&self) -> f64 {
         if self.is_real {
-            match &self.storage {
-                ValueStorage::Inline { val_bits, .. } => f64::from_bits(*val_bits),
-                _ => 0.0,
+            match self.as_inline() {
+                Some((val_bits, _)) => f64::from_bits(val_bits),
+                None => 0.0,
             }
-        } else if let ValueStorage::Bytes(bytes) = &self.storage {
+        } else if let Some(bytes) = self.as_bytes() {
             let val = ValueStorage::bytes_to_words(bytes, self.width);
             Self::wide_to_f64(&val, &[], self.width, self.is_signed)
-        } else if let Some((val, xz)) = self.storage.wide_planes() {
+        } else if let Some((val, xz)) = self.wide_planes() {
             Self::wide_to_f64(val, xz, self.width, self.is_signed)
+        } else if self.is_signed {
+            self.to_i64().unwrap_or(0) as f64
         } else {
-            if self.is_signed {
-                self.to_i64().unwrap_or(0) as f64
-            } else {
-                self.to_u64().unwrap_or(0) as f64
-            }
+            self.to_u64().unwrap_or(0) as f64
         }
     }
 
@@ -1342,25 +1616,18 @@ impl Value {
     /// Extract inline bits for caching. Returns None for Wide values.
     #[inline]
     pub fn inline_bits(&self) -> Option<(u64, u64)> {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => Some((*val_bits, *xz_bits)),
-            _ => None,
-        }
+        self.as_inline()
     }
 
     /// Overwrite inline storage in place.
     #[inline]
     pub fn set_inline_bits(&mut self, val_bits: u64, xz_bits: u64) -> bool {
-        match &mut self.storage {
-            ValueStorage::Inline {
-                val_bits: v,
-                xz_bits: x,
-            } => {
-                *v = val_bits;
-                *x = xz_bits;
-                true
-            }
-            _ => false,
+        if let Some((v, x)) = self.as_inline_mut() {
+            *v = val_bits;
+            *x = xz_bits;
+            true
+        } else {
+            false
         }
     }
 
@@ -1372,36 +1639,39 @@ impl Value {
     /// Both planes when storage is `Inline`, else None — the cheap
     /// discriminant check fast paths need without exposing the storage enum.
     pub fn inline_planes(&self) -> Option<(u64, u64)> {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => Some((*val_bits, *xz_bits)),
-            ValueStorage::Wide2State(_) | ValueStorage::Wide4State(_) | ValueStorage::Bytes(_) => {
-                None
-            }
-        }
+        self.as_inline()
     }
 
     /// Overwrite both planes in place. Caller guarantees the storage is
     /// already `Inline` and the bits are masked to `self.width`.
     #[inline]
     pub fn set_inline_planes(&mut self, v: u64, x: u64) {
-        self.storage = ValueStorage::Inline {
-            val_bits: v,
-            xz_bits: x,
+        if self.tag != TAG_INLINE {
+            unsafe {
+                self.drop_heap_storage();
+            }
+            self.tag = TAG_INLINE;
+        }
+        self.storage = ValueStorage {
+            inline: InlineBits {
+                val_bits: v,
+                xz_bits: x,
+            },
         };
     }
 
     pub fn raw_bits(&self) -> (u64, u64) {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => (*val_bits, *xz_bits),
-            ValueStorage::Wide2State(val) => (val.first().copied().unwrap_or(0), 0),
-            ValueStorage::Wide4State(buf) => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => (val_bits, xz_bits),
+            StorageView::Wide2State(val) => (val.first().copied().unwrap_or(0), 0),
+            StorageView::Wide4State(buf) => {
                 let n = buf.len() / 2;
                 (
                     buf[..n].first().copied().unwrap_or(0),
                     buf[n..].first().copied().unwrap_or(0),
                 )
             }
-            ValueStorage::Bytes(bytes) => (ValueStorage::bytes_word(bytes, 0), 0),
+            StorageView::Bytes(bytes) => (ValueStorage::bytes_word(bytes, 0), 0),
         }
     }
 
@@ -1415,16 +1685,16 @@ impl Value {
         } else {
             (1u128 << w) - 1
         };
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                ((*val_bits as u128) & mask, (*xz_bits as u128) & mask)
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
+                ((val_bits as u128) & mask, (xz_bits as u128) & mask)
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 let w0 = val.first().copied().unwrap_or(0) as u128;
                 let w1 = val.get(1).copied().unwrap_or(0) as u128;
                 ((w0 | (w1 << 64)) & mask, 0)
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 let word = |p: &[u64], i: usize| p.get(i).copied().unwrap_or(0) as u128;
                 (
@@ -1432,7 +1702,7 @@ impl Value {
                     (word(xz, 0) | (word(xz, 1) << 64)) & mask,
                 )
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 let w0 = ValueStorage::bytes_word(bytes, 0) as u128;
                 let w1 = ValueStorage::bytes_word(bytes, 1) as u128;
                 ((w0 | (w1 << 64)) & mask, 0)
@@ -1450,49 +1720,42 @@ impl Value {
         let (vw, xw) = (0u64.wrapping_sub(v & 1), 0u64.wrapping_sub(x & 1));
         if nbits <= 64 {
             let m = Self::mask(nbits);
-            self.storage = ValueStorage::Inline {
-                val_bits: vw & m,
-                xz_bits: xw & m,
-            };
+            self.set_inline_planes(vw & m, xw & m);
         } else {
             let n = ValueStorage::wide_nwords(nbits);
+            let old_n = ValueStorage::wide_nwords(self.width);
             let top = ValueStorage::top_word_mask(nbits);
             if xw == 0 {
-                match &mut self.storage {
-                    ValueStorage::Wide2State(val) if val.len() == n => {
-                        val.fill(vw);
-                        val[n - 1] &= top;
-                    }
-                    ValueStorage::Wide4State(buf) if buf.len() == 2 * n => {
-                        let (val, xz) = buf.split_at_mut(n);
-                        val.fill(vw);
-                        val[n - 1] &= top;
-                        xz.fill(0);
-                    }
-                    storage => {
-                        let mut val = vec![vw; n].into_boxed_slice();
-                        val[n - 1] &= top;
-                        *storage = ValueStorage::Wide2State(val);
-                    }
+                if self.tag == TAG_WIDE2 && old_n == n {
+                    let val = unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, n) };
+                    val.fill(vw);
+                    val[n - 1] &= top;
+                } else if self.tag == TAG_WIDE4 && old_n == n {
+                    let buf =
+                        unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, 2 * n) };
+                    let (val, xz) = buf.split_at_mut(n);
+                    val.fill(vw);
+                    val[n - 1] &= top;
+                    xz.fill(0);
+                } else {
+                    let mut val = vec![vw; n].into_boxed_slice();
+                    val[n - 1] &= top;
+                    self.replace_heap_with_wide2(val, nbits);
                 }
+            } else if self.tag == TAG_WIDE4 && old_n == n {
+                let buf = unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, 2 * n) };
+                let (val, xz) = buf.split_at_mut(n);
+                val.fill(vw);
+                val[n - 1] &= top;
+                xz.fill(xw);
+                xz[n - 1] &= top;
             } else {
-                match &mut self.storage {
-                    ValueStorage::Wide4State(buf) if buf.len() == 2 * n => {
-                        let (val, xz) = buf.split_at_mut(n);
-                        val.fill(vw);
-                        val[n - 1] &= top;
-                        xz.fill(xw);
-                        xz[n - 1] &= top;
-                    }
-                    storage => {
-                        let mut buf = vec![0u64; 2 * n].into_boxed_slice();
-                        buf[..n].fill(vw);
-                        buf[n - 1] &= top;
-                        buf[n..].fill(xw);
-                        buf[2 * n - 1] &= top;
-                        *storage = ValueStorage::Wide4State(buf);
-                    }
-                }
+                let mut buf = vec![0u64; 2 * n].into_boxed_slice();
+                buf[..n].fill(vw);
+                buf[n - 1] &= top;
+                buf[n..].fill(xw);
+                buf[2 * n - 1] &= top;
+                self.replace_heap_with_wide4(buf, nbits);
             }
         }
         self.width = nbits;
@@ -1563,16 +1826,7 @@ impl Value {
             let tm = Self::mask(total);
             let val0 = Self::repeated_word(sv, self.width).unwrap_or_else(|| fill_word(sv, 0));
             let xz0 = Self::repeated_word(sx, self.width).unwrap_or_else(|| fill_word(sx, 0));
-            return Value {
-                storage: ValueStorage::Inline {
-                    val_bits: val0 & tm,
-                    xz_bits: xz0 & tm,
-                },
-                width: total,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            };
+            return Self::raw_inline(val0 & tm, xz0 & tm, total);
         }
         let nw = ValueStorage::wide_nwords(total);
         let top = ValueStorage::top_word_mask(total);
@@ -1586,23 +1840,16 @@ impl Value {
             }
             dst[nw - 1] &= top;
         };
-        let storage = if sx == 0 {
+        if sx == 0 {
             let mut val = vec![0u64; nw].into_boxed_slice();
             fill_plane(sv, &mut val);
-            ValueStorage::Wide2State(val)
+            Self::raw_wide2(val, total, false, false)
         } else {
             let mut buf = vec![0u64; 2 * nw].into_boxed_slice();
             let (val, xz) = buf.split_at_mut(nw);
             fill_plane(sv, val);
             fill_plane(sx, xz);
-            ValueStorage::Wide4State(buf)
-        };
-        Value {
-            storage,
-            width: total,
-            is_signed: false,
-            is_real: false,
-            is_fill: false,
+            Self::raw_wide4(buf, total, false, false)
         }
     }
 
@@ -1615,34 +1862,54 @@ impl Value {
     pub fn assign_wide128(&mut self, v: u128, x: u128, nbits: u32) {
         debug_assert!(nbits > 64 && nbits <= 128);
         let (v0, v1, x0, x1) = (v as u64, (v >> 64) as u64, x as u64, (x >> 64) as u64);
+        let n = ValueStorage::wide_nwords(nbits);
+        let old_n = ValueStorage::wide_nwords(self.width);
         if (x0 | x1) == 0 {
-            match &mut self.storage {
-                ValueStorage::Wide2State(p) if p.len() == 2 => {
-                    p[0] = v0;
-                    p[1] = v1;
-                }
-                ValueStorage::Wide4State(p) if p.len() == 4 => {
-                    p[0] = v0;
-                    p[1] = v1;
-                    p[2] = 0;
-                    p[3] = 0;
-                }
-                storage => {
-                    *storage = ValueStorage::Wide2State(Box::new([v0, v1]));
-                }
+            if self.tag == TAG_WIDE2 && old_n == 2 && n == 2 {
+                let p = unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, 2) };
+                p[0] = v0;
+                p[1] = v1;
+            } else if self.tag == TAG_WIDE4 && old_n == 2 && n == 2 {
+                let p = unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, 4) };
+                p[0] = v0;
+                p[1] = v1;
+                p[2] = 0;
+                p[3] = 0;
+            } else {
+                let words: Box<[u64]> = if n == 2 {
+                    Box::new([v0, v1])
+                } else {
+                    let mut val = vec![0u64; n].into_boxed_slice();
+                    val[0] = v0;
+                    if n > 1 {
+                        val[1] = v1;
+                    }
+                    val
+                };
+                self.replace_heap_with_wide2(words, nbits);
             }
+        } else if self.tag == TAG_WIDE4 && old_n == 2 && n == 2 {
+            let p = unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, 4) };
+            p[0] = v0;
+            p[1] = v1;
+            p[2] = x0;
+            p[3] = x1;
         } else {
-            match &mut self.storage {
-                ValueStorage::Wide4State(p) if p.len() == 4 => {
-                    p[0] = v0;
-                    p[1] = v1;
-                    p[2] = x0;
-                    p[3] = x1;
+            let buf: Box<[u64]> = if n == 2 {
+                Box::new([v0, v1, x0, x1])
+            } else {
+                let mut b = vec![0u64; 2 * n].into_boxed_slice();
+                b[0] = v0;
+                if n > 1 {
+                    b[1] = v1;
                 }
-                storage => {
-                    *storage = ValueStorage::Wide4State(Box::new([v0, v1, x0, x1]));
+                b[n] = x0;
+                if n > 1 {
+                    b[n + 1] = x1;
                 }
-            }
+                b
+            };
+            self.replace_heap_with_wide4(buf, nbits);
         }
         self.width = nbits;
         self.is_signed = false;
@@ -1663,22 +1930,22 @@ impl Value {
     /// or treat the zeros as their existing get_bit loop did.
     pub fn slice_bits_swar(&self, lo: usize, w: usize) -> (u64, u64) {
         let w = w.min(64);
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
                 if w == 0 || lo >= 64 {
                     return (0, 0);
                 }
                 let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
                 ((val_bits >> lo) & mask, (xz_bits >> lo) & mask)
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 ValueStorage::wide_extract64(val, &[], self.width, lo, w)
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 ValueStorage::wide_extract64(val, xz, self.width, lo, w)
             }
-            ValueStorage::Bytes(bytes) => ValueStorage::bytes_slice64(bytes, self.width, lo, w),
+            StorageView::Bytes(bytes) => ValueStorage::bytes_slice64(bytes, self.width, lo, w),
         }
     }
 
@@ -1690,21 +1957,21 @@ impl Value {
         if self.is_fill || self.is_real || self.width > 128 {
             return false;
         }
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                if *xz_bits != 0 {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
+                if xz_bits != 0 {
                     return false;
                 }
-                v[0] = *val_bits;
+                v[0] = val_bits;
                 v[1] = 0;
                 true
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 v[0] = val.first().copied().unwrap_or(0);
                 v[1] = val.get(1).copied().unwrap_or(0);
                 true
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 if xz.iter().any(|&w| w != 0) {
                     return false;
@@ -1713,7 +1980,7 @@ impl Value {
                 v[1] = val.get(1).copied().unwrap_or(0);
                 true
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 v[0] = ValueStorage::bytes_word(bytes, 0);
                 v[1] = ValueStorage::bytes_word(bytes, 1);
                 true
@@ -1726,62 +1993,40 @@ impl Value {
     /// the storage kind. Returns true when the stored value CHANGED. Bits of
     /// `v` above the width must already be masked by the caller.
     pub fn set_words128(&mut self, v: [u64; 2]) -> bool {
-        self.storage.materialize_bytes_to_wide2(self.width);
-        match &mut self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                let changed = *val_bits != v[0] || *xz_bits != 0;
-                *val_bits = v[0];
-                *xz_bits = 0;
-                changed
-            }
-            ValueStorage::Wide2State(val) => {
-                let nb = self.width;
-                let n = ValueStorage::wide_nwords(nb).min(2).min(val.len());
-                let mut want = [0u64; 2];
-                want[0] = v[0];
-                if n > 1 {
-                    want[1] = v[1];
-                }
-                if ValueStorage::wide_nwords(nb) <= 2 && n > 0 {
-                    want[n - 1] &= ValueStorage::top_word_mask(nb);
-                }
-                let mut changed = false;
-                for wi in 0..n {
-                    if val[wi] != want[wi] {
-                        val[wi] = want[wi];
-                        changed = true;
-                    }
-                }
-                changed
-            }
-            ValueStorage::Wide4State(buf) => {
-                let nb = self.width;
-                let half = buf.len() / 2;
-                let n = ValueStorage::wide_nwords(nb).min(2).min(half);
-                let (val, xz) = buf.split_at_mut(half);
-                let mut want = [0u64; 2];
-                want[0] = v[0];
-                if n > 1 {
-                    want[1] = v[1];
-                }
-                if ValueStorage::wide_nwords(nb) <= 2 && n > 0 {
-                    want[n - 1] &= ValueStorage::top_word_mask(nb);
-                }
-                let mut changed = false;
-                for wi in 0..n {
-                    if val[wi] != want[wi] {
-                        val[wi] = want[wi];
-                        changed = true;
-                    }
-                    if xz[wi] != 0 {
-                        xz[wi] = 0;
-                        changed = true;
-                    }
-                }
-                changed
-            }
-            ValueStorage::Bytes(_) => unreachable!(),
+        self.materialize_bytes_to_wide2();
+        if let Some((val_bits, xz_bits)) = self.as_inline_mut() {
+            let changed = *val_bits != v[0] || *xz_bits != 0;
+            *val_bits = v[0];
+            *xz_bits = 0;
+            return changed;
         }
+        let nb = self.width;
+        let Some((val, mut xz)) = self.wide_planes_mut() else {
+            unreachable!();
+        };
+        let n = ValueStorage::wide_nwords(nb).min(2).min(val.len());
+        let mut want = [0u64; 2];
+        want[0] = v[0];
+        if n > 1 {
+            want[1] = v[1];
+        }
+        if ValueStorage::wide_nwords(nb) <= 2 && n > 0 {
+            want[n - 1] &= ValueStorage::top_word_mask(nb);
+        }
+        let mut changed = false;
+        for wi in 0..n {
+            if val[wi] != want[wi] {
+                val[wi] = want[wi];
+                changed = true;
+            }
+            if let Some(xz) = xz.as_deref_mut()
+                && xz[wi] != 0
+            {
+                xz[wi] = 0;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Construct a two-state value of `width` (65..=128 uses Wide storage)
@@ -1790,13 +2035,7 @@ impl Value {
         if width <= 64 {
             return Value::from_u64(v[0], width);
         }
-        Value {
-            storage: ValueStorage::wide_from_val_words(&v, width),
-            width,
-            is_signed: false,
-            is_real: false,
-            is_fill: false,
-        }
+        Self::new_wide_from_val_words(&v, width)
     }
 
     /// Two-state word extraction for any width ≤ 64·`v.len()` (the 128- and
@@ -1807,24 +2046,24 @@ impl Value {
         if self.is_fill || self.is_real || self.width as usize > 64 * v.len() {
             return false;
         }
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                if *xz_bits != 0 {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
+                if xz_bits != 0 {
                     return false;
                 }
-                v[0] = *val_bits;
+                v[0] = val_bits;
                 for w in &mut v[1..] {
                     *w = 0;
                 }
                 true
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 for (i, w) in v.iter_mut().enumerate() {
                     *w = val.get(i).copied().unwrap_or(0);
                 }
                 true
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 if xz.iter().any(|&w| w != 0) {
                     return false;
@@ -1834,7 +2073,7 @@ impl Value {
                 }
                 true
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 for (i, w) in v.iter_mut().enumerate() {
                     *w = ValueStorage::bytes_word(bytes, i);
                 }
@@ -1848,75 +2087,61 @@ impl Value {
     /// storage kind. Returns true when the stored value CHANGED. Bits of `v`
     /// above the width must already be masked by the caller.
     pub fn set_words(&mut self, v: &[u64]) -> bool {
-        match &mut self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                let w0 = v.first().copied().unwrap_or(0);
-                let changed = *val_bits != w0 || *xz_bits != 0;
-                *val_bits = w0;
-                *xz_bits = 0;
-                changed
-            }
-            ValueStorage::Wide2State(val) => {
-                let nb = self.width;
-                let n = ValueStorage::wide_nwords(nb).min(val.len());
-                let top = ValueStorage::top_word_mask(nb);
-                let mut changed = false;
-                for (wi, d) in val[..n].iter_mut().enumerate() {
-                    let mut want = v.get(wi).copied().unwrap_or(0);
-                    if wi + 1 == n {
-                        want &= top;
-                    }
-                    if *d != want {
-                        *d = want;
-                        changed = true;
-                    }
+        if let Some((val_bits, xz_bits)) = self.as_inline_mut() {
+            let w0 = v.first().copied().unwrap_or(0);
+            let changed = *val_bits != w0 || *xz_bits != 0;
+            *val_bits = w0;
+            *xz_bits = 0;
+            return changed;
+        }
+        let nb = self.width;
+        if let Some(bytes) = self.as_bytes() {
+            let n = ValueStorage::wide_nwords(nb);
+            let top = ValueStorage::top_word_mask(nb);
+            let mut changed = false;
+            for wi in 0..n {
+                let mut want = v.get(wi).copied().unwrap_or(0);
+                if wi + 1 == n {
+                    want &= top;
                 }
-                changed
-            }
-            ValueStorage::Wide4State(buf) => {
-                let nb = self.width;
-                let half = buf.len() / 2;
-                let n = ValueStorage::wide_nwords(nb).min(half);
-                let top = ValueStorage::top_word_mask(nb);
-                let (val, xz) = buf.split_at_mut(half);
-                let mut changed = false;
-                for wi in 0..n {
-                    let mut want = v.get(wi).copied().unwrap_or(0);
-                    if wi + 1 == n {
-                        want &= top;
-                    }
-                    if val[wi] != want {
-                        val[wi] = want;
-                        changed = true;
-                    }
-                    if xz[wi] != 0 {
-                        xz[wi] = 0;
-                        changed = true;
-                    }
+                if ValueStorage::bytes_word(bytes, wi) != want {
+                    changed = true;
+                    break;
                 }
-                changed
             }
-            ValueStorage::Bytes(bytes) => {
-                let nb = self.width;
+            if changed {
                 let n = ValueStorage::wide_nwords(nb);
-                let top = ValueStorage::top_word_mask(nb);
-                let mut changed = false;
-                for wi in 0..n {
-                    let mut want = v.get(wi).copied().unwrap_or(0);
-                    if wi + 1 == n {
-                        want &= top;
-                    }
-                    if ValueStorage::bytes_word(bytes, wi) != want {
-                        changed = true;
-                        break;
-                    }
-                }
-                if changed {
-                    self.storage = ValueStorage::wide_from_val_words(v, nb);
-                }
-                changed
+                let mut val = vec![0u64; n].into_boxed_slice();
+                let copy_n = v.len().min(n);
+                val[..copy_n].copy_from_slice(&v[..copy_n]);
+                val[n - 1] &= top;
+                self.replace_heap_with_wide2(val, nb);
+            }
+            return changed;
+        }
+        let Some((val, mut xz)) = self.wide_planes_mut() else {
+            return false;
+        };
+        let n = ValueStorage::wide_nwords(nb).min(val.len());
+        let top = ValueStorage::top_word_mask(nb);
+        let mut changed = false;
+        for (wi, d) in val[..n].iter_mut().enumerate() {
+            let mut want = v.get(wi).copied().unwrap_or(0);
+            if wi + 1 == n {
+                want &= top;
+            }
+            if *d != want {
+                *d = want;
+                changed = true;
+            }
+            if let Some(xz_slice) = xz.as_deref_mut()
+                && xz_slice[wi] != 0
+            {
+                xz_slice[wi] = 0;
+                changed = true;
             }
         }
+        changed
     }
 
     /// IEEE 1800-2023 §11.4.13: one bound of the tolerance range `[a +/- b]`,
@@ -2037,13 +2262,7 @@ impl Value {
         if width <= 64 {
             return Value::from_u64(v.first().copied().unwrap_or(0), width);
         }
-        Value {
-            storage: ValueStorage::wide_from_val_words(v, width),
-            width,
-            is_signed: false,
-            is_real: false,
-            is_fill: false,
-        }
+        Self::new_wide_from_val_words(v, width)
     }
 
     /// Build a 4-state value from little-endian value and x/z word slices.
@@ -2066,31 +2285,24 @@ impl Value {
         xz[..xn].copy_from_slice(&x[..xn]);
         val[n - 1] &= ValueStorage::top_word_mask(width);
         xz[n - 1] &= ValueStorage::top_word_mask(width);
-        let storage = if xz.iter().any(|&w| w != 0) {
+        if xz.iter().any(|&w| w != 0) {
             let mut buf = vec![0u64; 2 * n].into_boxed_slice();
             buf[..n].copy_from_slice(&val);
             buf[n..].copy_from_slice(&xz);
-            ValueStorage::Wide4State(buf)
+            Self::raw_wide4(buf, width, signed, false)
         } else {
-            ValueStorage::Wide2State(val.into_boxed_slice())
-        };
-        Value {
-            storage,
-            width,
-            is_signed: signed,
-            is_real: false,
-            is_fill: false,
+            Self::raw_wide2(val.into_boxed_slice(), width, signed, false)
         }
     }
 
     /// Extract little-endian value and x/z words from `self` into `out_val` and
     /// `out_xz` (whose length must match `ValueStorage::wide_nwords(self.width)`).
     pub fn write_val_xz_words(&self, out_val: &mut [u64], out_xz: &mut [u64]) {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
                 if !out_val.is_empty() {
-                    out_val[0] = *val_bits;
-                    out_xz[0] = *xz_bits;
+                    out_val[0] = val_bits;
+                    out_xz[0] = xz_bits;
                 }
                 for w in out_val.iter_mut().skip(1) {
                     *w = 0;
@@ -2099,7 +2311,7 @@ impl Value {
                     *w = 0;
                 }
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 for (i, w) in out_val.iter_mut().enumerate() {
                     *w = val.get(i).copied().unwrap_or(0);
                 }
@@ -2107,7 +2319,7 @@ impl Value {
                     *w = 0;
                 }
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let n = buf.len() / 2;
                 let (val, xz) = buf.split_at(n);
                 for (i, w) in out_val.iter_mut().enumerate() {
@@ -2117,7 +2329,7 @@ impl Value {
                     *w = xz.get(i).copied().unwrap_or(0);
                 }
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 let width = (bytes.len() * 8) as u32;
                 let nwords = ValueStorage::wide_nwords(width);
                 for (i, w) in out_val.iter_mut().enumerate() {
@@ -2141,63 +2353,57 @@ impl Value {
             return false;
         }
         // `self` is Inline or Wide4State here (Wide2State/Bytes carry no X/Z).
-        // mask_known_word yields the known-1 word of `mask` at word index `i`.
-        macro_rules! mask_known_word {
-            ($i:expr) => {{
-                match &mask.storage {
-                    ValueStorage::Inline { val_bits, xz_bits } => {
-                        if $i == 0 {
-                            *val_bits & !*xz_bits
-                        } else {
-                            0
-                        }
+        let mask_view = mask.storage_view();
+        let mask_known_word = |i: usize| -> u64 {
+            match mask_view {
+                StorageView::Inline { val_bits, xz_bits } => {
+                    if i == 0 {
+                        val_bits & !xz_bits
+                    } else {
+                        0
                     }
-                    ValueStorage::Wide2State(val) => val.get($i).copied().unwrap_or(0),
-                    ValueStorage::Wide4State(buf) => {
-                        let h = buf.len() / 2;
-                        let v = buf.get($i).copied().unwrap_or(0);
-                        let x = buf.get(h + $i).copied().unwrap_or(0);
-                        v & !x
-                    }
-                    ValueStorage::Bytes(bytes) => ValueStorage::bytes_word(bytes, $i),
                 }
-            }};
-        }
+                StorageView::Wide2State(val) => val.get(i).copied().unwrap_or(0),
+                StorageView::Wide4State(buf) => {
+                    let h = buf.len() / 2;
+                    let v = buf.get(i).copied().unwrap_or(0);
+                    let x = buf.get(h + i).copied().unwrap_or(0);
+                    v & !x
+                }
+                StorageView::Bytes(bytes) => ValueStorage::bytes_word(bytes, i),
+            }
+        };
         let mut changed = false;
-        match &mut self.storage {
-            ValueStorage::Inline { val_bits: dv, xz_bits: dx } => {
-                let m = mask_known_word!(0);
-                let cleared = *dx & m;
+        if let Some((dv, dx)) = self.as_inline_mut() {
+            let m = mask_known_word(0);
+            let cleared = *dx & m;
+            if cleared != 0 {
+                *dv &= !cleared;
+                *dx &= !cleared;
+                changed = true;
+            }
+        } else if self.tag == TAG_WIDE4
+            && let Some((val, Some(xz))) = self.wide_planes_mut()
+        {
+            for i in 0..val.len() {
+                let m = mask_known_word(i);
+                let cleared = xz[i] & m;
                 if cleared != 0 {
-                    *dv &= !cleared;
-                    *dx &= !cleared;
+                    val[i] &= !cleared;
+                    xz[i] &= !cleared;
                     changed = true;
                 }
             }
-            ValueStorage::Wide4State(buf) => {
-                let n = buf.len() / 2;
-                let (val, xz) = buf.split_at_mut(n);
-                for i in 0..n {
-                    let m = mask_known_word!(i);
-                    let cleared = xz[i] & m;
-                    if cleared != 0 {
-                        val[i] &= !cleared;
-                        xz[i] &= !cleared;
-                        changed = true;
-                    }
-                }
-            }
-            ValueStorage::Wide2State(_) | ValueStorage::Bytes(_) => {}
         }
         changed
     }
 
     #[inline]
     pub fn has_xz(&self) -> bool {
-        match &self.storage {
-            ValueStorage::Inline { xz_bits, .. } => *xz_bits != 0,
-            ValueStorage::Wide2State(_) | ValueStorage::Bytes(_) => false,
-            ValueStorage::Wide4State(buf) => {
+        match self.storage_view() {
+            StorageView::Inline { xz_bits, .. } => xz_bits != 0,
+            StorageView::Wide2State(_) | StorageView::Bytes(_) => false,
+            StorageView::Wide4State(buf) => {
                 let n = buf.len() / 2;
                 buf[n..].iter().any(|&w| w != 0)
             }
@@ -2214,37 +2420,29 @@ impl Value {
         if self.is_real {
             return self.clone();
         }
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                if *xz_bits == 0 {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
+                if xz_bits == 0 {
                     return self.clone();
                 }
-                Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: *val_bits & !*xz_bits,
-                        xz_bits: 0,
-                    },
-                    width: self.width,
-                    is_signed: self.is_signed,
-                    is_real: false,
-                    is_fill: false,
-                }
+                Self::inline_with_flags(
+                    val_bits & !xz_bits,
+                    0,
+                    self.width,
+                    self.is_signed,
+                    false,
+                    false,
+                )
             }
-            ValueStorage::Wide2State(_) | ValueStorage::Bytes(_) => self.clone(),
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide2State(_) | StorageView::Bytes(_) => self.clone(),
+            StorageView::Wide4State(buf) => {
                 let n = buf.len() / 2;
                 let (val, xz) = buf.split_at(n);
                 let mut out = Vec::with_capacity(n);
                 for i in 0..n {
                     out.push(val[i] & !xz[i]);
                 }
-                Value {
-                    storage: ValueStorage::Wide2State(out.into_boxed_slice()),
-                    width: self.width,
-                    is_signed: self.is_signed,
-                    is_real: false,
-                    is_fill: self.is_fill,
-                }
+                Self::raw_wide2(out.into_boxed_slice(), self.width, self.is_signed, self.is_fill)
             }
         }
     }
@@ -2255,19 +2453,15 @@ impl Value {
         if self.is_real {
             return;
         }
-        match &mut self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                *val_bits &= !*xz_bits;
-                *xz_bits = 0;
-            }
-            ValueStorage::Wide2State(_) | ValueStorage::Bytes(_) => {}
-            ValueStorage::Wide4State(buf) => {
-                let n = buf.len() / 2;
-                let (val, xz) = buf.split_at_mut(n);
-                for i in 0..n {
-                    val[i] &= !xz[i];
-                    xz[i] = 0;
-                }
+        if let Some((val_bits, xz_bits)) = self.as_inline_mut() {
+            *val_bits &= !*xz_bits;
+            *xz_bits = 0;
+        } else if self.tag == TAG_WIDE4
+            && let Some((val, Some(xz))) = self.wide_planes_mut()
+        {
+            for i in 0..val.len() {
+                val[i] &= !xz[i];
+                xz[i] = 0;
             }
         }
     }
@@ -2278,44 +2472,24 @@ impl Value {
     pub fn reverse_slices(&self, slice_bits: usize) -> Value {
         let total_w = self.width as usize;
         if total_w == 0 || slice_bits == 0 || slice_bits >= total_w {
-            return Value {
-                storage: self.storage.clone(),
-                width: self.width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            };
+            let mut out = self.clone();
+            out.is_signed = false;
+            out.is_real = false;
+            out.is_fill = false;
+            return out;
         }
-        if let ValueStorage::Inline { val_bits, xz_bits } = self.storage {
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
             let mask = Self::mask(self.width);
             let sv = val_bits & mask;
             let sx = xz_bits & mask;
             if slice_bits == 1 {
                 let sh = 64 - total_w;
-                return Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: sv.reverse_bits() >> sh,
-                        xz_bits: sx.reverse_bits() >> sh,
-                    },
-                    width: self.width,
-                    is_signed: false,
-                    is_real: false,
-                    is_fill: false,
-                };
+                return Self::raw_inline(sv.reverse_bits() >> sh, sx.reverse_bits() >> sh, self.width);
             }
             if slice_bits == 8 && total_w.is_multiple_of(8) {
                 let nbytes = total_w / 8;
                 let sh = (8 - nbytes) * 8;
-                return Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: sv.swap_bytes() >> sh,
-                        xz_bits: sx.swap_bytes() >> sh,
-                    },
-                    width: self.width,
-                    is_signed: false,
-                    is_real: false,
-                    is_fill: false,
-                };
+                return Self::raw_inline(sv.swap_bytes() >> sh, sx.swap_bytes() >> sh, self.width);
             }
             let full = total_w / slice_bits;
             let rem = total_w % slice_bits;
@@ -2332,37 +2506,25 @@ impl Value {
                 ov |= (sv >> (full * slice_bits)) & rem_mask;
                 ox |= (sx >> (full * slice_bits)) & rem_mask;
             }
-            return Value {
-                storage: ValueStorage::Inline {
-                    val_bits: ov,
-                    xz_bits: ox,
-                },
-                width: self.width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            };
+            return Self::raw_inline(ov, ox, self.width);
         }
 
         let bytes_words;
-        let (sv_words, sx_words): (&[u64], &[u64]) = match &self.storage {
-            ValueStorage::Bytes(b) => {
-                bytes_words = ValueStorage::bytes_to_words(b, self.width);
-                (&bytes_words, &[])
-            }
-            _ => {
-                let Some(planes) = self.storage.wide_planes() else {
-                    return Value::zero(self.width);
-                };
-                planes
-            }
+        let (sv_words, sx_words): (&[u64], &[u64]) = if let Some(b) = self.as_bytes() {
+            bytes_words = ValueStorage::bytes_to_words(b, self.width);
+            (&bytes_words, &[])
+        } else {
+            let Some(planes) = self.wide_planes() else {
+                return Value::zero(self.width);
+            };
+            planes
         };
         let has_xz = self.has_xz();
         let n = ValueStorage::wide_nwords(self.width);
-        let mut storage = if has_xz {
-            ValueStorage::Wide4State(vec![0u64; 2 * n].into_boxed_slice())
+        let mut out = if has_xz {
+            Self::raw_wide4(vec![0u64; 2 * n].into_boxed_slice(), self.width, false, false)
         } else {
-            ValueStorage::Wide2State(vec![0u64; n].into_boxed_slice())
+            Self::raw_wide2(vec![0u64; n].into_boxed_slice(), self.width, false, false)
         };
         if slice_bits == 1 {
             let mut dst_pos = 0usize;
@@ -2373,7 +2535,7 @@ impl Value {
                     sv_words, sx_words, self.width, src_lo, chunk_n,
                 );
                 let sh = 64 - chunk_n;
-                if let Some((dv, dx)) = storage.wide_planes_mut() {
+                if let Some((dv, dx)) = out.wide_planes_mut() {
                     dv[wi] = rv.reverse_bits() >> sh;
                     if let Some(dx) = dx {
                         dx[wi] = rx.reverse_bits() >> sh;
@@ -2397,7 +2559,7 @@ impl Value {
                         src_base + off,
                         take,
                     );
-                    storage.wide_splice64(self.width, dst_base + off, v, x, take);
+                    out.wide_splice64(dst_base + off, v, x, take);
                     off += take;
                 }
             }
@@ -2413,18 +2575,12 @@ impl Value {
                         src_base + off,
                         take,
                     );
-                    storage.wide_splice64(self.width, off, v, x, take);
+                    out.wide_splice64(off, v, x, take);
                     off += take;
                 }
             }
         }
-        Value {
-            storage,
-            width: self.width,
-            is_signed: false,
-            is_real: false,
-            is_fill: false,
-        }
+        out
     }
 
     /// Get bit at position i.
@@ -2446,23 +2602,24 @@ impl Value {
             }
             return LogicBit::Zero;
         }
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                let v = (*val_bits >> i) & 1;
-                let x = (*xz_bits >> i) & 1;
-                match (v, x) {
-                    (0, 0) => LogicBit::Zero,
-                    (1, 0) => LogicBit::One,
-                    (0, 1) => LogicBit::X,
-                    (_, _) => LogicBit::Z,
-                }
-            }
-            ValueStorage::Wide2State(val) => ValueStorage::wide_get(val, &[], i),
-            ValueStorage::Wide4State(buf) => {
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
+            let v = (val_bits >> i) & 1;
+            let x = (xz_bits >> i) & 1;
+            return match (v, x) {
+                (0, 0) => LogicBit::Zero,
+                (1, 0) => LogicBit::One,
+                (0, 1) => LogicBit::X,
+                (_, _) => LogicBit::Z,
+            };
+        }
+        match self.storage_view() {
+            StorageView::Inline { .. } => unreachable!(),
+            StorageView::Wide2State(val) => ValueStorage::wide_get(val, &[], i),
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 ValueStorage::wide_get(val, xz, i)
             }
-            ValueStorage::Bytes(bytes) => ValueStorage::bytes_get(bytes, i),
+            StorageView::Bytes(bytes) => ValueStorage::bytes_get(bytes, i),
         }
     }
 
@@ -2477,16 +2634,17 @@ impl Value {
             }
             return 0;
         }
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                (((*xz_bits >> i) & 1) << 1 | ((*val_bits >> i) & 1)) as u8
-            }
-            ValueStorage::Wide2State(val) => ValueStorage::wide_get(val, &[], i) as u8,
-            ValueStorage::Wide4State(buf) => {
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
+            return (((xz_bits >> i) & 1) << 1 | ((val_bits >> i) & 1)) as u8;
+        }
+        match self.storage_view() {
+            StorageView::Inline { .. } => unreachable!(),
+            StorageView::Wide2State(val) => ValueStorage::wide_get(val, &[], i) as u8,
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 ValueStorage::wide_get(val, xz, i) as u8
             }
-            ValueStorage::Bytes(bytes) => ValueStorage::bytes_get_code(bytes, i),
+            StorageView::Bytes(bytes) => ValueStorage::bytes_get_code(bytes, i),
         }
     }
 
@@ -2505,116 +2663,79 @@ impl Value {
         let n = n.min(64).min(width - pos);
         let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
         let (v, x) = (v & mask, x & mask);
-        match &mut self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                let m = mask << pos;
-                let nv = (*val_bits & !m) | (v << pos);
-                let nx = (*xz_bits & !m) | (x << pos);
-                if nv == *val_bits && nx == *xz_bits {
-                    return false;
-                }
-                *val_bits = nv;
-                *xz_bits = nx;
-                true
+        if let Some((val_bits, xz_bits)) = self.as_inline_mut() {
+            let m = mask << pos;
+            let nv = (*val_bits & !m) | (v << pos);
+            let nx = (*xz_bits & !m) | (x << pos);
+            if nv == *val_bits && nx == *xz_bits {
+                return false;
             }
-            ValueStorage::Wide2State(val) => {
-                let (cv, cx) = ValueStorage::wide_extract64(val, &[], self.width, pos, n);
-                if cv == v && cx == x {
-                    return false;
-                }
-                self.storage.wide_splice64(self.width, pos, v, x, n);
-                true
-            }
-            ValueStorage::Wide4State(buf) => {
-                let (val, xz) = buf.split_at(buf.len() / 2);
-                let (cv, cx) = ValueStorage::wide_extract64(val, xz, self.width, pos, n);
-                if cv == v && cx == x {
-                    return false;
-                }
-                self.storage.wide_splice64(self.width, pos, v, x, n);
-                true
-            }
-            ValueStorage::Bytes(bytes) => {
-                let (cv, cx) = ValueStorage::bytes_slice64(bytes, self.width, pos, n);
-                if cv == v && cx == x {
-                    return false;
-                }
-                self.storage.materialize_bytes_to_wide2(self.width);
-                self.storage.wide_splice64(self.width, pos, v, x, n);
-                true
-            }
+            *val_bits = nv;
+            *xz_bits = nx;
+            return true;
         }
+        let (cv, cx) = match self.storage_view() {
+            StorageView::Inline { .. } => unreachable!(),
+            StorageView::Wide2State(val) => {
+                ValueStorage::wide_extract64(val, &[], self.width, pos, n)
+            }
+            StorageView::Wide4State(buf) => {
+                let (val, xz) = buf.split_at(buf.len() / 2);
+                ValueStorage::wide_extract64(val, xz, self.width, pos, n)
+            }
+            StorageView::Bytes(bytes) => ValueStorage::bytes_slice64(bytes, self.width, pos, n),
+        };
+        if cv == v && cx == x {
+            return false;
+        }
+        self.wide_splice64(pos, v, x, n);
+        true
     }
 
     pub fn set_bit_code(&mut self, i: usize, code: u8) -> bool {
         if i >= self.width as usize {
             return false;
         }
-        match &mut self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                let mask = 1u64 << i;
-                let cur = (((*xz_bits >> i) & 1) << 1 | ((*val_bits >> i) & 1)) as u8;
-                if cur == code {
-                    return false;
-                }
-                if code & 1 == 0 {
-                    *val_bits &= !mask;
-                } else {
-                    *val_bits |= mask;
-                }
-                if code & 2 == 0 {
-                    *xz_bits &= !mask;
-                } else {
-                    *xz_bits |= mask;
-                }
-                true
+        if let Some((val_bits, xz_bits)) = self.as_inline_mut() {
+            let mask = 1u64 << i;
+            let cur = (((*xz_bits >> i) & 1) << 1 | ((*val_bits >> i) & 1)) as u8;
+            if cur == code {
+                return false;
             }
-            ValueStorage::Wide2State(val) => {
-                let bit = LogicBit::from_code(code);
-                if ValueStorage::wide_get(val, &[], i) == bit {
-                    return false;
-                }
-                self.storage.wide_set(i, bit);
-                true
+            if code & 1 == 0 {
+                *val_bits &= !mask;
+            } else {
+                *val_bits |= mask;
             }
-            ValueStorage::Wide4State(buf) => {
-                let bit = LogicBit::from_code(code);
-                let (val, xz) = buf.split_at(buf.len() / 2);
-                if ValueStorage::wide_get(val, xz, i) == bit {
-                    return false;
-                }
-                self.storage.wide_set(i, bit);
-                true
+            if code & 2 == 0 {
+                *xz_bits &= !mask;
+            } else {
+                *xz_bits |= mask;
             }
-            ValueStorage::Bytes(bytes) => {
-                if ValueStorage::bytes_get_code(bytes, i) == code {
-                    return false;
-                }
-                self.storage.materialize_bytes_to_wide2(self.width);
-                self.storage.wide_set(i, LogicBit::from_code(code));
-                true
-            }
+            return true;
         }
+        if self.get_bit_code(i) == code {
+            return false;
+        }
+        self.wide_set(i, LogicBit::from_code(code));
+        true
     }
 
     /// Set the compact 4-state code of a one-bit value.
     #[inline(always)]
     pub fn set_scalar_code(&mut self, code: u8) -> bool {
         debug_assert_eq!(self.width, 1);
-        match &mut self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                let new_val = (code & 1) as u64;
-                let new_xz = ((code >> 1) & 1) as u64;
-                if *val_bits == new_val && *xz_bits == new_xz {
-                    return false;
-                }
-                *val_bits = new_val;
-                *xz_bits = new_xz;
-                true
+        if let Some((val_bits, xz_bits)) = self.as_inline_mut() {
+            let new_val = (code & 1) as u64;
+            let new_xz = ((code >> 1) & 1) as u64;
+            if *val_bits == new_val && *xz_bits == new_xz {
+                return false;
             }
-            ValueStorage::Wide2State(_) | ValueStorage::Wide4State(_) | ValueStorage::Bytes(_) => {
-                self.set_bit_code(0, code)
-            }
+            *val_bits = new_val;
+            *xz_bits = new_xz;
+            true
+        } else {
+            self.set_bit_code(0, code)
         }
     }
 
@@ -2625,31 +2746,28 @@ impl Value {
         if i >= self.width as usize {
             return;
         }
-        match &mut self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                let mask = 1u64 << i;
-                match bit {
-                    LogicBit::Zero => {
-                        *val_bits &= !mask;
-                        *xz_bits &= !mask;
-                    }
-                    LogicBit::One => {
-                        *val_bits |= mask;
-                        *xz_bits &= !mask;
-                    }
-                    LogicBit::X => {
-                        *val_bits &= !mask;
-                        *xz_bits |= mask;
-                    }
-                    LogicBit::Z => {
-                        *val_bits |= mask;
-                        *xz_bits |= mask;
-                    }
+        if let Some((val_bits, xz_bits)) = self.as_inline_mut() {
+            let mask = 1u64 << i;
+            match bit {
+                LogicBit::Zero => {
+                    *val_bits &= !mask;
+                    *xz_bits &= !mask;
+                }
+                LogicBit::One => {
+                    *val_bits |= mask;
+                    *xz_bits &= !mask;
+                }
+                LogicBit::X => {
+                    *val_bits &= !mask;
+                    *xz_bits |= mask;
+                }
+                LogicBit::Z => {
+                    *val_bits |= mask;
+                    *xz_bits |= mask;
                 }
             }
-            ValueStorage::Wide2State(_) | ValueStorage::Wide4State(_) | ValueStorage::Bytes(_) => {
-                self.storage.wide_set(i, bit);
-            }
+        } else {
+            self.wide_set(i, bit);
         }
     }
 
@@ -2669,156 +2787,133 @@ impl Value {
         if count == 0 {
             return false;
         }
-        self.storage.materialize_bytes_to_wide2(self.width);
+        self.materialize_bytes_to_wide2();
         let src_bytes_words;
-        let src_planes = match &source.storage {
-            ValueStorage::Bytes(b) => {
-                src_bytes_words = ValueStorage::bytes_to_words(b, source.width);
-                Some((&src_bytes_words[..], &[][..]))
-            }
-            _ => source.storage.wide_planes(),
+        let src_planes = if let Some(b) = source.as_bytes() {
+            src_bytes_words = ValueStorage::bytes_to_words(b, source.width);
+            Some((&src_bytes_words[..], &[][..]))
+        } else {
+            source.wide_planes()
         };
-        match (&mut self.storage, src_planes) {
-            (
-                ValueStorage::Inline {
-                    val_bits: dst_v,
-                    xz_bits: dst_x,
-                },
-                None,
-            ) => {
-                let ValueStorage::Inline {
-                    val_bits: src_v,
-                    xz_bits: src_x,
-                } = &source.storage
-                else {
-                    return false;
-                };
-                let low_mask = if count >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << count) - 1
-                };
-                let mask = low_mask << dst_start;
-                let next_v = (*dst_v & !mask) | (((*src_v >> src_start) & low_mask) << dst_start);
-                let next_x = (*dst_x & !mask) | (((*src_x >> src_start) & low_mask) << dst_start);
-                let changed = next_v != *dst_v || next_x != *dst_x;
-                *dst_v = next_v;
-                *dst_x = next_x;
-                changed
-            }
-            (
-                ValueStorage::Inline {
-                    val_bits: dst_v,
-                    xz_bits: dst_x,
-                },
-                Some((sv_p, sx_p)),
-            ) => {
-                let (sv, sx) = ValueStorage::wide_extract64(
-                    sv_p,
-                    sx_p,
-                    source.width,
-                    src_start,
-                    count,
-                );
-                let low_mask = if count >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << count) - 1
-                };
-                let mask = low_mask << dst_start;
-                let next_v = (*dst_v & !mask) | (sv << dst_start);
-                let next_x = (*dst_x & !mask) | (sx << dst_start);
-                let changed = next_v != *dst_v || next_x != *dst_x;
-                *dst_v = next_v;
-                *dst_x = next_x;
-                changed
-            }
-            (dst_wide, Some((sv_p, sx_p))) => {
-                let mut changed = false;
-                let mut off = 0usize;
-                let dst_w = self.width;
-                while off < count {
-                    let n = (count - off).min(64);
+        if let Some((dst_v, dst_x)) = self.as_inline_mut() {
+            match src_planes {
+                None => {
+                    let Some((src_v, src_x)) = source.as_inline() else {
+                        return false;
+                    };
+                    let low_mask = if count >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << count) - 1
+                    };
+                    let mask = low_mask << dst_start;
+                    let next_v = (*dst_v & !mask) | (((src_v >> src_start) & low_mask) << dst_start);
+                    let next_x = (*dst_x & !mask) | (((src_x >> src_start) & low_mask) << dst_start);
+                    let changed = next_v != *dst_v || next_x != *dst_x;
+                    *dst_v = next_v;
+                    *dst_x = next_x;
+                    changed
+                }
+                Some((sv_p, sx_p)) => {
                     let (sv, sx) = ValueStorage::wide_extract64(
                         sv_p,
                         sx_p,
                         source.width,
-                        src_start + off,
-                        n,
+                        src_start,
+                        count,
                     );
-                    let (dv, dx) = match &*dst_wide {
-                        ValueStorage::Wide2State(val) => {
-                            ValueStorage::wide_extract64(val, &[], dst_w, dst_start + off, n)
-                        }
-                        ValueStorage::Wide4State(buf) => {
-                            let (val, xz) = buf.split_at(buf.len() / 2);
-                            ValueStorage::wide_extract64(val, xz, dst_w, dst_start + off, n)
-                        }
-                        ValueStorage::Inline { .. } | ValueStorage::Bytes(_) => unreachable!(),
-                    };
-                    if sv != dv || sx != dx {
-                        dst_wide.wide_splice64(dst_w, dst_start + off, sv, sx, n);
-                        changed = true;
-                    }
-                    off += n;
-                }
-                changed
-            }
-            (dst_wide, None) => {
-                let ValueStorage::Inline { val_bits, xz_bits } = &source.storage else {
-                    return false;
-                };
-                let mut changed = false;
-                let mut off = 0usize;
-                let dst_w = self.width;
-                while off < count {
-                    let n = (count - off).min(64);
-                    let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
-                    let pos = src_start + off;
-                    let (sv, sx) = if pos >= 64 {
-                        (0, 0)
+                    let low_mask = if count >= 64 {
+                        u64::MAX
                     } else {
-                        ((*val_bits >> pos) & mask, (*xz_bits >> pos) & mask)
+                        (1u64 << count) - 1
                     };
-                    let (dv, dx) = match &*dst_wide {
-                        ValueStorage::Wide2State(val) => {
-                            ValueStorage::wide_extract64(val, &[], dst_w, dst_start + off, n)
-                        }
-                        ValueStorage::Wide4State(buf) => {
-                            let (val, xz) = buf.split_at(buf.len() / 2);
-                            ValueStorage::wide_extract64(val, xz, dst_w, dst_start + off, n)
-                        }
-                        ValueStorage::Inline { .. } | ValueStorage::Bytes(_) => unreachable!(),
-                    };
-                    if sv != dv || sx != dx {
-                        dst_wide.wide_splice64(dst_w, dst_start + off, sv, sx, n);
-                        changed = true;
-                    }
-                    off += n;
+                    let mask = low_mask << dst_start;
+                    let next_v = (*dst_v & !mask) | (sv << dst_start);
+                    let next_x = (*dst_x & !mask) | (sx << dst_start);
+                    let changed = next_v != *dst_v || next_x != *dst_x;
+                    *dst_v = next_v;
+                    *dst_x = next_x;
+                    changed
                 }
-                changed
+            }
+        } else {
+            match src_planes {
+                Some((sv_p, sx_p)) => {
+                    let mut changed = false;
+                    let mut off = 0usize;
+                    let dst_w = self.width;
+                    while off < count {
+                        let n = (count - off).min(64);
+                        let (sv, sx) = ValueStorage::wide_extract64(
+                            sv_p,
+                            sx_p,
+                            source.width,
+                            src_start + off,
+                            n,
+                        );
+                        let (dv_p, dx_p) = self.wide_planes().unwrap();
+                        let (dv, dx) =
+                            ValueStorage::wide_extract64(dv_p, dx_p, dst_w, dst_start + off, n);
+                        if sv != dv || sx != dx {
+                            self.wide_splice64(dst_start + off, sv, sx, n);
+                            changed = true;
+                        }
+                        off += n;
+                    }
+                    changed
+                }
+                None => {
+                    let Some((val_bits, xz_bits)) = source.as_inline() else {
+                        return false;
+                    };
+                    let mut changed = false;
+                    let mut off = 0usize;
+                    let dst_w = self.width;
+                    while off < count {
+                        let n = (count - off).min(64);
+                        let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+                        let pos = src_start + off;
+                        let (sv, sx) = if pos >= 64 {
+                            (0, 0)
+                        } else {
+                            ((val_bits >> pos) & mask, (xz_bits >> pos) & mask)
+                        };
+                        let (dv_p, dx_p) = self.wide_planes().unwrap();
+                        let (dv, dx) =
+                            ValueStorage::wide_extract64(dv_p, dx_p, dst_w, dst_start + off, n);
+                        if sv != dv || sx != dx {
+                            self.wide_splice64(dst_start + off, sv, sx, n);
+                            changed = true;
+                        }
+                        off += n;
+                    }
+                    changed
+                }
             }
         }
     }
 
     #[inline(always)]
     pub fn to_u64(&self) -> Option<u64> {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => Some(*val_bits & !*xz_bits),
-            ValueStorage::Wide2State(val) => Some(val.first().copied().unwrap_or(0)),
-            ValueStorage::Wide4State(buf) => {
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
+            return Some(val_bits & !xz_bits);
+        }
+        match self.storage_view() {
+            StorageView::Inline { .. } => unreachable!(),
+            StorageView::Wide2State(val) => Some(val.first().copied().unwrap_or(0)),
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 let result = val.first().copied().unwrap_or(0) & !xz.first().copied().unwrap_or(0);
                 Some(result)
             }
-            ValueStorage::Bytes(bytes) => Some(ValueStorage::bytes_word(bytes, 0)),
+            StorageView::Bytes(bytes) => Some(ValueStorage::bytes_word(bytes, 0)),
         }
     }
 
     /// §20.8.1: the ceiling of log2 of this unsigned bit pattern.
     pub fn clog2_unsigned(&self) -> u32 {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
                 let v = val_bits & !xz_bits;
                 if v <= 1 {
                     0
@@ -2826,7 +2921,7 @@ impl Value {
                     64 - (v - 1).leading_zeros()
                 }
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 let mut highest = None;
                 for (i, &v) in val.iter().enumerate().rev() {
                     if v == 0 {
@@ -2843,7 +2938,7 @@ impl Value {
                 }
                 highest.map_or(0, |width| width - 1)
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 let mut highest = None;
                 for (i, (&v, &x)) in val.iter().zip(xz).enumerate().rev() {
@@ -2862,7 +2957,7 @@ impl Value {
                 }
                 highest.map_or(0, |width| width - 1)
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 let nw = ValueStorage::wide_nwords(self.width);
                 let top = ValueStorage::top_word_mask(self.width);
                 let mut highest = None;
@@ -2939,47 +3034,37 @@ impl Value {
     /// which is what kept LLVM emitting a real cross-crate call here.
     #[inline]
     pub fn resize(&self, target: u32) -> Value {
-        if !self.is_fill && !self.is_real && target != 0 {
-            if let ValueStorage::Inline { val_bits, xz_bits } = self.storage {
-                if target <= 64 {
-                    let mask = Self::mask(target);
-                    if target < self.width {
-                        // Truncate
-                        return Value {
-                            storage: ValueStorage::Inline {
-                                val_bits: val_bits & mask,
-                                xz_bits: xz_bits & mask,
-                            },
-                            width: target,
-                            is_signed: self.is_signed,
-                            is_real: false,
-                            is_fill: false,
-                        };
-                    }
-                    // Widen: sign-extend only for a signed source whose MSB is
-                    // a KNOWN 1 (an X/Z MSB does not replicate here — that is
-                    // `resize_for_assign`'s job).
-                    let mut v = val_bits;
-                    if self.is_signed
-                        && self.width > 0
-                        && self.width <= 64
-                        && (xz_bits >> (self.width - 1)) & 1 == 0
-                        && (val_bits >> (self.width - 1)) & 1 == 1
-                    {
-                        v |= mask & !Self::mask(self.width);
-                    }
-                    return Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: v,
-                            xz_bits,
-                        },
-                        width: target,
-                        is_signed: self.is_signed,
-                        is_real: false,
-                        is_fill: false,
-                    };
-                }
+        if !self.is_fill
+            && !self.is_real
+            && target != 0
+            && target <= 64
+            && let Some((val_bits, xz_bits)) = self.as_inline()
+        {
+            let mask = Self::mask(target);
+            if target < self.width {
+                // Truncate
+                return Self::inline_with_flags(
+                    val_bits & mask,
+                    xz_bits & mask,
+                    target,
+                    self.is_signed,
+                    false,
+                    false,
+                );
             }
+            // Widen: sign-extend only for a signed source whose MSB is
+            // a KNOWN 1 (an X/Z MSB does not replicate here — that is
+            // `resize_for_assign`'s job).
+            let mut v = val_bits;
+            if self.is_signed
+                && self.width > 0
+                && self.width <= 64
+                && (xz_bits >> (self.width - 1)) & 1 == 0
+                && (val_bits >> (self.width - 1)) & 1 == 1
+            {
+                v |= mask & !Self::mask(self.width);
+            }
+            return Self::inline_with_flags(v, xz_bits, target, self.is_signed, false, false);
         }
         self.resize_slow(target)
     }
@@ -3009,106 +3094,56 @@ impl Value {
         if target == self.width {
             return self.clone();
         }
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } if target <= 64 => {
-                let mask = Self::mask(target);
-                if target < self.width {
-                    // Truncate
-                    Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: *val_bits & mask,
-                            xz_bits: *xz_bits & mask,
-                        },
-                        width: target,
-                        is_signed: self.is_signed,
-                        is_real: false,
-                        is_fill: false,
-                    }
-                } else {
-                    // Widen
-                    if self.is_signed && self.width > 0 {
-                        let sign_bit = if self.width <= 64 {
-                            (*xz_bits >> (self.width - 1)) & 1 == 0
-                                && (*val_bits >> (self.width - 1)) & 1 == 1
-                        } else {
-                            false
-                        };
-                        if sign_bit {
-                            let ext_mask = mask & !Self::mask(self.width);
-                            Value {
-                                storage: ValueStorage::Inline {
-                                    val_bits: *val_bits | ext_mask,
-                                    xz_bits: *xz_bits,
-                                },
-                                width: target,
-                                is_signed: self.is_signed,
-                                is_real: false,
-                                is_fill: false,
-                            }
-                        } else {
-                            Value {
-                                storage: ValueStorage::Inline {
-                                    val_bits: *val_bits,
-                                    xz_bits: *xz_bits,
-                                },
-                                width: target,
-                                is_signed: self.is_signed,
-                                is_real: false,
-                                is_fill: false,
-                            }
-                        }
-                    } else {
-                        Value {
-                            storage: ValueStorage::Inline {
-                                val_bits: *val_bits,
-                                xz_bits: *xz_bits,
-                            },
-                            width: target,
-                            is_signed: self.is_signed,
-                            is_real: false,
-                            is_fill: false,
-                        }
-                    }
-                }
+        if target <= 64
+            && let Some((val_bits, xz_bits)) = self.as_inline()
+        {
+            let mask = Self::mask(target);
+            if target < self.width {
+                return Self::inline_with_flags(
+                    val_bits & mask,
+                    xz_bits & mask,
+                    target,
+                    self.is_signed,
+                    false,
+                    false,
+                );
             }
-            _ => {
-                // Fall back to bit-by-bit
-                let mut result = if self.is_signed {
-                    let sign = self.get_bit(self.width.saturating_sub(1) as usize);
-                    let fill = if sign == LogicBit::One {
-                        LogicBit::One
-                    } else {
-                        LogicBit::Zero
-                    };
-                    Value {
-                        storage: if target <= 64 {
-                            let fill_val = if fill == LogicBit::One {
-                                Self::mask(target)
-                            } else {
-                                0
-                            };
-                            ValueStorage::Inline {
-                                val_bits: fill_val,
-                                xz_bits: 0,
-                            }
-                        } else {
-                            wide_filled_bits(target, fill)
-                        },
-                        width: target,
-                        is_signed: self.is_signed,
-                        is_real: false,
-                        is_fill: false,
-                    }
-                } else {
-                    Value::zero(target)
-                };
-                result.is_signed = self.is_signed;
-                let copy_bits = self.width.min(target) as usize;
-                // Word-wise through `copy_bits_from` (see there).
-                result.copy_bits_from(0, self, 0, copy_bits);
-                result
+            let mut v = val_bits;
+            if self.is_signed
+                && self.width > 0
+                && self.width <= 64
+                && (xz_bits >> (self.width - 1)) & 1 == 0
+                && (val_bits >> (self.width - 1)) & 1 == 1
+            {
+                v |= mask & !Self::mask(self.width);
             }
+            return Self::inline_with_flags(v, xz_bits, target, self.is_signed, false, false);
         }
+        let mut result = if self.is_signed {
+            let sign = self.get_bit(self.width.saturating_sub(1) as usize);
+            let fill = if sign == LogicBit::One {
+                LogicBit::One
+            } else {
+                LogicBit::Zero
+            };
+            if target <= 64 {
+                let fill_val = if fill == LogicBit::One {
+                    Self::mask(target)
+                } else {
+                    0
+                };
+                Self::inline_with_flags(fill_val, 0, target, self.is_signed, false, false)
+            } else {
+                Self::new_wide_filled(target, fill, self.is_signed)
+            }
+        } else {
+            Value::zero(target)
+        };
+        result.is_signed = self.is_signed;
+        let copy_bits = self.width.min(target) as usize;
+        // Word-wise through `copy_bits_from` (see there).
+        result.copy_bits_from(0, self, 0, copy_bits);
+        result
     }
 
     // === Arithmetic ===
@@ -3120,19 +3155,19 @@ impl Value {
     fn arith_words(&self, w: u32, sext: bool) -> Vec<u64> {
         let n = ValueStorage::wide_nwords(w);
         let mut out = vec![0u64; n];
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => out[0] = *val_bits & !*xz_bits,
-            ValueStorage::Wide2State(val) => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => out[0] = val_bits & !xz_bits,
+            StorageView::Wide2State(val) => {
                 let copy_n = val.len().min(n);
                 out[..copy_n].copy_from_slice(&val[..copy_n]);
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 for (i, o) in out.iter_mut().enumerate() {
                     *o = val.get(i).copied().unwrap_or(0) & !xz.get(i).copied().unwrap_or(0);
                 }
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 let nw = ValueStorage::wide_nwords((bytes.len() * 8) as u32);
                 let copy_n = nw.min(n);
                 for (wi, o) in out[..copy_n].iter_mut().enumerate() {
@@ -3335,20 +3370,20 @@ impl Value {
         let nw = ValueStorage::wide_nwords(w);
         let top_mask = ValueStorage::top_word_mask(w);
         let raw_word = |v: &Value, i: usize| -> u64 {
-            match &v.storage {
-                ValueStorage::Inline { val_bits, xz_bits } => {
+            match v.storage_view() {
+                StorageView::Inline { val_bits, xz_bits } => {
                     if i == 0 {
-                        *val_bits & !*xz_bits
+                        val_bits & !xz_bits
                     } else {
                         0
                     }
                 }
-                ValueStorage::Wide2State(val) => val.get(i).copied().unwrap_or(0),
-                ValueStorage::Wide4State(buf) => {
+                StorageView::Wide2State(val) => val.get(i).copied().unwrap_or(0),
+                StorageView::Wide4State(buf) => {
                     let (val, xz) = buf.split_at(buf.len() / 2);
                     val.get(i).copied().unwrap_or(0) & !xz.get(i).copied().unwrap_or(0)
                 }
-                ValueStorage::Bytes(bytes) => ValueStorage::bytes_word(bytes, i),
+                StorageView::Bytes(bytes) => ValueStorage::bytes_word(bytes, i),
             }
         };
         let sign_of = |v: &Value| -> (bool, u64) {
@@ -3457,34 +3492,23 @@ impl Value {
         }
         let msb = self.get_bit(self.width.saturating_sub(1) as usize);
         // X/Z extend
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } if target <= 64 => {
-                let mask = Self::mask(target);
-                let ext_mask = mask & !Self::mask(self.width);
-                let (new_val, new_xz) = if msb == LogicBit::Z {
-                    (*val_bits | ext_mask, *xz_bits | ext_mask)
-                } else {
-                    (*val_bits, *xz_bits | ext_mask)
-                };
-                Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: new_val,
-                        xz_bits: new_xz,
-                    },
-                    width: target,
-                    is_signed: self.is_signed,
-                    is_real: false,
-                    is_fill: false,
-                }
-            }
-            _ => {
-                let mut result = self.resize(target);
-                for i in self.width as usize..target as usize {
-                    result.set_bit(i, msb);
-                }
-                result
-            }
+        if target <= 64
+            && let Some((val_bits, xz_bits)) = self.as_inline()
+        {
+            let mask = Self::mask(target);
+            let ext_mask = mask & !Self::mask(self.width);
+            let (new_val, new_xz) = if msb == LogicBit::Z {
+                (val_bits | ext_mask, xz_bits | ext_mask)
+            } else {
+                (val_bits, xz_bits | ext_mask)
+            };
+            return Self::inline_with_flags(new_val, new_xz, target, self.is_signed, false, false);
         }
+        let mut result = self.resize(target);
+        for i in self.width as usize..target as usize {
+            result.set_bit(i, msb);
+        }
+        result
     }
 
     /// IEEE 1800-2017 §11.8.2 step 2: in a SIGNED expression every operand is
@@ -3905,47 +3929,27 @@ impl Value {
         }
         // §11.8.1: never cleared for a signed operand pair (issue #2026 #8).
         let rs = self.is_signed && other.is_signed;
-        if !self.is_fill && !other.is_fill {
-            if let (
-                ValueStorage::Inline {
-                    val_bits: av,
-                    xz_bits: ax,
-                },
-                ValueStorage::Inline {
-                    val_bits: bv,
-                    xz_bits: bx,
-                },
-            ) = (&self.storage, &other.storage)
-            {
-                let w = self.width.max(other.width);
-                if *ax == 0 && *bx == 0 {
-                    // Fast path: no X/Z
-                    return Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: av & bv,
-                            xz_bits: 0,
-                        },
-                        width: w,
-                        is_signed: rs,
-                        is_real: false,
-                        is_fill: false,
-                    };
-                }
-                // X propagation for AND: 0 & X = 0, 1 & X = X
-                let any_xz = ax | bx;
-                let result_val = av & bv & !any_xz;
-                let result_xz = any_xz & !((!av & !ax) | (!bv & !bx)); // known 0 kills X
-                return Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: result_val,
-                        xz_bits: result_xz & Self::mask(w),
-                    },
-                    width: w,
-                    is_signed: rs,
-                    is_real: false,
-                    is_fill: false,
-                };
+        if !self.is_fill
+            && !other.is_fill
+            && let (Some((av, ax)), Some((bv, bx))) = (self.as_inline(), other.as_inline())
+        {
+            let w = self.width.max(other.width);
+            if ax == 0 && bx == 0 {
+                // Fast path: no X/Z
+                return Self::inline_with_flags(av & bv, 0, w, rs, false, false);
             }
+            // X propagation for AND: 0 & X = 0, 1 & X = X
+            let any_xz = ax | bx;
+            let result_val = av & bv & !any_xz;
+            let result_xz = any_xz & !((!av & !ax) | (!bv & !bx)); // known 0 kills X
+            return Self::inline_with_flags(
+                result_val,
+                result_xz & Self::mask(w),
+                w,
+                rs,
+                false,
+                false,
+            );
         }
         self.bitwise_and_slow(other)
     }
@@ -3994,45 +3998,25 @@ impl Value {
             return self.resize(w).bitwise_or(&other.resize(w));
         }
         let rs = self.is_signed && other.is_signed;
-        if !self.is_fill && !other.is_fill {
-            if let (
-                ValueStorage::Inline {
-                    val_bits: av,
-                    xz_bits: ax,
-                },
-                ValueStorage::Inline {
-                    val_bits: bv,
-                    xz_bits: bx,
-                },
-            ) = (&self.storage, &other.storage)
-            {
-                let w = self.width.max(other.width);
-                if *ax == 0 && *bx == 0 {
-                    return Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: av | bv,
-                            xz_bits: 0,
-                        },
-                        width: w,
-                        is_signed: rs,
-                        is_real: false,
-                        is_fill: false,
-                    };
-                }
-                let any_xz = ax | bx;
-                let result_val = (av | bv) & !any_xz;
-                let result_xz = any_xz & !((av & !ax) | (bv & !bx)); // known 1 kills X
-                return Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: result_val | ((av & !ax) | (bv & !bx)),
-                        xz_bits: result_xz & Self::mask(w),
-                    },
-                    width: w,
-                    is_signed: rs,
-                    is_real: false,
-                    is_fill: false,
-                };
+        if !self.is_fill
+            && !other.is_fill
+            && let (Some((av, ax)), Some((bv, bx))) = (self.as_inline(), other.as_inline())
+        {
+            let w = self.width.max(other.width);
+            if ax == 0 && bx == 0 {
+                return Self::inline_with_flags(av | bv, 0, w, rs, false, false);
             }
+            let any_xz = ax | bx;
+            let result_val = (av | bv) & !any_xz;
+            let result_xz = any_xz & !((av & !ax) | (bv & !bx)); // known 1 kills X
+            return Self::inline_with_flags(
+                result_val | ((av & !ax) | (bv & !bx)),
+                result_xz & Self::mask(w),
+                w,
+                rs,
+                false,
+                false,
+            );
         }
         self.bitwise_or_slow(other)
     }
@@ -4078,32 +4062,21 @@ impl Value {
             return self.resize(w).bitwise_xor(&other.resize(w));
         }
         let rs = self.is_signed && other.is_signed;
-        if !self.is_fill && !other.is_fill {
-            if let (
-                ValueStorage::Inline {
-                    val_bits: av,
-                    xz_bits: ax,
-                },
-                ValueStorage::Inline {
-                    val_bits: bv,
-                    xz_bits: bx,
-                },
-            ) = (&self.storage, &other.storage)
-            {
-                let w = self.width.max(other.width);
-                let any_xz = ax | bx;
-                let result_val = (av ^ bv) & !any_xz;
-                return Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: result_val,
-                        xz_bits: any_xz & Self::mask(w),
-                    },
-                    width: w,
-                    is_signed: rs,
-                    is_real: false,
-                    is_fill: false,
-                };
-            }
+        if !self.is_fill
+            && !other.is_fill
+            && let (Some((av, ax)), Some((bv, bx))) = (self.as_inline(), other.as_inline())
+        {
+            let w = self.width.max(other.width);
+            let any_xz = ax | bx;
+            let result_val = (av ^ bv) & !any_xz;
+            return Self::inline_with_flags(
+                result_val,
+                any_xz & Self::mask(w),
+                w,
+                rs,
+                false,
+                false,
+            );
         }
         self.bitwise_xor_slow(other)
     }
@@ -4146,21 +4119,20 @@ impl Value {
 
     #[inline]
     pub fn bitwise_not(&self) -> Value {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                let mask = Self::mask(self.width);
-                Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: (!val_bits & !xz_bits) & mask,
-                        xz_bits: *xz_bits,
-                    },
-                    width: self.width,
-                    is_signed: self.is_signed,
-                    is_real: false,
-                    is_fill: false,
-                }
-            }
-            ValueStorage::Wide2State(val) => {
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
+            let mask = Self::mask(self.width);
+            return Self::inline_with_flags(
+                (!val_bits & !xz_bits) & mask,
+                xz_bits,
+                self.width,
+                self.is_signed,
+                false,
+                false,
+            );
+        }
+        match self.storage_view() {
+            StorageView::Inline { .. } => unreachable!(),
+            StorageView::Wide2State(val) => {
                 let nw = ValueStorage::wide_nwords(self.width).min(val.len());
                 let top = ValueStorage::top_word_mask(self.width);
                 let mut out = Vec::with_capacity(nw);
@@ -4171,15 +4143,9 @@ impl Value {
                     }
                     out.push(nv);
                 }
-                Value {
-                    storage: ValueStorage::Wide2State(out.into_boxed_slice()),
-                    width: self.width,
-                    is_signed: self.is_signed,
-                    is_real: false,
-                    is_fill: false,
-                }
+                Self::raw_wide2(out.into_boxed_slice(), self.width, self.is_signed, false)
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let half = buf.len() / 2;
                 let (val, xz) = buf.split_at(half);
                 let nw = ValueStorage::wide_nwords(self.width).min(half);
@@ -4199,24 +4165,24 @@ impl Value {
                         xbuf[i] = nx;
                     }
                 }
-                let storage = match out_x {
-                    None => ValueStorage::Wide2State(out_v.into_boxed_slice()),
+                match out_x {
+                    None => {
+                        Self::raw_wide2(out_v.into_boxed_slice(), self.width, self.is_signed, false)
+                    }
                     Some(xbuf) => {
                         let mut combined = Vec::with_capacity(2 * nw);
                         combined.extend_from_slice(&out_v);
                         combined.extend_from_slice(&xbuf);
-                        ValueStorage::Wide4State(combined.into_boxed_slice())
+                        Self::raw_wide4(
+                            combined.into_boxed_slice(),
+                            self.width,
+                            self.is_signed,
+                            false,
+                        )
                     }
-                };
-                Value {
-                    storage,
-                    width: self.width,
-                    is_signed: self.is_signed,
-                    is_real: false,
-                    is_fill: false,
                 }
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 let nw = ValueStorage::wide_nwords(self.width);
                 let top = ValueStorage::top_word_mask(self.width);
                 let mut out = Vec::with_capacity(nw);
@@ -4227,13 +4193,7 @@ impl Value {
                     }
                     out.push(nv);
                 }
-                Value {
-                    storage: ValueStorage::Wide2State(out.into_boxed_slice()),
-                    width: self.width,
-                    is_signed: self.is_signed,
-                    is_real: false,
-                    is_fill: false,
-                }
+                Self::raw_wide2(out.into_boxed_slice(), self.width, self.is_signed, false)
             }
         }
     }
@@ -4248,7 +4208,7 @@ impl Value {
         }
         let w = self.width as usize;
         let nw = ValueStorage::wide_nwords(self.width);
-        match (self.storage.wide_planes(), other.storage.wide_planes()) {
+        match (self.wide_planes(), other.wide_planes()) {
             (Some(a), Some(b)) if a.0.len() >= nw && b.0.len() >= nw => Some((a, b, w)),
             _ => None,
         }
@@ -4285,21 +4245,14 @@ impl Value {
                 xbuf[i] = rx;
             }
         }
-        let storage = match xz {
-            None => ValueStorage::Wide2State(val.into_boxed_slice()),
+        match xz {
+            None => Self::raw_wide2(val.into_boxed_slice(), w as u32, false, false),
             Some(xbuf) => {
                 let mut buf = Vec::with_capacity(2 * nw);
                 buf.extend_from_slice(&val);
                 buf.extend_from_slice(&xbuf);
-                ValueStorage::Wide4State(buf.into_boxed_slice())
+                Self::raw_wide4(buf.into_boxed_slice(), w as u32, false, false)
             }
-        };
-        Value {
-            storage,
-            width: w as u32,
-            is_signed: false,
-            is_real: false,
-            is_fill: false,
         }
     }
 
@@ -4341,58 +4294,48 @@ impl Value {
             );
         }
         let w = self.width.max(other.width);
-        match (&self.storage, &other.storage) {
-            (
-                ValueStorage::Inline {
-                    val_bits: av,
-                    xz_bits: ax,
-                },
-                ValueStorage::Inline {
-                    val_bits: bv,
-                    xz_bits: bx,
-                },
-            ) if w <= 64 => {
-                let mask = Self::mask(w);
-                let ax = *ax & mask;
-                let bx = *bx & mask;
-                let av = *av & mask;
-                let bv = *bv & mask;
-                // Bit is known iff both sides are known and equal.
-                let both_known = !ax & !bx & mask;
-                let agree = both_known & !(av ^ bv);
-                let xz_bits = mask & !agree;
-                let val_bits = av & agree;
-                Value {
-                    storage: ValueStorage::Inline { val_bits, xz_bits },
-                    width: w,
-                    is_signed: self.is_signed && other.is_signed,
-                    is_real: false,
-                    is_fill: false,
-                }
-            }
-            _ => {
-                let mut result = Value::new(w);
-                for i in 0..w as usize {
-                    let a = if i < self.width as usize {
-                        self.get_bit(i)
-                    } else {
-                        LogicBit::Zero
-                    };
-                    let b = if i < other.width as usize {
-                        other.get_bit(i)
-                    } else {
-                        LogicBit::Zero
-                    };
-                    let bit = match (a, b) {
-                        (LogicBit::Zero, LogicBit::Zero) => LogicBit::Zero,
-                        (LogicBit::One, LogicBit::One) => LogicBit::One,
-                        _ => LogicBit::X,
-                    };
-                    result.set_bit(i, bit);
-                }
-                result
-            }
+        if w <= 64
+            && let (Some((av, ax)), Some((bv, bx))) = (self.as_inline(), other.as_inline())
+        {
+            let mask = Self::mask(w);
+            let ax = ax & mask;
+            let bx = bx & mask;
+            let av = av & mask;
+            let bv = bv & mask;
+            // Bit is known iff both sides are known and equal.
+            let both_known = !ax & !bx & mask;
+            let agree = both_known & !(av ^ bv);
+            let xz_bits = mask & !agree;
+            let val_bits = av & agree;
+            return Self::inline_with_flags(
+                val_bits,
+                xz_bits,
+                w,
+                self.is_signed && other.is_signed,
+                false,
+                false,
+            );
         }
+        let mut result = Value::new(w);
+        for i in 0..w as usize {
+            let a = if i < self.width as usize {
+                self.get_bit(i)
+            } else {
+                LogicBit::Zero
+            };
+            let b = if i < other.width as usize {
+                other.get_bit(i)
+            } else {
+                LogicBit::Zero
+            };
+            let bit = match (a, b) {
+                (LogicBit::Zero, LogicBit::Zero) => LogicBit::Zero,
+                (LogicBit::One, LogicBit::One) => LogicBit::One,
+                _ => LogicBit::X,
+            };
+            result.set_bit(i, bit);
+        }
+        result
     }
 
     // === Shifts ===
@@ -4418,39 +4361,33 @@ impl Value {
             return v;
         }
         let amt = amt_u64 as u32;
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                let mask = Self::mask(self.width);
-                if amt >= self.width {
-                    let mut v = Value::zero(self.width);
-                    v.is_signed = self.is_signed;
-                    return v;
-                }
-                Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: (val_bits << amt) & mask,
-                        xz_bits: (xz_bits << amt) & mask,
-                    },
-                    width: self.width,
-                    is_signed: self.is_signed,
-                    is_real: false,
-                    is_fill: false,
-                }
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
+            let mask = Self::mask(self.width);
+            if amt >= self.width {
+                let mut v = Value::zero(self.width);
+                v.is_signed = self.is_signed;
+                return v;
             }
-            _ => {
-                let mut result = Value::zero(self.width);
-                // IEEE 1800 §11.4.10: move both planes and zero-fill vacated bits.
-                result.copy_bits_from(
-                    amt as usize,
-                    self,
-                    0,
-                    self.width.saturating_sub(amt) as usize,
-                );
-                // The result has the left operand's type, as the inline arm.
-                result.is_signed = self.is_signed;
-                result
-            }
+            return Self::inline_with_flags(
+                (val_bits << amt) & mask,
+                (xz_bits << amt) & mask,
+                self.width,
+                self.is_signed,
+                false,
+                false,
+            );
         }
+        let mut result = Value::zero(self.width);
+        // IEEE 1800 §11.4.10: move both planes and zero-fill vacated bits.
+        result.copy_bits_from(
+            amt as usize,
+            self,
+            0,
+            self.width.saturating_sub(amt) as usize,
+        );
+        // The result has the left operand's type, as the inline arm.
+        result.is_signed = self.is_signed;
+        result
     }
 
     #[inline]
@@ -4470,34 +4407,28 @@ impl Value {
             return v;
         }
         let amt = amt_u64 as u32;
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                if amt >= self.width {
-                    return Value::zero(self.width);
-                }
-                Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: val_bits >> amt,
-                        xz_bits: xz_bits >> amt,
-                    },
-                    width: self.width,
-                    is_signed: self.is_signed,
-                    is_real: false,
-                    is_fill: false,
-                }
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
+            if amt >= self.width {
+                return Value::zero(self.width);
             }
-            _ => {
-                let mut result = Value::zero(self.width);
-                result.copy_bits_from(
-                    0,
-                    self,
-                    amt as usize,
-                    self.width.saturating_sub(amt) as usize,
-                );
-                result.is_signed = self.is_signed;
-                result
-            }
+            return Self::inline_with_flags(
+                val_bits >> amt,
+                xz_bits >> amt,
+                self.width,
+                self.is_signed,
+                false,
+                false,
+            );
         }
+        let mut result = Value::zero(self.width);
+        result.copy_bits_from(
+            0,
+            self,
+            amt as usize,
+            self.width.saturating_sub(amt) as usize,
+        );
+        result.is_signed = self.is_signed;
+        result
     }
 
     /// IEEE 1800-2017 §11.4.10: `>>>` fills with the sign bit ONLY when the left
@@ -4519,93 +4450,58 @@ impl Value {
         // overshift outcome. The `>= width` branches below then fire.
         let amt = amt_u64.min(self.width as u64) as u32;
         let sign = self.get_bit(self.width.saturating_sub(1) as usize);
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                if amt >= self.width {
-                    return if sign == LogicBit::One {
-                        let mask = Self::mask(self.width);
-                        Value {
-                            storage: ValueStorage::Inline {
-                                val_bits: mask,
-                                xz_bits: 0,
-                            },
-                            width: self.width,
-                            is_signed: true,
-                            is_real: false,
-                            is_fill: false,
-                        }
-                    } else {
-                        // §11.4.10: an overshift replicates X/Z too and
-                        // retains the signed left operand's type.
-                        let mask = Self::mask(self.width);
-                        Value {
-                            storage: ValueStorage::Inline {
-                                val_bits: if sign == LogicBit::Z { mask } else { 0 },
-                                xz_bits: if sign.is_known() { 0 } else { mask },
-                            },
-                            width: self.width,
-                            is_signed: true,
-                            is_real: false,
-                            is_fill: false,
-                        }
-                    };
-                }
-                let shifted_val = val_bits >> amt;
-                let shifted_xz = xz_bits >> amt;
-                if sign == LogicBit::One && self.width > 0 {
-                    let mask = Self::mask(self.width);
-                    let ext = mask & !Self::mask(self.width - amt);
-                    Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: shifted_val | ext,
-                            xz_bits: shifted_xz,
-                        },
-                        width: self.width,
-                        is_signed: true,
-                        is_real: false,
-                        is_fill: false,
-                    }
-                } else if !sign.is_known() && self.width > 0 {
-                    // §11.4.10: arithmetic filling copies the four-state
-                    // sign bit, rather than treating X/Z as known zero.
-                    let ext = Self::mask(self.width) & !Self::mask(self.width - amt);
-                    Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: shifted_val | if sign == LogicBit::Z { ext } else { 0 },
-                            xz_bits: shifted_xz | ext,
-                        },
-                        width: self.width,
-                        is_signed: true,
-                        is_real: false,
-                        is_fill: false,
-                    }
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
+            if amt >= self.width {
+                let mask = Self::mask(self.width);
+                return if sign == LogicBit::One {
+                    Self::inline_with_flags(mask, 0, self.width, true, false, false)
                 } else {
-                    Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: shifted_val,
-                            xz_bits: shifted_xz,
-                        },
-                        width: self.width,
-                        is_signed: self.is_signed,
-                        is_real: false,
-                        is_fill: false,
-                    }
-                }
-            }
-            _ => {
-                let mut result = Value {
-                    storage: ValueStorage::wide_filled(self.width, sign),
-                    width: self.width,
-                    is_signed: true,
-                    is_real: false,
-                    is_fill: false,
+                    // §11.4.10: an overshift replicates X/Z too and
+                    // retains the signed left operand's type.
+                    Self::inline_with_flags(
+                        if sign == LogicBit::Z { mask } else { 0 },
+                        if sign.is_known() { 0 } else { mask },
+                        self.width,
+                        true,
+                        false,
+                        false,
+                    )
                 };
-                if amt < self.width {
-                    result.copy_bits_from(0, self, amt as usize, (self.width - amt) as usize);
-                }
-                result
             }
+            let shifted_val = val_bits >> amt;
+            let shifted_xz = xz_bits >> amt;
+            return if sign == LogicBit::One && self.width > 0 {
+                let mask = Self::mask(self.width);
+                let ext = mask & !Self::mask(self.width - amt);
+                Self::inline_with_flags(shifted_val | ext, shifted_xz, self.width, true, false, false)
+            } else if !sign.is_known() && self.width > 0 {
+                // §11.4.10: arithmetic filling copies the four-state
+                // sign bit, rather than treating X/Z as known zero.
+                let ext = Self::mask(self.width) & !Self::mask(self.width - amt);
+                Self::inline_with_flags(
+                    shifted_val | if sign == LogicBit::Z { ext } else { 0 },
+                    shifted_xz | ext,
+                    self.width,
+                    true,
+                    false,
+                    false,
+                )
+            } else {
+                Self::inline_with_flags(
+                    shifted_val,
+                    shifted_xz,
+                    self.width,
+                    self.is_signed,
+                    false,
+                    false,
+                )
+            };
         }
+        let mut result = Self::new_wide_filled(self.width, sign, true);
+        if amt < self.width {
+            result.copy_bits_from(0, self, amt as usize, (self.width - amt) as usize);
+        }
+        result
     }
 
     // === Comparison ===
@@ -4618,9 +4514,9 @@ impl Value {
     /// here. (issue #2026 #7: `to_u64()` truncates amounts wider than 64 bits,
     /// e.g. `128'd1 << 64` read as shift amount 0 instead of an overshift.)
     fn shift_magnitude(&self) -> u64 {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => val_bits & !xz_bits,
-            ValueStorage::Wide2State(w) => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => val_bits & !xz_bits,
+            StorageView::Wide2State(w) => {
                 for &v in &w[1..] {
                     if v != 0 {
                         return u64::MAX;
@@ -4628,7 +4524,7 @@ impl Value {
                 }
                 w.first().copied().unwrap_or(0)
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let n = buf.len() / 2;
                 let (val, xz) = buf.split_at(n);
                 for (i, v) in val.iter().enumerate().skip(1) {
@@ -4638,7 +4534,7 @@ impl Value {
                 }
                 val.first().copied().unwrap_or(0) & !xz.first().copied().unwrap_or(0)
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 // bytes[0] is MSB (big-endian); the low 64 bits are the last
                 // 8 bytes. Any set byte above them means magnitude >= 2^64.
                 let low = bytes.len().saturating_sub(8);
@@ -4702,17 +4598,7 @@ impl Value {
                 } else {
                     (1u64 << self.width as usize) - 1
                 };
-                if let (
-                    ValueStorage::Inline {
-                        val_bits: va,
-                        xz_bits: xa,
-                    },
-                    ValueStorage::Inline {
-                        val_bits: vb,
-                        xz_bits: xb,
-                    },
-                ) = (&self.storage, &other.storage)
-                {
+                if let (Some((va, xa)), Some((vb, xb))) = (self.as_inline(), other.as_inline()) {
                     let va = va & mask;
                     let xa = xa & mask;
                     let vb = vb & mask;
@@ -5060,17 +4946,7 @@ impl Value {
             } else {
                 (1u64 << self.width as usize) - 1
             };
-            if let (
-                ValueStorage::Inline {
-                    val_bits: va,
-                    xz_bits: xa,
-                },
-                ValueStorage::Inline {
-                    val_bits: vb,
-                    xz_bits: xb,
-                },
-            ) = (&self.storage, &other.storage)
-            {
+            if let (Some((va, xa)), Some((vb, xb))) = (self.as_inline(), other.as_inline()) {
                 let va = va & mask;
                 let xa = xa & mask;
                 let vb = vb & mask;
@@ -5273,26 +5149,26 @@ impl Value {
         // bits and no definite 1 — i.e. the truth could still go either
         // way. Returning None on *any* X/Z over-propagates X through
         // `&&` / `||` / `!` / `->` / `<->`.
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
                 // A bit is a definite 1 where val=1 and xz=0.
-                if *val_bits & !*xz_bits != 0 {
+                if val_bits & !xz_bits != 0 {
                     Some(true)
-                } else if *xz_bits != 0 {
+                } else if xz_bits != 0 {
                     None
                 } else {
                     Some(false)
                 }
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 if val.iter().any(|&w| w != 0) {
                     Some(true)
                 } else {
                     Some(false)
                 }
             }
-            ValueStorage::Bytes(bytes) => Some(bytes.iter().any(|&b| b != 0)),
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Bytes(bytes) => Some(bytes.iter().any(|&b| b != 0)),
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 if val.iter().zip(xz).any(|(&v, &x)| (v & !x) != 0) {
                     Some(true)
@@ -5332,19 +5208,19 @@ impl Value {
         // the presence of X/Z. Only when NO bit is 0 does an X/Z make the
         // result X; all-ones gives 1. (Previously an X/Z short-circuited to X
         // before the 0-check, so `&4'b1x0z` wrongly gave x instead of 0.)
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
                 let mask = Self::mask(self.width);
                 // A bit is a known 0 when both its value and xz bits are clear.
-                if (!*val_bits & !*xz_bits & mask) != 0 {
+                if (!val_bits & !xz_bits & mask) != 0 {
                     Value::from_u64(0, 1)
-                } else if *xz_bits & mask != 0 {
+                } else if xz_bits & mask != 0 {
                     Value::new(1)
                 } else {
                     Value::from_u64(1, 1)
                 }
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 let n = ValueStorage::wide_nwords(self.width);
                 let top = ValueStorage::top_word_mask(self.width);
                 for (i, (v, _)) in Self::wide_words(val, &[], self.width).enumerate() {
@@ -5355,7 +5231,7 @@ impl Value {
                 }
                 Value::from_u64(1, 1)
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 // Word-wise over both planes: a known 0 is `!v & !x` within
                 // the live mask of each word.
@@ -5375,7 +5251,7 @@ impl Value {
                     Value::from_u64(1, 1)
                 }
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 if self.width as usize == bytes.len() * 8 {
                     Value::from_u64(bytes.iter().all(|&b| b == 0xff) as u64, 1)
                 } else {
@@ -5396,18 +5272,18 @@ impl Value {
 
     #[inline]
     pub fn reduce_or(&self) -> Value {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
                 let mask = Self::mask(self.width);
-                if (*val_bits & !xz_bits & mask) != 0 {
+                if (val_bits & !xz_bits & mask) != 0 {
                     Value::from_u64(1, 1)
-                } else if *xz_bits & mask != 0 {
+                } else if xz_bits & mask != 0 {
                     Value::new(1)
                 } else {
                     Value::from_u64(0, 1)
                 }
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 for (v, _) in Self::wide_words(val, &[], self.width) {
                     if v != 0 {
                         return Value::from_u64(1, 1);
@@ -5415,7 +5291,7 @@ impl Value {
                 }
                 Value::from_u64(0, 1)
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 let mut any_x = false;
                 for (v, x) in Self::wide_words(val, xz, self.width) {
@@ -5430,7 +5306,7 @@ impl Value {
                     Value::from_u64(0, 1)
                 }
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 if self.width as usize == bytes.len() * 8 {
                     Value::from_u64(bytes.iter().any(|&b| b != 0) as u64, 1)
                 } else {
@@ -5451,21 +5327,21 @@ impl Value {
     /// every bit above 63 was dropped (`^(128'h1 << 64)` was 0).
     #[inline]
     pub fn reduce_xor(&self) -> Value {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
                 let mask = Self::mask(self.width);
-                if *xz_bits & mask != 0 {
+                if xz_bits & mask != 0 {
                     Value::new(1)
                 } else {
-                    Value::from_u64(((*val_bits & mask).count_ones() & 1) as u64, 1)
+                    Value::from_u64(((val_bits & mask).count_ones() & 1) as u64, 1)
                 }
             }
-            ValueStorage::Wide2State(val) => Self::reduce_xor_wide(val, &[], self.width),
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide2State(val) => Self::reduce_xor_wide(val, &[], self.width),
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 Self::reduce_xor_wide(val, xz, self.width)
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 if self.width as usize == bytes.len() * 8 {
                     let ones: u32 = bytes.iter().map(|b| b.count_ones()).sum();
                     Value::from_u64((ones & 1) as u64, 1)
@@ -5551,23 +5427,23 @@ impl Value {
         } else {
             (1u64 << valid_bits) - 1
         };
-        let (v, x) = match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
+        let (v, x) = match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
                 if wi == 0 {
-                    (*val_bits, *xz_bits)
+                    (val_bits, xz_bits)
                 } else {
                     (0, 0)
                 }
             }
-            ValueStorage::Wide2State(val) => (val.get(wi).copied().unwrap_or(0), 0),
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide2State(val) => (val.get(wi).copied().unwrap_or(0), 0),
+            StorageView::Wide4State(buf) => {
                 let n = buf.len() / 2;
                 (
                     buf[..n].get(wi).copied().unwrap_or(0),
                     buf[n..].get(wi).copied().unwrap_or(0),
                 )
             }
-            ValueStorage::Bytes(bytes) => (ValueStorage::bytes_word(bytes, wi), 0),
+            StorageView::Bytes(bytes) => (ValueStorage::bytes_word(bytes, wi), 0),
         };
         (v & mask, x & mask)
     }
@@ -5584,16 +5460,7 @@ impl Value {
             let (bv, bx) = other.word_planes_zero_padded(0, w);
             let (rv, rx) = op(av, ax, bv, bx);
             let mask = Self::mask(w);
-            return Value {
-                storage: ValueStorage::Inline {
-                    val_bits: rv & mask,
-                    xz_bits: rx & mask,
-                },
-                width: w,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            };
+            return Self::raw_inline(rv & mask, rx & mask, w);
         }
         let nw = ValueStorage::wide_nwords(w);
         let top = ValueStorage::top_word_mask(w);
@@ -5613,21 +5480,14 @@ impl Value {
                 xbuf[wi] = rx;
             }
         }
-        let storage = match xz {
-            None => ValueStorage::Wide2State(val.into_boxed_slice()),
+        match xz {
+            None => Self::raw_wide2(val.into_boxed_slice(), w, false, false),
             Some(xbuf) => {
                 let mut combined = Vec::with_capacity(2 * nw);
                 combined.extend_from_slice(&val);
                 combined.extend_from_slice(&xbuf);
-                ValueStorage::Wide4State(combined.into_boxed_slice())
+                Self::raw_wide4(combined.into_boxed_slice(), w, false, false)
             }
-        };
-        Value {
-            storage,
-            width: w,
-            is_signed: false,
-            is_real: false,
-            is_fill: false,
         }
     }
 
@@ -5685,16 +5545,7 @@ impl Value {
                 out_x |= (x & mask) << offset;
                 offset += val.width;
             }
-            return Value {
-                storage: ValueStorage::Inline {
-                    val_bits: out_v,
-                    xz_bits: out_x,
-                },
-                width: total_width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            };
+            return Self::raw_inline(out_v, out_x, total_width);
         }
 
         // Up to 128 bits: accumulate in two 128-bit words. A c906 run
@@ -5724,11 +5575,11 @@ impl Value {
         let total = total_width as usize;
         let capped = Self::cap_width(total_width) as usize;
         let any_xz = values.clone().any(|v| v.has_xz());
-        let mut storage = if any_xz {
+        let mut out = if any_xz {
             let nw = ValueStorage::wide_nwords(capped as u32);
-            ValueStorage::Wide4State(vec![0u64; 2 * nw].into_boxed_slice())
+            Self::raw_wide4(vec![0u64; 2 * nw].into_boxed_slice(), capped as u32, false, false)
         } else {
-            ValueStorage::wide_zeroed(capped as u32)
+            Self::new_wide_zeroed(capped as u32)
         };
         let clamped = capped != total;
         let mut len = 0usize;
@@ -5743,48 +5594,42 @@ impl Value {
                     take = room;
                 }
             }
-            match &val.storage {
-                ValueStorage::Inline { val_bits, xz_bits } => {
-                    storage.wide_splice64(capped as u32, len, *val_bits, *xz_bits, take.min(64));
+            match val.storage_view() {
+                StorageView::Inline { val_bits, xz_bits } => {
+                    out.wide_splice64(len, val_bits, xz_bits, take.min(64));
                 }
-                ValueStorage::Wide2State(src) => {
+                StorageView::Wide2State(src) => {
                     let mut j = 0usize;
                     while j < take {
                         let n = (take - j).min(64);
                         let (v, _) = ValueStorage::wide_extract64(src, &[], val.width, j, n);
-                        storage.wide_splice64(capped as u32, len + j, v, 0, n);
+                        out.wide_splice64(len + j, v, 0, n);
                         j += n;
                     }
                 }
-                ValueStorage::Wide4State(buf) => {
+                StorageView::Wide4State(buf) => {
                     let (src_v, src_x) = buf.split_at(buf.len() / 2);
                     let mut j = 0usize;
                     while j < take {
                         let n = (take - j).min(64);
                         let (v, x) = ValueStorage::wide_extract64(src_v, src_x, val.width, j, n);
-                        storage.wide_splice64(capped as u32, len + j, v, x, n);
+                        out.wide_splice64(len + j, v, x, n);
                         j += n;
                     }
                 }
-                ValueStorage::Bytes(bytes) => {
+                StorageView::Bytes(bytes) => {
                     let mut j = 0usize;
                     while j < take {
                         let n = (take - j).min(64);
                         let (v, _) = ValueStorage::bytes_slice64(bytes, val.width, j, n);
-                        storage.wide_splice64(capped as u32, len + j, v, 0, n);
+                        out.wide_splice64(len + j, v, 0, n);
                         j += n;
                     }
                 }
             }
             len += take;
         }
-        Value {
-            storage,
-            width: capped as u32,
-            is_signed: false,
-            is_real: false,
-            is_fill: false,
-        }
+        out
     }
 
     /// Format as hex string.
@@ -7634,20 +7479,20 @@ impl Value {
         }
         let w = core::cmp::min(8, self.width as usize - bi * 8);
         let mask = if w == 8 { 0xffu64 } else { (1u64 << w) - 1 };
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
                 let lo = bi * 8;
                 let v = (val_bits >> lo) & mask;
                 let x = (xz_bits >> lo) & mask;
                 ((v & !x) & 0xff) as u8
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 let word = bi / 8;
                 let shift = (bi % 8) * 8;
                 let v = (val[word] >> shift) & mask;
                 (v & 0xff) as u8
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let (val, xz) = buf.split_at(buf.len() / 2);
                 let word = bi / 8;
                 let shift = (bi % 8) * 8;
@@ -7655,7 +7500,7 @@ impl Value {
                 let x = (xz[word] >> shift) & mask;
                 ((v & !x) & 0xff) as u8
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 if self.width as usize == bytes.len() * 8 {
                     bytes[bytes.len() - 1 - bi]
                 } else {
@@ -7670,7 +7515,7 @@ impl Value {
 
     #[inline]
     fn sv_content_byte_range(&self) -> usize {
-        if let ValueStorage::Bytes(bytes) = &self.storage
+        if let Some(bytes) = self.as_bytes()
             && self.width as usize == bytes.len() * 8
         {
             let skip = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
@@ -7706,11 +7551,11 @@ impl Value {
 
     /// Zero-allocation lexicographic byte comparison matching `Simulator::sv_strcmp`.
     pub fn sv_string_cmp(&self, other: &Self, icase: bool) -> i64 {
-        if let (ValueStorage::Bytes(ab), ValueStorage::Bytes(bb)) = (&self.storage, &other.storage)
+        if let (Some(ab), Some(bb)) = (self.as_bytes(), other.as_bytes())
             && self.width as usize == ab.len() * 8
             && other.width as usize == bb.len() * 8
         {
-            if Arc::ptr_eq(ab, bb) {
+            if ab.as_ptr() == bb.as_ptr() && ab.len() == bb.len() {
                 return 0;
             }
             let a_skip = ab.iter().position(|&b| b != 0).unwrap_or(ab.len());
@@ -7762,7 +7607,7 @@ impl Value {
     /// Inclusive substring `[start..=end]` as a string `Value`, or empty `""`
     /// (`Value::zero(0)`) if `start > end` or `end >= len`.
     pub fn sv_string_slice(&self, start: usize, end: usize) -> Self {
-        if let ValueStorage::Bytes(bytes) = &self.storage
+        if let Some(bytes) = self.as_bytes()
             && self.width as usize == bytes.len() * 8
         {
             let skip = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
@@ -7796,7 +7641,7 @@ impl Value {
     /// Convert a literal or integral `Value` to `string` by stripping all
     /// NUL (`\0`) bytes (§6.16). Zero-allocates when clean and NUL-free.
     pub fn sv_string_strip_nul(&self) -> Self {
-        if let ValueStorage::Bytes(bytes) = &self.storage
+        if let Some(bytes) = self.as_bytes()
             && self.width as usize == bytes.len() * 8
         {
             if !bytes.contains(&0) {
@@ -7830,9 +7675,9 @@ impl Value {
     }
 
     /// Zero-copy borrow of big-endian string content bytes (leading widening
-    /// NULs trimmed) when backed by `ValueStorage::Bytes`.
+    /// NULs trimmed) when backed by `Bytes` storage.
     pub fn sv_string_bytes_cow(&self) -> std::borrow::Cow<'_, [u8]> {
-        if let ValueStorage::Bytes(bytes) = &self.storage
+        if let Some(bytes) = self.as_bytes()
             && self.width as usize == bytes.len() * 8
         {
             let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
@@ -7847,7 +7692,7 @@ impl Value {
     /// §21.2.1.4 unformatted `%u`/`%z` dumps end in alignment NULs that
     /// `len()`/`getc()` must observe.
     pub fn sv_string_bytes(&self) -> Vec<u8> {
-        if let ValueStorage::Bytes(bytes) = &self.storage
+        if let Some(bytes) = self.as_bytes()
             && self.width as usize == bytes.len() * 8
         {
             let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
@@ -7859,7 +7704,7 @@ impl Value {
         // String values carry no X/Z bits: read each byte straight from its
         // value word. String building (`s = {s, x}`) converts the whole
         // accumulated value on every append, so this runs per character.
-        if let Some((val, xz)) = self.storage.wide_planes()
+        if let Some((val, xz)) = self.wide_planes()
             && xz.iter().all(|&w| w == 0)
         {
             for bi in (0..num_bytes).rev() {
@@ -7920,7 +7765,7 @@ impl Value {
     pub fn sv_string_ascii_case(&self, upper: bool) -> Self {
         let bytes = self.sv_string_bytes_cow();
         let convert = |b: u8| if upper { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() };
-        if matches!(self.storage, ValueStorage::Bytes(_))
+        if self.tag == TAG_BYTES
             && bytes.len() * 8 == self.width as usize
             && bytes.iter().all(|&b| convert(b) == b)
         {
@@ -7942,7 +7787,7 @@ impl Value {
         }
         let i = idx as usize;
         if bytes[i] == ch
-            && matches!(self.storage, ValueStorage::Bytes(_))
+            && self.tag == TAG_BYTES
             && bytes.len() * 8 == self.width as usize
         {
             let mut r = self.clone();
@@ -7962,21 +7807,25 @@ impl Value {
             return false;
         }
         let i = idx as usize;
-        if let ValueStorage::Bytes(ref mut arc) = self.storage
-            && self.width as usize == arc.len() * 8
-            && arc.first().copied() != Some(0)
-        {
-            if i >= arc.len() {
-                return false;
-            }
-            if arc[i] == ch {
-                self.is_signed = false;
-                return true;
-            }
-            if let Some(slice) = Arc::get_mut(arc) {
-                slice[i] = ch;
-                self.is_signed = false;
-                return true;
+        if self.tag == TAG_BYTES {
+            let len = (self.width / 8) as usize;
+            let ptr = unsafe { self.storage.data.0 as *const u8 };
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            if self.width as usize == len * 8 && slice.first().copied() != Some(0) {
+                if i >= len {
+                    return false;
+                }
+                if slice[i] == ch {
+                    self.is_signed = false;
+                    return true;
+                }
+                let raw = std::ptr::slice_from_raw_parts(ptr, len);
+                let mut arc = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(raw) });
+                if let Some(mut_slice) = Arc::get_mut(&mut arc) {
+                    mut_slice[i] = ch;
+                    self.is_signed = false;
+                    return true;
+                }
             }
         }
         let next = self.sv_string_putc(idx, ch);
@@ -8262,14 +8111,7 @@ impl Value {
                 }
             }
         }
-        let storage = ValueStorage::wide_from_val_words(&limbs, width);
-        Value {
-            storage,
-            width,
-            is_signed: false,
-            is_real: false,
-            is_fill: false,
-        }
+        Self::new_wide_from_val_words(&limbs, width)
     }
 
     /// Select a single bit
@@ -8281,67 +8123,29 @@ impl Value {
     /// cross-crate call on top (no `#[inline]`, `lto = false`).
     #[inline]
     pub fn bit_select(&self, index: usize) -> Value {
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
-                // `index < 64` keeps the shifts in range for the (rare) inline
-                // value whose declared width exceeds 64.
-                if index < self.width as usize && index < 64 {
-                    return Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: (*val_bits >> index) & 1,
-                            xz_bits: (*xz_bits >> index) & 1,
-                        },
-                        width: 1,
-                        is_signed: false,
-                        is_real: false,
-                        is_fill: false,
-                    };
-                }
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
+            // `index < 64` keeps the shifts in range for the (rare) inline
+            // value whose declared width exceeds 64.
+            if index < self.width as usize && index < 64 {
+                return Self::raw_inline((val_bits >> index) & 1, (xz_bits >> index) & 1, 1);
             }
-            ValueStorage::Wide2State(val) => {
-                if index < self.width as usize {
+            return self.bit_select_slow(index);
+        }
+        if index < self.width as usize {
+            match self.storage_view() {
+                StorageView::Inline { .. } => unreachable!(),
+                StorageView::Wide2State(val) => {
                     let code = ValueStorage::wide_get(val, &[], index) as u64;
-                    return Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: code & 1,
-                            xz_bits: (code >> 1) & 1,
-                        },
-                        width: 1,
-                        is_signed: false,
-                        is_real: false,
-                        is_fill: false,
-                    };
+                    return Self::raw_inline(code & 1, (code >> 1) & 1, 1);
                 }
-            }
-            ValueStorage::Wide4State(buf) => {
-                if index < self.width as usize {
+                StorageView::Wide4State(buf) => {
                     let (val, xz) = buf.split_at(buf.len() / 2);
                     let code = ValueStorage::wide_get(val, xz, index) as u64;
-                    return Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: code & 1,
-                            xz_bits: (code >> 1) & 1,
-                        },
-                        width: 1,
-                        is_signed: false,
-                        is_real: false,
-                        is_fill: false,
-                    };
+                    return Self::raw_inline(code & 1, (code >> 1) & 1, 1);
                 }
-            }
-            ValueStorage::Bytes(bytes) => {
-                if index < self.width as usize {
+                StorageView::Bytes(bytes) => {
                     let bit = ValueStorage::bytes_get_code(bytes, index) as u64;
-                    return Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: bit,
-                            xz_bits: 0,
-                        },
-                        width: 1,
-                        is_signed: false,
-                        is_real: false,
-                        is_fill: false,
-                    };
+                    return Self::raw_inline(bit, 0, 1);
                 }
             }
         }
@@ -8360,16 +8164,7 @@ impl Value {
         // `set_bit` lays a `LogicBit` into the two inline words — but built in
         // one step instead of a constructor plus a read-modify-write.
         let code = self.get_bit_code(index) as u64;
-        Value {
-            storage: ValueStorage::Inline {
-                val_bits: code & 1,
-                xz_bits: (code >> 1) & 1,
-            },
-            width: 1,
-            is_signed: false,
-            is_real: false,
-            is_fill: false,
-        }
+        Self::raw_inline(code & 1, (code >> 1) & 1, 1)
     }
 
     /// Select a range of bits [left:right] (§11.5.1). Source indices outside
@@ -8384,35 +8179,30 @@ impl Value {
     /// LLVM emitted it out of line despite the `#[inline]`.
     #[inline]
     pub fn range_select(&self, left: usize, right: usize) -> Value {
-        if let ValueStorage::Inline { val_bits, xz_bits } = self.storage {
-            if !self.is_fill {
-                let (lo, hi) = if left >= right {
-                    (right, left)
+        if !self.is_fill
+            && let Some((val_bits, xz_bits)) = self.as_inline()
+        {
+            let (lo, hi) = if left >= right {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            // `hi < self.width` implies the whole select is in range, so
+            // §11.5.1's x-on-overrun rule cannot fire; `hi < 64` keeps the
+            // shift in range and bounds `width` at 64 (no overflow in
+            // `hi - lo + 1`).
+            if hi < 64 && hi < self.width as usize {
+                let width = hi - lo + 1;
+                let mask = if width == 64 {
+                    u64::MAX
                 } else {
-                    (left, right)
+                    (1u64 << width) - 1
                 };
-                // `hi < self.width` implies the whole select is in range, so
-                // §11.5.1's x-on-overrun rule cannot fire; `hi < 64` keeps the
-                // shift in range and bounds `width` at 64 (no overflow in
-                // `hi - lo + 1`).
-                if hi < 64 && hi < self.width as usize {
-                    let width = hi - lo + 1;
-                    let mask = if width == 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << width) - 1
-                    };
-                    return Value {
-                        storage: ValueStorage::Inline {
-                            val_bits: (val_bits >> lo) & mask,
-                            xz_bits: (xz_bits >> lo) & mask,
-                        },
-                        width: width as u32,
-                        is_signed: false,
-                        is_real: false,
-                        is_fill: false,
-                    };
-                }
+                return Self::raw_inline(
+                    (val_bits >> lo) & mask,
+                    (xz_bits >> lo) & mask,
+                    width as u32,
+                );
             }
         }
         self.range_select_slow(left, right)
@@ -8484,23 +8274,23 @@ impl Value {
         let src_start = valid_lo as usize;
         for offset in (0..valid_width).step_by(64) {
             let count = (valid_width - offset).min(64);
-            let (val_bits, xz_bits) = match &self.storage {
-                ValueStorage::Inline { val_bits, xz_bits } => (
-                    (*val_bits >> (src_start + offset)),
-                    (*xz_bits >> (src_start + offset)),
+            let (val_bits, xz_bits) = match self.storage_view() {
+                StorageView::Inline { val_bits, xz_bits } => (
+                    (val_bits >> (src_start + offset)),
+                    (xz_bits >> (src_start + offset)),
                 ),
-                ValueStorage::Wide2State(val) => ValueStorage::wide_extract64(
+                StorageView::Wide2State(val) => ValueStorage::wide_extract64(
                     val,
                     &[],
                     self.width,
                     src_start + offset,
                     count,
                 ),
-                ValueStorage::Wide4State(buf) => {
+                StorageView::Wide4State(buf) => {
                     let (val, xz) = buf.split_at(buf.len() / 2);
                     ValueStorage::wide_extract64(val, xz, self.width, src_start + offset, count)
                 }
-                ValueStorage::Bytes(bytes) => {
+                StorageView::Bytes(bytes) => {
                     ValueStorage::bytes_slice64(bytes, self.width, src_start + offset, count)
                 }
             };
@@ -8532,7 +8322,7 @@ impl Value {
         // to a single shift+mask per of (val_bits, xz_bits) instead of `width`
         // iterations of get_bit/set_bit. Profile on c906 hello showed this
         // function consuming 53% of CPU due to the per-bit loop.
-        if let ValueStorage::Inline { val_bits, xz_bits } = self.storage {
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
             // Inline storage is a u64, so only `lo < 64` is shift-safe. An
             // out-of-range part-select (`lo >= 64`, which since Inline ⇒
             // width <= 64 means every requested bit is beyond the value) must
@@ -8545,16 +8335,11 @@ impl Value {
                 } else {
                     (1u64 << width) - 1
                 };
-                return Value {
-                    storage: ValueStorage::Inline {
-                        val_bits: (val_bits >> lo) & mask,
-                        xz_bits: (xz_bits >> lo) & mask,
-                    },
-                    width: width as u32,
-                    is_signed: false,
-                    is_real: false,
-                    is_fill: false,
-                };
+                return Self::raw_inline(
+                    (val_bits >> lo) & mask,
+                    (xz_bits >> lo) & mask,
+                    width as u32,
+                );
             }
         }
         // Fast path: Wide source whose extraction fits in 64 bits packs into
@@ -8563,17 +8348,11 @@ impl Value {
         // c906 hello showed Wide→Inline range_select dominating after the
         // Inline→Inline fast path landed (set_bit fan-out was ~40% of
         // range_select self-time on its own).
-        if let ValueStorage::Bytes(bytes) = &self.storage {
+        if let Some(bytes) = self.as_bytes() {
             if width <= 64 {
                 let (val_bits, xz_bits) =
                     ValueStorage::bytes_slice64(bytes, self.width, lo, width);
-                return Value {
-                    storage: ValueStorage::Inline { val_bits, xz_bits },
-                    width: width as u32,
-                    is_signed: false,
-                    is_real: false,
-                    is_fill: false,
-                };
+                return Self::raw_inline(val_bits, xz_bits, width as u32);
             }
             if lo % 8 == 0
                 && width % 8 == 0
@@ -8598,15 +8377,9 @@ impl Value {
                 *d = lo64 | hi64;
             }
             val[n - 1] &= top;
-            return Value {
-                storage: ValueStorage::Wide2State(val),
-                width: width as u32,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            };
+            return Self::raw_wide2(val, width as u32, false, false);
         }
-        if let Some((sv_p, sx_p)) = self.storage.wide_planes() {
+        if let Some((sv_p, sx_p)) = self.wide_planes() {
             if width > 64 {
                 let n = ValueStorage::wide_nwords(width as u32);
                 let top = ValueStorage::top_word_mask(width as u32);
@@ -8642,35 +8415,22 @@ impl Value {
                     }
                     src_any
                 };
-                let storage = if !any_xz {
+                return if !any_xz {
                     let mut val = vec![0u64; n].into_boxed_slice();
                     extract_plane(sv_p, &mut val);
-                    ValueStorage::Wide2State(val)
+                    Self::raw_wide2(val, width as u32, false, false)
                 } else {
                     let mut buf = vec![0u64; 2 * n].into_boxed_slice();
                     let (val, xz) = buf.split_at_mut(n);
                     extract_plane(sv_p, val);
                     extract_plane(sx_p, xz);
-                    ValueStorage::Wide4State(buf)
-                };
-                return Value {
-                    storage,
-                    width: width as u32,
-                    is_signed: false,
-                    is_real: false,
-                    is_fill: false,
+                    Self::raw_wide4(buf, width as u32, false, false)
                 };
             }
             if width <= 64 {
                 let (val_bits, xz_bits) =
                     ValueStorage::wide_extract64(sv_p, sx_p, self.width, lo, width);
-                return Value {
-                    storage: ValueStorage::Inline { val_bits, xz_bits },
-                    width: width as u32,
-                    is_signed: false,
-                    is_real: false,
-                    is_fill: false,
-                };
+                return Self::raw_inline(val_bits, xz_bits, width as u32);
             }
         }
         let mut result = Value::zero(width as u32);
@@ -8705,65 +8465,76 @@ impl Value {
 
 impl Value {
     /// Copy the storage from another value (used in NBA apply).
-    /// `#[inline(always)]` so the `match` on (self.storage, other.storage)
-    /// collapses at the call site (LoadSignal hot path in the bytecode VM)
-    /// — copy_from accounted for 16% of c910 hello CPU and showed a cache-
-    /// stall pattern at the function-entry signal_table[s] load.
+    /// `#[inline(always)]` so the Inline→Inline fast path collapses at the
+    /// call site (LoadSignal hot path in the bytecode VM) — copy_from
+    /// accounted for 16% of c910 hello CPU and showed a cache-stall pattern
+    /// at the function-entry signal_table[s] load.
     #[inline(always)]
     pub fn copy_from(&mut self, other: &Value) {
-        // Fast path: Inline→Inline is just a word-level overwrite (no alloc).
-        // Wide→Wide with the same length reuses `self`'s existing Vec buffer
-        // via `extend_from_slice` after `clear()`, avoiding the per-iter
-        // allocation that `storage.clone()` would do. Mixed variants fall
-        // back to the generic clone.
-        //
-        // Copies `width`, `is_signed`, and `is_real` as well — this is the
-        // drop-in equivalent of `*self = other.clone()` minus the heap
-        // allocation for Wide values. Before: callers that wanted full-value
-        // replace had to write `*self = other.clone()`; they can now use
-        // `copy_from` and get the no-alloc benefit for free.
-        match (&mut self.storage, &other.storage) {
-            (
-                ValueStorage::Inline {
-                    val_bits: sv,
-                    xz_bits: sx,
-                },
-                ValueStorage::Inline {
-                    val_bits: ov,
-                    xz_bits: ox,
-                },
-            ) => {
-                *sv = *ov;
-                *sx = *ox;
+        if (self.tag | other.tag) == TAG_INLINE {
+            self.storage = ValueStorage {
+                inline: unsafe { other.storage.inline },
+            };
+            self.width = other.width;
+            self.is_signed = other.is_signed;
+            self.is_real = other.is_real;
+            self.is_fill = other.is_fill;
+            return;
+        }
+        self.copy_from_slow(other);
+    }
+
+    #[inline(never)]
+    fn copy_from_slow(&mut self, other: &Value) {
+        let sn = ValueStorage::wide_nwords(self.width);
+        let on = ValueStorage::wide_nwords(other.width);
+        match (self.tag, other.tag) {
+            (TAG_WIDE2, TAG_WIDE2) if sn == on => {
+                if unsafe { self.storage.data.0 != other.storage.data.0 } {
+                    let sv = unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, sn) };
+                    let ov = unsafe {
+                        std::slice::from_raw_parts(other.storage.data.0 as *const u64, on)
+                    };
+                    sv.copy_from_slice(ov);
+                }
             }
-            (ValueStorage::Wide2State(sv), ValueStorage::Wide2State(ov)) if sv.len() == ov.len() => {
-                sv.copy_from_slice(ov);
-            }
-            (ValueStorage::Wide4State(sv), ValueStorage::Wide2State(ov))
-                if sv.len() == ov.len() * 2 =>
-            {
-                let (dval, dxz) = sv.split_at_mut(ov.len());
+            (TAG_WIDE4, TAG_WIDE2) if sn == on => {
+                let sv = unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, 2 * sn) };
+                let ov =
+                    unsafe { std::slice::from_raw_parts(other.storage.data.0 as *const u64, on) };
+                let (dval, dxz) = sv.split_at_mut(on);
                 dval.copy_from_slice(ov);
                 dxz.fill(0);
             }
-            (ValueStorage::Wide4State(sv), ValueStorage::Wide4State(ov))
-                if sv.len() == ov.len() =>
-            {
-                sv.copy_from_slice(ov);
-            }
-            (ValueStorage::Wide2State(sv), ValueStorage::Wide4State(ov))
-                if ov.len() == sv.len() * 2 =>
-            {
-                let (oval, oxz) = ov.split_at(sv.len());
-                if oxz.iter().all(|&x| x == 0) {
-                    sv.copy_from_slice(oval);
-                } else {
-                    self.storage = other.storage.clone();
+            (TAG_WIDE4, TAG_WIDE4) if sn == on => {
+                if unsafe { self.storage.data.0 != other.storage.data.0 } {
+                    let sv =
+                        unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, 2 * sn) };
+                    let ov = unsafe {
+                        std::slice::from_raw_parts(other.storage.data.0 as *const u64, 2 * on)
+                    };
+                    sv.copy_from_slice(ov);
                 }
             }
-            (ValueStorage::Bytes(sa), ValueStorage::Bytes(oa)) if Arc::ptr_eq(sa, oa) => {}
+            (TAG_WIDE2, TAG_WIDE4) if sn == on => {
+                let ov = unsafe {
+                    std::slice::from_raw_parts(other.storage.data.0 as *const u64, 2 * on)
+                };
+                let (oval, oxz) = ov.split_at(sn);
+                if oxz.iter().all(|&x| x == 0) {
+                    let sv = unsafe { std::slice::from_raw_parts_mut(self.storage.data.0, sn) };
+                    sv.copy_from_slice(oval);
+                } else {
+                    *self = other.clone();
+                    return;
+                }
+            }
+            (TAG_BYTES, TAG_BYTES)
+                if self.width == other.width
+                    && unsafe { self.storage.data.0 == other.storage.data.0 } => {}
             _ => {
-                self.storage = other.storage.clone();
+                *self = other.clone();
+                return;
             }
         }
         self.width = other.width;
@@ -8828,24 +8599,9 @@ impl Value {
     pub fn all_x(width: u32) -> Self {
         if width <= 64 {
             // Inline encoding: xz_bits marks X/Z, val_bits picks Z (1) vs X (0).
-            Self {
-                storage: ValueStorage::Inline {
-                    val_bits: 0,
-                    xz_bits: Self::mask(width),
-                },
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::raw_inline(0, Self::mask(width), width)
         } else {
-            Self {
-                storage: ValueStorage::wide_filled(width, LogicBit::X),
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::new_wide_filled(width, LogicBit::X, false)
         }
     }
 
@@ -8854,24 +8610,9 @@ impl Value {
     pub fn all_ones(width: u32) -> Self {
         let width = Self::cap_width(width);
         if width <= 64 {
-            Self {
-                storage: ValueStorage::Inline {
-                    val_bits: Self::mask(width),
-                    xz_bits: 0,
-                },
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::raw_inline(Self::mask(width), 0, width)
         } else {
-            Self {
-                storage: ValueStorage::wide_filled(width, LogicBit::One),
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::new_wide_filled(width, LogicBit::One, false)
         }
     }
 
@@ -8882,13 +8623,13 @@ impl Value {
         if self.is_real || self.is_fill || self.width == 0 || self.width != Self::cap_width(self.width) {
             return None;
         }
-        match &self.storage {
-            ValueStorage::Inline { val_bits, xz_bits } => {
+        match self.storage_view() {
+            StorageView::Inline { val_bits, xz_bits } => {
                 if self.width > 64 {
                     return None;
                 }
                 let mask = Self::mask(self.width);
-                match (*val_bits, *xz_bits) {
+                match (val_bits, xz_bits) {
                     (0, 0) => Some(LogicBit::Zero),
                     (v, 0) if v == mask => Some(LogicBit::One),
                     (0, x) if x == mask => Some(LogicBit::X),
@@ -8896,7 +8637,7 @@ impl Value {
                     _ => None,
                 }
             }
-            ValueStorage::Wide2State(val) => {
+            StorageView::Wide2State(val) => {
                 let n = ValueStorage::wide_nwords(self.width);
                 if val.len() != n {
                     return None;
@@ -8926,7 +8667,7 @@ impl Value {
                 }
                 Some(bit)
             }
-            ValueStorage::Wide4State(buf) => {
+            StorageView::Wide4State(buf) => {
                 let n = ValueStorage::wide_nwords(self.width);
                 if buf.len() != 2 * n {
                     return None;
@@ -8963,7 +8704,7 @@ impl Value {
                 }
                 Some(bit)
             }
-            ValueStorage::Bytes(bytes) => {
+            StorageView::Bytes(bytes) => {
                 if bytes.is_empty() || self.width as usize != bytes.len() * 8 {
                     return None;
                 }
@@ -8984,24 +8725,9 @@ impl Value {
         if width <= 64 {
             // For inline: xz_bits = all 1s (marks X/Z), val_bits = all 1s (Z vs X)
             let mask = Self::mask(width);
-            Self {
-                storage: ValueStorage::Inline {
-                    val_bits: mask,
-                    xz_bits: mask,
-                },
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::raw_inline(mask, mask, width)
         } else {
-            Self {
-                storage: ValueStorage::wide_filled(width, LogicBit::Z),
-                width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            }
+            Self::new_wide_filled(width, LogicBit::Z, false)
         }
     }
 }
@@ -9012,7 +8738,7 @@ mod wide_probe_tests {
 
     #[test]
     fn from_bits_roundtrip() {
-        let mut s = ValueStorage::wide_zeroed(96);
+        let mut s = Value::new_wide_zeroed(96);
         s.wide_set(0, LogicBit::One);
         s.wide_set(2, LogicBit::One);
         s.wide_set(95, LogicBit::One);
@@ -9249,13 +8975,11 @@ mod ch6_wide_storage_tests {
     fn reference_reverse_slices(v: &Value, slice: usize) -> Value {
         let total_w = v.width as usize;
         if total_w == 0 || slice == 0 || slice >= total_w {
-            return Value {
-                storage: v.storage.clone(),
-                width: v.width,
-                is_signed: false,
-                is_real: false,
-                is_fill: false,
-            };
+            let mut out = v.clone();
+            out.is_signed = false;
+            out.is_real = false;
+            out.is_fill = false;
+            return out;
         }
         let mut out = Value::zero(v.width);
         let full = total_w / slice;
@@ -9273,20 +8997,43 @@ mod ch6_wide_storage_tests {
 
     #[test]
     fn wide_storage_eq_hash_and_inline_layout() {
+        assert_eq!(std::mem::size_of::<Value>(), 24);
+        assert_eq!(std::mem::size_of::<ValueStorage>(), 16);
         assert!(Value::inline_layout_ok());
-        assert!(matches!(Value::zero(100).storage, ValueStorage::Wide2State(_)));
-        assert!(matches!(Value::ones(100).storage, ValueStorage::Wide2State(_)));
-        assert!(matches!(Value::from_u64(42, 100).storage, ValueStorage::Wide2State(_)));
-        assert!(matches!(Value::from_u128(u128::MAX, 200).storage, ValueStorage::Wide2State(_)));
-        assert!(matches!(Value::from_words128([1, 2], 128).storage, ValueStorage::Wide2State(_)));
-        assert!(matches!(Value::new(100).storage, ValueStorage::Wide4State(_)));
+        assert!(matches!(
+            Value::zero(100).storage_view(),
+            StorageView::Wide2State(_)
+        ));
+        assert!(matches!(
+            Value::ones(100).storage_view(),
+            StorageView::Wide2State(_)
+        ));
+        assert!(matches!(
+            Value::from_u64(42, 100).storage_view(),
+            StorageView::Wide2State(_)
+        ));
+        assert!(matches!(
+            Value::from_u128(u128::MAX, 200).storage_view(),
+            StorageView::Wide2State(_)
+        ));
+        assert!(matches!(
+            Value::from_words128([1, 2], 128).storage_view(),
+            StorageView::Wide2State(_)
+        ));
+        assert!(matches!(
+            Value::new(100).storage_view(),
+            StorageView::Wide4State(_)
+        ));
 
         let mut cleared = Value::new(128);
         cleared.set_bit(5, LogicBit::One);
         cleared.drop_xz_in_place();
-        assert!(matches!(cleared.storage, ValueStorage::Wide4State(_)));
+        assert!(matches!(cleared.storage_view(), StorageView::Wide4State(_)));
         let two_state = Value::from_u64(1 << 5, 128);
-        assert!(matches!(two_state.storage, ValueStorage::Wide2State(_)));
+        assert!(matches!(
+            two_state.storage_view(),
+            StorageView::Wide2State(_)
+        ));
         assert_eq!(cleared, two_state);
         assert_eq!(hash_of(&cleared), hash_of(&two_state));
 
@@ -9317,7 +9064,10 @@ mod ch6_wide_storage_tests {
         let bytes_clean = bincode::serde::encode_to_vec(&w4_clean, cfg).unwrap();
         let (dec_clean, _): (Value, usize) =
             bincode::serde::decode_from_slice(&bytes_clean, cfg).unwrap();
-        assert!(matches!(dec_clean.storage, ValueStorage::Wide2State(_)));
+        assert!(matches!(
+            dec_clean.storage_view(),
+            StorageView::Wide2State(_)
+        ));
     }
 
     #[test]
@@ -9344,8 +9094,8 @@ mod ch6_wide_storage_tests {
                     "known mismatch w={w} slice={slice}"
                 );
                 assert!(matches!(
-                    known.reverse_slices(slice).storage,
-                    ValueStorage::Inline { .. } | ValueStorage::Wide2State(_)
+                    known.reverse_slices(slice).storage_view(),
+                    StorageView::Inline { .. } | StorageView::Wide2State(_)
                 ));
                 assert_eq!(
                     with_xz.reverse_slices(slice),
@@ -9374,7 +9124,10 @@ mod ch6_wide_storage_tests {
 
         // bitwise_not: ~Z becomes X, clean becomes Wide2State
         let mut mixed = Value::from_words(&[0xAAAA_5555, 0x0F0F_F0F0, 1], 130);
-        assert!(matches!(mixed.bitwise_not().storage, ValueStorage::Wide2State(_)));
+        assert!(matches!(
+            mixed.bitwise_not().storage_view(),
+            StorageView::Wide2State(_)
+        ));
         mixed.set_bit(10, LogicBit::Z);
         let not_m = mixed.bitwise_not();
         assert_eq!(not_m.get_bit(10), LogicBit::X);
@@ -9492,7 +9245,10 @@ mod ch6_wide_storage_tests {
         let w2_a = Value::from_words(&[0xdead_beef, 0xcafe_babe, 0x1234], 150);
         let w2_b = w2_a.clone();
         let resolved_same = w2_a.wire_resolve(&w2_b);
-        assert!(matches!(resolved_same.storage, ValueStorage::Wide2State(_)));
+        assert!(matches!(
+            resolved_same.storage_view(),
+            StorageView::Wide2State(_)
+        ));
         assert_eq!(resolved_same, w2_a);
 
         // Fill 'z yields to driven wide value
@@ -9506,7 +9262,7 @@ mod ch6_wide_storage_tests {
     fn bytes_storage_arc_string_ops_match_words_and_preserve_serde_hash_eq() {
         let s = "Hello_World_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         let v = Value::from_string(s);
-        assert!(matches!(v.storage, ValueStorage::Bytes(_)));
+        assert!(matches!(v.storage_view(), StorageView::Bytes(_)));
         assert_eq!(v.width as usize, s.len() * 8);
         assert_eq!(v.sv_string_len(), s.len());
         assert_eq!(v.to_sv_string(), s);
@@ -9521,7 +9277,7 @@ mod ch6_wide_storage_tests {
         let mut words = vec![0u64; n];
         assert!(v.words_if_clean(&mut words));
         let w2 = Value::from_words(&words, v.width);
-        assert!(matches!(w2.storage, ValueStorage::Wide2State(_)));
+        assert!(matches!(w2.storage_view(), StorageView::Wide2State(_)));
         assert_eq!(v, w2);
         let hash_of = |x: &Value| {
             use std::hash::{Hash, Hasher};
@@ -9548,12 +9304,20 @@ mod ch6_wide_storage_tests {
         assert_eq!(v.sv_string_slice(0, 15).to_sv_string(), &s[..16]);
 
         let cat = Value::sv_string_concat_refs([&v, &lower]);
-        assert!(matches!(cat.storage, ValueStorage::Bytes(_)));
+        assert!(matches!(cat.storage_view(), StorageView::Bytes(_)));
         assert_eq!(cat.to_sv_string(), format!("{s}{}", s.to_ascii_lowercase()));
 
         let mut owned = Value::from_string(s);
         assert!(owned.sv_string_putc_in_place(0, b'h'));
         assert_eq!(owned.sv_string_getc(0), b'h');
+        assert_eq!(v.sv_string_getc(0), b'H');
+
+        // Shared Arc clone COW: mutating one handle leaves sibling untouched.
+        let mut shared_a = v.clone();
+        let shared_b = shared_a.clone();
+        assert!(shared_a.sv_string_putc_in_place(0, b'j'));
+        assert_eq!(shared_a.sv_string_getc(0), b'j');
+        assert_eq!(shared_b.sv_string_getc(0), b'H');
         assert_eq!(v.sv_string_getc(0), b'H');
 
         // Mutations materialize cleanly without breaking Bytes invariants.
@@ -9575,7 +9339,7 @@ mod ch6_wide_storage_tests {
 
         // 8 bytes stay Inline.
         let short = Value::from_string("12345678");
-        assert!(matches!(short.storage, ValueStorage::Inline { .. }));
+        assert!(matches!(short.storage_view(), StorageView::Inline { .. }));
     }
 
     /// §11.4.3 Table 11-4 and §11.8.1: use the declared bits and both operand signs.
