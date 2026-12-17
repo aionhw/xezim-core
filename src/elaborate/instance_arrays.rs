@@ -689,7 +689,14 @@ fn ai_slice_expr(expr: &Expression, offset: u32, width: u32, cx: AiCtx<'_>) -> E
             let start = offset.max(cursor);
             let end = (offset + width).min(cursor + part_width);
             if start < end {
-                selected.push(ai_slice_expr(part, start - cursor, end - start, cx));
+                // §23.3.3.5: an element that takes a whole part connects to
+                // that part. `a[0]` on a scalar net `a` names no whole net, so
+                // the port would not be merged with `a` (§23.3.3.7).
+                selected.push(if end - start == part_width {
+                    part.clone()
+                } else {
+                    ai_slice_expr(part, start - cursor, end - start, cx)
+                });
             }
             cursor += part_width;
         }
