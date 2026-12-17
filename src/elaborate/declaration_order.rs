@@ -128,7 +128,11 @@ pub(super) fn check_module_use_before_decl(
             // onward. Referencing one before its declaration point (a
             // forward reference) is illegal; unlike functions, lets do not
             // enjoy forward-declaration privilege.
-            if self.let_names.contains(name) && !scope.lets.contains(name) {
+            if self.let_names.contains(name)
+                && !scope.lets.contains(name)
+                && !scope.locals.contains(name)
+                && !scope.declared.contains(name)
+            {
                 self.let_fwd.insert(name.to_string());
             }
         }

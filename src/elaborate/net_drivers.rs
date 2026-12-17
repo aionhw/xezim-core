@@ -1775,96 +1775,6 @@ fn lvalue_part_width(elab: &ElaboratedModule, part: &Expression) -> Option<u32> 
     (!bits.is_empty()).then_some(bits.len() as u32)
 }
 
-/// §28.12: split a continuous assign with an explicit drive strength whose LHS
-/// is a concatenation (`assign (highz1, strong0) {a, b} = rhs;`) into per-part
-/// strength-marked assigns so each target enters `$__sres` resolution.
-fn split_strength_concat_drivers(elab: &mut ElaboratedModule) {
-    let has_any = elab.continuous_assigns.iter().any(|ca| {
-        matches!(ca, ContinuousAssignment::Full(f)
-            if matches!(f.lhs.kind, ExprKind::Concatenation(_))
-                && has_strength_marker(&f.rhs))
-    });
-    if !has_any {
-        return;
-    }
-    let old = std::mem::take(&mut elab.continuous_assigns);
-    elab.continuous_assigns.reserve(old.len());
-    for ca in old {
-        let Some(f) = ca.as_full() else {
-            elab.continuous_assigns.push(ca);
-            continue;
-        };
-        let ExprKind::Concatenation(parts) = &f.lhs.kind else {
-            elab.continuous_assigns.push(ca);
-            continue;
-        };
-        let ExprKind::SystemCall { name, args } = &f.rhs.kind else {
-            elab.continuous_assigns.push(ca);
-            continue;
-        };
-        if !matches!(
-            name.as_str(),
-            "$__supply" | "$__drive" | "$__pull" | "$__weak"
-        ) || args.is_empty()
-        {
-            elab.continuous_assigns.push(ca);
-            continue;
-        }
-        let widths: Option<Vec<u32>> = parts.iter().map(|p| lvalue_part_width(elab, p)).collect();
-        let Some(widths) = widths else {
-            elab.continuous_assigns.push(ca);
-            continue;
-        };
-        let inner = &args[0];
-        let rest_args = &args[1..];
-        let span = f.rhs.span;
-        let mut lo = 0u32;
-        for (part, w) in parts.iter().zip(widths.iter()).rev() {
-            let shifted = if lo == 0 {
-                inner.clone()
-            } else {
-                Expression::new(
-                    ExprKind::Binary {
-                        op: crate::ast::expr::BinaryOp::ShiftRight,
-                        left: Box::new(inner.clone()),
-                        right: Box::new(
-                            const_value_literal(&Value::from_u64(u64::from(lo), 32), span)
-                                .expect("shift literal"),
-                        ),
-                    },
-                    span,
-                )
-            };
-            let sliced = make_syscall(
-                "$__xz_size_cast",
-                vec![
-                    const_value_literal(&Value::from_u64(u64::from(*w), 32), span)
-                        .expect("width literal"),
-                    shifted,
-                ],
-                span,
-            );
-            let mut margs = Vec::with_capacity(1 + rest_args.len());
-            margs.push(sliced);
-            margs.extend(rest_args.iter().cloned());
-            let rhs = make_syscall(name, margs, span);
-            elab.continuous_assigns.push(ContinuousAssignment::with_extras(
-                part.clone(),
-                rhs,
-                f.delay,
-                f.rhs_parent_scoped,
-                f.delay_fall(),
-                f.delay_off(),
-                None,
-                None,
-                None,
-                None,
-            ));
-            lo += *w;
-        }
-    }
-}
-
 /// §10.3.1, §23.3.3: every net named by a concatenated output actual
 /// receives its own contribution to resolution. Stage the complete RHS at
 /// the concatenation width so that it is evaluated and delayed only once.
@@ -1894,10 +1804,23 @@ fn split_net_concat_drivers(elab: &mut ElaboratedModule) {
                 leaves.push(part);
             }
         }
-        let widths: Option<Vec<_>> = leaves.iter().map(|part| {
-            let (_, lo, hi) = cont_assign_driver_span(part, elab)?;
-            Some(hi - lo + 1)
-        }).collect();
+        let strength = match &f.rhs.kind {
+            ExprKind::SystemCall { name, args } if has_strength_marker(&f.rhs) => {
+                args.split_first().map(|(inner, rest)| (name, inner, rest))
+            }
+            _ => None,
+        };
+        let widths: Option<Vec<_>> = leaves
+            .iter()
+            .map(|part| {
+                if strength.is_some() {
+                    lvalue_part_width(elab, part)
+                } else {
+                    let (_, lo, hi) = cont_assign_driver_span(part, elab)?;
+                    Some(hi - lo + 1)
+                }
+            })
+            .collect();
         let Some(widths) = widths.filter(|w| !w.is_empty()) else {
             elab.continuous_assigns.push(ca);
             continue;
@@ -1931,16 +1854,28 @@ fn split_net_concat_drivers(elab: &mut ElaboratedModule) {
                 },
                 part.span,
             );
+            // Each leaf retains its explicit strength. Place the RHS and its
+            // original delay on the one staging assignment (§10.3.3, §28.12).
+            let rhs = if let Some((marker, _, rest)) = strength {
+                let args = std::iter::once(rhs).chain(rest.iter().cloned()).collect();
+                make_syscall(marker, args, part.span)
+            } else {
+                rhs
+            };
             elab.continuous_assigns.push(ContinuousAssignment::plain(part.clone(), rhs));
         }
+        let inner = strength.map(|(_, inner, _)| inner.clone());
         let mut ca = ca;
-        ca.make_full_mut().lhs = staged;
+        let full = ca.make_full_mut();
+        full.lhs = staged;
+        if let Some(inner) = inner {
+            full.rhs = inner;
+        }
         elab.continuous_assigns.push(ca);
     }
 }
 
 pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
-    split_strength_concat_drivers(elab);
     split_net_concat_drivers(elab);
     let resolved_cells = normalize_net_cell_drivers(elab);
     // A selected port carries even a terminal's only driver onto the other net.

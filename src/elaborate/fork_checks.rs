@@ -102,47 +102,18 @@ fn expr_uses_ref(
     e: &crate::ast::expr::Expression,
     rs: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    use crate::ast::expr::ExprKind as EK;
-    match &e.kind {
-        EK::Ident(h) => {
-            if h.root.is_none()
-                && let Some(segment) = h.path.first()
-                && rs.contains(&segment.name.name)
-            {
-                return Some(segment.name.name.clone());
-            }
-            h.path.iter().flat_map(|seg| &seg.selects).find_map(|sel| expr_uses_ref(sel, rs))
+    let mut found = None;
+    super::walkers::for_each_sub_expr(e, &mut |sub| {
+        if found.is_none()
+            && let ExprKind::Ident(h) = &sub.kind
+            && h.root.is_none()
+            && let Some(segment) = h.path.first()
+            && rs.contains(&segment.name.name)
+        {
+            found = Some(segment.name.name.clone());
         }
-        EK::Unary { operand, .. } => expr_uses_ref(operand, rs),
-        EK::Binary { left, right, .. } => {
-            expr_uses_ref(left, rs).or_else(|| expr_uses_ref(right, rs))
-        }
-        EK::Conditional {
-            condition,
-            then_expr,
-            else_expr,
-        } => expr_uses_ref(condition, rs)
-            .or_else(|| expr_uses_ref(then_expr, rs))
-            .or_else(|| expr_uses_ref(else_expr, rs)),
-        EK::Concatenation(es) => es.iter().find_map(|x| expr_uses_ref(x, rs)),
-        EK::Replication { exprs, .. } => exprs.iter().find_map(|x| expr_uses_ref(x, rs)),
-        EK::Call { func, args } => {
-            expr_uses_ref(func, rs).or_else(|| args.iter().find_map(|x| expr_uses_ref(x, rs)))
-        }
-        EK::SystemCall { args, .. } => args.iter().find_map(|x| expr_uses_ref(x, rs)),
-        EK::NamedArg { expr, .. } => match expr {
-            Some(x) => expr_uses_ref(x, rs),
-            None => None,
-        },
-        EK::Index { expr, index } => expr_uses_ref(expr, rs).or_else(|| expr_uses_ref(index, rs)),
-        EK::MemberAccess { expr, .. } => expr_uses_ref(expr, rs),
-        EK::RangeSelect {
-            expr, left, right, ..
-        } => expr_uses_ref(expr, rs)
-            .or_else(|| expr_uses_ref(left, rs))
-            .or_else(|| expr_uses_ref(right, rs)),
-        _ => None,
-    }
+    });
+    found
 }
 
 /// Walk a statement for a `fork..join_any` / `fork..join_none` subtree that
