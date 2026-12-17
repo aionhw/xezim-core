@@ -429,9 +429,9 @@ pub use value::Value;
 ///         random value unless initialized (§17.7, §17.7.2).
 ///         v0x94: sampled value functions retain global clocking and edge kind.
 ///         v0x95: hierarchical identifiers retain design-scope let bindings.
-///         v0x96: a dist item `default :/ w` is kept as a `[$:$]` range with a
-///         `DistWeight::Default` weight (§18.5.3).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x96";
+///         v0x96: dist default weights (§18.5.3).
+///         v0x97: resistive MOS switches drive their output at pull strength (§28.14).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x97";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of

@@ -627,6 +627,7 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
             // Keep existing names that would collide with the new stage.
             let gate_delay = gate_delay
                 && gate_tristate_parts(ca).is_none()
+                && !pulled_tristate_gate(ca)
                 && !elab.supply_nets.contains(n)
                 && !matches!(
                     elab.resolved_net_kinds.get(n),
@@ -898,6 +899,27 @@ fn gate_tristate_parts(ca: &ContinuousAssignment) -> Option<(&Expression, &Expre
             Some((condition, then_expr))
         }
         _ => None,
+    }
+}
+
+/// §28.14: a resistive MOS switch is a tristate gate whose value is driven
+/// at pull strength, `$__pull(ctl ? data : 'z, code)`. Like an unwrapped
+/// tristate gate, it keeps its turn-off delay on its own path rather than
+/// taking a zero-rise stage, which would lose both the z and the strength.
+fn pulled_tristate_gate(ca: &ContinuousAssignment) -> bool {
+    let Some(f) = ca.as_full() else { return false };
+    if f.origin().is_some() {
+        return false;
+    }
+    match &f.rhs.kind {
+        ExprKind::SystemCall { name, args } if name == "$__pull" => args.first().is_some_and(|v| {
+            matches!(
+                &v.kind,
+                ExprKind::Conditional { else_expr, .. }
+                    if matches!(else_expr.kind, ExprKind::Number(NumberLiteral::UnbasedUnsized('z')))
+            )
+        }),
+        _ => false,
     }
 }
 
@@ -2434,6 +2456,10 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
         delay: u64,
         delay_fall: Option<u64>,
         delay_off: Option<u64>,
+        /// §28.16: a primitive's own fall delay. A single primitive driving
+        /// at a strength (a resistive switch, `bufif1 (pull0, pull1)`) is
+        /// folded here too, and keeps its fall delay apart from the net's.
+        gate_delay_fall: Option<u64>,
         /// §28.12 drive-strength levels, strongest first: supply, strong
         /// (the default), pull (`weak` below, which also holds a tri0/tri1
         /// net's implicit pull and a trireg's charge), weak.
@@ -2519,6 +2545,7 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
                 delay: if split { 0 } else { ca_full.delay },
                 delay_fall: if split { None } else { ca_full.delay_fall() },
                 delay_off: if split { None } else { ca_full.delay_off() },
+                gate_delay_fall: if split { None } else { ca_full.gate_delay_fall() },
                 supply: None,
                 strong: None,
                 weak: None,
@@ -2752,7 +2779,7 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
                 true,
                 acc.delay_fall,
                 acc.delay_off,
-                None,
+                acc.gate_delay_fall,
                 None,
                 None,
                 None,
