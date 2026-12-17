@@ -1358,7 +1358,22 @@ impl<'a> Parser<'a> {
                     // event, any change of it (#652).
                     let hier = self.parse_hierarchical_identifier();
                     clk = Expression::new(ExprKind::Ident(hier), self.span_from(start));
+                } else if self.at(TokenKind::SystemIdentifier) {
+                    // §16.9.4: `@$global_clock`.
+                    clk = self.parse_prefix();
                 }
+                // §14.14: `@$global_clock` is the global clocking's event.
+                let mut edge = match edge_code {
+                    1 => Some(crate::ast::stmt::Edge::Posedge),
+                    2 => Some(crate::ast::stmt::Edge::Negedge),
+                    _ => None,
+                };
+                self.resolve_global_clock_term(&mut edge, &mut clk);
+                edge_code = match edge {
+                    Some(crate::ast::stmt::Edge::Posedge) => 1,
+                    Some(crate::ast::stmt::Edge::Negedge) => 2,
+                    _ => 0,
+                };
                 let span = self.span_from(start);
                 let edge_lit = Expression::new(
                     ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
@@ -1842,7 +1857,7 @@ impl<'a> Parser<'a> {
                         name = "$__xz_scoped_typename".to_string();
                     }
                 }
-                let args = if self.at(TokenKind::LParen) {
+                let mut args = if self.at(TokenKind::LParen) {
                     self.parse_call_args_inner(matches!(
                         name.as_str(),
                         "$past" | "$rose" | "$fell" | "$stable" | "$changed"
@@ -1850,6 +1865,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
+                self.desugar_past_gclk(&mut name, &mut args, self.span_from(start));
                 Expression::new(ExprKind::SystemCall { name, args }, self.span_from(start))
             }
 
