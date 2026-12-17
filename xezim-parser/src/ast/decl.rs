@@ -1932,6 +1932,11 @@ impl ConstraintRange {
 pub enum DistWeight {
     Each(Expression),
     Total(Expression),
+    /// §18.5.3: `default :/ w`, the weight of every value of the
+    /// expression's self-determined type that no other item lists. Its
+    /// `range` entry is `[$:$]`, the whole domain; the values of the other
+    /// items are taken out of it where the weight is applied.
+    Default(Expression),
 }
 
 /// Qualifiers for class properties and methods.
