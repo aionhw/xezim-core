@@ -305,6 +305,15 @@ pub(super) fn register_class_consts(
         }
     }
     let decl = class_const_decl(c);
+    // §6.20.1 / §11.9 (issue #2029 #1): a class value localparam/parameter
+    // initialized with a tagged-union value is not a legal constant; the
+    // reference rejects it instead of folding the constructor to 0.
+    if let Some(name) = class_const_init_tagged(c) {
+        record_class_const_error(&format!(
+            "Parameter value must be constant: class localparam '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+            name
+        ));
+    }
     // §8.13: a base class's constants are reachable through the derived
     // class's scope (`der_c::B`); §8.26.5: so are every extended/implemented
     // interface class's.
@@ -894,6 +903,72 @@ pub(super) fn class_enclosing_scope(
         reads.contains(name.as_str())
             || name.split(['.', ':', '[', ']']).any(|part| reads.contains(part))
     }).map(|(name, value)| (name.clone(), value.clone())).collect()
+}
+
+thread_local! {
+    /// §6.20.1 (issue #2029 #1): the first class-constant legality error
+    /// (e.g. a tagged-union initializer) encountered while registering class
+    /// constants. Filled speculatively by the hoist/typedef-alias passes;
+    /// `elaborate_module_with_defs` rejects after the hoists settle. Mirrors
+    /// the `PACKED_WIDTH_ERROR` first-error slot.
+    static CLASS_CONST_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn record_class_const_error(msg: &str) {
+    CLASS_CONST_ERROR.with(|slot| {
+        let mut e = slot.borrow_mut();
+        if e.is_none() {
+            *e = Some(msg.to_string());
+        }
+    });
+}
+
+pub(super) fn clear_class_const_error() {
+    CLASS_CONST_ERROR.with(|slot| slot.take());
+}
+
+pub(crate) fn check_class_const_error() -> Result<(), String> {
+    CLASS_CONST_ERROR.with(|slot| match slot.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    })
+}
+
+/// §6.20.1 / §11.9 (issue #2029 #1): return the name of the first class value
+/// parameter or body `localparam`/`parameter` whose initializer is a
+/// tagged-union value, if any. Such a constant is not legal — a tagged value
+/// is materialized only when its type comes from a runtime context — and the
+/// reference rejects it with "Parameter value must be constant." instead of
+/// folding the constructor to 0.
+fn class_const_init_tagged(c: &ClassDeclaration) -> Option<String> {
+    let check = |assigns: &[ParamAssignment]| {
+        assigns.iter().find_map(|a| {
+            a.init
+                .as_ref()
+                .filter(|init| param_init_is_tagged_value(init))
+                .map(|_| a.name.name.clone())
+        })
+    };
+    if let Some(n) = c
+        .params
+        .iter()
+        .filter_map(|p| match &p.kind {
+            ParameterKind::Data { assignments, .. } => check(assignments),
+            _ => None,
+        })
+        .next()
+    {
+        return Some(n);
+    }
+    c.items.iter().find_map(|item| {
+        if let ClassItem::Parameter(pd) = item
+            && let ParameterKind::Data { assignments, .. } = &pd.kind
+        {
+            check(assignments)
+        } else {
+            None
+        }
+    })
 }
 
 pub(super) fn class_const_scope(

@@ -9,6 +9,7 @@ pub fn elaborate_module_with_defs(
     seed_ooc_constraints: &[(String, String, Vec<crate::ast::decl::ConstraintItem>)],
 ) -> Result<ElaboratedModule, String> {
     PACKED_WIDTH_ERROR.with(|slot| slot.take());
+    clear_class_const_error();
     let _design_ast_blob_guard = DesignAstBlobGuard::enter();
     let _oom_trace = crate::oom_trace::session();
     let _oom_definition = crate::oom_trace::definition(module, "elaborate module", module.name());
@@ -5685,6 +5686,7 @@ pub fn elaborate_module_with_defs(
     });
 
     check_packed_widths()?;
+    check_class_const_error()?;
     Ok(elab)
 }
 
