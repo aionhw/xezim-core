@@ -10,6 +10,28 @@ pub(super) fn is_string_data_type(dt: &DataType) -> bool {
     )
 }
 
+/// §6.20.1 / §11.9 (issue #2029 #1): a data `localparam`/`parameter` whose
+/// initializer is a tagged-union value — `localparam u_t P = tagged V 3;` —
+/// is not a legal constant. The reference rejects it with "Parameter value
+/// must be constant.", because a tagged union value is materialized only when
+/// its type is known from a runtime context (assignment/cast) and has no
+/// constant folding. xezim otherwise folds the `tagged` constructor to 0 and
+/// silently accepts invalid code. Walk through parens and a typed/unpacked
+/// pattern so `maybe_b'(tagged V 3)` is caught too; a tagged value nested
+/// inside a packed assignment pattern is not a parameter's own value and is
+/// left to its containing structure.
+pub(super) fn param_init_is_tagged_value(init: &Expression) -> bool {
+    let mut e = init;
+    loop {
+        match &e.kind {
+            ExprKind::Paren(inner) => e = inner,
+            ExprKind::TypedPattern { pattern, .. } => e = pattern,
+            _ => break,
+        }
+    }
+    matches!(e.kind, ExprKind::Tagged { .. })
+}
+
 /// §6.16: a `string` parameter holds its text at the text's own length. A
 /// string has no declared width, and fitting the value to the 1024-bit
 /// placeholder made `%s` print it behind 125 leading spaces.
