@@ -122,8 +122,8 @@ pub fn expression_signedness<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E
             ExprKind::Replication(__b0) => Some(false),
             ExprKind::RangeSelect(__b1) => Some(false),
             ExprKind::StringLiteral(_) => Some(false),
-        ExprKind::SystemCall(__b2) if __b2.name == "$signed" => { let (name) = (&__b2.name); Some(true) },
-        ExprKind::SystemCall(__b3) if __b3.name == "$unsigned" => { let (name) = (&__b3.name); Some(false) },
+        ExprKind::SystemCall(__b2) if __b2.name == "$signed" => { let _name = &__b2.name; Some(true) },
+        ExprKind::SystemCall(__b3) if __b3.name == "$unsigned" => { let _name = &__b3.name; Some(false) },
         _ => env.leaf_signedness(expr),
     }
 }
@@ -152,7 +152,7 @@ pub fn expression_self_width<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E
         ExprKind::Paren(inner) => expression_self_width(inner, env),
         ExprKind::Number(__b4)
             if matches!(&**__b4, NumberLiteral::Integer { size: Some(_), .. }) => { let NumberLiteral::Integer {  size: Some(sz), ..  } = &**__b4 else { unreachable!() }; *sz },
-        ExprKind::Number(__b0) if matches!(&**__b0, NumberLiteral::Integer { size: None, .. })  => { let (n) = (&**__b0); let NumberLiteral::Integer { size: None, .. } = &**__b0 else { unreachable!() }; 
+        ExprKind::Number(__b0) if matches!(&**__b0, NumberLiteral::Integer { size: None, .. })  => { let n = &**__b0; let NumberLiteral::Integer { size: None, .. } = &**__b0 else { unreachable!() }; 
             crate::elaborate::number_literal_width(n)
         }
         ExprKind::Number(__b1) if matches!(&**__b1, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**__b1 else { unreachable!() }; 1 },
@@ -211,7 +211,7 @@ impl TypeEnv for HashMap<String, Value> {
                 if matches!(&**__b5, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  signed, ..  } = &**__b5 else { unreachable!() }; *signed },
             ExprKind::Number(__nzu) if matches!(&**__nzu, NumberLiteral::UnbasedUnsized(_)) => true,
             ExprKind::Index { .. } => true,
-            ExprKind::Ident(__b2) if (&**__b2).root.is_none() && (&**__b2).path.len() == 1 => { let (h) = (&**__b2); 
+            ExprKind::Ident(__b2) if (&**__b2).root.is_none() && (&**__b2).path.len() == 1 => { let h = &**__b2; 
                 if !h.path[0].selects.is_empty() {
                     true
                 } else {
@@ -224,7 +224,7 @@ impl TypeEnv for HashMap<String, Value> {
                 }
             }
             ExprKind::MemberAccess(__b6) => { let (expr, member) = (&__b6.expr, &__b6.member); match &expr.kind {
-                ExprKind::Ident(__b3) if (&**__b3).root.is_none() && (&**__b3).path.len() == 1 => { let (h) = (&**__b3); lookup(&format!(
+                ExprKind::Ident(__b3) if (&**__b3).root.is_none() && (&**__b3).path.len() == 1 => { let h = &**__b3; lookup(&format!(
                     "{}::{}",
                     h.path[0].name.name, member.name
                 ))
@@ -232,7 +232,7 @@ impl TypeEnv for HashMap<String, Value> {
                 _ => true,
             } },
             ExprKind::Inside(__b7) => { false },
-            ExprKind::Call(__b8) => {let (func) = (&__b8.func); 
+            ExprKind::Call(__b8) => {let func = &__b8.func; 
                 const_context::function_type_resolved(func, &*self)
                     .filter(|t| t.integral)
                     .is_none_or(|t| t.signed)

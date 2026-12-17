@@ -489,16 +489,16 @@ impl<'a> FastTy<'a> {
                         ExprKind::Number(__b0),
                         ExprKind::Number(__b1),
                     ) if matches!(&**__b0, NumberLiteral::Integer {
-                            size: l_size,
-                            signed: l_signed,
-                            base: l_base,
-                            value: l_val,
+                            size: _l_size,
+                            signed: _l_signed,
+                            base: _l_base,
+                            value: _l_val,
                             ..
                         }) && matches!(&**__b1, NumberLiteral::Integer {
-                            size: r_size,
-                            signed: r_signed,
-                            base: r_base,
-                            value: r_val,
+                            size: _r_size,
+                            signed: _r_signed,
+                            base: _r_base,
+                            value: _r_val,
                             ..
                         })  => { let NumberLiteral::Integer {
                             size: l_size,

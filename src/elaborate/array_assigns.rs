@@ -223,17 +223,17 @@ pub fn concat_array_assign_parts(
     let mut rhs_elems: Vec<Expression> = Vec::with_capacity(lhs_elems.len());
     for item in items {
         match &item.kind {
-            ExprKind::Ident(__b0) => { let (h) = (&**__b0); match whole_name(h) {
+            ExprKind::Ident(__b0) => { let h = &**__b0; match whole_name(h) {
                 Some(n) if names_array(&n) => rhs_elems.extend(side(item, false)?),
                 Some(_) => rhs_elems.push(item.clone()),
                 None => return None,
             } },
-            ExprKind::RangeSelect(__b0) => { let (base) = (&__b0.expr); match &base.kind {
-                ExprKind::Ident(__b1) if whole_name((&**__b1)).is_some_and(|n| names_array(&n)) => { let (h) = (&**__b1); 
+            ExprKind::RangeSelect(__b0) => { let base = &__b0.expr; match &base.kind {
+                ExprKind::Ident(__b1) if whole_name(&**__b1).is_some_and(|n| names_array(&n)) => { let _h = &**__b1; 
                     rhs_elems.extend(side(item, false)?)
                 }
                 // A part-select of a packed vector is one element.
-                ExprKind::Ident(__b2) if whole_name((&**__b2)).is_some() => { let (h) = (&**__b2); rhs_elems.push(item.clone()) },
+                ExprKind::Ident(__b2) if whole_name(&**__b2).is_some() => { let _h = &**__b2; rhs_elems.push(item.clone()) },
                 _ => return None,
             } },
             ExprKind::Index { .. } => {
@@ -418,7 +418,7 @@ fn slice_side_elems(
         const_eval_i64_with_params(x, Some(params))
     };
     match &e.kind {
-        ExprKind::Ident(__b3) => { let (h) = (&**__b3); 
+        ExprKind::Ident(__b3) => { let h = &**__b3; 
             let name = name_of(h)?;
             let (left, right) = bounds(&name)?;
             let idx: Vec<i64> = if left >= right {
@@ -645,9 +645,9 @@ impl ElaboratedModule {
         };
         // Case 1: whole-array `assign dst = src;` (1-D, 2-D, or N-D).
         if let (ExprKind::Ident(__b0), ExprKind::Ident(__b1)) = (&lhs.kind, &rhs.kind)
-            && dotted((&**__b0))
-            && dotted((&**__b1))
-        { let (lh) = (&**__b0); let (rh) = (&**__b1); 
+            && dotted(&**__b0)
+            && dotted(&**__b1)
+        { let lh = &**__b0; let rh = &**__b1; 
             let ln = dotted_name(lh);
             let rn = dotted_name(rh);
             if is_plain_fixed(&ln)
@@ -665,7 +665,7 @@ impl ElaboratedModule {
         {
             let side_const_len = |e: &Expression| -> Option<(String, usize)> {
                 match &e.kind {
-                    ExprKind::Ident(__b4) if dotted((&**__b4)) => { let (h) = (&**__b4); 
+                    ExprKind::Ident(__b4) if dotted(&**__b4) => { let h = &**__b4; 
                         let n = dotted_name(h);
                         if !is_plain_fixed(&n) {
                             return None;
@@ -737,7 +737,7 @@ impl ElaboratedModule {
             && let ([l], [r]) = ((&**__b2).path.as_slice(), (&**__b3).path.as_slice())
             && l.selects.is_empty()
             && r.selects.is_empty()
-        { let (lh) = (&**__b2); let (rh) = (&**__b3); 
+        { let _lh = &**__b2; let _rh = &**__b3; 
             let (ln, rn) = (&l.name.name, &r.name.name);
             if is_plain_fixed(ln)
                 && is_plain_fixed(rn)

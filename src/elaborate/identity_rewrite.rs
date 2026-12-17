@@ -58,7 +58,7 @@ fn identity_cont_assign_expr(
         return false;
     }
     match &expr.kind {
-        ExprKind::Ident(__b0) => { let (name) = (&**__b0); 
+        ExprKind::Ident(__b0) => { let name = &**__b0; 
             if name.root.is_some()
                 || name.bound.is_upward()
                 || name.cached_signal_id.get().is_some()
@@ -285,7 +285,7 @@ fn expr_rejection(expr: &Expression) -> Option<RootRejection> {
     }
     match &expr.kind {
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => None,
-        ExprKind::Ident(__b1) => { let (name) = (&**__b1); 
+        ExprKind::Ident(__b1) => { let name = &**__b1; 
             let (phase, detail) = if name.root.is_some() {
                 ("identity.reject.ident.rooted", name.path.len())
             } else if name.bound.is_upward() {
@@ -478,7 +478,7 @@ fn identity_expr(expr: &Expression) -> bool {
         // Literal memoization is context-free and is copied by the old
         // rewrite too; only contextual caches need the exclusion above.
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
-        ExprKind::Ident(__b2) => { let (name) = (&**__b2); 
+        ExprKind::Ident(__b2) => { let name = &**__b2; 
             // A single unqualified segment cannot take the hierarchical
             // upward-reference path; its bare subroutine path is excluded
             // by `bound`. UPWARD_SCOPES_TLS may therefore stay installed.
@@ -759,7 +759,7 @@ mod tests {
         };
         let ExprKind::RangeSelect(__b16) = &rvalue.kind else {
             panic!("range expected");
-        };let (right) = (&__b16.right); 
+        };let right = &__b16.right; 
         right.cached_width.set(Some(32));
         assert!(!can_preserve_root_stmt(&source));
 
@@ -828,7 +828,7 @@ mod tests {
         };
         let ExprKind::SystemCall(__b17) = &expr.kind else {
             panic!("system call expected");
-        };let (args) = (&__b17.args); 
+        };let args = &__b17.args; 
         args[0].cached_width.set(Some(1));
         assert!(!can_preserve_root_stmt(&source));
     }
@@ -862,7 +862,7 @@ mod tests {
         };
         let ExprKind::Call(__b18) = &rvalue.kind else {
             panic!("call expected");
-        };let (args) = (&__b18.args); 
+        };let args = &__b18.args; 
         args[0].cached_width.set(Some(8));
         assert!(!can_preserve_root_stmt(&source));
 

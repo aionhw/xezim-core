@@ -573,7 +573,7 @@ fn collect_block_shapes(
 fn decl_shape_operand_name(e: &Expression) -> Option<String> {
     fn block_path(e: &Expression, out: &mut String) -> Option<()> {
         match &e.kind {
-            ExprKind::Ident(__b0) if (&**__b0).root.is_none() => { let (h) = (&**__b0); 
+            ExprKind::Ident(__b0) if (&**__b0).root.is_none() => { let h = &**__b0; 
                 for (i, seg) in h.path.iter().enumerate() {
                     if i > 0 {
                         out.push('.');
@@ -603,7 +603,7 @@ fn decl_shape_operand_name(e: &Expression) -> Option<String> {
     }
     let mut name = String::new();
     match &e.kind {
-        ExprKind::Ident(__b1) if (&**__b1).path.last().is_some_and(|s| s.selects.is_empty()) => { let (h) = (&**__b1); 
+        ExprKind::Ident(__b1) if (&**__b1).path.last().is_some_and(|s| s.selects.is_empty()) => { let _h = &**__b1; 
             block_path(e, &mut name)?
         }
         ExprKind::MemberAccess(__b1) => { block_path(e, &mut name)? },
@@ -1046,7 +1046,7 @@ pub(super) fn unwrap_type_op_expr(mut e: &Expression) -> &Expression {
             ExprKind::Paren(inner) => e = inner,
             ExprKind::SystemCall(__b3)
                 if __b3.name == "$__xz_type_op" && __b3.args.len() == 1 =>
-            {let (name, args) = (&__b3.name, &__b3.args); 
+            {let (_name, args) = (&__b3.name, &__b3.args); 
                 e = &args[0];
             }
             _ => return e,

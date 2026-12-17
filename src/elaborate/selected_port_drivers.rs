@@ -198,7 +198,7 @@ mod tests {
     // calls. Their arguments also contribute drivers to the output.
     fn driver_reads(e: &Expression, out: &mut Vec<String>) {
         match &e.kind {
-            ExprKind::SystemCall(__b1) => {let (args) = (&__b1.args); 
+            ExprKind::SystemCall(__b1) => {let args = &__b1.args; 
                 for arg in args {
                     driver_reads(arg, out);
                 }

@@ -26,7 +26,7 @@ pub(super) fn rewrite_expr_impl(
     interface_map: &HashMap<String, String>,
 ) -> Expression {
     let new_kind = match &expr.kind {
-        ExprKind::Ident(__b0) => { let (hier) = (&**__b0); 
+        ExprKind::Ident(__b0) => { let hier = &**__b0; 
             if hier.root.is_some() {
                 return expr.clone();
             }
@@ -241,7 +241,7 @@ pub(super) fn rewrite_expr_impl(
                 // slice instead of ELEMENT 11 (§11.5.1 keeps element labels).
                 // Selected connections fall through to the Index-node path
                 // below, which the evaluator normalizes correctly.
-                if let ExprKind::Ident(__b0) = mapped.kind.clone() { let (mut mhier) = (*__b0); 
+                if let ExprKind::Ident(__b0) = mapped.kind.clone() { let mut mhier = *__b0; 
                     // Colliding actual under a member/select tail: root the
                     // grafted head too — the appended segments name FIELDS of
                     // the actual's net, so the whole path stays absolute.
@@ -593,7 +593,7 @@ pub(super) fn rewrite_expr_impl(
                     (&**__b1).path.iter().map(|s| s.name.name.as_str())
                         .chain(std::iter::once(member.name.as_str())),
                 )
-            { let (h) = (&**__b1); 
+            { let _h = &**__b1; 
                 return mapped.clone();
             }
             let rewritten_base =
@@ -618,7 +618,7 @@ pub(super) fn rewrite_expr_impl(
                     expr.span,
                 );
             }
-            if let ExprKind::Ident(__b2) = rewritten_base.kind { let (mut hier) = (*__b2); 
+            if let ExprKind::Ident(__b2) = rewritten_base.kind { let mut hier = *__b2; 
                 // §25.5.4: `p.b` where `p` rewrote to an interface instance
                 // and `b` is a modport EXPRESSION member — substitute the
                 // registered expression (see `register_modport_expressions`).
@@ -782,7 +782,7 @@ pub(super) fn rewrite_expr_impl(
                                     ExprKind::Number(__ni)
                                         if matches!(&**__ni, NumberLiteral::Integer { .. })
                                 )
-                            {let (count) = (&__b14.count); let (new_count) = (&mut __b15.count); 
+                            {let count = &__b14.count; let new_count = &mut __b15.count; 
                                 **new_count =
                                     Expression::new(ExprKind::Paren(new_count.clone()), count.span);
                             }
@@ -967,7 +967,7 @@ fn rescope_expr(
     let rx = |x: &Expression| rescope_expr(x, prefix, port_map, local_names, interface_map);
     let bx = |x: &Expression| Box::new(rx(x));
     let kind = match &e.kind {
-        ExprKind::Ident(__b1) => { let (h) = (&**__b1); 
+        ExprKind::Ident(__b1) => { let h = &**__b1; 
             let mut h = h.clone();
             // The selects held on the path name instance objects too; a
             // port-mapped head is substituted whole below instead, which
@@ -1005,13 +1005,13 @@ fn rescope_expr(
             // argument) is a declaration bound by the clause: it is left as
             // written and shadows a same-named instance object in the filter.
             let iter_arg = match &base.kind {
-                ExprKind::Call(__b22) => { let (args) = (&__b22.args); match args.as_slice() {
+                ExprKind::Call(__b22) => { let args = &__b22.args; match args.as_slice() {
                     [a] => match &a.kind {
                         ExprKind::Ident(__b2)
                             if (&**__b2).root.is_none()
                                 && (&**__b2).path.len() == 1
                                 && (&**__b2).path[0].selects.is_empty() =>
-                        { let (h) = (&**__b2); 
+                        { let h = &**__b2; 
                             Some(h.path[0].name.name.clone())
                         }
                         _ => None,

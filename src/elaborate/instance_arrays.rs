@@ -239,7 +239,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
         return Some(width);
     }
     match &e.kind {
-        EK::Ident(__b0) => { let (h) = (&**__b0); 
+        EK::Ident(__b0) => { let h = &**__b0; 
             if h.path.iter().any(|s| !s.selects.is_empty()) {
                 return None;
             }
@@ -300,7 +300,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
             }
             Some(sum)
         }
-        EK::Number(__b1) if matches!(&**__b1, crate::ast::expr::NumberLiteral::Integer { size: None, .. })  => { let (n) = (&**__b1); let crate::ast::expr::NumberLiteral::Integer { size: None, .. } = &**__b1 else { unreachable!() }; 
+        EK::Number(__b1) if matches!(&**__b1, crate::ast::expr::NumberLiteral::Integer { size: None, .. })  => { let n = &**__b1; let crate::ast::expr::NumberLiteral::Integer { size: None, .. } = &**__b1 else { unreachable!() }; 
             Some(number_literal_width(n))
         }
         EK::Unary { op, operand } => {
@@ -470,7 +470,7 @@ pub(super) fn unpacked_connection_elements(
     fn split(e: &Expression) -> Option<(String, Vec<Sel>)> {
         match &e.kind {
             ExprKind::Paren(inner) => split(inner),
-            ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 => { let (h) = (&**__b2); Some((
+            ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 => { let h = &**__b2; Some((
                 h.path[0].name.name.clone(),
                 h.path[0].selects.iter().cloned().map(Sel::One).collect(),
             )) },
@@ -858,7 +858,7 @@ fn ai_slice_conn(
     // dimension than the formal, consume that leading dimension across the
     // instances. Example: a formal `A[0:2]`, actual `bus[0:3][0:2]`, and four
     // instances bind instance k to `bus[k]`.
-    if let (Some(formal), ExprKind::Ident(__b0)) = (port_shape, &expr.kind) { let (h) = (&**__b0); 
+    if let (Some(formal), ExprKind::Ident(__b0)) = (port_shape, &expr.kind) { let h = &**__b0; 
         if h.path.len() == 1 && h.path[0].selects.is_empty() {
             let actual_name = &h.path[0].name.name;
             if let Some(actual) = unpacked_shapes.get(actual_name) {
@@ -1337,7 +1337,7 @@ pub(super) fn iface_conn_path(
 ) -> Option<String> {
     fn walk(e: &Expression, params: &HashMap<String, Value>) -> Option<String> {
         match &e.kind {
-            ExprKind::Ident(__b3) => { let (hier) = (&**__b3); 
+            ExprKind::Ident(__b3) => { let hier = &**__b3; 
                 let mut out = String::new();
                 for (i, seg) in hier.path.iter().enumerate() {
                     if i > 0 {

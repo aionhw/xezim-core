@@ -312,7 +312,7 @@ fn deferred_callable_preserves_shadowing_ports_typedefs_type_params_and_const_fn
     };
     fn collect_idents(e: &Expression, out: &mut Vec<String>) {
         match &e.kind {
-            ExprKind::Ident(__b0) => { let (h) = (&**__b0); out.push(
+            ExprKind::Ident(__b0) => { let h = &**__b0; out.push(
                 h.path
                     .iter()
                     .map(|s| s.name.name.as_str())

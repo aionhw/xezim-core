@@ -290,7 +290,7 @@ pub(super) fn defparam_path_segments(e: &Expression) -> Option<Vec<String>> {
     // and a bare `u` (or a whole path) as an Ident — handle both.
     fn walk(e: &Expression, out: &mut Vec<String>) -> bool {
         match &e.kind {
-            ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
+            ExprKind::Ident(__b0) => { let h = &**__b0; 
                 for seg in &h.path {
                     if !seg.selects.is_empty() {
                         return false;

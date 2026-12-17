@@ -32,7 +32,7 @@ fn validate_class_constraint_expr(
     locals: &[&str],
 ) -> Result<(), String> {
     match &expr.kind {
-        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 => { let (hier) = (&**__b0); 
+        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 => { let hier = &**__b0; 
             let n = &hier.path[0].name.name;
             if n != "this" && n != "super" && n != "new" && !names.contains(n, locals) {
                 return Err(format!("Undeclared identifier '{}' in class constraint", n));
@@ -83,7 +83,7 @@ fn validate_class_constraint_expr(
             validate_class_constraint_expr(hi, names, locals)?;
         }
         ExprKind::Paren(inner) => validate_class_constraint_expr(inner, names, locals)?,
-        ExprKind::Call(__b3) => {let (args) = (&__b3.args); 
+        ExprKind::Call(__b3) => {let args = &__b3.args; 
             // Don't validate the callee identifier: it resolves to a function/method
             // (including class methods, package functions, built-ins) that may not be
             // in the property-name allowed set.
@@ -91,12 +91,12 @@ fn validate_class_constraint_expr(
                 validate_class_constraint_expr(a, names, locals)?;
             }
         }
-        ExprKind::SystemCall(__b4) => {let (args) = (&__b4.args); 
+        ExprKind::SystemCall(__b4) => {let args = &__b4.args; 
             for a in args {
                 validate_class_constraint_expr(a, names, locals)?;
             }
         }
-        ExprKind::MemberAccess(__b5) => { let (expr) = (&__b5.expr); validate_class_constraint_expr(expr, names, locals)? },
+        ExprKind::MemberAccess(__b5) => { let expr = &__b5.expr; validate_class_constraint_expr(expr, names, locals)? },
         _ => {}
     }
     Ok(())

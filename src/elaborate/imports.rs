@@ -478,7 +478,7 @@ pub(super) fn package_referenced_names(
 ) -> crate::hasher::HashSet<String> {
     fn walk_expr(e: &Expression, out: &mut crate::hasher::HashSet<String>) {
         match &e.kind {
-            ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
+            ExprKind::Ident(__b0) => { let h = &**__b0; 
                 for seg in &h.path {
                     out.insert(seg.name.name.clone());
                     for sel in &seg.selects {
@@ -518,7 +518,7 @@ pub(super) fn package_referenced_names(
                     walk_expr(a, out);
                 }
             }
-            ExprKind::SystemCall(__b2) => {let (args) = (&__b2.args); 
+            ExprKind::SystemCall(__b2) => {let args = &__b2.args; 
                 for a in args {
                     walk_expr(a, out);
                 }
@@ -527,7 +527,7 @@ pub(super) fn package_referenced_names(
                 walk_expr(expr, out);
                 walk_expr(index, out);
             }
-            ExprKind::MemberAccess(__b3) => { let (expr) = (&__b3.expr); walk_expr(expr, out) },
+            ExprKind::MemberAccess(__b3) => { let expr = &__b3.expr; walk_expr(expr, out) },
             _ => {}
         }
     }

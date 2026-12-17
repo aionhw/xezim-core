@@ -3954,10 +3954,10 @@ fn parse_and_elaborate(
             // table. Defer the expression to typed elaboration (§6.18, §26.3)
             // before an unknown operand becomes a literal typedef bound.
             fn early_integer(expr: &ast::expr::Expression, table: &PTable) -> Option<i64> {
-                use ast::expr::{ExprKind, MemberAccessData};
+                use ast::expr::ExprKind;
                 let mut bound = true;
                 elaborate::for_each_sub_expr(expr, &mut |node| match &node.kind {
-                    ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
+                    ExprKind::Ident(__b0) => { let h = &**__b0; 
                         bound &= h.root.is_none()
                             && matches!(h.path.as_slice(), [seg]
                                 if seg.selects.is_empty() && table.contains_key(&seg.name.name));

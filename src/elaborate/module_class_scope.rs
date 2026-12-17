@@ -97,7 +97,7 @@ pub(super) fn spec_args_text(
 
 fn receiver_text(e: &Expression) -> Option<String> {
     match &e.kind {
-        ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.iter().all(|p| p.selects.is_empty()) => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.iter().all(|p| p.selects.is_empty()) => { let h = &**__b0; 
             Some(
                 h.path
                     .iter()

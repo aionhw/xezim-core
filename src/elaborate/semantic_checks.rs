@@ -173,7 +173,7 @@ pub(super) fn validate_enum_assignments(elab: &ElaboratedModule) -> Result<(), S
         elab: &ElaboratedModule,
         scopes: &[Scope],
     ) -> Result<(), String> {
-        if let ExprKind::Ident(__b0) = &lvalue.kind { let (h) = (&**__b0); 
+        if let ExprKind::Ident(__b0) = &lvalue.kind { let h = &**__b0; 
             if h.path.len() == 1 {
                 let name = &h.path[0].name.name;
                 let tname = match scopes.iter().rev().find_map(|scope| scope.get(name)) {
@@ -349,7 +349,7 @@ pub(super) fn validate_ref_arg_lvalues(elab: &ElaboratedModule) -> Result<(), St
                 && !elab.signals.contains_key(name)
         };
         match &func.kind {
-            ExprKind::Ident(__b0) if (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let (h) = (&**__b0); 
+            ExprKind::Ident(__b0) if (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b0; 
                 let first = h.path.first()?.name.name.as_str();
                 if h.path.len() == 1 {
                     if let Some(pkg) = package {
@@ -728,7 +728,7 @@ pub(super) fn validate_modport_writes_at_ast(
     ) -> Result<(), String> {
         match &lv.kind {
             ExprKind::MemberAccess(__b3) => {let (expr, member) = (&__b3.expr, &__b3.member); 
-                if let ExprKind::Ident(__b1) = &expr.kind { let (h) = (&**__b1); 
+                if let ExprKind::Ident(__b1) = &expr.kind { let h = &**__b1; 
                     if h.path.len() == 1 {
                         check_member(
                             &h.path[0].name.name,
@@ -742,7 +742,7 @@ pub(super) fn validate_modport_writes_at_ast(
                 }
                 walk_expr(expr, port_views, mod_name, context)
             }
-            ExprKind::Ident(__b1) if (&**__b1).path.len() >= 2 => { let (h) = (&**__b1); 
+            ExprKind::Ident(__b1) if (&**__b1).path.len() >= 2 => { let h = &**__b1; 
                 check_member(
                     &h.path[0].name.name,
                     &h.path[1].name.name,
@@ -782,7 +782,7 @@ pub(super) fn validate_modport_writes_at_ast(
     ) -> Result<(), String> {
         match &e.kind {
             ExprKind::MemberAccess(__b5) => {let (expr, member) = (&__b5.expr, &__b5.member); 
-                if let ExprKind::Ident(__b2) = &expr.kind { let (h) = (&**__b2); 
+                if let ExprKind::Ident(__b2) = &expr.kind { let h = &**__b2; 
                     if h.path.len() == 1 {
                         check_member(
                             &h.path[0].name.name,
@@ -796,7 +796,7 @@ pub(super) fn validate_modport_writes_at_ast(
                 }
                 walk_expr(expr, port_views, mod_name, context)
             }
-            ExprKind::Ident(__b2) => { let (h) = (&**__b2); 
+            ExprKind::Ident(__b2) => { let h = &**__b2; 
                 if h.path.len() >= 2 {
                     check_member(
                         &h.path[0].name.name,
@@ -844,7 +844,7 @@ pub(super) fn validate_modport_writes_at_ast(
                 args.iter()
                     .try_for_each(|x| walk_expr(x, port_views, mod_name, context))
             }
-            ExprKind::SystemCall(__b8) => { let (args) = (&__b8.args); args
+            ExprKind::SystemCall(__b8) => { let args = &__b8.args; args
                 .iter()
                 .try_for_each(|x| walk_expr(x, port_views, mod_name, context)) },
             ExprKind::Inside(__b9) => {let (expr, ranges) = (&__b9.expr, &__b9.ranges); 
@@ -1028,7 +1028,7 @@ fn validate_modport_writes(elab: &ElaboratedModule) -> Result<(), String> {
 
     fn check_lvalue(lv: &Expression, elab: &ElaboratedModule, context: &str) -> Result<(), String> {
         if let ExprKind::MemberAccess(__b11) = &lv.kind {let (expr, member) = (&__b11.expr, &__b11.member); 
-            if let ExprKind::Ident(__b3) = &expr.kind { let (h) = (&**__b3); 
+            if let ExprKind::Ident(__b3) = &expr.kind { let h = &**__b3; 
                 let base = h.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
                 if let Some(view) = elab.modport_views.get(base) {
                     if let Some(dir) = view.get(member.name.as_str()) {
@@ -1201,12 +1201,12 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                 walk_expr(func, elab)?;
                 args.iter().try_for_each(|x| walk_expr(x, elab))
             }
-            ExprKind::SystemCall(__b15) => { let (args) = (&__b15.args); args.iter().try_for_each(|x| walk_expr(x, elab)) },
+            ExprKind::SystemCall(__b15) => { let args = &__b15.args; args.iter().try_for_each(|x| walk_expr(x, elab)) },
             ExprKind::Inside(__b16) => {let (expr, ranges) = (&__b16.expr, &__b16.ranges); 
                 walk_expr(expr, elab)?;
                 ranges.iter().try_for_each(|x| walk_expr(x, elab))
             }
-            ExprKind::MemberAccess(__b17) => { let (expr) = (&__b17.expr); walk_expr(expr, elab) },
+            ExprKind::MemberAccess(__b17) => { let expr = &__b17.expr; walk_expr(expr, elab) },
             ExprKind::Index { expr, index } => {
                 walk_expr(expr, elab)?;
                 walk_expr(index, elab)
@@ -1322,7 +1322,7 @@ fn process_keyword(k: crate::ast::decl::AlwaysKind) -> &'static str {
 // there. (A plain `always` / `always_ff` may carry one.)
 fn walk_expr_forbid_markers(e: &crate::ast::expr::Expression) -> bool {
     match &e.kind {
-        ExprKind::SystemCall(__b18) => {let (name) = (&__b18.name); 
+        ExprKind::SystemCall(__b18) => {let name = &__b18.name; 
             name == "$__xz_intra_delay"
                 || name == "$__xz_intra_ev"
                 || name == "$__xz_intra_evl"
@@ -1358,7 +1358,7 @@ fn walk_expr_forbid_markers(e: &crate::ast::expr::Expression) -> bool {
         ExprKind::Call(__b21) => {let (func, args) = (&__b21.func, &__b21.args); 
             walk_expr_forbid_markers(func) || args.iter().any(walk_expr_forbid_markers)
         }
-        ExprKind::MemberAccess(__b22) => { let (expr) = (&__b22.expr); walk_expr_forbid_markers(expr) },
+        ExprKind::MemberAccess(__b22) => { let expr = &__b22.expr; walk_expr_forbid_markers(expr) },
         ExprKind::Inside(__b23) => {let (expr, ranges) = (&__b23.expr, &__b23.ranges); 
             walk_expr_forbid_markers(expr) || ranges.iter().any(walk_expr_forbid_markers)
         }
@@ -1374,7 +1374,7 @@ fn walk_expr_forbid_markers(e: &crate::ast::expr::Expression) -> bool {
             }
         }),
         ExprKind::TypedPattern { pattern, .. } => walk_expr_forbid_markers(pattern),
-        ExprKind::StreamOp(__b24) => { let (exprs) = (&__b24.exprs); exprs.iter().any(walk_expr_forbid_markers) },
+        ExprKind::StreamOp(__b24) => { let exprs = &__b24.exprs; exprs.iter().any(walk_expr_forbid_markers) },
         _ => false,
     }
 }
@@ -1525,7 +1525,7 @@ pub(super) fn validate_process_controls(elab: &ElaboratedModule) -> Result<(), S
                 // has a live sensitivity. Treat any call as a read.
                 expr_reads_ident(func) || args.iter().any(expr_reads_ident) || true
             }
-            ExprKind::MemberAccess(__b28) => { let (expr) = (&__b28.expr); expr_reads_ident(expr) },
+            ExprKind::MemberAccess(__b28) => { let expr = &__b28.expr; expr_reads_ident(expr) },
             ExprKind::Inside(__b29) => {let (expr, ranges) = (&__b29.expr, &__b29.ranges); 
                 expr_reads_ident(expr) || ranges.iter().any(expr_reads_ident)
             }
@@ -1539,8 +1539,8 @@ pub(super) fn validate_process_controls(elab: &ElaboratedModule) -> Result<(), S
                 }
             }),
             ExprKind::TypedPattern { pattern, .. } => expr_reads_ident(pattern),
-            ExprKind::StreamOp(__b30) => { let (exprs) = (&__b30.exprs); exprs.iter().any(expr_reads_ident) },
-            ExprKind::SystemCall(__b31) => { let (args) = (&__b31.args); args.iter().any(expr_reads_ident) },
+            ExprKind::StreamOp(__b30) => { let exprs = &__b30.exprs; exprs.iter().any(expr_reads_ident) },
+            ExprKind::SystemCall(__b31) => { let args = &__b31.args; args.iter().any(expr_reads_ident) },
             _ => false,
         }
     }

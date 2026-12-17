@@ -513,10 +513,10 @@ fn subst_expr(e: &mut Expression, vmap: &HashMap<String, Expression>) {
             subst_expr(else_expr, vmap);
         }
         ExprKind::Paren(x) => subst_expr(x, vmap),
-        ExprKind::SystemCall(__b0) => {let (args) = (&mut __b0.args); 
+        ExprKind::SystemCall(__b0) => {let args = &mut __b0.args; 
             args.iter_mut().for_each(|a| subst_expr(a, vmap))
          },
-            ExprKind::Call(__b1) => {let (args) = (&mut __b1.args); 
+            ExprKind::Call(__b1) => {let args = &mut __b1.args; 
             args.iter_mut().for_each(|a| subst_expr(a, vmap))
          }
         _ => {}
@@ -1640,7 +1640,7 @@ fn ident_expr(name: String, span: crate::ast::Span) -> Expression {
 /// The names of a `A::B` chain of plain identifiers.
 fn scope_chain(e: &Expression) -> Option<Vec<String>> {
     match &e.kind {
-        ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b0; 
             Some(h.path.iter().map(|s| s.name.name.clone()).collect())
         }
         ExprKind::MemberAccess(__b2) => {let (expr, member) = (&__b2.expr, &__b2.member); 
@@ -1656,7 +1656,7 @@ fn plain_ident(e: &Expression) -> Option<&str> {
     match &e.kind {
         ExprKind::Ident(__b1)
             if (&**__b1).root.is_none() && (&**__b1).path.len() == 1 && (&**__b1).path[0].selects.is_empty() =>
-        { let (h) = (&**__b1); 
+        { let h = &**__b1; 
             Some(h.path[0].name.name.as_str())
         }
         _ => None,
@@ -2505,7 +2505,7 @@ impl Rw<'_> {
                 }
                 self.expr(expr);
             }
-            ExprKind::Ident(__b2) => { let (mut h) = (&mut **__b2); 
+            ExprKind::Ident(__b2) => { let h = &mut **__b2; 
                 if h.root.is_none() && h.path.len() > 1 {
                     let n = &h.path[0].name.name;
                     if self.info.hiding.contains(n)
@@ -2666,7 +2666,7 @@ impl Rw<'_> {
                     && !self.value_shadowed(n)
                 {
                     let bound = self.external_type_binding(n);
-                    if let ExprKind::Ident(__b0) = &mut target.kind { let (mut h) = (&mut **__b0); 
+                    if let ExprKind::Ident(__b0) = &mut target.kind { let h = &mut **__b0; 
                         h.bound = bound;
                     }
                 }
@@ -2679,7 +2679,7 @@ impl Rw<'_> {
                     *name = "$__xz_type_cast".to_string();
                 }
             }
-            ExprKind::NamedArg(__b7) => { let (expr) = (&mut __b7.expr); self.opt_box(expr) },
+            ExprKind::NamedArg(__b7) => { let expr = &mut __b7.expr; self.opt_box(expr) },
             ExprKind::Inside(__b8) => {let (expr, ranges) = (&mut __b8.expr, &mut __b8.ranges); 
                 self.expr(expr);
                 ranges.iter_mut().for_each(|r| self.expr(r));
@@ -2746,7 +2746,7 @@ impl Rw<'_> {
                 self.opt_box(slice_size);
                 exprs.iter_mut().for_each(|x| self.expr(x));
             }
-            ExprKind::Tagged(__b13) => { let (inner) = (&mut __b13.inner); self.opt_box(inner) },
+            ExprKind::Tagged(__b13) => { let inner = &mut __b13.inner; self.opt_box(inner) },
             ExprKind::SvaClocked(__b14) => {let (events, body) = (&mut __b14.events, &mut __b14.body); 
                 for event in events {
                     self.expr(&mut event.expr);
@@ -4200,7 +4200,7 @@ endmodule
                         };
                         let ExprKind::SystemCall(__b16) = &right.kind else {
                             panic!("expected a type query");
-                        };let (args) = (&__b16.args); 
+                        };let args = &__b16.args; 
                         assert_eq!(plain_ident(&args[0]), Some("copper::word_t"));
                         declarations(&g.items, out);
                     }

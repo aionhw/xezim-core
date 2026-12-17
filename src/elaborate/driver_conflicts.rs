@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn simple_lhs_name(expr: &Expression) -> Option<String> {
     match &expr.kind {
-        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() => { let (hier) = (&**__b0); 
+        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() => { let hier = &**__b0; 
             Some(hier.path[0].name.name.clone())
         }
         ExprKind::Paren(inner) => simple_lhs_name(inner),

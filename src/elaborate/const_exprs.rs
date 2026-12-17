@@ -28,7 +28,7 @@ pub(super) fn expr_has_call(expr: &Expression) -> bool {
                     | "$unpacked_dimensions"
                     | "$increment"
             ) =>
-        {let (name, args) = (&__b1.name, &__b1.args); 
+        {let (_name, args) = (&__b1.name, &__b1.args); 
             !args
                 .first()
                 .is_some_and(|a| array_query_operand_is_type(a) || is_decl_shape_operand(a))
@@ -49,7 +49,7 @@ pub(super) fn expr_has_call(expr: &Expression) -> bool {
             expr_has_call(expr) || expr_has_call(left) || expr_has_call(right)
         }
         ExprKind::Index { expr, index } => expr_has_call(expr) || expr_has_call(index),
-        ExprKind::MemberAccess(__b3) => { let (expr) = (&__b3.expr); expr_has_call(expr) },
+        ExprKind::MemberAccess(__b3) => { let expr = &__b3.expr; expr_has_call(expr) },
         ExprKind::Concatenation(items) => items.iter().any(expr_has_call),
         ExprKind::Replication(__b4) => {let (count, exprs) = (&__b4.count, &__b4.exprs); 
             expr_has_call(count) || exprs.iter().any(expr_has_call)
@@ -69,12 +69,12 @@ fn array_query_operand_is_type(arg: &Expression) -> bool {
     while let ExprKind::SystemCall(__b5) = &arg.kind
         && __b5.name == "$__xz_type_op"
         && let Some(inner) = __b5.args.first()
-    {let (name, args) = (&__b5.name, &__b5.args); 
+    {let (_name, _args) = (&__b5.name, &__b5.args); 
         arg = inner;
     }
     let name = match &arg.kind {
         ExprKind::TypeLiteral(_) => return true,
-        ExprKind::Ident(__b0) => { let (h) = (&**__b0); match h.path.last() {
+        ExprKind::Ident(__b0) => { let h = &**__b0; match h.path.last() {
             Some(seg) if seg.selects.is_empty() => seg.name.name.as_str(),
             _ => return false,
         } },
@@ -116,7 +116,7 @@ pub(super) fn const_value_literal(v: &Value, span: Span) -> Option<Expression> {
 pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bool {
     match &expr.kind {
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
-        ExprKind::Ident(__b1) => { let (hier) = (&**__b1); 
+        ExprKind::Ident(__b1) => { let hier = &**__b1; 
             // §11.2.1: a select on a constant is constant only when its index
             // is too. Rewritten generate conditions store indices directly on
             // path segments instead of passing through the Index arm below.
@@ -210,22 +210,22 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
             ) && __b9.args
                 .first()
                 .is_some_and(|a| array_query_operand_is_type(a) || is_decl_shape_operand(a)) =>
-        {let (name, args) = (&__b9.name, &__b9.args); 
+        {let (_name, args) = (&__b9.name, &__b9.args); 
             args[1..].iter().all(|a| is_const_expr(a, params))
         }
         // §6.23: `type(expr_or_type)` is always a constant expression.
-        ExprKind::SystemCall(__b10) if __b10.name == "$__xz_type_op" => { let (name) = (&__b10.name); true },
+        ExprKind::SystemCall(__b10) if __b10.name == "$__xz_type_op" => { let _name = &__b10.name; true },
         // §6.24.1: a cast to a type (`int'(e)`, `T'(e)`, `pkg::T'(e)`) is
         // constant when its operand is; the target is a type, not a value.
         ExprKind::SystemCall(__b11)
             if (__b11.name == "$__xz_type_cast" || __b11.name == "$__xz_named_cast")
                 && __b11.args.len() == 2
                 && cast_target_is_type(&__b11.args[0]) =>
-        {let (name, args) = (&__b11.name, &__b11.args); 
+        {let (_name, args) = (&__b11.name, &__b11.args); 
             is_const_expr(&args[1], params)
         }
         // System constant functions used in generate conditions ($bits, $clog2…).
-        ExprKind::SystemCall(__b12) => { let (args) = (&__b12.args); args.iter().all(|a| is_const_expr(a, params)) },
+        ExprKind::SystemCall(__b12) => { let args = &__b12.args; args.iter().all(|a| is_const_expr(a, params)) },
         _ => false, // Calls (new()) etc. are not constant
     }
 }
@@ -235,11 +235,11 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
 fn cast_target_is_type(target: &Expression) -> bool {
     let name = match &target.kind {
         ExprKind::TypeLiteral(_) => return true,
-        ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 && (&**__b2).path[0].selects.is_empty() => { let (h) = (&**__b2); 
+        ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 && (&**__b2).path[0].selects.is_empty() => { let h = &**__b2; 
             h.path[0].name.name.clone()
         }
         ExprKind::MemberAccess(__b13) => { let (expr, member) = (&__b13.expr, &__b13.member); match &expr.kind {
-            ExprKind::Ident(__b3) if (&**__b3).path.len() == 1 && (&**__b3).path[0].selects.is_empty() => { let (h) = (&**__b3); 
+            ExprKind::Ident(__b3) if (&**__b3).path.len() == 1 && (&**__b3).path[0].selects.is_empty() => { let h = &**__b3; 
                 format!("{}::{}", h.path[0].name.name, member.name)
             }
             _ => return false,

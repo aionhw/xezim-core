@@ -17,14 +17,14 @@ pub(super) enum BodySource {
 /// concat elements) — the name whose signal the write ultimately lands on.
 fn lvalue_base_names(e: &Expression, out: &mut std::collections::HashSet<String>) {
     match &e.kind {
-        ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) => { let h = &**__b0; 
             if let Some(seg) = h.path.first() {
                 out.insert(seg.name.name.clone());
             }
         }
         ExprKind::Index { expr, .. } => { lvalue_base_names(expr, out) },
-            ExprKind::RangeSelect(__b0) => { let (expr) = (&__b0.expr); lvalue_base_names(expr, out) },
-            ExprKind::MemberAccess(__b1) => { let (expr) = (&__b1.expr); lvalue_base_names(expr, out) },
+            ExprKind::RangeSelect(__b0) => { let expr = &__b0.expr; lvalue_base_names(expr, out) },
+            ExprKind::MemberAccess(__b1) => { let expr = &__b1.expr; lvalue_base_names(expr, out) },
             ExprKind::Paren(expr) => { lvalue_base_names(expr, out) },
         ExprKind::Concatenation(parts) => {
             for p in parts {
@@ -1417,16 +1417,16 @@ fn prepare_body_operands(items: &[ModuleItem], sampled: &mut std::collections::H
     }
     let mut expr = |e: &Expression| {
         for_each_sub_expr(e, &mut |x| match &x.kind {
-            ExprKind::Number(__b1) => { let (n) = (&**__b1); fill(n) },
+            ExprKind::Number(__b1) => { let n = &**__b1; fill(n) },
             ExprKind::SystemCall(__b2)
                 if matches!(__b2.name.as_str(), "$past" | "$rose" | "$fell" | "$stable" | "$changed" | "$sampled") =>
-            {let (name, args) = (&__b2.name, &__b2.args); 
+            {let (_name, args) = (&__b2.name, &__b2.args); 
                 if let Some(operand) = args.first() {
                     for_each_sub_expr(operand, &mut |e| {
                         if let ExprKind::Ident(__b0) = &e.kind
                             && (&**__b0).root.is_none()
                             && let Some(seg) = (&**__b0).path.first()
-                        { let (h) = (&**__b0); 
+                        { let _h = &**__b0; 
                             sampled.insert(seg.name.name.clone());
                         }
                     });

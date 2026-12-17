@@ -246,7 +246,7 @@ pub(super) fn port_actual_is_simple(
     let konst = |x: &Expression| is_const_expr(x, params) || is_const_expr(x, global);
     match &e.kind {
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
-        ExprKind::Ident(__b0) => { let (h) = (&**__b0); h.path.iter().all(|seg| {
+        ExprKind::Ident(__b0) => { let h = &**__b0; h.path.iter().all(|seg| {
             seg.selects.iter().all(|sel| match &sel.kind {
                 ExprKind::Range(l, r) => konst(l) && konst(r),
                 _ => konst(sel),
@@ -257,7 +257,7 @@ pub(super) fn port_actual_is_simple(
             port_actual_is_simple(expr, params, global) && konst(index)
         }
         ExprKind::RangeSelect(__b0) => { let (expr, left, right) = (&__b0.expr, &__b0.left, &__b0.right); port_actual_is_simple(expr, params, global) && konst(left) && konst(right) },
-        ExprKind::MemberAccess(__b1) => { let (expr) = (&__b1.expr); port_actual_is_simple(expr, params, global) },
+        ExprKind::MemberAccess(__b1) => { let expr = &__b1.expr; port_actual_is_simple(expr, params, global) },
         ExprKind::Concatenation(parts) => parts
             .iter()
             .all(|p| port_actual_is_simple(p, params, global)),
@@ -298,7 +298,7 @@ pub(super) fn simple_actual_signedness(
          } = &**__b3 else { unreachable!() }; Some(*signed || (size.is_none() && matches!(base, NumberBase::Decimal))) },
         ExprKind::Number(__nb) if matches!(&**__nb, NumberLiteral::UnbasedUnsized(_)) => Some(false),
         ExprKind::StringLiteral(_) => Some(false),
-        ExprKind::Ident(__b1) => { let (h) = (&**__b1); 
+        ExprKind::Ident(__b1) => { let h = &**__b1; 
             if let Some(name) = whole_net_ident_name(e) {
                 return lookup(&name).or_else(|| match h.path.as_slice() {
                     [pkg, member] if elab.packages.contains(&pkg.name.name) => {
@@ -357,7 +357,7 @@ pub(super) fn simple_actual_signedness(
                 || elab.arrays_nd.contains_key(&base);
             (!unpacked && elab.signals.contains_key(base.as_str())).then_some(false)
          },
-            ExprKind::RangeSelect(__b4) => {let (expr) = (&__b4.expr); 
+            ExprKind::RangeSelect(__b4) => {let expr = &__b4.expr; 
             // A bit- or part-select of a packed vector is unsigned however many
             // packed dimensions it goes through (§11.8.1): `a[1][3:1]` on
             // `logic [3:0][5:0][7:0] a` is a select of a select of `a`.
@@ -397,7 +397,7 @@ pub(super) fn simple_actual_signedness(
                 if (&**__b2).path.len() == 1
                     && (&**__b2).path[0].selects.is_empty()
                     && elab.packages.contains(&(&**__b2).path[0].name.name) =>
-            { let (bh) = (&**__b2); 
+            { let bh = &**__b2; 
                 lookup(&format!("{}::{}", bh.path[0].name.name, member.name))
             }
             _ => None,
@@ -444,7 +444,7 @@ pub(super) fn declared_select_signedness(
                 steps.push(Step::Index);
                 Some(root)
             }
-            ExprKind::Ident(__b3) => { let (h) = (&**__b3); 
+            ExprKind::Ident(__b3) => { let h = &**__b3; 
                 // The root is the longest leading run of segments that names a
                 // declared variable; only its last segment may carry selects,
                 // and the segments after it are members.
@@ -579,9 +579,9 @@ pub(super) fn port_actual_may_carry_xz(
             if matches!(&**__b10, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer {  value, ..  } = &**__b10 else { unreachable!() }; 
             value.contains(['x', 'X', 'z', 'Z', '?'])
         }
-        ExprKind::Number(__b4) if matches!(&**__b4, NumberLiteral::UnbasedUnsized(c))  => { let NumberLiteral::UnbasedUnsized(c) = &**__b4 else { unreachable!() }; !matches!(c, '0' | '1') },
+        ExprKind::Number(__b4) if matches!(&**__b4, NumberLiteral::UnbasedUnsized(_c))  => { let NumberLiteral::UnbasedUnsized(c) = &**__b4 else { unreachable!() }; !matches!(c, '0' | '1') },
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => false,
-        ExprKind::Ident(__b5) => { let (h) = (&**__b5); 
+        ExprKind::Ident(__b5) => { let h = &**__b5; 
             if h.path.is_empty() {
                 return true;
             }
@@ -597,12 +597,12 @@ pub(super) fn port_actual_may_carry_xz(
             port_actual_param(h, params, elab).is_none_or(Value::has_xz)
         }
         ExprKind::Index { expr, .. } => { port_actual_may_carry_xz(expr, elab, params) },
-            ExprKind::RangeSelect(__b11) => { let (expr) = (&__b11.expr); port_actual_may_carry_xz(expr, elab, params) },
-            ExprKind::MemberAccess(__b12) => { let (expr) = (&__b12.expr); port_actual_may_carry_xz(expr, elab, params) },
+            ExprKind::RangeSelect(__b11) => { let expr = &__b11.expr; port_actual_may_carry_xz(expr, elab, params) },
+            ExprKind::MemberAccess(__b12) => { let expr = &__b12.expr; port_actual_may_carry_xz(expr, elab, params) },
         ExprKind::Concatenation(parts) => { parts
             .iter()
             .any(|p| port_actual_may_carry_xz(p, elab, params)) },
-            ExprKind::Replication(__b13) => { let (parts) = (&__b13.exprs); parts
+            ExprKind::Replication(__b13) => { let parts = &__b13.exprs; parts
             .iter()
             .any(|p| port_actual_may_carry_xz(p, elab, params)) },
         _ => true,

@@ -186,7 +186,7 @@ pub fn member_access_chain_as_scopes(
             }
             crate::ast::expr::ExprKind::Ident(__b0)
                 if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() =>
-            { let (h) = (&**__b0); 
+            { let h = &**__b0; 
                 links.push(h.path[0].name.clone());
                 links.reverse();
                 let leaf = links.pop()?;

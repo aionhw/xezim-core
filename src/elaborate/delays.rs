@@ -351,7 +351,7 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
     match &mut e.kind {
         // VALUE-position time literal: absolute seconds, scaled to the
         // scope's unit rounded at its precision (§5.8).
-        ExprKind::Number(__b0) if matches!(&**__b0, NumberLiteral::Time(secs))  => { let NumberLiteral::Time(secs) = &mut **__b0 else { unreachable!() }; 
+        ExprKind::Number(__b0) if matches!(&**__b0, NumberLiteral::Time(_secs))  => { let NumberLiteral::Time(secs) = &mut **__b0 else { unreachable!() }; 
             e.kind = ExprKind::Number(Box::new(NumberLiteral::Real(time_literal_in_units(*secs, u, p))));
         }
         ExprKind::SystemCall(__b0) => {let (name, args) = (&mut __b0.name, &mut __b0.args); 
@@ -382,7 +382,7 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
         }
         ExprKind::Unary { operand: x, .. } => { ex(x) },
             ExprKind::Paren(x) => { ex(x) },
-            ExprKind::MemberAccess(__b1) => { let (x) = (&mut __b1.expr); ex(x) },
+            ExprKind::MemberAccess(__b1) => { let x = &mut __b1.expr; ex(x) },
             ExprKind::Matches { expr: x, .. } => { ex(x) },
             ExprKind::ShallowCopy { source: x } => { ex(x) },
             ExprKind::TypedPattern { pattern: x, .. } => { ex(x) },
@@ -437,7 +437,7 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
             ex(expr);
             ex(filter);
         }
-        ExprKind::RandomizeWith(__b8) => { let (call) = (&mut __b8.call); ex(call) },
+        ExprKind::RandomizeWith(__b8) => { let call = &mut __b8.call; ex(call) },
         ExprKind::StreamOp(__b9) => {let (slice_size, exprs) = (&mut __b9.slice_size, &mut __b9.exprs); 
             if let Some(s) = slice_size.as_mut() {
                 ex(s);
@@ -964,7 +964,7 @@ fn rewrite_delay_expr(d: &mut Expression, unit_s: f64, prec_s: f64, tick_s: f64)
         // whatever the scope's own unit and precision (#615).
         ExprKind::Ident(__b1)
             if (&**__b1).path.len() == 1 && (&**__b1).path[0].name.name == crate::ast::decl::CLOCKING_ONE_STEP =>
-        { let (h) = (&**__b1); 
+        { let _h = &**__b1; 
             // The runtime rounds a delay to the running scope's precision;
             // a step is exempt, so it stays a marker the simulator reads as
             // one unrounded tick.
@@ -976,7 +976,7 @@ fn rewrite_delay_expr(d: &mut Expression, unit_s: f64, prec_s: f64, tick_s: f64)
                 d.span,
             );
         }
-        ExprKind::Number(__b2) if matches!(&**__b2, NumberLiteral::Time(s))  => { let NumberLiteral::Time(s) = &**__b2 else { unreachable!() }; 
+        ExprKind::Number(__b2) if matches!(&**__b2, NumberLiteral::Time(_s))  => { let NumberLiteral::Time(s) = &**__b2 else { unreachable!() }; 
             // Absolute time literal → ticks, on the precision grid.
             let ticks = quant(scale_pow10(*s, -p));
             *d = Expression::new(ExprKind::Number(Box::new(NumberLiteral::Real(ticks))), d.span);
@@ -985,7 +985,7 @@ fn rewrite_delay_expr(d: &mut Expression, unit_s: f64, prec_s: f64, tick_s: f64)
         // can move (an integer count of timeunits is always on it): fold
         // and quantize now. Integer and non-constant delays keep the
         // multiply-by-scale form (+ runtime quantization).
-        ExprKind::Number(__b3) if matches!(&**__b3, NumberLiteral::Real(r))  => { let NumberLiteral::Real(r) = &**__b3 else { unreachable!() }; 
+        ExprKind::Number(__b3) if matches!(&**__b3, NumberLiteral::Real(_r))  => { let NumberLiteral::Real(r) = &**__b3 else { unreachable!() }; 
             let ticks = quant(scale_pow10(*r, u - p));
             *d = Expression::new(ExprKind::Number(Box::new(NumberLiteral::Real(ticks))), d.span);
         }

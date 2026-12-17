@@ -694,7 +694,7 @@ fn implicit_net_uses<'i>(items: &'i [ModuleItem], out: &mut Vec<(&'i str, Span)>
                     && (&**__b0).path.len() == 1
                     && (&**__b0).path[0].selects.is_empty()
                     && !(&**__b0).path[0].name.name.contains("::") =>
-            { let (h) = (&**__b0); 
+            { let h = &**__b0; 
                 out.push((h.path[0].name.name.as_str(), h.path[0].name.span))
             }
             ExprKind::Concatenation(parts) => parts.iter().for_each(|p| bare(p, out)),

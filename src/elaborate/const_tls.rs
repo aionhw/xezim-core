@@ -398,7 +398,7 @@ fn const_struct_select_root(expr: &Expression) -> Option<(String, String)> {
     match &expr.kind {
         ExprKind::Paren(inner) => const_struct_select_root(inner),
         ExprKind::Index { expr, .. } => const_struct_select_root(expr),
-        ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) => { let h = &**__b0; 
             let root = h.path.first()?.name.name.clone();
             let prefix = h.path[1..]
                 .iter()
@@ -427,7 +427,7 @@ pub(super) fn const_struct_field_in_base(base: &Expression, member: &str) -> Opt
     if let ExprKind::Ident(__b0) = &base.kind
         && (&**__b0).path.len() == 1
         && (&**__b0).path[0].selects.is_empty()
-    { let (h) = (&**__b0); 
+    { let h = &**__b0; 
         return STRUCT_FIELDS_TLS.with(|c| {
             c.borrow().get(&h.path[0].name.name).and_then(|fields| {
                 fields
@@ -1201,7 +1201,7 @@ pub(super) fn prebind_bits_from_declared_types(
         ExprKind::Paren(inner) => {
             **inner = rb!(inner);
         }
-        ExprKind::SystemCall(__b6) => {let (args) = (&mut __b6.args); 
+        ExprKind::SystemCall(__b6) => {let args = &mut __b6.args; 
             for a in args.iter_mut() {
                 *a = rb!(a);
             }
@@ -1293,7 +1293,7 @@ fn member_path_type(
 /// must confirm the base actually names a signal before trusting the result.
 fn flatten_member_chain(e: &Expression) -> Option<(String, Vec<String>)> {
     match &e.kind {
-        ExprKind::Ident(__b1) => { let (h) = (&**__b1); Some((h.path.last()?.name.name.clone(), Vec::new())) },
+        ExprKind::Ident(__b1) => { let h = &**__b1; Some((h.path.last()?.name.name.clone(), Vec::new())) },
         ExprKind::MemberAccess(__b8) => {let (expr, member) = (&__b8.expr, &__b8.member); 
             let (base, mut path) = flatten_member_chain(expr)?;
             path.push(member.name.clone());
@@ -1402,7 +1402,7 @@ pub(super) fn prebind_bits_of_signals(
         ExprKind::Paren(inner) => {
             **inner = rb!(inner);
         }
-        ExprKind::SystemCall(__b10) => {let (args) = (&mut __b10.args); 
+        ExprKind::SystemCall(__b10) => {let args = &mut __b10.args; 
             for a in args.iter_mut() {
                 *a = rb!(a);
             }
@@ -1488,8 +1488,8 @@ fn bits_of_signal_expr(
             let tname = match &cur.kind {
                 // `pkg::t` lowers to the same MemberAccess node as a struct
                 // member select.
-                ExprKind::MemberAccess(__b13) => { let (member) = (&__b13.member); Some(member.name.clone()) },
-                ExprKind::Ident(__b2) => { let (h) = (&**__b2); h.path.last().map(|sg| sg.name.name.clone()) },
+                ExprKind::MemberAccess(__b13) => { let member = &__b13.member; Some(member.name.clone()) },
+                ExprKind::Ident(__b2) => { let h = &**__b2; h.path.last().map(|sg| sg.name.name.clone()) },
                 _ => None,
             };
             if let Some(tname) = tname {

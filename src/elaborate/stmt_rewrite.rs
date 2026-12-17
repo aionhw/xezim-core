@@ -851,7 +851,7 @@ pub(super) fn rewrite_stmt(
                     cat2(prefix, &name.name)
                 } else if let Some(k) = target.as_deref().and_then(|t| match &t.kind {
                     // The parser's name of a one-name target (§15.5.1).
-                    ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].name.name == name.name => { let (h) = (&**__b0); 
+                    ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].name.name == name.name => { let h = &**__b0; 
                         gen_renamed(h.bound, &name.name, |_| true)
                     }
                     _ => None,

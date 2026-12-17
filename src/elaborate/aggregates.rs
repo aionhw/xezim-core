@@ -1349,7 +1349,7 @@ pub(super) fn pack_struct_const_value_with_outer(
             && (&**__b0).path.len() == 1
             && (&**__b0).path[0].selects.is_empty()
             && is_member(&(&**__b0).path[0].name.name)
-        { let (h) = (&**__b0); 
+        { let h = &**__b0; 
             named.insert(h.path[0].name.name.clone(), v);
             continue;
         }
@@ -1363,7 +1363,7 @@ pub(super) fn pack_struct_const_value_with_outer(
             AssignmentPatternItem::Keyed(k, v) => {
                 if let ExprKind::Ident(__b1) = &k.kind
                     && let Some(last) = (&**__b1).path.last()
-                { let (h) = (&**__b1); 
+                { let _h = &**__b1; 
                     named.insert(last.name.name.clone(), v);
                 }
             }

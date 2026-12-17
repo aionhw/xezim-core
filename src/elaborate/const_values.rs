@@ -30,7 +30,7 @@ pub(super) fn eval_init_for_width(
     params: &dyn ParamLookup,
     width: u32,
 ) -> Value {
-    if let ExprKind::Number(__b0) = &expr.kind && matches!(&**__b0, NumberLiteral::UnbasedUnsized(c)) { let NumberLiteral::UnbasedUnsized(c) = &**__b0 else { unreachable!() }; 
+    if let ExprKind::Number(__b0) = &expr.kind && matches!(&**__b0, NumberLiteral::UnbasedUnsized(_c)) { let NumberLiteral::UnbasedUnsized(c) = &**__b0 else { unreachable!() }; 
         return match c {
             '0' => Value::zero(width),
             '1' => Value::ones(width),
@@ -243,7 +243,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         && let ExprKind::Ident(__b1) = &__b0.expr.kind
         && (&**__b1).path.len() == 1
         && (&**__b1).path[0].selects.is_empty()
-    { let (h) = (&**__b1); let (base, member) = (&__b0.expr, &__b0.member); 
+    { let h = &**__b1; let (_base, member) = (&__b0.expr, &__b0.member); 
         let name = &h.path[0].name.name;
         let dotted = format!("{}.{}", name, member.name);
         let doubledash = format!("{}::{}", name, member.name);
@@ -253,8 +253,8 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
     }
     let mut res = match &expr.kind {
         // §3.14.3: an elaborated `1step` delay is one tick.
-        ExprKind::SystemCall(__b1) if __b1.name == ONE_STEP_DELAY => { let (name) = (&__b1.name); Value::from_u64(1, 64) },
-        ExprKind::Number(__b0) => { let (num) = (&**__b0); 
+        ExprKind::SystemCall(__b1) if __b1.name == ONE_STEP_DELAY => { let _name = &__b1.name; Value::from_u64(1, 64) },
+        ExprKind::Number(__b0) => { let num = &**__b0; 
             match num {
                 NumberLiteral::Integer {
                     signed,
@@ -295,7 +295,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             }
         }
         ExprKind::StringLiteral(s) => Value::from_sv_string_literal(s),
-        ExprKind::Ident(__b1) => { let (hier) = (&**__b1); 
+        ExprKind::Ident(__b1) => { let hier = &**__b1; 
             // Multi-segment hierarchical ident: `pt.FIELD` (a struct parameter's
             // field, parsed as a path rather than MemberAccess). Slice the field
             // from the struct param via its registered layout. Field path joins
@@ -474,7 +474,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         }
         ExprKind::Dollar => Value::from_u64(u32::MAX as u64, 32),
         ExprKind::Paren(inner) => eval_const_expr_val_inner(inner, params, types),
-        ExprKind::SystemCall(__b2) if __b2.name == "$clog2" => {let (name, args) = (&__b2.name, &__b2.args); 
+        ExprKind::SystemCall(__b2) if __b2.name == "$clog2" => {let (_name, args) = (&__b2.name, &__b2.args); 
             if let Some(arg) = args.first() {
                 let v = eval_const_expr_val_inner(arg, params, types);
                 let mut result = Value::from_u64(u64::from(v.clog2_unsigned()), 32);
@@ -489,7 +489,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         // Value's width; sized literal → declared size; `'0`/`'1` → 1).
         // `$bits(<typedef_name>)` requires typedef threading and returns 0
         // here — the runtime path still resolves it.
-        ExprKind::SystemCall(__b3) if __b3.name == "$bits" => {let (name, args) = (&__b3.name, &__b3.args); 
+        ExprKind::SystemCall(__b3) if __b3.name == "$bits" => {let (_name, args) = (&__b3.name, &__b3.args); 
             let Some(arg) = args.first() else {
                 return Value::zero(32);
             };
@@ -499,7 +499,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     ExprKind::SystemCall(__b20)
                         if matches!(__b20.name.as_str(), "$unsigned" | "$signed" | "$__xz_type_op")
                             && __b20.args.len() == 1 =>
-                    {let (name, a2) = (&__b20.name, &__b20.args); 
+                    {let (_name, a2) = (&__b20.name, &__b20.args); 
                         inner = &a2[0];
                     }
                     ExprKind::Paren(p) => inner = p,
@@ -514,7 +514,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 {
                     decl_select_bits(inner, Some(params)).map_or(0, |b| b as u32)
                 }
-                ExprKind::Ident(__b2) => { let (hier) = (&**__b2); 
+                ExprKind::Ident(__b2) => { let hier = &**__b2; 
                     let n = hier.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
                     // §26.3: prefer the qualified `P::T` key — the bare name is
                     // one global slot a same-named typedef elsewhere can own.
@@ -578,7 +578,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     // typedefs also occupy one global bare-name table, so a
                     // same-named typedef in another package can own the bare
                     // key — answering from it reported the wrong type's width.
-                    let scoped = if let ExprKind::Ident(__b2) = &base.kind { let (h) = (&**__b2); 
+                    let scoped = if let ExprKind::Ident(__b2) = &base.kind { let h = &**__b2; 
                         h.path
                             .last()
                             .map(|s| format!("{}::{}", s.name.name, member.name))
@@ -600,11 +600,11 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 }
                 ExprKind::Number(__b24)
                     if matches!(&**__b24, NumberLiteral::Integer { size: Some(_), .. })  => { let NumberLiteral::Integer {  size: Some(s), ..  } = &**__b24 else { unreachable!() }; *s },
-                ExprKind::Number(__b3) if matches!(&**__b3, NumberLiteral::Integer { size: None, .. })  => { let (n) = (&**__b3); let NumberLiteral::Integer { size: None, .. } = &**__b3 else { unreachable!() }; 
+                ExprKind::Number(__b3) if matches!(&**__b3, NumberLiteral::Integer { size: None, .. })  => { let n = &**__b3; let NumberLiteral::Integer { size: None, .. } = &**__b3 else { unreachable!() }; 
                     number_literal_width(n)
                 }
                 ExprKind::Number(__b4) if matches!(&**__b4, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**__b4 else { unreachable!() }; 1 },
-                ExprKind::SystemCall(__b25) if is_cast_call(&__b25.name) => {let (cn) = (&__b25.name); 
+                ExprKind::SystemCall(__b25) if is_cast_call(&__b25.name) => {let _cn = &__b25.name; 
                     const_cast_bits(inner, params).unwrap_or(0)
                 }
                 // §20.6.2/§11.6.1: a concatenation, replication, operator,
@@ -656,8 +656,8 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     // The base must name a TYPE — a signal part-select keeps
                     // its ordinary meaning and is left to the arms above.
                     let tname = match &cur.kind {
-                        ExprKind::MemberAccess(__b30) => { let (member) = (&__b30.member); Some(member.name.clone()) },
-                        ExprKind::Ident(__b5) => { let (h) = (&**__b5); h.path.last().map(|sg| sg.name.name.clone()) },
+                        ExprKind::MemberAccess(__b30) => { let member = &__b30.member; Some(member.name.clone()) },
+                        ExprKind::Ident(__b5) => { let h = &**__b5; h.path.last().map(|sg| sg.name.name.clone()) },
                         _ => None,
                     };
                     let base_w = tname.filter(|_| ok).and_then(|n| {
@@ -690,7 +690,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         // §11.4.13: a tolerance range bound.
         ExprKind::SystemCall(__b4)
             if __b4.name == crate::ast::expr::TOLERANCE_BOUND_FN && __b4.args.len() == 3 =>
-        {let (name, args) = (&__b4.name, &__b4.args); 
+        {let (_name, args) = (&__b4.name, &__b4.args); 
             let a = eval_const_expr_val_inner(&args[0], params, types);
             let b = eval_const_expr_val_inner(&args[1], params, types);
             let mode = eval_const_expr_val_inner(&args[2], params, types)
@@ -753,7 +753,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             };
             Value::from_f64(result)
         }
-        ExprKind::SystemCall(__b7) if __b7.name == "$__xz_size_cast" && __b7.args.len() == 2 => {let (name, args) = (&__b7.name, &__b7.args); 
+        ExprKind::SystemCall(__b7) if __b7.name == "$__xz_size_cast" && __b7.args.len() == 2 => {let (_name, args) = (&__b7.name, &__b7.args); 
             let n = eval_const_expr_val_inner(&args[0], params, types)
                 .to_u64()
                 .unwrap_or(32)
@@ -767,18 +767,18 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 v.resize(n)
             }
         }
-        ExprKind::SystemCall(__b8) if __b8.name == "$__xz_named_cast" && __b8.args.len() == 2 => {let (name, args) = (&__b8.name, &__b8.args); 
+        ExprKind::SystemCall(__b8) if __b8.name == "$__xz_named_cast" && __b8.args.len() == 2 => {let (_name, args) = (&__b8.name, &__b8.args); 
             // §6.24.1: `id'(v)` where `id` resolves to a CONSTANT — a size
             // cast at that width (`localparam [AW-1:0] TOP = AW'(6);` read 0
             // because this intrinsic had no const arm at all).
             // A package-scoped target (`pkg::T'(v)`) prefers its qualified
             // `pkg::T` registration.
             let (nm, scoped) = match &args[0].kind {
-                ExprKind::Ident(__b6) if (&**__b6).path.len() == 1 => { let (h) = (&**__b6); 
+                ExprKind::Ident(__b6) if (&**__b6).path.len() == 1 => { let h = &**__b6; 
                     (Some(h.path[0].name.name.clone()), None)
                 }
                 ExprKind::MemberAccess(__b31) => { let (base, member) = (&__b31.expr, &__b31.member); match &base.kind {
-                    ExprKind::Ident(__b7) if (&**__b7).path.len() == 1 => { let (h) = (&**__b7); (
+                    ExprKind::Ident(__b7) if (&**__b7).path.len() == 1 => { let h = &**__b7; (
                         Some(member.name.clone()),
                         Some(format!("{}::{}", h.path[0].name.name, member.name)),
                     ) },
@@ -840,7 +840,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             }
             eval_const_expr_val_inner(&args[1], params, types)
         }
-        ExprKind::SystemCall(__b9) if __b9.name == "$__xz_type_cast" && __b9.args.len() == 2 => {let (name, args) = (&__b9.name, &__b9.args); 
+        ExprKind::SystemCall(__b9) if __b9.name == "$__xz_type_cast" && __b9.args.len() == 2 => {let (_name, args) = (&__b9.name, &__b9.args); 
             if let ExprKind::TypeLiteral(dt) = &args[0].kind {
                 if is_type_real(dt) {
                     let f = eval_const_expr_val_inner(&args[1], params, types).to_f64();
@@ -939,7 +939,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         }
         // §6.23: `type(expr_or_type)` as a value expression evaluates cleanly
         // to `1'b0` so constant type comparisons continue to fold.
-        ExprKind::SystemCall(__b12) if __b12.name == "$__xz_type_op" => { let (name) = (&__b12.name); Value::zero(1) },
+        ExprKind::SystemCall(__b12) if __b12.name == "$__xz_type_op" => { let _name = &__b12.name; Value::zero(1) },
         // LRM §20.7 array-introspection in constant expressions: supports
         // explicit types, `$__xz_type_op(...)`, declared fixed-size variables,
         // `ARRAYS_TLS`, and typedef/keyword types. Out-of-range / 0 / 'x
@@ -999,7 +999,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     None => signed_x_32(),
                 };
             }
-            let arr_name = if let ExprKind::Ident(__b3) = &arg.kind { let (hier) = (&**__b3); 
+            let arr_name = if let ExprKind::Ident(__b3) = &arg.kind { let hier = &**__b3; 
                 hier.path
                     .last()
                     .map(|s| s.name.name.clone())
@@ -1131,7 +1131,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             // because a string Value is padded to its placeholder width.
             let is_text = parts.iter().any(|p| match &p.kind {
                 ExprKind::StringLiteral(_) => true,
-                ExprKind::Ident(__b8) => { let (h) = (&**__b8); h
+                ExprKind::Ident(__b8) => { let h = &**__b8; h
                     .path
                     .last()
                     .is_some_and(|seg| tls_is_string_param(&seg.name.name)) },
@@ -1190,7 +1190,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         ExprKind::Call(__b16)
             if matches!(&__b16.func.kind, ExprKind::Ident(h)
                 if h.path.last().map(|s| s.name.name.as_str()) == Some("clog2")) =>
-        {let (func, args) = (&__b16.func, &__b16.args); 
+        {let (_func, args) = (&__b16.func, &__b16.args); 
             let n = args
                 .first()
                 .map(|a| {
@@ -1229,7 +1229,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 return v;
             }
             let base_val = eval_const_expr_val_inner(base, params, types);
-            if let ExprKind::Ident(__b4) = &base.kind { let (h) = (&**__b4); 
+            if let ExprKind::Ident(__b4) = &base.kind { let h = &**__b4; 
                 let nm = h.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
                 // Package-scoped constant `pkg::CONST` (parsed as MemberAccess):
                 // when the base names no struct value, resolve the member as an
@@ -1352,7 +1352,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     }
                 }
             }
-            if let ExprKind::Ident(__b5) = &base.kind { let (h) = (&**__b5); 
+            if let ExprKind::Ident(__b5) = &base.kind { let h = &**__b5; 
                 let nm = h.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
                 // §6.20.2: element of an unpacked-array parameter — stored in
                 // the env under "name[idx]" by register_array_param.
@@ -1461,7 +1461,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 | "$dimensions"
                 | "$unpacked_dimensions"
         )
-    {let (name) = (&__b32.name); 
+    {let _name = &__b32.name; 
         res.is_signed = true;
     }
     res

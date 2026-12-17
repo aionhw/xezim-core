@@ -89,9 +89,9 @@ pub(super) fn validate_method_override_markers(elab: &ElaboratedModule) -> Resul
 
 fn expr_is_new(expr: &Expression) -> bool {
     match &expr.kind {
-        ExprKind::Ident(__b0) => { let (hier) = (&**__b0); hier.path.len() == 1 && hier.path[0].name.name == "new" },
-        ExprKind::Call(__b0) => {let (func) = (&__b0.func); 
-            if let ExprKind::Ident(__b0) = &func.kind { let (hier) = (&**__b0); 
+        ExprKind::Ident(__b0) => { let hier = &**__b0; hier.path.len() == 1 && hier.path[0].name.name == "new" },
+        ExprKind::Call(__b0) => {let func = &__b0.func; 
+            if let ExprKind::Ident(__b0) = &func.kind { let hier = &**__b0; 
                 return hier.path.len() == 1 && hier.path[0].name.name == "new";
             }
             false
@@ -102,19 +102,19 @@ fn expr_is_new(expr: &Expression) -> bool {
 
 fn expr_explicit_new_class(expr: &Expression) -> Option<String> {
     match &expr.kind {
-        ExprKind::MemberAccess(__b1) if __b1.member.name == "new" => {let (base, member) = (&__b1.expr, &__b1.member); 
+        ExprKind::MemberAccess(__b1) if __b1.member.name == "new" => {let (base, _member) = (&__b1.expr, &__b1.member); 
             let mut b = base.as_ref();
-            while let ExprKind::Specialization(__b3) = &b.kind {let (inner) = (&__b3.base); 
+            while let ExprKind::Specialization(__b3) = &b.kind {let inner = &__b3.base; 
                 b = inner.as_ref();
             }
-            if let ExprKind::Ident(__b1) = &b.kind { let (h) = (&**__b1); 
+            if let ExprKind::Ident(__b1) = &b.kind { let h = &**__b1; 
                 if h.path.len() == 1 {
                     return Some(h.path[0].name.name.clone());
                 }
             }
             None
         }
-        ExprKind::Call(__b2) => { let (func) = (&__b2.func); expr_explicit_new_class(func) },
+        ExprKind::Call(__b2) => { let func = &__b2.func; expr_explicit_new_class(func) },
         _ => None,
     }
 }
@@ -1328,7 +1328,7 @@ fn collect_constraint_idents(item: &ConstraintItem, out: &mut HashSet<String>) {
 pub(super) fn collect_expr_idents(expr: &Expression, out: &mut HashSet<String>) {
     use crate::ast::expr::ExprKind;
     match &expr.kind {
-        ExprKind::Ident(__b1) => { let (h) = (&**__b1); 
+        ExprKind::Ident(__b1) => { let h = &**__b1; 
             if let Some(s) = h.path.first() {
                 out.insert(s.name.name.clone());
             }
@@ -1355,7 +1355,7 @@ pub(super) fn collect_expr_idents(expr: &Expression, out: &mut HashSet<String>) 
 fn simple_expr_name(expr: &Expression) -> Option<String> {
     use crate::ast::expr::ExprKind;
     match &expr.kind {
-        ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 => { let (h) = (&**__b2); Some(h.path[0].name.name.clone()) },
+        ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 => { let h = &**__b2; Some(h.path[0].name.name.clone()) },
         ExprKind::Paren(e) => simple_expr_name(e),
         _ => None,
     }

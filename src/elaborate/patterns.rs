@@ -382,7 +382,7 @@ pub(super) fn member_ref_expr(base: &Expression, member: &Identifier) -> Express
     while let ExprKind::Paren(inner) = &base.kind {
         base = inner;
     }
-    if let ExprKind::Ident(__b0) = &base.kind { let (h) = (&**__b0); 
+    if let ExprKind::Ident(__b0) = &base.kind { let h = &**__b0; 
         if h.root.is_none() && !h.path.is_empty() && h.path.iter().all(|sg| sg.selects.is_empty()) {
             let mut segs = h.path.clone();
             segs.push(HierPathSegment {
@@ -1285,10 +1285,10 @@ fn member_access_chain_as_scopes_or_spec(
                 links.push(member.clone());
                 cur = expr;
             }
-            ExprKind::Specialization(__b2) => {let (base) = (&__b2.base); 
+            ExprKind::Specialization(__b2) => {let base = &__b2.base; 
                 cur = base;
             }
-            ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let (h) = (&**__b0); 
+            ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b0; 
                 for seg in h.path.iter().rev() {
                     links.push(seg.name.clone());
                 }
@@ -1317,7 +1317,7 @@ fn scoped_type_key_of_expr(
     params: &dyn ParamLookup,
 ) -> Option<DataType> {
     let tn = match &expr.kind {
-        ExprKind::Ident(__b1) if (&**__b1).root.is_none() && (&**__b1).path.iter().all(|s| s.selects.is_empty()) => { let (h) = (&**__b1); 
+        ExprKind::Ident(__b1) if (&**__b1).root.is_none() && (&**__b1).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b1; 
             if h.path.len() >= 2 {
                 let mut scopes = Vec::with_capacity(h.path.len() - 1);
                 for seg in &h.path[..h.path.len() - 1] {
@@ -1811,14 +1811,14 @@ fn continuous_default_match_in(
         ExprKind::SystemCall(__b4)
             if matches!(__b4.name.as_str(), "$__xz_named_cast" | "$__xz_type_cast")
                 && let [target, _] = __b4.args.as_slice() =>
-        {let (name, args) = (&__b4.name, &__b4.args); 
+        {let (_name, _args) = (&__b4.name, &__b4.args); 
             let cast_type = match &target.kind {
                 ExprKind::TypeLiteral(ty) => ty.as_ref(),
-                ExprKind::Ident(__b3) if (&**__b3).bound.has_late_type_declaration() => { let (h) = (&**__b3); return None },
+                ExprKind::Ident(__b3) if (&**__b3).bound.has_late_type_declaration() => { let _h = &**__b3; return None },
                 ExprKind::Ident(__b4)
                     if let Some(name) = simple_lhs_name(target)
                         && !is_param_in_scope(&name, scope, params) =>
-                { let (h) = (&**__b4); 
+                { let h = &**__b4; 
                     let key = crate::pkg_scope::external_type_key(h.bound).or_else(|| {
                         (h.bound.as_decl().is_some() || name.contains(['.', ':']))
                             .then(|| lookup_typedef_key_in_scope(&name, scope, types))?
@@ -1836,7 +1836,7 @@ fn continuous_default_match_in(
             };
             (cast_type, no_dims)
         }
-        ExprKind::Ident(__b2) if (&**__b2).root.is_none() => { let (h) = (&**__b2); 
+        ExprKind::Ident(__b2) if (&**__b2).root.is_none() => { let _h = &**__b2; 
             let name = ident_flat_name(rhs)?;
             let ty = elab
                 .var_decl_types

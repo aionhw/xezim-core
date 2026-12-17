@@ -54,7 +54,7 @@ impl Types {
 pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut Types) -> Type {
     // A bound name already carries its type. Reading it for type inference
     // must not clone its value or allocate a cache entry on each loop step.
-    if let ExprKind::Ident(__b0) = &expr.kind { let (h) = (&**__b0); 
+    if let ExprKind::Ident(__b0) = &expr.kind { let h = &**__b0; 
         if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
             let name = &h.path[0].name.name;
             if let Some(value) = params.get(name) {
@@ -70,7 +70,7 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
     }
     let mut cached = None;
     let ty = match &expr.kind {
-        ExprKind::Number(__b0) if matches!(&**__b0, NumberLiteral::Integer { signed, .. })  => { let (num) = (&**__b0); let NumberLiteral::Integer { signed, .. } = &**__b0 else { unreachable!() }; 
+        ExprKind::Number(__b0) if matches!(&**__b0, NumberLiteral::Integer { signed: _, .. })  => { let num = &**__b0; let NumberLiteral::Integer { signed, .. } = &**__b0 else { unreachable!() }; 
             // §5.7.1 — share the literals' width oracle (Part 3.2) rather
             // than re-inlining `unsized_integer_width`.
             Type::integer(number_literal_width(num), *signed)
@@ -158,7 +158,7 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
         ExprKind::SystemCall(__b2)
             if const_real_math_arity(&__b2.name).is_some()
                 || matches!(__b2.name.as_str(), "$itor" | "$bitstoreal" | "$bitstoshortreal") =>
-        {let (name) = (&__b2.name); 
+        {let _name = &__b2.name; 
             Type {
                 width: 64,
                 signed: false,
@@ -166,7 +166,7 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
                 real: true,
             }
         }
-        ExprKind::Call(__b3) => { let (func) = (&__b3.func); match function_type(func, params) {
+        ExprKind::Call(__b3) => { let func = &__b3.func; match function_type(func, params) {
             Some(ty) => ty,
             None => {
                 let value = eval_const_expr_val_inner(expr, params, types);
@@ -178,7 +178,7 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
         _ => {
             let value = eval_const_expr_val_inner(expr, params, types);
             let mut ty = Type::of(&value);
-            if let ExprKind::Ident(__b1) = &expr.kind { let (h) = (&**__b1); 
+            if let ExprKind::Ident(__b1) = &expr.kind { let h = &**__b1; 
                 ty.integral &= !h
                     .path
                     .last()

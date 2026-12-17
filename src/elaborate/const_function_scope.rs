@@ -233,7 +233,7 @@ fn step_expr(e: &Expression, elab: &ElaboratedModule, names: &mut Vec<String>) -
 /// A whole variable written by name; anything else is not listed.
 fn target(e: &Expression, names: &mut Vec<String>) -> Option<()> {
     match &e.kind {
-        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() => { let h = &**__b0; 
             names.push(h.path[0].name.name.clone());
             Some(())
         }
@@ -244,7 +244,7 @@ fn target(e: &Expression, names: &mut Vec<String>) -> Option<()> {
 fn expr(e: &Expression, elab: &ElaboratedModule, names: &mut Vec<String>) -> Option<()> {
     match &e.kind {
         ExprKind::Number(_) => {}
-        ExprKind::Ident(__b1) if (&**__b1).path.iter().all(|s| s.selects.is_empty()) => { let (h) = (&**__b1); 
+        ExprKind::Ident(__b1) if (&**__b1).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b1; 
             match h.path.as_slice() {
                 [n] => names.push(n.name.name.clone()),
                 [a, b] => {
@@ -276,7 +276,7 @@ fn expr(e: &Expression, elab: &ElaboratedModule, names: &mut Vec<String>) -> Opt
         }
         ExprKind::SystemCall(__b0)
             if matches!(__b0.name.as_str(), "$clog2" | "$signed" | "$unsigned") =>
-        {let (name, args) = (&__b0.name, &__b0.args); 
+        {let (_name, args) = (&__b0.name, &__b0.args); 
             for a in args {
                 expr(a, elab, names)?;
             }

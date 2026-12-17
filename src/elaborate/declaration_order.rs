@@ -135,7 +135,7 @@ pub(super) fn check_module_use_before_decl(
 
         fn expr(&mut self, e: &Expression, scope: &Scope) {
             match &e.kind {
-                ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
+                ExprKind::Ident(__b0) => { let h = &**__b0; 
                     // A dotted root can be either an instance or a data
                     // receiver (§23.6). Only a known module data root counts.
                     // $unit::x/pkg::x and this/super have their own scopes.
@@ -157,8 +157,8 @@ pub(super) fn check_module_use_before_decl(
                 }
                 ExprKind::Unary { operand: x, .. } => { self.expr(x, scope) },
             ExprKind::Paren(x) => { self.expr(x, scope) },
-            ExprKind::MemberAccess(__b0) => { let (x) = (&__b0.expr); self.expr(x, scope) },
-            ExprKind::Specialization(__b1) => { let (x) = (&__b1.base); self.expr(x, scope) },
+            ExprKind::MemberAccess(__b0) => { let x = &__b0.expr; self.expr(x, scope) },
+            ExprKind::Specialization(__b1) => { let x = &__b1.base; self.expr(x, scope) },
             ExprKind::ShallowCopy { source: x } => { self.expr(x, scope) },
             ExprKind::NamedArg(__b2) if __b2.expr.is_some() => { let Some(x) = __b2.expr.as_ref() else { unreachable!() }; self.expr(x, scope) },
             ExprKind::Tagged(__b3) if __b3.inner.is_some() => { let Some(x) = __b3.inner.as_ref() else { unreachable!() }; self.expr(x, scope) },
@@ -251,7 +251,7 @@ pub(super) fn check_module_use_before_decl(
                     // A bare callee names a subroutine/constructor, not data.
                     // Member receivers and hierarchy selects still read data.
                     match &func.kind {
-                        ExprKind::Ident(__b1) if (&**__b1).path.len() == 1 => { let (h) = (&**__b1); 
+                        ExprKind::Ident(__b1) if (&**__b1).path.len() == 1 => { let h = &**__b1; 
                             // §23.11.1: a bare callee that is a `let` (not a
                             // forward-referenceable function/task) is still a
                             // declaration-order check target.
@@ -276,7 +276,7 @@ pub(super) fn check_module_use_before_decl(
                         }
                     }
                 }
-                ExprKind::SystemCall(__b9) if __b9.name == "$sva_locals" => {let (name, args) = (&__b9.name, &__b9.args); 
+                ExprKind::SystemCall(__b9) if __b9.name == "$sva_locals" => {let (_name, args) = (&__b9.name, &__b9.args); 
                     // §16.10: parser markers retain property/sequence local
                     // declarations. Their identifier operands bind names.
                     let mut inner = scope.clone();
@@ -289,14 +289,14 @@ pub(super) fn check_module_use_before_decl(
                                     ..
                                 }) = __b13.args.get(1)
                                 && let Some(first) = (&**__b0).path.first()
-                            { let (h) = (&**__b0); let (name, args) = (&__b13.name, &__b13.args); 
+                            { let _h = &**__b0; let (_name, _args) = (&__b13.name, &__b13.args); 
                                 inner.locals.insert(first.name.name.clone());
                             }
                         }
                         for d in decls {
                             if let ExprKind::SystemCall(__b14) = &d.kind
                                 && __b14.name == "$sva_local"
-                            {let (name, args) = (&__b14.name, &__b14.args); 
+                            {let (_name, args) = (&__b14.name, &__b14.args); 
                                 for (i, e) in args.iter().enumerate() {
                                     if i != 1 {
                                         self.expr(e, &inner);
@@ -309,7 +309,7 @@ pub(super) fn check_module_use_before_decl(
                         self.expr(body, &inner);
                     }
                 }
-                ExprKind::SystemCall(__b10) => {let (args) = (&__b10.args); 
+                ExprKind::SystemCall(__b10) => {let args = &__b10.args; 
                     // Casts also lower to system-call nodes; their operands
                     // follow the same §6.5 declaration rule as other reads.
                     for x in args {
@@ -327,7 +327,7 @@ pub(super) fn check_module_use_before_decl(
                         && (&**__b1).root.is_none()
                         && (&**__b1).path.len() == 1
                         && (&**__b1).path[0].selects.is_empty()
-                    { let (h) = (&**__b1); let (func, args) = (&__b15.func, &__b15.args); 
+                    { let h = &**__b1; let (func, _args) = (&__b15.func, &__b15.args); 
                         inner.locals.insert(h.path[0].name.name.clone());
                         self.expr(func, scope);
                     } else {
@@ -342,7 +342,7 @@ pub(super) fn check_module_use_before_decl(
                     inner.constraint_caller = Some(scope.locals.clone());
                     if let ExprKind::Call(__b16) = &call.kind
                         && let Some(object_scope) = self.randomize_scope(&__b16.func, scope)
-                    {let (func) = (&__b16.func); 
+                    {let _func = &__b16.func; 
                         inner.locals = object_scope.locals;
                         inner.unknown_constraint_scope = object_scope.unknown_constraint_scope;
                     }
@@ -1458,7 +1458,7 @@ pub(super) fn check_module_use_before_decl(
                 return Some(inner);
             }
             let class = match &expr.kind {
-                ExprKind::Ident(__b2) if (&**__b2).root.is_none() && (&**__b2).path.len() == 1 => { let (h) = (&**__b2); 
+                ExprKind::Ident(__b2) if (&**__b2).root.is_none() && (&**__b2).path.len() == 1 => { let h = &**__b2; 
                     scope.objects.get(&h.path[0].name.name)
                 }
                 _ => None,
@@ -1649,8 +1649,8 @@ pub(super) fn check_module_use_before_decl(
     }
     fn array_with_method(func: &Expression) -> bool {
         let name = match &func.kind {
-            ExprKind::MemberAccess(__b18) => { let (member) = (&__b18.member); member.name.as_str() },
-            ExprKind::Ident(__b3) if (&**__b3).path.len() > 1 => { let (h) = (&**__b3); h.path.last().unwrap().name.name.as_str() },
+            ExprKind::MemberAccess(__b18) => { let member = &__b18.member; member.name.as_str() },
+            ExprKind::Ident(__b3) if (&**__b3).path.len() > 1 => { let h = &**__b3; h.path.last().unwrap().name.name.as_str() },
             _ => return false,
         };
         matches!(

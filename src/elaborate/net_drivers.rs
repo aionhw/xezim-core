@@ -416,7 +416,7 @@ fn collect_lvalue_bits(
             out.extend(tmp);
             Some(())
         }
-        ExprKind::Ident(__b0) if (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) if (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b0; 
             let name = h
                 .path
                 .iter()
@@ -989,7 +989,7 @@ fn packed_member_net_span(
     elab: &ElaboratedModule,
 ) -> Option<(String, u32, u32)> {
     let (base, member) = match &lhs.kind {
-        ExprKind::Ident(__b1) => { let (h) = (&**__b1); 
+        ExprKind::Ident(__b1) => { let h = &**__b1; 
             if h.path.len() < 2 {
                 return None;
             }
@@ -1097,7 +1097,7 @@ fn widen_overlapping_select_drivers(elab: &mut ElaboratedModule, include: impl F
         )
     };
     let expr_is_select_driver = |lhs: &Expression, elab: &ElaboratedModule| match &lhs.kind {
-        ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 && (&**__b2).path[0].selects.is_empty() => { let (h) = (&**__b2); 
+        ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 && (&**__b2).path[0].selects.is_empty() => { let _h = &**__b2; 
             !elab.packed_struct_fields.is_empty() && packed_member_net_span(lhs, elab).is_some()
         }
         ExprKind::Ident(_) => {
@@ -1136,7 +1136,7 @@ fn widen_overlapping_select_drivers(elab: &mut ElaboratedModule, include: impl F
         }
         if let ExprKind::Ident(__b0) = &p.lhs_source.kind
             && let Some(actual) = p.ctx.port_map.get(&(&**__b0).path[0].name.name)
-        { let (h) = (&**__b0); 
+        { let _h = &**__b0; 
             return !is_plain_ident_expr(actual);
         }
         false
@@ -2054,7 +2054,7 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
                 && elab
                     .nets
                     .contains(&format!("{}::{}", (&**__b1).path[0].name.name, (&**__b1).path[1].name.name))
-            { let (h) = (&**__b1); 
+            { let h = &**__b1; 
                 let bare = h.path[1].name.name.clone();
                 if elab.nets.contains(&bare)
                     && !elab.wildcard_shadowed.contains(&bare)
@@ -2068,10 +2068,10 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
     // The strength level a driver's marker gives it: 0 supply, 1 strong
     // (unmarked), 2 pull, 3 weak.
     let marker_level = |e: &Expression| match &e.kind {
-        ExprKind::SystemCall(__b9) if __b9.name == "$__supply" => { let (name) = (&__b9.name); Some(0u8) },
-        ExprKind::SystemCall(__b10) if __b10.name == "$__drive" => { let (name) = (&__b10.name); Some(1) },
-        ExprKind::SystemCall(__b11) if __b11.name == "$__pull" => { let (name) = (&__b11.name); Some(2) },
-        ExprKind::SystemCall(__b12) if __b12.name == "$__weak" => { let (name) = (&__b12.name); Some(3) },
+        ExprKind::SystemCall(__b9) if __b9.name == "$__supply" => { let _name = &__b9.name; Some(0u8) },
+        ExprKind::SystemCall(__b10) if __b10.name == "$__drive" => { let _name = &__b10.name; Some(1) },
+        ExprKind::SystemCall(__b11) if __b11.name == "$__pull" => { let _name = &__b11.name; Some(2) },
+        ExprKind::SystemCall(__b12) if __b12.name == "$__weak" => { let _name = &__b12.name; Some(3) },
         _ => None,
     };
     // §28.12: a driver with a strength inside an instance joins the roster
@@ -2148,7 +2148,7 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
                 __b13.args.get(1)
                     .and_then(|c| const_eval_i64_with_params(c, None)),
             )
-        {let (name, args) = (&__b13.name, &__b13.args); 
+        {let (_name, _args) = (&__b13.name, &__b13.args); 
             let code = code as u8;
             single.push((
                 n,
@@ -2213,7 +2213,7 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
     // unmarked one is strong.
     let marker_code = |e: &Expression| -> Option<u8> {
         match &e.kind {
-            ExprKind::SystemCall(__b14) if marker_level(e).is_some() => { let (args) = (&__b14.args); args
+            ExprKind::SystemCall(__b14) if marker_level(e).is_some() => { let args = &__b14.args; args
                 .get(1)
                 .and_then(|c| const_eval_i64_with_params(c, None))
                 .map(|c| c as u8) },
@@ -2262,7 +2262,7 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
         match ca {
             ContinuousAssignment::PlainLink { lhs, .. } => bump_net(lhs.as_str()),
             ContinuousAssignment::Full(f) => match &f.lhs.kind {
-                ExprKind::Ident(__b3) if (&**__b3).path.len() == 1 && (&**__b3).path[0].selects.is_empty() => { let (h) = (&**__b3); 
+                ExprKind::Ident(__b3) if (&**__b3).path.len() == 1 && (&**__b3).path[0].selects.is_empty() => { let h = &**__b3; 
                     bump_net(&h.path[0].name.name);
                 }
                 _ => {
@@ -2532,7 +2532,7 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
         let marked = marker_level(&ca_full.rhs);
         let code = marker_code(&ca_full.rhs).unwrap_or(6 * 8 + 6);
         let drive = match &ca_full.rhs.kind {
-            ExprKind::SystemCall(__b16) if marked.is_some() => {let (args) = (&__b16.args); 
+            ExprKind::SystemCall(__b16) if marked.is_some() => {let args = &__b16.args; 
                 args.first().unwrap_or(&ca_full.rhs)
             }
             _ => &ca_full.rhs,
@@ -2565,7 +2565,7 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
         // Unwrap a strength marker into the raw value for its level's chain.
         let level = marked.unwrap_or(1);
         let rhs = if marked.is_some() {
-            if let ExprKind::SystemCall(__b17) = ca_full.rhs.kind {let (args) = (&__b17.args); 
+            if let ExprKind::SystemCall(__b17) = ca_full.rhs.kind {let args = &__b17.args; 
                 args.first().cloned().unwrap_or_else(|| make_z_expr(span))
             } else {
                 make_z_expr(span)
@@ -2616,7 +2616,7 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
             Some(mut acc) => {
                 if let ExprKind::SystemCall(__b18) = &mut acc.kind
                     && __b18.name == fold_op
-                {let (name, args) = (&mut __b18.name, &mut __b18.args); 
+                {let (_name, args) = (&mut __b18.name, &mut __b18.args); 
                     args.push(rhs);
                     acc
                 } else {

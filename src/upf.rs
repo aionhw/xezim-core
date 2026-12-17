@@ -1518,7 +1518,7 @@ impl<'a> Design<'a> {
                 }
             };
             let _ = pname;
-            if let ExprKind::Ident(__b0) = &expr.kind { let (h) = (&**__b0); 
+            if let ExprKind::Ident(__b0) = &expr.kind { let h = &**__b0; 
                 if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
                     return Some(h.path[0].name.name.clone());
                 }

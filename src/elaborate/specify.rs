@@ -99,7 +99,7 @@ pub(super) fn elaborate_module_paths(
 ) {
     let flat = |id: &Identifier| -> Option<String> {
         match rewrite(&make_ident_expr(&id.name)).kind {
-            ExprKind::Ident(__b0) => { let (h) = (&*__b0); Some(
+            ExprKind::Ident(__b0) => { let h = &*__b0; Some(
                 h.path
                     .iter()
                     .map(|s| s.name.name.as_str())

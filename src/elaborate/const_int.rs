@@ -6,7 +6,7 @@ use super::*;
 /// `$clog2`) do not fold dependent expressions.
 fn expr_has_unbound_ident<P: ParamLookup>(e: &Expression, params: Option<&P>) -> bool {
     match &e.kind {
-        ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) => { let h = &**__b0; 
             if h.path.is_empty() {
                 return false;
             }
@@ -113,7 +113,7 @@ fn expr_has_unbound_ident<P: ParamLookup>(e: &Expression, params: Option<&P>) ->
                 && (&**__b0).path.len() == 1
                 && (&**__b0).path[0].selects.is_empty()
                 && let Some(p) = params
-            { let (h) = (&**__b0); 
+            { let h = &**__b0; 
                 let base = &h.path[0].name.name;
                 if p.get(&format!("{base}.{}", member.name)).is_some()
                     || p.get(&format!("{base}::{}", member.name)).is_some()
@@ -195,7 +195,7 @@ pub(super) fn const_eval_user_call(
     // or MemberAccess{Ident(p), LOG2} — resolve the qualified registration
     // first so the right package's fn wins.
     let (fname, scoped_key) = match &func.kind {
-        ExprKind::Ident(__b1) => { let (h) = (&**__b1); 
+        ExprKind::Ident(__b1) => { let h = &**__b1; 
             let leaf = h.path.last().map(|s| s.name.name.clone())?;
             let sk = (h.path.len() >= 2)
                 .then(|| format!("{}::{}", h.path[h.path.len() - 2].name.name, leaf));
@@ -203,7 +203,7 @@ pub(super) fn const_eval_user_call(
         }
         ExprKind::MemberAccess(__b6) => {let (base, member) = (&__b6.expr, &__b6.member); 
             let sk = match &base.kind {
-                ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 => { let (bh) = (&**__b2); 
+                ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 => { let bh = &**__b2; 
                     Some(format!("{}::{}", bh.path[0].name.name, member.name))
                 }
                 _ => None,
@@ -277,7 +277,7 @@ pub(super) fn const_eval_user_call(
                 && let Some(v) =
                     imported_parameter(&seg.name.name, params.unwrap_or(&shell.parameters))
                         .or_else(|| param_fallback_get(&seg.name.name))
-            { let (h) = (&**__b1); 
+            { let _h = &**__b1; 
                 imported.insert(seg.name.name.clone(), v);
             }
         });
@@ -358,7 +358,7 @@ pub(crate) fn const_index_base_keys<P: ParamLookup>(
     out: &mut Vec<String>,
 ) {
     match &e.kind {
-        ExprKind::Ident(__b3) if (&**__b3).path.iter().all(|s| s.selects.is_empty()) => { let (h) = (&**__b3); 
+        ExprKind::Ident(__b3) if (&**__b3).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b3; 
             let segs: Vec<&str> = h.path.iter().map(|s| s.name.name.as_str()).collect();
             if segs.len() > 1 {
                 out.push(segs.join("::"));
@@ -397,7 +397,7 @@ pub(super) fn const_parameter_path<P: ParamLookup>(
     params: Option<&P>,
 ) -> Option<String> {
     match &expr.kind {
-        ExprKind::Ident(__b4) => { let (h) = (&**__b4); 
+        ExprKind::Ident(__b4) => { let h = &**__b4; 
             let mut path = String::new();
             for (i, segment) in h.path.iter().enumerate() {
                 if i > 0 {
@@ -481,7 +481,7 @@ fn const_eval_typed_pattern_index_env<P: ParamLookup>(
                 if (&**__b5).root.is_none()
                     && (1..=2).contains(&(&**__b5).path.len())
                     && (&**__b5).path.iter().all(|s| s.selects.is_empty()) =>
-            { let (h) = (&**__b5); 
+            { let h = &**__b5; 
                 let name = &h.path.last()?.name.name;
                 let key = match h.path.len() {
                     1 => name.clone(),
@@ -514,7 +514,7 @@ fn const_eval_typed_pattern_index_env<P: ParamLookup>(
             // §11.7: the sign casts keep their operand's width.
             ExprKind::SystemCall(__b10)
                 if matches!(__b10.name.as_str(), "$signed" | "$unsigned") && __b10.args.len() == 1 =>
-            {let (name, args) = (&__b10.name, &__b10.args); 
+            {let (_name, args) = (&__b10.name, &__b10.args); 
                 literals(&args[0], max_width)
             }
             ExprKind::Number(__b11)
@@ -659,7 +659,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
         && (&**__b2).path.len() == 1
         && (&**__b2).path[0].selects.is_empty()
         && let Some(p) = params
-    { let (h) = (&**__b2); let (base, member) = (&__b12.expr, &__b12.member); 
+    { let h = &**__b2; let (_base, member) = (&__b12.expr, &__b12.member); 
         let base_name = &h.path[0].name.name;
         if let Some(v) = p
             .get(&format!("{base_name}.{}", member.name))
@@ -742,8 +742,8 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
         ExprKind::Number(__b6) if matches!(&**__b6, NumberLiteral::UnbasedUnsized('0'))  => { let NumberLiteral::UnbasedUnsized('0') = &**__b6 else { unreachable!() }; Some(0) },
         ExprKind::Number(__b7) if matches!(&**__b7, NumberLiteral::UnbasedUnsized('1'))  => { let NumberLiteral::UnbasedUnsized('1') = &**__b7 else { unreachable!() }; Some(1) },
         // Time literal magnitude in tick units (1 ns).
-        ExprKind::Number(__b8) if matches!(&**__b8, NumberLiteral::Time(s))  => { let NumberLiteral::Time(s) = &**__b8 else { unreachable!() }; Some((*s * 1e9) as i64) },
-        ExprKind::Ident(__b9) => { let (hier) = (&**__b9); 
+        ExprKind::Number(__b8) if matches!(&**__b8, NumberLiteral::Time(_s))  => { let NumberLiteral::Time(s) = &**__b8 else { unreachable!() }; Some((*s * 1e9) as i64) },
+        ExprKind::Ident(__b9) => { let hier = &**__b9; 
             let name = hier.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
             // §26.3: a SCOPED `P::x` resolves against THAT package's parameter
             // alias (`alias_pkg_param` registers every package parameter under
@@ -1155,7 +1155,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                 __b20.name.as_str(),
                                 "$unsigned" | "$signed" | "$__xz_type_op"
                             ) && __b20.args.len() == 1 =>
-                        {let (name, a2) = (&__b20.name, &__b20.args); 
+                        {let (_name, a2) = (&__b20.name, &__b20.args); 
                             inner = &a2[0];
                         }
                         ExprKind::Paren(p) => inner = p,
@@ -1171,7 +1171,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     {
                         decl_select_bits(inner, params)
                     }
-                    ExprKind::Ident(__b10) => { let (hier) = (&**__b10); 
+                    ExprKind::Ident(__b10) => { let hier = &**__b10; 
                         let name = hier.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
                         // §20.6.2: a live local shadows a same-named constant.
                         live_query_width(hier)
@@ -1228,7 +1228,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     // exactly as before.
                     ExprKind::MemberAccess(__b22)
                         if matches!(__b22.expr.kind, ExprKind::MemberAccess { .. }) =>
-                    {let (base) = (&__b22.expr); 
+                    {let _base = &__b22.expr; 
                         member_access_chain_as_scopes(inner)
                             .and_then(|(scopes, leaf)| {
                                 let mut key = String::new();
@@ -1277,7 +1277,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         // §26.3: `P::T` must reach THAT package's typedef —
                         // the bare name is one global slot a same-named typedef
                         // in another package can own.
-                        let scoped = if let ExprKind::Ident(__b3) = &base.kind { let (h) = (&**__b3); 
+                        let scoped = if let ExprKind::Ident(__b3) = &base.kind { let h = &**__b3; 
                             h.path
                                 .last()
                                 .map(|s| format!("{}::{}", s.name.name, member.name))
@@ -1300,11 +1300,11 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         if matches!(&**__b25, NumberLiteral::Integer { size: Some(_), .. })  => {let NumberLiteral::Integer {  size: Some(s), ..  } = &**__b25 else { unreachable!() }; 
                         Some(*s as i64)
                     }
-                    ExprKind::Number(__b11) if matches!(&**__b11, NumberLiteral::Integer { size: None, .. })  => { let (n) = (&**__b11); let NumberLiteral::Integer { size: None, .. } = &**__b11 else { unreachable!() }; 
+                    ExprKind::Number(__b11) if matches!(&**__b11, NumberLiteral::Integer { size: None, .. })  => { let n = &**__b11; let NumberLiteral::Integer { size: None, .. } = &**__b11 else { unreachable!() }; 
                         Some(i64::from(number_literal_width(n)))
                     }
                     ExprKind::Number(__b12) if matches!(&**__b12, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**__b12 else { unreachable!() }; Some(1) },
-                    ExprKind::SystemCall(__b26) if is_cast_call(&__b26.name) => { let (cn) = (&__b26.name); params
+                    ExprKind::SystemCall(__b26) if is_cast_call(&__b26.name) => { let _cn = &__b26.name; params
                         .and_then(|p| const_cast_bits(inner, p))
                         .map(i64::from) },
                     // §20.6.2, §20.7: the array query and bit-size functions return `int`,
@@ -1323,7 +1323,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                 | "$bits"
                                 | "$clog2"
                         ) =>
-                    {let (cn) = (&__b27.name); 
+                    {let _cn = &__b27.name; 
                         Some(32)
                     }
                     // §20.6.2/§11.6.1: an operator, conditional or call
@@ -1351,11 +1351,11 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         ) -> Option<i64> {
                             match &e.kind {
                                 ExprKind::Number(__b13) if matches!(&**__b13, NumberLiteral::Integer {
-                                    size: Some(s), ..
+                                    size: Some(_s), ..
                                 })  => { let NumberLiteral::Integer {
                                     size: Some(s), ..
                                 } = &**__b13 else { unreachable!() }; Some(*s as i64) },
-                                ExprKind::Number(__b14) if matches!(&**__b14, NumberLiteral::Integer { size: None, .. })  => { let (n) = (&**__b14); let NumberLiteral::Integer { size: None, .. } = &**__b14 else { unreachable!() }; 
+                                ExprKind::Number(__b14) if matches!(&**__b14, NumberLiteral::Integer { size: None, .. })  => { let n = &**__b14; let NumberLiteral::Integer { size: None, .. } = &**__b14 else { unreachable!() }; 
                                     Some(number_literal_width(n) as i64)
                                 }
                                 ExprKind::Number(__b15) if matches!(&**__b15, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**__b15 else { unreachable!() }; Some(1) },
@@ -1378,7 +1378,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                     }
                                     t.checked_mul(c)
                                 }
-                                ExprKind::Ident(__b16) => { let (hier) = (&**__b16); 
+                                ExprKind::Ident(__b16) => { let hier = &**__b16; 
                                     let n = hier
                                         .path
                                         .last()
@@ -1430,11 +1430,11 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         ) -> Option<i64> {
                             match &e.kind {
                                 ExprKind::Number(__b17) if matches!(&**__b17, NumberLiteral::Integer {
-                                    size: Some(s), ..
+                                    size: Some(_s), ..
                                 })  => { let NumberLiteral::Integer {
                                     size: Some(s), ..
                                 } = &**__b17 else { unreachable!() }; Some(*s as i64) },
-                                ExprKind::Number(__b18) if matches!(&**__b18, NumberLiteral::Integer { size: None, .. })  => { let (n) = (&**__b18); let NumberLiteral::Integer { size: None, .. } = &**__b18 else { unreachable!() }; 
+                                ExprKind::Number(__b18) if matches!(&**__b18, NumberLiteral::Integer { size: None, .. })  => { let n = &**__b18; let NumberLiteral::Integer { size: None, .. } = &**__b18 else { unreachable!() }; 
                                     Some(number_literal_width(n) as i64)
                                 }
                                 ExprKind::Number(__b19) if matches!(&**__b19, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**__b19 else { unreachable!() }; Some(1) },
@@ -1457,7 +1457,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                     }
                                     t.checked_mul(c)
                                 }
-                                ExprKind::Ident(__b20) => { let (hier) = (&**__b20); 
+                                ExprKind::Ident(__b20) => { let hier = &**__b20; 
                                     let n = hier
                                         .path
                                         .last()
@@ -1509,11 +1509,11 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         ) -> Option<i64> {
                             match &e.kind {
                                 ExprKind::Number(__b21) if matches!(&**__b21, NumberLiteral::Integer {
-                                    size: Some(s), ..
+                                    size: Some(_s), ..
                                 })  => { let NumberLiteral::Integer {
                                     size: Some(s), ..
                                 } = &**__b21 else { unreachable!() }; Some(*s as i64) },
-                                ExprKind::Number(__b22) if matches!(&**__b22, NumberLiteral::Integer { size: None, .. })  => { let (n) = (&**__b22); let NumberLiteral::Integer { size: None, .. } = &**__b22 else { unreachable!() }; 
+                                ExprKind::Number(__b22) if matches!(&**__b22, NumberLiteral::Integer { size: None, .. })  => { let n = &**__b22; let NumberLiteral::Integer { size: None, .. } = &**__b22 else { unreachable!() }; 
                                     Some(number_literal_width(n) as i64)
                                 }
                                 ExprKind::Number(__b23) if matches!(&**__b23, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**__b23 else { unreachable!() }; Some(1) },
@@ -1536,7 +1536,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                     }
                                     t.checked_mul(c)
                                 }
-                                ExprKind::Ident(__b24) => { let (hier) = (&**__b24); 
+                                ExprKind::Ident(__b24) => { let hier = &**__b24; 
                                     let n = hier
                                         .path
                                         .last()
@@ -1614,8 +1614,8 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         // The base must name a TYPE, not a signal — a signal
                         // part-select keeps its existing meaning.
                         let tname = match &cur.kind {
-                            ExprKind::MemberAccess(__b35) => { let (member) = (&__b35.member); member.name.clone() },
-                            ExprKind::Ident(__b25) => { let (h) = (&**__b25); h
+                            ExprKind::MemberAccess(__b35) => { let member = &__b35.member; member.name.clone() },
+                            ExprKind::Ident(__b25) => { let h = &**__b25; h
                                 .path
                                 .last()
                                 .map(|s| s.name.name.clone())
@@ -1677,7 +1677,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     return type_literal_query(name, dt, args, params);
                 }
                 let arr_name = match &arg.kind {
-                    ExprKind::Ident(__b26) => { let (hier) = (&**__b26); hier.path.last().map(|s| s.name.name.clone())? },
+                    ExprKind::Ident(__b26) => { let hier = &**__b26; hier.path.last().map(|s| s.name.name.clone())? },
                     _ => return None,
                 };
                 let dim = if matches!(name.as_str(), "$dimensions" | "$unpacked_dimensions") {
@@ -1755,7 +1755,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
             ) && const_parameter_path(&__b17.expr, params)
                 .is_some_and(|k| params.is_some_and(|p| p.get(&k).is_some())) =>
-        {let (base) = (&__b17.expr); 
+        {let _base = &__b17.expr; 
             let p = params?;
             eval_const_expr_val_inner(expr, p, &mut const_context::Types::default()).to_i64()
         }
@@ -1776,8 +1776,8 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 return v.to_i64();
             }
             let fname = match &func.kind {
-                ExprKind::Ident(__b27) => { let (h) = (&**__b27); h.path.last().map(|s| s.name.name.as_str())? },
-                ExprKind::MemberAccess(__b36) => { let (member) = (&__b36.member); member.name.as_str() },
+                ExprKind::Ident(__b27) => { let h = &**__b27; h.path.last().map(|s| s.name.name.as_str())? },
+                ExprKind::MemberAccess(__b36) => { let member = &__b36.member; member.name.as_str() },
                 _ => return None,
             };
             // Name-based ceil-log2 fallback (HardFloat `clog2` == $clog2).
@@ -1821,7 +1821,7 @@ fn const_concat_bits<P: ParamLookup>(
             };
             (lit.to_u64().filter(|_| !lit.has_xz())?, *s)
         }
-        ExprKind::Ident(__b28) if (&**__b28).path.len() == 1 && (&**__b28).path[0].selects.is_empty() => { let (h) = (&**__b28); 
+        ExprKind::Ident(__b28) if (&**__b28).path.len() == 1 && (&**__b28).path[0].selects.is_empty() => { let h = &**__b28; 
             let p = params?.get(&h.path[0].name.name)?;
             if p.has_xz() || p.is_real {
                 return None;

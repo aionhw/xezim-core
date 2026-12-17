@@ -73,7 +73,7 @@ pub(super) fn const_cast_bits<P: ParamLookup>(e: &Expression, params: &P) -> Opt
                 typedefs_snapshot(|td| resolve_type_width_env(dt, Some(params), td))
             }
             // `N'(e)` with a constant `N` lowers to a named cast too.
-            ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 => { let (h) = (&**__b0); 
+            ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 => { let h = &**__b0; 
                 let n = h.path[0].name.name.as_str();
                 match params.get(n).and_then(|v| v.to_u64()) {
                     Some(v) => u32::try_from(v).ok()?,
@@ -124,18 +124,18 @@ pub(super) fn const_self_width<P: ParamLookup>(e: &Expression, params: &P) -> Op
     match &e.kind {
         ExprKind::Number(__b2)
             if matches!(&**__b2, NumberLiteral::Integer { size: Some(_), .. }) => { let NumberLiteral::Integer {  size: Some(s), ..  } = &**__b2 else { unreachable!() }; Some(*s) },
-        ExprKind::Number(__b1) if matches!(&**__b1, NumberLiteral::Integer { size: None, .. })  => { let (n) = (&**__b1); let NumberLiteral::Integer { size: None, .. } = &**__b1 else { unreachable!() }; 
+        ExprKind::Number(__b1) if matches!(&**__b1, NumberLiteral::Integer { size: None, .. })  => { let n = &**__b1; let NumberLiteral::Integer { size: None, .. } = &**__b1 else { unreachable!() }; 
             Some(number_literal_width(n))
         }
         ExprKind::Number(__b2) if matches!(&**__b2, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**__b2 else { unreachable!() }; Some(1) },
         ExprKind::Number(__b3) if matches!(&**__b3, NumberLiteral::Real(_))  => { let NumberLiteral::Real(_) = &**__b3 else { unreachable!() }; Some(64) },
         ExprKind::StringLiteral(t) => Some(8 * t.len().max(1) as u32),
         ExprKind::Paren(i) => const_self_width(i, params),
-        ExprKind::SystemCall(__b3) if is_cast_call(&__b3.name) => { let (name) = (&__b3.name); const_cast_bits(e, params) },
+        ExprKind::SystemCall(__b3) if is_cast_call(&__b3.name) => { let _name = &__b3.name; const_cast_bits(e, params) },
         // `$signed`/`$unsigned` keep the width (§11.7).
         ExprKind::SystemCall(__b4)
             if (__b4.name == "$signed" || __b4.name == "$unsigned") && __b4.args.len() == 1 =>
-        {let (name, args) = (&__b4.name, &__b4.args); 
+        {let (_name, args) = (&__b4.name, &__b4.args); 
             const_self_width(&args[0], params)
         }
         ExprKind::Concatenation(parts) => parts
@@ -192,7 +192,7 @@ pub(super) fn const_self_width<P: ParamLookup>(e: &Expression, params: &P) -> Op
             ..
         } => Some(const_self_width(then_expr, params)?.max(const_self_width(else_expr, params)?)),
         // §13.4.1: a function call has the width of its declared return type.
-        ExprKind::Call(__b6) => {let (func) = (&__b6.func); 
+        ExprKind::Call(__b6) => {let func = &__b6.func; 
             let ExprKind::Ident(h) = &func.kind else {
                 return None;
             };
@@ -851,7 +851,7 @@ pub(super) fn string_literal_width(init: &Expression) -> Option<u32> {
 pub fn untyped_param_width(e: &Expression, params: &HashMap<String, Value>) -> Option<u32> {
     let w = |x: &Expression| untyped_param_width(x, params);
     match &e.kind {
-        ExprKind::Number(__b4) if matches!(&**__b4, NumberLiteral::Integer { .. })  => { let (num) = (&**__b4); 
+        ExprKind::Number(__b4) if matches!(&**__b4, NumberLiteral::Integer { .. })  => { let num = &**__b4; 
             // §5.7.1 — share the literals' width oracle (Part 3.2) rather
             // than re-inlining `unsized_integer_width`.
             Some(number_literal_width(num))
@@ -861,7 +861,7 @@ pub fn untyped_param_width(e: &Expression, params: &HashMap<String, Value>) -> O
             // issue #2029 #2), so never report a zero-width string.
             Some(8 * t.len().max(1) as u32)
         }
-        ExprKind::Ident(__b5) if (&**__b5).root.is_none() && (&**__b5).path.len() == 1 => { let (h) = (&**__b5); 
+        ExprKind::Ident(__b5) if (&**__b5).root.is_none() && (&**__b5).path.len() == 1 => { let h = &**__b5; 
             if !h.path[0].selects.is_empty() {
                 return None;
             }
@@ -875,7 +875,7 @@ pub fn untyped_param_width(e: &Expression, params: &HashMap<String, Value>) -> O
         }
         // `pkg::P`
         ExprKind::MemberAccess(__b9) => { let (expr, member) = (&__b9.expr, &__b9.member); match &expr.kind {
-            ExprKind::Ident(__b6) if (&**__b6).root.is_none() && (&**__b6).path.len() == 1 => { let (h) = (&**__b6); params
+            ExprKind::Ident(__b6) if (&**__b6).root.is_none() && (&**__b6).path.len() == 1 => { let h = &**__b6; params
                 .get(&format!("{}::{}", h.path[0].name.name, member.name))
                 .filter(|v| !v.is_real)
                 .map(|v| v.width) },
@@ -956,7 +956,7 @@ pub fn untyped_param_width(e: &Expression, params: &HashMap<String, Value>) -> O
         // §11.4.13: `inside` is one bit.
         ExprKind::Inside(__b13) => { Some(1) },
         // §6.20.2, §13.4.1: a call has its function's declared return type.
-        ExprKind::Call(__b14) => { let (func) = (&__b14.func); const_context::function_type_resolved(func, params)
+        ExprKind::Call(__b14) => { let func = &__b14.func; const_context::function_type_resolved(func, params)
             .filter(|t| t.integral)
             .map(|t| t.width) },
         _ => None,

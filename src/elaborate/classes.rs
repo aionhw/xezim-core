@@ -174,10 +174,10 @@ pub(super) fn class_spec_typedef_bits<P: ParamLookup>(
         return None;
     };let (inner, type_args_text) = (&__b0.base, &__b0.type_args_text); 
     let cls = match &inner.kind {
-        ExprKind::Ident(__b0) if (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) if (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b0; 
             h.path.last()?.name.name.as_str()
         }
-        ExprKind::MemberAccess(__b1) => { let (member) = (&__b1.member); member.name.as_str() },
+        ExprKind::MemberAccess(__b1) => { let member = &__b1.member; member.name.as_str() },
         _ => return None,
     };
     let decl = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(cls).cloned())?;
@@ -534,7 +534,7 @@ pub(super) fn class_scoped_const<P: ParamLookup>(
 ) -> Option<Value> {
     fn walk<'a>(e: &'a Expression, segs: &mut Vec<&'a str>) -> bool {
         match &e.kind {
-            ExprKind::Ident(__b1) if (&**__b1).path.iter().all(|s| s.selects.is_empty()) => { let (h) = (&**__b1); 
+            ExprKind::Ident(__b1) if (&**__b1).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b1; 
                 segs.extend(h.path.iter().map(|s| s.name.name.as_str()));
                 true
             }

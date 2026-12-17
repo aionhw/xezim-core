@@ -1928,7 +1928,7 @@ pub(super) fn lvalue_nets(
     out: &mut Vec<(String, bool)>,
 ) {
     match &e.kind {
-        ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) => { let h = &**__b0; 
             let Some((last, init)) = h.path.split_last() else {
                 return;
             };
@@ -1943,7 +1943,7 @@ pub(super) fn lvalue_nets(
                 .join(".");
             out.push((name, last.selects.is_empty()));
         }
-        ExprKind::MemberAccess(__b0) => { let (expr) = (&__b0.expr); match ident_flat_name(e) {
+        ExprKind::MemberAccess(__b0) => { let expr = &__b0.expr; match ident_flat_name(e) {
             Some(n) if is_net(&n) => out.push((n, true)),
             _ => {
                 let at = out.len();
@@ -1960,7 +1960,7 @@ pub(super) fn lvalue_nets(
                 t.1 = false;
             }
          },
-            ExprKind::RangeSelect(__b1) => {let (expr) = (&__b1.expr); 
+            ExprKind::RangeSelect(__b1) => {let expr = &__b1.expr; 
             let at = out.len();
             lvalue_nets(expr, is_net, out);
             for t in &mut out[at..] {
@@ -1986,7 +1986,7 @@ pub(super) fn is_net_lvalue(e: &Expression, is_net: &dyn Fn(&str) -> bool) -> bo
         }
         ExprKind::Paren(inner) => { is_net_lvalue(inner, is_net) },
             ExprKind::Index { expr: inner, .. } => { is_net_lvalue(inner, is_net) },
-            ExprKind::RangeSelect(__b2) => { let (inner) = (&__b2.expr); is_net_lvalue(inner, is_net) },
+            ExprKind::RangeSelect(__b2) => { let inner = &__b2.expr; is_net_lvalue(inner, is_net) },
         ExprKind::Ident(_) => {
             let mut v = Vec::new();
             lvalue_nets(e, is_net, &mut v);
@@ -2004,7 +2004,7 @@ pub(super) fn retarget_lvalue_net(e: &mut Expression, from: &str, to: &str) {
         return;
     }
     match &mut e.kind {
-        ExprKind::Ident(__b1) => { let (mut h) = (&mut **__b1); 
+        ExprKind::Ident(__b1) => { let h = &mut **__b1; 
             let Some((last, init)) = h.path.split_last() else {
                 return;
             };
@@ -2031,9 +2031,9 @@ pub(super) fn retarget_lvalue_net(e: &mut Expression, from: &str, to: &str) {
                 h.cached_resolved_name = crate::ast::cache::NameCache::new();
             }
         }
-        ExprKind::MemberAccess(__b3) => { let (expr) = (&mut __b3.expr); retarget_lvalue_net(expr, from, to) },
+        ExprKind::MemberAccess(__b3) => { let expr = &mut __b3.expr; retarget_lvalue_net(expr, from, to) },
             ExprKind::Index { expr, .. } => { retarget_lvalue_net(expr, from, to) },
-            ExprKind::RangeSelect(__b4) => { let (expr) = (&mut __b4.expr); retarget_lvalue_net(expr, from, to) },
+            ExprKind::RangeSelect(__b4) => { let expr = &mut __b4.expr; retarget_lvalue_net(expr, from, to) },
             ExprKind::Paren(expr) => { retarget_lvalue_net(expr, from, to) },
         ExprKind::Concatenation(parts) => {
             for p in parts {
@@ -2115,7 +2115,7 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
         }
         let rhs_may_stage = rhs_needs_vpi_stage(&p.rhs_source)
             || match &p.rhs_source.kind {
-                ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 && (&**__b2).path[0].selects.is_empty() => { let (h) = (&**__b2); p
+                ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 && (&**__b2).path[0].selects.is_empty() => { let h = &**__b2; p
                     .ctx
                     .port_map
                     .get(&h.path[0].name.name)
@@ -2281,7 +2281,7 @@ where
                 && (&**__b0).path[0].selects.is_empty()
                 && (&**__b0).bound != Bound::NO_TARGET
                 && let Some(name) = ident_flat_name(mapped)
-            { let (h) = (&**__b0); 
+            { let _h = &**__b0; 
                 elab.pending_switch_implicit_nets
                     .push((name, default_net_type));
             }

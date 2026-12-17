@@ -1102,7 +1102,7 @@ pub(super) fn elaborate_items(
                             if implicit
                                 && let Some(init) = &assign.init
                                 && let ExprKind::Number(__b0) =
-                                    &init.kind && matches!(&**__b0, NumberLiteral::UnbasedUnsized(c))
+                                    &init.kind && matches!(&**__b0, NumberLiteral::UnbasedUnsized(_c))
                             { let NumberLiteral::UnbasedUnsized(c) = &**__b0 else { unreachable!() }; 
                                 // §6.20.2 self-determined: 1-bit, unsigned, plain.
                                 let mut pv = Value::fill_of(*c);
@@ -1233,7 +1233,7 @@ pub(super) fn elaborate_items(
                     // §10.3.1 / §21.2.1.5: record the drive strength pair on
                     // the target net so `%v` can report it (e.g. "Pu0").
                     if let Some(s) = &ca.strength {
-                        if let ExprKind::Ident(__b1) = &lhs.kind { let (h) = (&**__b1); 
+                        if let ExprKind::Ident(__b1) = &lhs.kind { let h = &**__b1; 
                             if h.path.len() == 1 {
                                 let mut s1 = String::new();
                                 let mut s0 = String::new();

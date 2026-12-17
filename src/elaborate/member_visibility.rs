@@ -16,10 +16,10 @@ fn static_base_class(
 ) -> Option<String> {
     match &e.kind {
         ExprKind::This => current_class.map(|c| c.to_string()),
-        ExprKind::Specialization(__b0) => {let (base) = (&__b0.base); 
+        ExprKind::Specialization(__b0) => {let base = &__b0.base; 
             static_base_class(base, current_class, locals, elab)
         }
-        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 => { let h = &**__b0; 
             let name = crate::sv_parser::strip_unit_scope_name(&h.path[0].name.name)
                 .unwrap_or(&h.path[0].name.name);
             resolve_name_class(name, current_class, locals, elab)
@@ -591,10 +591,10 @@ fn check_bare_new_rhs(
         return;
     }
     let is_bare_new = match &rvalue.kind {
-        ExprKind::Ident(__b1) => { let (h) = (&**__b1); 
+        ExprKind::Ident(__b1) => { let h = &**__b1; 
             h.path.len() == 1 && h.root.is_none() && h.path[0].name.name == "new"
         }
-        ExprKind::Call(__b2) => { let (func) = (&__b2.func); matches!(
+        ExprKind::Call(__b2) => { let func = &__b2.func; matches!(
             &func.kind,
             ExprKind::Ident(h) if h.path.len() == 1 && h.root.is_none() && h.path[0].name.name == "new"
         ) },
@@ -625,7 +625,7 @@ fn check_const_write(
     let resolved: Option<(String, String, bool)> = match &lvalue.kind {
         ExprKind::Ident(__b2)
             if (&**__b2).path.len() == 1 && (&**__b2).root.is_none() && (&**__b2).path[0].selects.is_empty() =>
-        { let (h) = (&**__b2); 
+        { let h = &**__b2; 
             let name = &h.path[0].name.name;
             if let Some(cc) = access_scope {
                 if !locals.contains_key(name) {
@@ -654,7 +654,7 @@ fn check_const_write(
             if (&**__b3).path.len() >= 2
                 && (&**__b3).root.is_none()
                 && (&**__b3).path.last().is_some_and(|s| s.selects.is_empty()) =>
-        { let (h) = (&**__b3); 
+        { let h = &**__b3; 
             let mut obj_class =
                 resolve_name_class(&h.path[0].name.name, access_scope, locals, elab)
                     .or_else(|| resolve_known_class(elab, &h.path[0].name.name));
@@ -946,7 +946,7 @@ fn check_expr_member_access(
                 }
             }
         }
-        ExprKind::Ident(__b4) if (&**__b4).path.len() == 1 && (&**__b4).root.is_none() => { let (h) = (&**__b4); 
+        ExprKind::Ident(__b4) if (&**__b4).path.len() == 1 && (&**__b4).root.is_none() => { let h = &**__b4; 
             check_nested_outer_nonstatic_access(
                 &h.path[0].name.name,
                 x.span,
@@ -957,7 +957,7 @@ fn check_expr_member_access(
                 err,
             );
         }
-        ExprKind::Ident(__b5) if (&**__b5).path.len() >= 2 => { let (h) = (&**__b5); 
+        ExprKind::Ident(__b5) if (&**__b5).path.len() >= 2 => { let h = &**__b5; 
             // `a.b.c` — resolve each segment's object class, checking every
             // intermediate member too (`a.b` first, then `b.c`).
             let mut obj_class =
@@ -1163,15 +1163,15 @@ impl HeadRoles {
 
     pub(super) fn note(&mut self, x: &Expression) {
         match &x.kind {
-            ExprKind::Call(__b5) => { let (func) = (&__b5.func); self.callee = &**func },
-            ExprKind::MemberAccess(__b6) => {let (expr) = (&__b6.expr); 
+            ExprKind::Call(__b5) => { let func = &__b5.func; self.callee = &**func },
+            ExprKind::MemberAccess(__b6) => {let expr = &__b6.expr; 
                 let mut b = &**expr;
                 while let ExprKind::Index { expr, .. } = &b.kind {
                     b = expr;
                 }
                 self.base = b;
             }
-            ExprKind::SystemCall(__b7) if system_task_takes_scope_args(&__b7.name) => {let (name, args) = (&__b7.name, &__b7.args); 
+            ExprKind::SystemCall(__b7) if system_task_takes_scope_args(&__b7.name) => {let (_name, args) = (&__b7.name, &__b7.args); 
                 self.scope_args.clear();
                 self.scope_args.extend(args.iter().map(|a| a as *const Expression));
             }

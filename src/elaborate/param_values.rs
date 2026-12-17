@@ -780,7 +780,7 @@ fn pack_param_pattern(
         ExprKind::Paren(inner) => pack_param_pattern(dt, inner, params, typedefs, typedef_types),
         ExprKind::SystemCall(__b1)
             if __b1.args.len() == 2 && (__b1.name == "$__xz_type_cast" || __b1.name == "$__xz_named_cast") =>
-        {let (name, args) = (&__b1.name, &__b1.args); 
+        {let (_name, args) = (&__b1.name, &__b1.args); 
             let cast_dt = match &args[0].kind {
                 ExprKind::TypeLiteral(ty) => ty.as_ref(),
                 _ => {

@@ -166,7 +166,7 @@ fn super_new_args(e: &mut Expression) -> Option<&mut Vec<Expression>> {
         return None;
     };let (func, args) = (&mut __b0.func, &mut __b0.args); 
     let is_super_new = match &func.kind {
-        ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
+        ExprKind::Ident(__b0) => { let h = &**__b0; 
             h.path.len() == 2 && h.path[0].name.name == "super" && h.path[1].name.name == "new"
         }
         ExprKind::MemberAccess(__b1) => {let (expr, member) = (&__b1.expr, &__b1.member); 
@@ -254,7 +254,7 @@ fn expr_refs_local(
         return None;
     }
     match &e.kind {
-        ExprKind::Ident(__b1) if (&**__b1).root.is_none() => { let (h) = (&**__b1); 
+        ExprKind::Ident(__b1) if (&**__b1).root.is_none() => { let h = &**__b1; 
             let first = h.path.first()?.name.name.as_str();
             if first == "this" {
                 let second = h.path.get(1)?.name.name.as_str();
@@ -302,10 +302,10 @@ fn expr_refs_local(
             .or_else(|| exprs.iter().find_map(|x| expr_refs_local(x, locals))) },
         ExprKind::Call(__b3) => { let (func, args) = (&__b3.func, &__b3.args); expr_refs_local(func, locals)
             .or_else(|| args.iter().find_map(|x| expr_refs_local(x, locals))) },
-        ExprKind::NamedArg(__b4) => { let (expr) = (&__b4.expr); expr
+        ExprKind::NamedArg(__b4) => { let expr = &__b4.expr; expr
             .as_deref()
             .and_then(|x| expr_refs_local(x, locals)) },
-        ExprKind::SystemCall(__b5) => { let (args) = (&__b5.args); args.iter().find_map(|x| expr_refs_local(x, locals)) },
+        ExprKind::SystemCall(__b5) => { let args = &__b5.args; args.iter().find_map(|x| expr_refs_local(x, locals)) },
         ExprKind::MemberAccess(__b6) => {let (expr, member) = (&__b6.expr, &__b6.member); 
             if matches!(&expr.kind, ExprKind::This) && locals.contains(&member.name) {
                 return Some(member.name.clone());

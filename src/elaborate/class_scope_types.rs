@@ -11,7 +11,7 @@ use super::{TYPEDEF_SHAPES_TLS, member_access_chain_as_scopes, parse_spec_args};
 use crate::ast::Description;
 use crate::ast::Identifier;
 use crate::ast::decl::{ClassDeclaration, ClassItem, ModuleItem, PackageItem, ParameterKind};
-use crate::ast::expr::{ExprKind, Expression, MemberAccessData, NamedArgData};
+use crate::ast::expr::{ExprKind, Expression, NamedArgData};
 use crate::ast::types::{DataType, TypeName, TypeScope};
 use crate::hasher::HashMap;
 use std::cell::RefCell;
@@ -252,7 +252,7 @@ fn bind_type_param(
     }
     let position = class.param_order.iter().position(|p| p == param)?;
     let named = args.iter().find_map(|a| match &a.kind {
-        ExprKind::NamedArg(__b0) if __b0.name.name == param => { let (name, expr) = (&__b0.name, &__b0.expr); Some(expr.as_deref()) },
+        ExprKind::NamedArg(__b0) if __b0.name.name == param => { let (_name, expr) = (&__b0.name, &__b0.expr); Some(expr.as_deref()) },
         _ => None,
     });
     let explicit = match named {
@@ -350,7 +350,7 @@ fn arg_type_name(e: &Expression) -> Option<(TypeName, Vec<Expression>)> {
                 && (&**__b0).path.len() == 1
                 && (&**__b0).path[0].selects.is_empty()
                 && !BUILTIN_TYPE_KEYWORDS.contains(&(&**__b0).path[0].name.name.as_str()) =>
-        { let (h) = (&**__b0); 
+        { let h = &**__b0; 
             Some((
                 TypeName {
                     scopes: Vec::new(),
