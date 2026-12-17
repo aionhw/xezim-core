@@ -3193,6 +3193,19 @@ pub fn elaborate_module_with_defs(
                                 elab.array_elem_class
                                     .insert(name.clone(), tn.name.name.clone());
                             }
+                            // §6.8: initialize the whole collection before time-zero processes.
+                            if let Some(init) = &decl.init {
+                                elab.static_init_blocks.push(InitialBlock {
+                                    stmt: Statement::new(
+                                        StatementKind::BlockingAssign {
+                                            lvalue: make_ident_expr(&name),
+                                            rvalue: init.as_ref().clone(),
+                                        },
+                                        Span::dummy(),
+                                    ),
+                                    scope: String::new(),
+                                });
+                            }
                             register_packed_for_array(&mut elab);
                             continue;
                         }
