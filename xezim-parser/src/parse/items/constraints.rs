@@ -98,7 +98,7 @@ impl<'a> Parser<'a> {
         let span = self.span_from(start);
         let ident = |path: Vec<crate::ast::expr::HierPathSegment>, span: crate::ast::Span| {
             Expression::new(
-                ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                     root: None,
                     module_scoped: false,
                     path,
@@ -106,7 +106,7 @@ impl<'a> Parser<'a> {
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
-                }),
+                })),
                 span,
             )
         };
@@ -117,17 +117,17 @@ impl<'a> Parser<'a> {
                 end: method.span.start.saturating_sub(1).max(start),
             };
             let func = Expression::new(
-                ExprKind::MemberAccess {
+                ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(ident(path, receiver_span)),
                     member: method,
-                },
+                })),
                 span,
             );
             Expression::new(
-                ExprKind::Call {
+                ExprKind::Call(Box::new(CallData {
                     func: Box::new(func),
                     args: Vec::new(),
-                },
+                })),
                 span,
             )
         } else {
@@ -271,7 +271,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::LParen);
                 let array = self.parse_hierarchical_identifier();
                 let array_expr = crate::ast::expr::Expression::new(
-                    crate::ast::expr::ExprKind::Ident(array),
+                    crate::ast::expr::ExprKind::Ident(Box::new(array)),
                     self.span_from(start),
                 );
                 self.expect(TokenKind::LBracket);

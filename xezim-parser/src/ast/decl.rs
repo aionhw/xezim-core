@@ -215,14 +215,14 @@ impl LetDeclaration {
     /// part in the context-determined width of the expression around the
     /// instance (a let instance is a primary). `span` is the instance's.
     pub fn expand(&self, args: &[Expression], span: Span) -> Result<Expression, String> {
-        use super::expr::ExprKind;
+        use super::expr::{ExprKind, SystemCallData};
         let formals = self.formals();
         let lname = &self.name.name;
         let mut bound: Vec<Option<Expression>> = vec![None; formals.len()];
         let mut pos = 0usize;
         for a in args {
             match &a.kind {
-                ExprKind::NamedArg { name, expr } => {
+                ExprKind::NamedArg(__b0) => {let (name, expr) = (&__b0.name, &__b0.expr); 
                     let Some(i) = formals.iter().position(|f| f.0.name == name.name) else {
                         return Err(format!(
                             "let '{}' has no formal argument '{}'",
@@ -260,13 +260,13 @@ impl LetDeclaration {
             let mut actual = Expression::new(ExprKind::Paren(Box::new(actual)), aspan);
             if let Some(dt) = ty {
                 actual = Expression::new(
-                    ExprKind::SystemCall {
+                    ExprKind::SystemCall(Box::new(SystemCallData {
                         name: "$__xz_type_cast".to_string(),
                         args: vec![
                             Expression::new(ExprKind::TypeLiteral(Box::new((*dt).clone())), aspan),
                             actual,
                         ],
-                    },
+                    })),
                     aspan,
                 );
             }
@@ -284,7 +284,7 @@ impl LetDeclaration {
 /// A formal used with selects or member names (`a[3]`, `a.f`) keeps them,
 /// applied to the actual.
 fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Expression>) {
-    use super::expr::{AssignmentPatternItem, ExprKind};
+    use super::expr::{AssignmentPatternItem, ExprKind, MemberAccessData, RangeSelectData};
     let span = e.span;
     match &mut e.kind {
         ExprKind::Ident(h) => {
@@ -304,10 +304,10 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
                     let mut cur = match out {
                         None => map[&seg.name.name].clone(),
                         Some(base) => Expression::new(
-                            ExprKind::MemberAccess {
+                            ExprKind::MemberAccess(Box::new(MemberAccessData {
                                 expr: Box::new(base),
                                 member: seg.name,
-                            },
+                            })),
                             span,
                         ),
                     };
@@ -315,12 +315,12 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
                         let_subst(&mut sel, map);
                         cur = match sel.kind {
                             ExprKind::Range(l, r) => Expression::new(
-                                ExprKind::RangeSelect {
+                                ExprKind::RangeSelect(Box::new(RangeSelectData {
                                     expr: Box::new(cur),
                                     kind: super::expr::RangeKind::Constant,
                                     left: l,
                                     right: r,
-                                },
+                                })),
                                 span,
                             ),
                             _ => Expression::new(
@@ -360,7 +360,7 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
             let_subst(else_expr, map);
         }
         ExprKind::Concatenation(parts) => parts.iter_mut().for_each(|p| let_subst(p, map)),
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(__b1) => {let (count, exprs) = (&mut __b1.count, &mut __b1.exprs); 
             let_subst(count, map);
             exprs.iter_mut().for_each(|p| let_subst(p, map));
         }
@@ -378,33 +378,31 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
                 }
             }
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(__b2) => {let (func, args) = (&mut __b2.func, &mut __b2.args); 
             // A plain callee name is a subroutine, not a formal.
             if !matches!(&func.kind, ExprKind::Ident(h) if h.path.len() == 1) {
                 let_subst(func, map);
             }
             args.iter_mut().for_each(|a| let_subst(a, map));
         }
-        ExprKind::SystemCall { args, .. } => args.iter_mut().for_each(|a| let_subst(a, map)),
-        ExprKind::NamedArg { expr, .. } => {
+        ExprKind::SystemCall(__b3) => { let args = &mut __b3.args; args.iter_mut().for_each(|a| let_subst(a, map)) },
+        ExprKind::NamedArg(__b4) => {let expr = &mut __b4.expr; 
             if let Some(x) = expr {
                 let_subst(x, map);
             }
         }
-        ExprKind::Inside { expr, ranges } => {
+        ExprKind::Inside(__b5) => {let (expr, ranges) = (&mut __b5.expr, &mut __b5.ranges); 
             let_subst(expr, map);
             ranges.iter_mut().for_each(|r| let_subst(r, map));
         }
         ExprKind::Matches { expr, .. } => let_subst(expr, map),
-        ExprKind::MemberAccess { expr, .. } => let_subst(expr, map),
-        ExprKind::Specialization { base, .. } => let_subst(base, map),
+        ExprKind::MemberAccess(__b6) => { let expr = &mut __b6.expr; let_subst(expr, map) },
+        ExprKind::Specialization(__b7) => { let base = &mut __b7.base; let_subst(base, map) },
         ExprKind::Index { expr, index } => {
             let_subst(expr, map);
             let_subst(index, map);
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(__b8) => {let (expr, left, right) = (&mut __b8.expr, &mut __b8.left, &mut __b8.right); 
             let_subst(expr, map);
             let_subst(left, map);
             let_subst(right, map);
@@ -418,25 +416,23 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
             let_subst(expr, map);
             let_subst(filter, map);
         }
-        ExprKind::RandomizeWith { call, .. } => let_subst(call, map),
+        ExprKind::RandomizeWith(__b9) => { let call = &mut __b9.call; let_subst(call, map) },
         ExprKind::AssignExpr { lvalue, rvalue } => {
             let_subst(lvalue, map);
             let_subst(rvalue, map);
         }
-        ExprKind::StreamOp {
-            slice_size, exprs, ..
-        } => {
+        ExprKind::StreamOp(__b10) => {let (slice_size, exprs) = (&mut __b10.slice_size, &mut __b10.exprs); 
             if let Some(s) = slice_size {
                 let_subst(s, map);
             }
             exprs.iter_mut().for_each(|x| let_subst(x, map));
         }
-        ExprKind::Tagged { inner, .. } => {
+        ExprKind::Tagged(__b11) => {let inner = &mut __b11.inner; 
             if let Some(x) = inner {
                 let_subst(x, map);
             }
         }
-        ExprKind::SvaClocked { events, body } => {
+        ExprKind::SvaClocked(__b12) => {let (events, body) = (&mut __b12.events, &mut __b12.body); 
             for event in events {
                 let_subst(&mut event.expr, map);
                 if let Some(guard) = &mut event.iff {
@@ -1481,7 +1477,7 @@ impl PortConnection {
     /// Materialize a `NamedIdent`'s bare actual identifier as an `Expression`.
     pub fn ident_expr(actual: &Identifier, bound: super::binding::Bound) -> Expression {
         Expression::new(
-            super::expr::ExprKind::Ident(super::expr::HierarchicalIdentifier {
+            super::expr::ExprKind::Ident(Box::new(super::expr::HierarchicalIdentifier {
                 root: None,
                 module_scoped: false,
                 path: vec![super::expr::HierPathSegment {
@@ -1492,7 +1488,7 @@ impl PortConnection {
                 cached_signal_id: Default::default(),
                 cached_resolved_name: Default::default(),
                 bound,
-            }),
+            })),
             actual.span,
         )
     }

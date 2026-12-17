@@ -152,7 +152,7 @@ pub(super) fn validate_stmt_idents(
     match &stmt.kind {
         StatementKind::BlockingAssign { lvalue, rvalue }
         | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
-            if let ExprKind::Ident(hier) = &lvalue.kind {
+            if let ExprKind::Ident(__b0) = &lvalue.kind { let (hier) = (&**__b0); 
                 let name = if hier.path.len() == 1 {
                     Some(hier.path[0].name.name.clone())
                 } else {
@@ -183,8 +183,8 @@ pub(super) fn validate_stmt_idents(
                     }
                 }
             }
-            if let ExprKind::MemberAccess { expr, member } = &lvalue.kind {
-                if let ExprKind::Ident(hier) = &expr.kind {
+            if let ExprKind::MemberAccess(__b0) = &lvalue.kind {let (expr, member) = (&__b0.expr, &__b0.member); 
+                if let ExprKind::Ident(__b1) = &expr.kind { let (hier) = (&**__b1); 
                     if hier.path.len() == 1 {
                         let base = &hier.path[0].name.name;
                         if let Some(view) = elab.modport_views.get(base) {
@@ -394,7 +394,7 @@ pub(super) fn validate_stmt_idents(
                     // The parser lowers a call without parentheses to a Call
                     // too. Resolve the callee rather than the whole expression.
                     let callee = match &expr.kind {
-                        ExprKind::Call { func, .. } => func.as_ref(),
+                        ExprKind::Call(__b1) => { let (func) = (&__b1.func); func.as_ref() },
                         _ => expr,
                     };
                     if let Some(name) = simple_lhs_name(callee)
@@ -743,11 +743,11 @@ fn member_chain_names<'a>(expr: &'a Expression, member: &'a str) -> Vec<&'a str>
     let mut cur: &'a Expression = expr;
     loop {
         match &cur.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(__b2) => {let (expr, member) = (&__b2.expr, &__b2.member); 
                 inner.push(member.name.as_str());
                 cur = expr;
             }
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
                 for s in &h.path {
                     out.push(s.name.name.as_str());
                 }
@@ -836,8 +836,8 @@ fn validate_expr_idents_as(
 ) -> Result<(), String> {
     fn root_ident_name(expr: &Expression) -> Option<&str> {
         match &expr.kind {
-            ExprKind::Ident(hier) if hier.path.len() == 1 => Some(hier.path[0].name.name.as_str()),
-            ExprKind::MemberAccess { expr, .. } => root_ident_name(expr),
+            ExprKind::Ident(__b1) if (&**__b1).path.len() == 1 => { let (hier) = (&**__b1); Some(hier.path[0].name.name.as_str()) },
+            ExprKind::MemberAccess(__b3) => { let (expr) = (&__b3.expr); root_ident_name(expr) },
             _ => None,
         }
     }
@@ -846,9 +846,9 @@ fn validate_expr_idents_as(
         expr: &Expression,
         params: &HashMap<String, Value>,
     ) -> Option<String> {
-        let ExprKind::MemberAccess { expr: base, member } = &expr.kind else {
+        let ExprKind::MemberAccess(__b4) = &expr.kind else {
             return None;
-        };
+        };let (base, member) = (&__b4.expr, &__b4.member); 
         let ExprKind::Index { expr: scope, index } = &base.kind else {
             return None;
         };
@@ -863,9 +863,9 @@ fn validate_expr_idents_as(
     }
 
     match &expr.kind {
-        ExprKind::Ident(hier)
+        ExprKind::Ident(__b2)
             // Only check plain identifiers for now (hierarchical might be valid across modules)
-            if hier.path.len() == 1 => {
+            if (&**__b2).path.len() == 1 => { let (hier) = (&**__b2); 
                 let name = &hier.path[0].name.name;
                 // `std` is the built-in package (§18.12 std::randomize,
                 // std::mailbox, std::semaphore, …) — always a legal root.
@@ -925,7 +925,7 @@ fn validate_expr_idents_as(
                        &format!("Undeclared identifier '{}'", name),
                    ));
                 }            }
-        ExprKind::Ident(hier) => {
+        ExprKind::Ident(__b3) => { let (hier) = (&**__b3); 
             if let HeadVerdict::Undeclared = head_verdict(hier, role) {
                 return Err(span_error(
                     elab,
@@ -948,12 +948,12 @@ fn validate_expr_idents_as(
             validate_expr_idents(else_expr, elab, locals)?;
         }
         ExprKind::Concatenation(parts) => { for p in parts { validate_expr_idents(p, elab, locals)?; } }
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(__b5) => {let (count, exprs) = (&__b5.count, &__b5.exprs); 
             validate_expr_idents(count, elab, locals)?;
             for e in exprs { validate_expr_idents(e, elab, locals)?; }
         }
         ExprKind::Index { expr, index } => {
-            if let ExprKind::Ident(hier) = &expr.kind {
+            if let ExprKind::Ident(__b2) = &expr.kind { let (hier) = (&**__b2); 
                 if hier.path.len() == 1 {
                     let nm = &hier.path[0].name.name;
                     // §6.12.2 forbids a bit-select OF a real, but `r[i]` on an
@@ -976,7 +976,7 @@ fn validate_expr_idents_as(
                     }
                 }
             }
-            if let ExprKind::Ident(hier) = &index.kind {
+            if let ExprKind::Ident(__b3) = &index.kind { let (hier) = (&**__b3); 
                 if hier.path.len() == 1 {
                     if let Some(sig) = elab.signals.get(&hier.path[0].name.name) {
                         if sig.is_real {
@@ -992,8 +992,8 @@ fn validate_expr_idents_as(
             validate_expr_idents_as(expr, elab, locals, base)?;
             validate_expr_idents(index, elab, locals)?;
         }
-        ExprKind::RangeSelect { expr, left, right, .. } => {
-            if let ExprKind::Ident(hier) = &expr.kind {
+        ExprKind::RangeSelect(__b6) => {let (expr, left, right) = (&__b6.expr, &__b6.left, &__b6.right); 
+            if let ExprKind::Ident(__b4) = &expr.kind { let (hier) = (&**__b4); 
                 if hier.path.len() == 1 {
                     if let Some(sig) = elab.signals.get(&hier.path[0].name.name) {
                         if sig.is_real {
@@ -1007,7 +1007,7 @@ fn validate_expr_idents_as(
             validate_expr_idents(right, elab, locals)?;
         }
         ExprKind::Paren(inner) => validate_expr_idents(inner, elab, locals)?,
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(__b7) => {let (func, args) = (&__b7.func, &__b7.args); 
             let generated = generated_subroutine_name(func, &elab.parameters)
                 .is_some_and(|name| {
                     elab.functions.contains_key(&name) || elab.tasks.contains_key(&name)
@@ -1021,12 +1021,12 @@ fn validate_expr_idents_as(
             // ("Undeclared identifier 'a'") and aborted the whole run. The
             // members are resolved against the object at call time instead.
             let randomize_members = matches!(&func.kind,
-                ExprKind::MemberAccess { member, .. } if member.name == "randomize");
+                ExprKind::MemberAccess(ma) if ma.member.name == "randomize");
             if !randomize_members {
                 for a in args { validate_expr_idents(a, elab, locals)?; }
             }
         }
-        ExprKind::SystemCall { name, args } => {
+        ExprKind::SystemCall(__b8) => {let (name, args) = (&__b8.name, &__b8.args); 
             // Args can be scope/module/instance references (not value lookups)
             // for dump/coverage/scope-info system tasks.
             let skip = system_task_takes_scope_args(name);
@@ -1034,7 +1034,7 @@ fn validate_expr_idents_as(
                 for a in args { validate_expr_idents(a, elab, locals)?; }
             }
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess(__b9) => {let (expr, member) = (&__b9.expr, &__b9.member); 
             // Skip validation for package scopes (`pkg::name`) and for
             // hierarchical references rooted at the current top module name
             // (e.g. `tb.x_soc...` inside the testbench) ... but still enforce
@@ -1062,10 +1062,10 @@ fn validate_expr_idents_as(
             let mut with_locals = locals.clone();
             with_locals.insert("item".to_string());
             match &expr.kind {
-                ExprKind::Call { func, args } => {
+                ExprKind::Call(__b10) => {let (func, args) = (&__b10.func, &__b10.args); 
                     validate_expr_idents(func, elab, locals)?;
                     for a in args {
-                        if let ExprKind::Ident(h) = &a.kind {
+                        if let ExprKind::Ident(__b5) = &a.kind { let (h) = (&**__b5); 
                             if h.path.len() == 1 && h.path[0].selects.is_empty() {
                                 with_locals.insert(h.path[0].name.name.clone());
                                 continue;
@@ -1092,7 +1092,7 @@ fn validate_event_idents(
         EventControl::EventExpr(exprs) => {
             for ee in exprs {
                 if ee.edge.is_some() {
-                    if let ExprKind::Ident(hier) = &ee.expr.kind {
+                    if let ExprKind::Ident(__b6) = &ee.expr.kind { let (hier) = (&**__b6); 
                         if hier.path.len() == 1 {
                             if let Some(sig) = elab.signals.get(&hier.path[0].name.name) {
                                 if sig.is_real {

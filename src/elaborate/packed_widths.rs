@@ -265,11 +265,11 @@ pub(super) fn describe_packed_range(
     // gather them here so the diagnostic can resolve their alias keys.
     fn collect_scoped(e: &Expression, out: &mut Vec<String>) {
         match &e.kind {
-            ExprKind::Ident(h) if h.path.len() == 2 => {
+            ExprKind::Ident(__b0) if (&**__b0).path.len() == 2 => { let (h) = (&**__b0); 
                 out.push(format!("{}::{}", h.path[0].name.name, h.path[1].name.name));
             }
-            ExprKind::MemberAccess { expr: base, member } => {
-                if let ExprKind::Ident(bh) = &base.kind {
+            ExprKind::MemberAccess(__b0) => {let (base, member) = (&__b0.expr, &__b0.member); 
+                if let ExprKind::Ident(__b0) = &base.kind { let (bh) = (&**__b0); 
                     if bh.path.len() == 1 {
                         out.push(format!("{}::{}", bh.path[0].name.name, member.name));
                     }

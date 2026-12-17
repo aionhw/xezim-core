@@ -3,6 +3,7 @@
 use super::{Parser, compact_syntax_list};
 use crate::ast::Identifier;
 use crate::ast::decl::*;
+use crate::ast::expr::NamedArgData;
 use crate::ast::stmt::VarDeclarator;
 use crate::ast::types::*;
 use crate::lexer::token::TokenKind;
@@ -1236,10 +1237,10 @@ impl<'a> Parser<'a> {
                         ),
                     };
                     args.push(ParamValue::Expr(crate::ast::expr::Expression::new(
-                        crate::ast::expr::ExprKind::NamedArg {
+                        crate::ast::expr::ExprKind::NamedArg(Box::new(NamedArgData {
                             name,
                             expr: Some(Box::new(value)),
-                        },
+                        })),
                         self.span_from(start),
                     )));
                     self.expect(TokenKind::RParen);
@@ -1743,9 +1744,7 @@ impl<'a> Parser<'a> {
                                     _ => 'z',
                                 };
                                 Box::new(crate::ast::expr::Expression::new(
-                                    crate::ast::expr::ExprKind::Number(
-                                        crate::ast::expr::NumberLiteral::UnbasedUnsized(fill),
-                                    ),
+                                    crate::ast::expr::ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::UnbasedUnsized(fill))),
                                     d.span,
                                 ))
                             })),

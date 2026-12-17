@@ -32,7 +32,7 @@ fn validate_class_constraint_expr(
     locals: &[&str],
 ) -> Result<(), String> {
     match &expr.kind {
-        ExprKind::Ident(hier) if hier.path.len() == 1 => {
+        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 => { let (hier) = (&**__b0); 
             let n = &hier.path[0].name.name;
             if n != "this" && n != "super" && n != "new" && !names.contains(n, locals) {
                 return Err(format!("Undeclared identifier '{}' in class constraint", n));
@@ -57,7 +57,7 @@ fn validate_class_constraint_expr(
                 validate_class_constraint_expr(p, names, locals)?;
             }
         }
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(__b0) => {let (count, exprs) = (&__b0.count, &__b0.exprs); 
             validate_class_constraint_expr(count, names, locals)?;
             for e in exprs {
                 validate_class_constraint_expr(e, names, locals)?;
@@ -67,14 +67,12 @@ fn validate_class_constraint_expr(
             validate_class_constraint_expr(expr, names, locals)?;
             validate_class_constraint_expr(index, names, locals)?;
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(__b1) => {let (expr, left, right) = (&__b1.expr, &__b1.left, &__b1.right); 
             validate_class_constraint_expr(expr, names, locals)?;
             validate_class_constraint_expr(left, names, locals)?;
             validate_class_constraint_expr(right, names, locals)?;
         }
-        ExprKind::Inside { expr, ranges } => {
+        ExprKind::Inside(__b2) => {let (expr, ranges) = (&__b2.expr, &__b2.ranges); 
             validate_class_constraint_expr(expr, names, locals)?;
             for r in ranges {
                 validate_class_constraint_expr(r, names, locals)?;
@@ -85,7 +83,7 @@ fn validate_class_constraint_expr(
             validate_class_constraint_expr(hi, names, locals)?;
         }
         ExprKind::Paren(inner) => validate_class_constraint_expr(inner, names, locals)?,
-        ExprKind::Call { func: _, args } => {
+        ExprKind::Call(__b3) => {let (args) = (&__b3.args); 
             // Don't validate the callee identifier: it resolves to a function/method
             // (including class methods, package functions, built-ins) that may not be
             // in the property-name allowed set.
@@ -93,12 +91,12 @@ fn validate_class_constraint_expr(
                 validate_class_constraint_expr(a, names, locals)?;
             }
         }
-        ExprKind::SystemCall { args, .. } => {
+        ExprKind::SystemCall(__b4) => {let (args) = (&__b4.args); 
             for a in args {
                 validate_class_constraint_expr(a, names, locals)?;
             }
         }
-        ExprKind::MemberAccess { expr, .. } => validate_class_constraint_expr(expr, names, locals)?,
+        ExprKind::MemberAccess(__b5) => { let (expr) = (&__b5.expr); validate_class_constraint_expr(expr, names, locals)? },
         _ => {}
     }
     Ok(())

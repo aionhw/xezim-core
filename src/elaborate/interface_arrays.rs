@@ -96,9 +96,9 @@ pub(super) fn view(bindings: &HashMap<String, String>, name: &str) -> Option<Vie
 
 pub(super) fn bare_view(bindings: &HashMap<String, String>, e: &Expression) -> Option<View> {
     match &e.kind {
-        ExprKind::Ident(h)
-            if h.root.is_none() && h.bound != crate::ast::binding::Bound::NO_TARGET && h.path.len() == 1 && h.path[0].selects.is_empty() =>
-        {
+        ExprKind::Ident(__b0)
+            if (&**__b0).root.is_none() && (&**__b0).bound != crate::ast::binding::Bound::NO_TARGET && (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() =>
+        { let (h) = (&**__b0); 
             view(bindings, &h.path[0].name.name)
         }
         ExprKind::Paren(inner) => bare_view(bindings, inner),
@@ -165,12 +165,12 @@ impl View {
 
     pub(super) fn range(&self, left: Expression, right: Expression, span: Span) -> Expression {
         Expression::new(
-            ExprKind::RangeSelect {
+            ExprKind::RangeSelect(Box::new(RangeSelectData {
                 expr: Box::new(self.base_expr(span)),
                 kind: RangeKind::Constant,
                 left: Box::new(self.index(left)),
                 right: Box::new(self.index(right)),
-            },
+            })),
             span,
         )
     }
@@ -192,10 +192,10 @@ impl View {
             let mut e = self.whole(span);
             for seg in &hier.path[1..] {
                 e = Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(e),
                         member: seg.name.clone(),
-                    },
+                    })),
                     span,
                 );
                 for index in &seg.selects {
@@ -217,7 +217,7 @@ impl View {
             h.root = None;
             h.path[0].name.name = self.base.clone();
             h.path[0].selects[0] = self.index(h.path[0].selects[0].clone());
-            Expression::new(ExprKind::Ident(h), span)
+            Expression::new(ExprKind::Ident(Box::new(h)), span)
         }
     }
 }

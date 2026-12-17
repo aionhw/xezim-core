@@ -287,10 +287,10 @@ fn deferred_callable_preserves_shadowing_ports_typedefs_type_params_and_const_fn
     assert_eq!(elab.parameters.get("u.Q").and_then(|v| v.to_i64()), Some(13));
     assert!(elab.deferred_function_bodies.contains_key("u.cf_bits"));
     let call = Expression::new(
-        ExprKind::Call {
+        ExprKind::Call(Box::new(CallData {
             func: Box::new(make_ident_expr("u.cf_bits")),
             args: vec![genvar_const_expr(4)],
-        },
+        })),
         Span::dummy(),
     );
     let folded = substitute_const_fn_calls(&call, Some(&elab.parameters), &elab, 0)
@@ -312,13 +312,13 @@ fn deferred_callable_preserves_shadowing_ports_typedefs_type_params_and_const_fn
     };
     fn collect_idents(e: &Expression, out: &mut Vec<String>) {
         match &e.kind {
-            ExprKind::Ident(h) => out.push(
+            ExprKind::Ident(__b0) => { let (h) = (&**__b0); out.push(
                 h.path
                     .iter()
                     .map(|s| s.name.name.as_str())
                     .collect::<Vec<_>>()
                     .join("."),
-            ),
+            ) },
             ExprKind::Binary { left, right, .. } => {
                 collect_idents(left, out);
                 collect_idents(right, out);

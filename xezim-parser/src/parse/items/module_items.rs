@@ -1075,10 +1075,10 @@ impl<'a> Parser<'a> {
                         };
                         Some(match clock {
                             Some(events) => Expression::new(
-                                ExprKind::SvaClocked {
+                                ExprKind::SvaClocked(Box::new(SvaClockedData {
                                     events,
                                     body: Box::new(body),
-                                },
+                                })),
                                 self.span_from(bstart),
                             ),
                             None => body,
@@ -1133,10 +1133,10 @@ impl<'a> Parser<'a> {
                     self.check_sva_match_assignments(&body, &assignable);
                     let body = Self::sva_wrap_locals(std::mem::take(&mut decls), body);
                     Some(Expression::new(
-                        ExprKind::SvaClocked {
+                        ExprKind::SvaClocked(Box::new(SvaClockedData {
                             events,
                             body: Box::new(body),
-                        },
+                        })),
                         self.span_from(bstart),
                     ))
                 } else if !self.at(TokenKind::KwEndsequence) {
@@ -1243,10 +1243,10 @@ impl<'a> Parser<'a> {
                         crate::ast::stmt::AssertionStatement {
                             kind: crate::ast::stmt::AssertionKind::Assert,
                             expr: Expression::new(
-                                ExprKind::SystemCall {
+                                ExprKind::SystemCall(Box::new(SystemCallData {
                                     name: "$sva_default_disable".to_string(),
                                     args: vec![guard],
-                                },
+                                })),
                                 span,
                             ),
                             action: None,
@@ -1324,14 +1324,19 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Assign);
                 let init_expr = self.parse_expression();
                 let init_val = match &init_expr.kind {
-                    ExprKind::Number(NumberLiteral::Integer { value, base, .. }) => {
-                        let r = match base {
-                            NumberBase::Binary => 2,
-                            NumberBase::Octal => 8,
-                            NumberBase::Hex => 16,
-                            NumberBase::Decimal => 10,
-                        };
-                        i64::from_str_radix(&value.replace('_', ""), r).unwrap_or(0)
+                    ExprKind::Number(__b) => {
+                        match &**__b {
+                            crate::ast::expr::NumberLiteral::Integer { value, base, .. } => {
+                                let r = match base {
+                                    NumberBase::Binary => 2,
+                                    NumberBase::Octal => 8,
+                                    NumberBase::Hex => 16,
+                                    NumberBase::Decimal => 10,
+                                };
+                                i64::from_str_radix(&value.replace('_', ""), r).unwrap_or(0)
+                            }
+                            _ => 0,
+                        }
                     }
                     _ => 0,
                 };
@@ -1657,10 +1662,10 @@ impl<'a> Parser<'a> {
                     b
                 } else {
                     Expression::new(
-                        ExprKind::SvaClocked {
+                        ExprKind::SvaClocked(Box::new(SvaClockedData {
                             events: events.to_vec(),
                             body: Box::new(b),
-                        },
+                        })),
                         span,
                     )
                 });
@@ -1700,20 +1705,20 @@ impl<'a> Parser<'a> {
             }
             let span = v.span;
             let width = Expression::new(
-                ExprKind::SystemCall {
+                ExprKind::SystemCall(Box::new(SystemCallData {
                     name: "$bits".to_string(),
                     args: vec![Expression::new(
                         ExprKind::TypeLiteral(Box::new(d.data_type.clone())),
                         span,
                     )],
-                },
+                })),
                 span,
             );
             v.init = Some(Box::new(Expression::new(
-                ExprKind::SystemCall {
+                ExprKind::SystemCall(Box::new(SystemCallData {
                     name: "$__xz_checker_random_value".to_string(),
                     args: vec![width],
-                },
+                })),
                 span,
             )));
         }

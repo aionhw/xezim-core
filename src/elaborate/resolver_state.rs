@@ -160,17 +160,17 @@ fn meet(a: Written, b: Written) -> Written {
 /// `x.m` for a member select of a plain variable, `x` for the variable.
 fn member_path(e: &Expression) -> Option<(&str, Option<&str>)> {
     match &e.kind {
-        ExprKind::Ident(h) if h.root.is_none() => match h.path.as_slice() {
+        ExprKind::Ident(__b0) if (&**__b0).root.is_none() => { let (h) = (&**__b0); match h.path.as_slice() {
             [v] if v.selects.is_empty() => Some((v.name.name.as_str(), None)),
             [v, m] if v.selects.is_empty() && m.selects.is_empty() => {
                 Some((v.name.name.as_str(), Some(m.name.name.as_str())))
             }
             _ => None,
-        },
-        ExprKind::MemberAccess { expr, member } => match member_path(expr)? {
+        } },
+        ExprKind::MemberAccess(__b0) => { let (expr, member) = (&__b0.expr, &__b0.member); match member_path(expr)? {
             (v, None) => Some((v, Some(member.name.as_str()))),
             _ => None,
-        },
+        } },
         _ => None,
     }
 }
@@ -340,7 +340,7 @@ impl Walk<'_> {
             return;
         }
         match &lv.kind {
-            ExprKind::Ident(h) if h.root.is_none() => {
+            ExprKind::Ident(__b1) if (&**__b1).root.is_none() => { let (h) = (&**__b1); 
                 for seg in &h.path {
                     for sel in &seg.selects {
                         self.read(sel, set);
@@ -364,14 +364,12 @@ impl Walk<'_> {
                 self.read(index, set);
                 self.write_part(expr, set);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(__b1) => {let (expr, left, right) = (&__b1.expr, &__b1.left, &__b1.right); 
                 self.read(left, set);
                 self.read(right, set);
                 self.write_part(expr, set);
             }
-            ExprKind::MemberAccess { expr, .. } => self.write_part(expr, set),
+            ExprKind::MemberAccess(__b2) => { let (expr) = (&__b2.expr); self.write_part(expr, set) },
             _ => self.opaque(set),
         }
     }
@@ -380,21 +378,20 @@ impl Walk<'_> {
     /// expressions, but neither read nor write the variable itself.
     fn write_part(&mut self, lv: &Expression, set: &mut HashSet<String>) {
         match &lv.kind {
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(__b2) => { let (h) = (&**__b2); 
                 for seg in &h.path {
                     for sel in &seg.selects {
                         self.read(sel, set);
                     }
                 }
             }
-            ExprKind::Paren(e) | ExprKind::MemberAccess { expr: e, .. } => self.write_part(e, set),
+            ExprKind::Paren(e) => { self.write_part(e, set) },
+            ExprKind::MemberAccess(__b3) => { let (e) = (&__b3.expr); self.write_part(e, set) },
             ExprKind::Index { expr, index } => {
                 self.read(index, set);
                 self.write_part(expr, set);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(__b4) => {let (expr, left, right) = (&__b4.expr, &__b4.left, &__b4.right); 
                 self.read(left, set);
                 self.read(right, set);
                 self.write_part(expr, set);
@@ -426,7 +423,7 @@ impl Walk<'_> {
             | ExprKind::Dollar
             | ExprKind::Null
             | ExprKind::Empty => {}
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(__b3) => { let (h) = (&**__b3); 
                 if h.root.is_none()
                     && let Some(seg) = h.path.first()
                 {
@@ -478,7 +475,7 @@ impl Walk<'_> {
                     self.read(p, set);
                 }
             }
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(__b5) => {let (count, exprs) = (&__b5.count, &__b5.exprs); 
                 self.read(count, set);
                 for p in exprs {
                     self.read(p, set);
@@ -499,31 +496,29 @@ impl Walk<'_> {
                 }
             }
             ExprKind::TypedPattern { pattern, .. } => self.read(pattern, set),
-            ExprKind::SystemCall { args, .. } => {
+            ExprKind::SystemCall(__b6) => {let (args) = (&__b6.args); 
                 for a in args {
                     self.read(a, set);
                 }
             }
-            ExprKind::NamedArg { expr, .. } => {
+            ExprKind::NamedArg(__b7) => {let (expr) = (&__b7.expr); 
                 if let Some(x) = expr {
                     self.read(x, set);
                 }
             }
-            ExprKind::Inside { expr, ranges } => {
+            ExprKind::Inside(__b8) => {let (expr, ranges) = (&__b8.expr, &__b8.ranges); 
                 self.read(expr, set);
                 for r in ranges {
                     self.read(r, set);
                 }
             }
-            ExprKind::MemberAccess { expr, .. } => self.read(expr, set),
-            ExprKind::Specialization { base, .. } => self.read(base, set),
+            ExprKind::MemberAccess(__b9) => { let (expr) = (&__b9.expr); self.read(expr, set) },
+            ExprKind::Specialization(__b10) => { let (base) = (&__b10.base); self.read(base, set) },
             ExprKind::Index { expr, index } => {
                 self.read(expr, set);
                 self.read(index, set);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(__b11) => {let (expr, left, right) = (&__b11.expr, &__b11.left, &__b11.right); 
                 self.read(expr, set);
                 self.read(left, set);
                 self.read(right, set);
@@ -537,9 +532,7 @@ impl Walk<'_> {
                 self.read(expr, set);
                 self.read(filter, set);
             }
-            ExprKind::StreamOp {
-                slice_size, exprs, ..
-            } => {
+            ExprKind::StreamOp(__b12) => {let (slice_size, exprs) = (&__b12.slice_size, &__b12.exprs); 
                 if let Some(s) = slice_size {
                     self.read(s, set);
                 }
@@ -547,7 +540,7 @@ impl Walk<'_> {
                     self.read(p, set);
                 }
             }
-            ExprKind::Tagged { inner, .. } => {
+            ExprKind::Tagged(__b13) => {let (inner) = (&__b13.inner); 
                 if let Some(x) = inner {
                     self.read(x, set);
                 }
@@ -556,7 +549,7 @@ impl Walk<'_> {
                 self.read(rvalue, set);
                 self.write(lvalue, set);
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(__b14) => {let (func, args) = (&__b14.func, &__b14.args); 
                 for a in args {
                     self.read(a, set);
                 }

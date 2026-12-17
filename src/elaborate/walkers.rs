@@ -228,7 +228,7 @@ fn collect_write_targets(
 ) {
     fn flat(e: &Expression, out: &mut crate::hasher::HashSet<String>) {
         match &e.kind {
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
                 out.insert(
                     h.path
                         .iter()
@@ -237,14 +237,15 @@ fn collect_write_targets(
                         .join("."),
                 );
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
                 let mut base = crate::hasher::HashSet::default();
                 flat(expr, &mut base);
                 for b in base {
                     out.insert(format!("{}.{}", b, member.name));
                 }
             }
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => flat(expr, out),
+            ExprKind::Index { expr, .. } => { flat(expr, out) },
+            ExprKind::RangeSelect(__b1) => { let (expr) = (&__b1.expr); flat(expr, out) },
             ExprKind::Concatenation(parts) => {
                 for p in parts {
                     flat(p, out);
@@ -255,15 +256,16 @@ fn collect_write_targets(
     }
     fn leaf(e: &Expression, out: &mut crate::hasher::HashSet<String>) {
         match &e.kind {
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(__b1) => { let (h) = (&**__b1); 
                 if let Some(s) = h.path.last() {
                     out.insert(s.name.name.clone());
                 }
             }
-            ExprKind::MemberAccess { member, .. } => {
+            ExprKind::MemberAccess(__b2) => {let (member) = (&__b2.member); 
                 out.insert(member.name.clone());
             }
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => leaf(expr, out),
+            ExprKind::Index { expr, .. } => { leaf(expr, out) },
+            ExprKind::RangeSelect(__b3) => { let (expr) = (&__b3.expr); leaf(expr, out) },
             ExprKind::Concatenation(parts) => {
                 for p in parts {
                     leaf(p, out);
@@ -458,7 +460,7 @@ fn collect_write_targets(
 pub fn for_each_sub_expr(e: &Expression, f: &mut dyn FnMut(&Expression)) {
     f(e);
     match &e.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(__b2) => { let (h) = (&**__b2); 
             for segment in &h.path {
                 for select in &segment.selects {
                     for_each_sub_expr(select, f);
@@ -484,9 +486,7 @@ pub fn for_each_sub_expr(e: &Expression, f: &mut dyn FnMut(&Expression)) {
                 for_each_sub_expr(x, f);
             }
         }
-        ExprKind::StreamOp {
-            slice_size, exprs, ..
-        } => {
+        ExprKind::StreamOp(__b4) => {let (slice_size, exprs) = (&__b4.slice_size, &__b4.exprs); 
             if let Some(size) = slice_size {
                 for_each_sub_expr(size, f);
             }
@@ -495,10 +495,8 @@ pub fn for_each_sub_expr(e: &Expression, f: &mut dyn FnMut(&Expression)) {
             }
         }
         ExprKind::Matches { expr, .. } => for_each_sub_expr(expr, f),
-        ExprKind::Tagged {
-            inner: Some(expr), ..
-        } => for_each_sub_expr(expr, f),
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Tagged(__b5) if __b5.inner.is_some() => { let Some(expr) = __b5.inner.as_ref() else { unreachable!() }; for_each_sub_expr(expr, f) },
+        ExprKind::Replication(__b6) => {let (count, exprs) = (&__b6.count, &__b6.exprs); 
             for_each_sub_expr(count, f);
             for x in exprs {
                 for_each_sub_expr(x, f);
@@ -512,36 +510,34 @@ pub fn for_each_sub_expr(e: &Expression, f: &mut dyn FnMut(&Expression)) {
                 for_each_sub_expr(it.expr(), f);
             }
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(__b7) => {let (func, args) = (&__b7.func, &__b7.args); 
             for_each_sub_expr(func, f);
             for a in args {
                 for_each_sub_expr(a, f);
             }
         }
-        ExprKind::SystemCall { args, .. } => {
+        ExprKind::SystemCall(__b8) => {let (args) = (&__b8.args); 
             for a in args {
                 for_each_sub_expr(a, f);
             }
         }
-        ExprKind::NamedArg { expr: Some(x), .. } => for_each_sub_expr(x, f),
-        ExprKind::Inside { expr, ranges } => {
+        ExprKind::NamedArg(__b9) if __b9.expr.is_some() => { let Some(x) = __b9.expr.as_ref() else { unreachable!() }; for_each_sub_expr(x, f) },
+        ExprKind::Inside(__b10) => {let (expr, ranges) = (&__b10.expr, &__b10.ranges); 
             for_each_sub_expr(expr, f);
             for r in ranges {
                 for_each_sub_expr(r, f);
             }
         }
-        ExprKind::MemberAccess { expr, .. }
-        | ExprKind::Specialization { base: expr, .. }
-        | ExprKind::Paren(expr)
-        | ExprKind::ShallowCopy { source: expr }
-        | ExprKind::TypedPattern { pattern: expr, .. } => for_each_sub_expr(expr, f),
+        ExprKind::MemberAccess(__b11) => { let (expr) = (&__b11.expr); for_each_sub_expr(expr, f) },
+            ExprKind::Specialization(__b12) => { let (expr) = (&__b12.base); for_each_sub_expr(expr, f) },
+            ExprKind::Paren(expr) => { for_each_sub_expr(expr, f) },
+            ExprKind::ShallowCopy { source: expr } => { for_each_sub_expr(expr, f) },
+            ExprKind::TypedPattern { pattern: expr, .. } => { for_each_sub_expr(expr, f) },
         ExprKind::Index { expr, index } => {
             for_each_sub_expr(expr, f);
             for_each_sub_expr(index, f);
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(__b13) => {let (expr, left, right) = (&__b13.expr, &__b13.left, &__b13.right); 
             for_each_sub_expr(expr, f);
             for_each_sub_expr(left, f);
             for_each_sub_expr(right, f);
@@ -558,8 +554,8 @@ pub fn for_each_sub_expr(e: &Expression, f: &mut dyn FnMut(&Expression)) {
             for_each_sub_expr(expr, f);
             for_each_sub_expr(filter, f);
         }
-        ExprKind::RandomizeWith { call, .. } => for_each_sub_expr(call, f),
-        ExprKind::SvaClocked { events, body } => {
+        ExprKind::RandomizeWith(__b14) => { let (call) = (&__b14.call); for_each_sub_expr(call, f) },
+        ExprKind::SvaClocked(__b15) => {let (events, body) = (&__b15.events, &__b15.body); 
             for event in events {
                 for_each_sub_expr(&event.expr, f);
                 if let Some(g) = &event.iff {
@@ -591,12 +587,17 @@ pub fn for_each_sub_expr_mut(e: &mut Expression, f: &mut dyn FnMut(&mut Expressi
             for_each_sub_expr_mut(then_expr, f);
             for_each_sub_expr_mut(else_expr, f);
         }
-        ExprKind::Concatenation(xs) | ExprKind::StreamOp { exprs: xs, .. } => {
+        ExprKind::Concatenation(xs) => {
             for x in xs {
                 for_each_sub_expr_mut(x, f);
             }
-        }
-        ExprKind::Replication { count, exprs } => {
+         },
+            ExprKind::StreamOp(__b16) => {let (xs) = (&mut __b16.exprs); 
+            for x in xs {
+                for_each_sub_expr_mut(x, f);
+            }
+         }
+        ExprKind::Replication(__b17) => {let (count, exprs) = (&mut __b17.count, &mut __b17.exprs); 
             for_each_sub_expr_mut(count, f);
             for x in exprs {
                 for_each_sub_expr_mut(x, f);
@@ -616,36 +617,34 @@ pub fn for_each_sub_expr_mut(e: &mut Expression, f: &mut dyn FnMut(&mut Expressi
                 }
             }
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(__b18) => {let (func, args) = (&mut __b18.func, &mut __b18.args); 
             for_each_sub_expr_mut(func, f);
             for a in args {
                 for_each_sub_expr_mut(a, f);
             }
         }
-        ExprKind::SystemCall { args, .. } => {
+        ExprKind::SystemCall(__b19) => {let (args) = (&mut __b19.args); 
             for a in args {
                 for_each_sub_expr_mut(a, f);
             }
         }
-        ExprKind::NamedArg { expr: Some(x), .. } => for_each_sub_expr_mut(x, f),
-        ExprKind::Inside { expr, ranges } => {
+        ExprKind::NamedArg(__b20) if __b20.expr.is_some() => { let Some(x) = __b20.expr.as_mut() else { unreachable!() }; for_each_sub_expr_mut(x, f) },
+        ExprKind::Inside(__b21) => {let (expr, ranges) = (&mut __b21.expr, &mut __b21.ranges); 
             for_each_sub_expr_mut(expr, f);
             for r in ranges {
                 for_each_sub_expr_mut(r, f);
             }
         }
-        ExprKind::MemberAccess { expr, .. }
-        | ExprKind::Specialization { base: expr, .. }
-        | ExprKind::Paren(expr)
-        | ExprKind::ShallowCopy { source: expr }
-        | ExprKind::TypedPattern { pattern: expr, .. } => for_each_sub_expr_mut(expr, f),
+        ExprKind::MemberAccess(__b22) => { let (expr) = (&mut __b22.expr); for_each_sub_expr_mut(expr, f) },
+            ExprKind::Specialization(__b23) => { let (expr) = (&mut __b23.base); for_each_sub_expr_mut(expr, f) },
+            ExprKind::Paren(expr) => { for_each_sub_expr_mut(expr, f) },
+            ExprKind::ShallowCopy { source: expr } => { for_each_sub_expr_mut(expr, f) },
+            ExprKind::TypedPattern { pattern: expr, .. } => { for_each_sub_expr_mut(expr, f) },
         ExprKind::Index { expr, index } => {
             for_each_sub_expr_mut(expr, f);
             for_each_sub_expr_mut(index, f);
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(__b24) => {let (expr, left, right) = (&mut __b24.expr, &mut __b24.left, &mut __b24.right); 
             for_each_sub_expr_mut(expr, f);
             for_each_sub_expr_mut(left, f);
             for_each_sub_expr_mut(right, f);
@@ -662,8 +661,8 @@ pub fn for_each_sub_expr_mut(e: &mut Expression, f: &mut dyn FnMut(&mut Expressi
             for_each_sub_expr_mut(expr, f);
             for_each_sub_expr_mut(filter, f);
         }
-        ExprKind::RandomizeWith { call, .. } => for_each_sub_expr_mut(call, f),
-        ExprKind::SvaClocked { events, body } => {
+        ExprKind::RandomizeWith(__b25) => { let (call) = (&mut __b25.call); for_each_sub_expr_mut(call, f) },
+        ExprKind::SvaClocked(__b26) => {let (events, body) = (&mut __b26.events, &mut __b26.body); 
             for event in events {
                 for_each_sub_expr_mut(&mut event.expr, f);
                 if let Some(g) = &mut event.iff {

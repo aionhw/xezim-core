@@ -72,8 +72,8 @@ fn call_names(stmts: &[xezim_core::ast::stmt::Statement]) -> Vec<String> {
     use xezim_core::ast::stmt::StatementKind as SK;
     fn in_expr(e: &xezim_core::ast::expr::Expression, out: &mut Vec<String>) {
         match &e.kind {
-            ExprKind::Call { func, args } => {
-                if let ExprKind::Ident(h) = &func.kind {
+            ExprKind::Call(cd) => {
+                if let ExprKind::Ident(h) = &cd.func.kind {
                     out.push(
                         h.path
                             .iter()
@@ -82,7 +82,7 @@ fn call_names(stmts: &[xezim_core::ast::stmt::Statement]) -> Vec<String> {
                             .join("."),
                     );
                 }
-                for a in args {
+                for a in &cd.args {
                     in_expr(a, out);
                 }
             }

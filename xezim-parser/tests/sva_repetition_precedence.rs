@@ -38,10 +38,13 @@ fn shape(body: &str) -> String {
 fn render(e: &Expression) -> String {
     match &e.kind {
         ExprKind::Ident(h) => h.path.iter().map(|s| s.name.name.clone()).collect(),
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.clone(),
+        ExprKind::Number(__b) => match &**__b {
+            NumberLiteral::Integer { value, .. } => value.clone(),
+            _ => unreachable!("non-integer numeric literal in repetition"),
+        },
         ExprKind::Dollar => "$".to_string(),
         ExprKind::Paren(inner) => render(inner),
-        ExprKind::SvaClocked { body, .. } => render(body),
+        ExprKind::SvaClocked(__b0) => { let (body) = (&__b0.body); render(body) },
         ExprKind::Unary { op, operand } => format!("({op:?} {})", render(operand)),
         ExprKind::Binary { op, left, right } => {
             format!("({op:?} {} {})", render(left), render(right))
@@ -56,12 +59,12 @@ fn render(e: &Expression) -> String {
             render(then_expr),
             render(else_expr)
         ),
-        ExprKind::Inside { expr, ranges } => {
+        ExprKind::Inside(__b1) => {let (expr, ranges) = (&__b1.expr, &__b1.ranges); 
             let ranges: Vec<String> = ranges.iter().map(render).collect();
             format!("(inside {} {})", render(expr), ranges.join(" "))
         }
         ExprKind::Range(lo, hi) => format!("[{}:{}]", render(lo), render(hi)),
-        ExprKind::SystemCall { name, args } => {
+        ExprKind::SystemCall(__b2) => {let (name, args) = (&__b2.name, &__b2.args); 
             let args: Vec<String> = args.iter().map(render).collect();
             format!("({name} {})", args.join(" "))
         }

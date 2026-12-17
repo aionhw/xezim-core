@@ -180,13 +180,13 @@ pub fn member_access_chain_as_scopes(
     let mut cur = e;
     for _ in 0..16 {
         match &cur.kind {
-            crate::ast::expr::ExprKind::MemberAccess { expr, member } => {
+            crate::ast::expr::ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
                 links.push(member.clone());
                 cur = expr;
             }
-            crate::ast::expr::ExprKind::Ident(h)
-                if h.path.len() == 1 && h.path[0].selects.is_empty() =>
-            {
+            crate::ast::expr::ExprKind::Ident(__b0)
+                if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() =>
+            { let (h) = (&**__b0); 
                 links.push(h.path[0].name.clone());
                 links.reverse();
                 let leaf = links.pop()?;

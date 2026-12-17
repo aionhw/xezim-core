@@ -809,15 +809,13 @@ pub(super) fn elaborate_items(
                                         ExprKind::Index {
                                             expr: Box::new(make_ident_expr(&decl.name.name)),
                                             index: Box::new(Expression::new(
-                                                ExprKind::Number(
-                                                    crate::ast::expr::NumberLiteral::Integer {
+                                                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                                         size: None,
                                                         signed: false,
                                                         base: crate::ast::expr::NumberBase::Decimal,
                                                         value: idx_i.to_string(),
                                                         cached_val: crate::ast::cache::LiteralCache::new(None),
-                                                    },
-                                                ),
+                                                    })),
                                                 Span::dummy(),
                                             )),
                                         },
@@ -1103,9 +1101,9 @@ pub(super) fn elaborate_items(
                         if !elab.parameters.contains_key(&assign.name.name) {
                             if implicit
                                 && let Some(init) = &assign.init
-                                && let ExprKind::Number(NumberLiteral::UnbasedUnsized(c)) =
-                                    &init.kind
-                            {
+                                && let ExprKind::Number(__b0) =
+                                    &init.kind && matches!(&**__b0, NumberLiteral::UnbasedUnsized(c))
+                            { let NumberLiteral::UnbasedUnsized(c) = &**__b0 else { unreachable!() }; 
                                 // §6.20.2 self-determined: 1-bit, unsigned, plain.
                                 let mut pv = Value::fill_of(*c);
                                 pv.is_fill = false;
@@ -1235,7 +1233,7 @@ pub(super) fn elaborate_items(
                     // §10.3.1 / §21.2.1.5: record the drive strength pair on
                     // the target net so `%v` can report it (e.g. "Pu0").
                     if let Some(s) = &ca.strength {
-                        if let ExprKind::Ident(h) = &lhs.kind {
+                        if let ExprKind::Ident(__b1) = &lhs.kind { let (h) = (&**__b1); 
                             if h.path.len() == 1 {
                                 let mut s1 = String::new();
                                 let mut s0 = String::new();

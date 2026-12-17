@@ -689,12 +689,12 @@ fn implicit_net_uses<'i>(items: &'i [ModuleItem], out: &mut Vec<(&'i str, Span)>
     /// A bare name, or each of a concatenation's (`assign {co, s} = ...`).
     fn bare<'e>(e: &'e Expression, out: &mut Vec<(&'e str, Span)>) {
         match &e.kind {
-            ExprKind::Ident(h)
-                if h.root.is_none()
-                    && h.path.len() == 1
-                    && h.path[0].selects.is_empty()
-                    && !h.path[0].name.name.contains("::") =>
-            {
+            ExprKind::Ident(__b0)
+                if (&**__b0).root.is_none()
+                    && (&**__b0).path.len() == 1
+                    && (&**__b0).path[0].selects.is_empty()
+                    && !(&**__b0).path[0].name.name.contains("::") =>
+            { let (h) = (&**__b0); 
                 out.push((h.path[0].name.name.as_str(), h.path[0].name.span))
             }
             ExprKind::Concatenation(parts) => parts.iter().for_each(|p| bare(p, out)),

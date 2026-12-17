@@ -87,7 +87,10 @@ fn boxed_case_clones_preserve_values_and_private_cache_modes() {
         let pattern = pattern_expr(&source);
         pattern.cached_width.set(Some(32));
         source.guard.as_deref().unwrap().cached_width.set(Some(1));
-        let ExprKind::Number(NumberLiteral::Integer { cached_val, .. }) = &pattern.kind else {
+        let ExprKind::Number(__nb) = &pattern.kind else {
+            panic!("integer expected");
+        };
+        let NumberLiteral::Integer { cached_val, .. } = &**__nb else {
             panic!("integer expected");
         };
         cached_val.set(Some((7, 0, 32)));
@@ -99,7 +102,10 @@ fn boxed_case_clones_preserve_values_and_private_cache_modes() {
         let pattern = pattern_expr(&copy);
         assert_eq!(pattern.cached_width.get(), None);
         assert_eq!(copy.guard.as_deref().unwrap().cached_width.get(), None);
-        let ExprKind::Number(NumberLiteral::Integer { cached_val, .. }) = &pattern.kind else {
+        let ExprKind::Number(__nb) = &pattern.kind else {
+            panic!("copied integer expected");
+        };
+        let NumberLiteral::Integer { cached_val, .. } = &**__nb else {
             panic!("copied integer expected");
         };
         assert_eq!(cached_val.get(), Some((7, 0, 32)));

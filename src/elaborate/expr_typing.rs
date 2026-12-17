@@ -118,12 +118,12 @@ pub fn expression_signedness<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E
                 expression_signedness(else_expr, env),
             )
         }
-        ExprKind::Concatenation(_)
-        | ExprKind::Replication { .. }
-        | ExprKind::RangeSelect { .. }
-        | ExprKind::StringLiteral(_) => Some(false),
-        ExprKind::SystemCall { name, .. } if name == "$signed" => Some(true),
-        ExprKind::SystemCall { name, .. } if name == "$unsigned" => Some(false),
+        ExprKind::Concatenation(_) => Some(false),
+            ExprKind::Replication(__b0) => Some(false),
+            ExprKind::RangeSelect(__b1) => Some(false),
+            ExprKind::StringLiteral(_) => Some(false),
+        ExprKind::SystemCall(__b2) if __b2.name == "$signed" => { let (name) = (&__b2.name); Some(true) },
+        ExprKind::SystemCall(__b3) if __b3.name == "$unsigned" => { let (name) = (&__b3.name); Some(false) },
         _ => env.leaf_signedness(expr),
     }
 }
@@ -150,11 +150,12 @@ pub fn expression_signedness<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E
 pub fn expression_self_width<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E) -> u32 {
     match &expr.kind {
         ExprKind::Paren(inner) => expression_self_width(inner, env),
-        ExprKind::Number(NumberLiteral::Integer { size: Some(sz), .. }) => *sz,
-        ExprKind::Number(n @ NumberLiteral::Integer { size: None, .. }) => {
+        ExprKind::Number(__b4)
+            if matches!(&**__b4, NumberLiteral::Integer { size: Some(_), .. }) => { let NumberLiteral::Integer {  size: Some(sz), ..  } = &**__b4 else { unreachable!() }; *sz },
+        ExprKind::Number(__b0) if matches!(&**__b0, NumberLiteral::Integer { size: None, .. })  => { let (n) = (&**__b0); let NumberLiteral::Integer { size: None, .. } = &**__b0 else { unreachable!() }; 
             crate::elaborate::number_literal_width(n)
         }
-        ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => 1,
+        ExprKind::Number(__b1) if matches!(&**__b1, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**__b1 else { unreachable!() }; 1 },
         ExprKind::Unary { op, operand } => match op {
             UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot => expression_self_width(operand, env),
             _ => 1,
@@ -206,10 +207,11 @@ impl TypeEnv for HashMap<String, Value> {
     fn leaf_signedness(&mut self, expr: &Expression) -> Option<bool> {
         let lookup = |name: &str| self.get(name).filter(|v| !v.is_real).map(|v| v.is_signed);
         Some(match &expr.kind {
-            ExprKind::Number(NumberLiteral::Integer { signed, .. }) => *signed,
-            ExprKind::Number(NumberLiteral::UnbasedUnsized(_))
-            | ExprKind::Index { .. } => true,
-            ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+            ExprKind::Number(__b5)
+                if matches!(&**__b5, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  signed, ..  } = &**__b5 else { unreachable!() }; *signed },
+            ExprKind::Number(__nzu) if matches!(&**__nzu, NumberLiteral::UnbasedUnsized(_)) => true,
+            ExprKind::Index { .. } => true,
+            ExprKind::Ident(__b2) if (&**__b2).root.is_none() && (&**__b2).path.len() == 1 => { let (h) = (&**__b2); 
                 if !h.path[0].selects.is_empty() {
                     true
                 } else {
@@ -221,16 +223,16 @@ impl TypeEnv for HashMap<String, Value> {
                         .unwrap_or(true)
                 }
             }
-            ExprKind::MemberAccess { expr, member } => match &expr.kind {
-                ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => lookup(&format!(
+            ExprKind::MemberAccess(__b6) => { let (expr, member) = (&__b6.expr, &__b6.member); match &expr.kind {
+                ExprKind::Ident(__b3) if (&**__b3).root.is_none() && (&**__b3).path.len() == 1 => { let (h) = (&**__b3); lookup(&format!(
                     "{}::{}",
                     h.path[0].name.name, member.name
                 ))
-                .unwrap_or(true),
+                .unwrap_or(true) },
                 _ => true,
-            },
-            ExprKind::Inside { .. } => false,
-            ExprKind::Call { func, .. } => {
+            } },
+            ExprKind::Inside(__b7) => { false },
+            ExprKind::Call(__b8) => {let (func) = (&__b8.func); 
                 const_context::function_type_resolved(func, &*self)
                     .filter(|t| t.integral)
                     .is_none_or(|t| t.signed)

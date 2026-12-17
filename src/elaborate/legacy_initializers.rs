@@ -46,7 +46,7 @@ fn legacy_variable_type(data_type: &DataType) -> bool {
 fn initial_assignment(name: &Identifier, value: Expression) -> ModuleItem {
     let mut lvalue = make_ident_expr(&name.name);
     lvalue.span = value.span;
-    if let ExprKind::Ident(ident) = &mut lvalue.kind {
+    if let ExprKind::Ident(__b0) = &mut lvalue.kind { let (mut ident) = (&mut **__b0); 
         ident.span = value.span;
         ident.path[0].name.span = value.span;
     }

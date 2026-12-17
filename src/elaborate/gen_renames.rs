@@ -7,13 +7,13 @@ use super::*;
 pub(super) fn genvar_const_expr(value: i64) -> Expression {
     // §27.4: the implicit genvar localparam is a signed integer.
     Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: Some(32),
             signed: true,
             base: NumberBase::Decimal,
             value: value.to_string(),
             cached_val: crate::ast::cache::LiteralCache::new(Some((value as u64, 0u64, 32u32))),
-        }),
+        })),
         Span::dummy(),
     )
 }
@@ -251,9 +251,9 @@ fn visit_process_labels(
 /// concatenation (§6.10).
 fn visit_block_implicit_nets(e: &Expression, visit: &mut dyn FnMut(&str, Bound, DeclKind)) {
     match &e.kind {
-        ExprKind::Ident(h)
-            if h.root.is_none() && h.path.len() == 1 && h.bound.is_block_implicit_net() =>
-        {
+        ExprKind::Ident(__b0)
+            if (&**__b0).root.is_none() && (&**__b0).path.len() == 1 && (&**__b0).bound.is_block_implicit_net() =>
+        { let (h) = (&**__b0); 
             visit(&h.path[0].name.name, h.bound, DeclKind::ImplicitNet)
         }
         ExprKind::Concatenation(parts) => parts
@@ -1067,7 +1067,7 @@ pub(super) fn rewrite_unpacked_dims_scoped(
                         || gen_renamed(name.bound, &name.name.name, |_| true).is_some()) =>
                 {
                     let mut n = make_ident_expr(&name.name.name);
-                    if let ExprKind::Ident(h) = &mut n.kind {
+                    if let ExprKind::Ident(__b0) = &mut n.kind { let (mut h) = (&mut **__b0); 
                         h.bound = name.bound;
                     }
                     UnpackedDimension::Expression {
@@ -1338,10 +1338,13 @@ pub(super) fn prefix_gen_scope(items: &mut [ModuleItem], scope: &str, index: Opt
 /// scope of an inner block's instance, `inner.u`).
 fn prefix_defparam_target(target: &mut Expression, scope: &str, instances: &[String]) {
     match &mut target.kind {
-        ExprKind::MemberAccess { expr, .. } | ExprKind::Index { expr, .. } => {
+        ExprKind::MemberAccess(__b0) => {let (expr) = (&mut __b0.expr); 
             prefix_defparam_target(expr, scope, instances)
-        }
-        ExprKind::Ident(h) if h.root.is_none() => {
+         },
+            ExprKind::Index { expr, .. } => {
+            prefix_defparam_target(expr, scope, instances)
+         }
+        ExprKind::Ident(__b1) if (&**__b1).root.is_none() => { let (mut h) = (&mut **__b1); 
             let Some(head) = h.path.first() else {
                 return;
             };
@@ -1399,22 +1402,20 @@ pub(super) fn fold_class_param_arg(
     arg: &Expression,
     params: &HashMap<String, Value>,
 ) -> Expression {
-    if let ExprKind::NamedArg {
-        name,
-        expr: Some(x),
-    } = &arg.kind
+    if let ExprKind::NamedArg(na) = &arg.kind
+        && let Some(x) = &na.expr
     {
         return Expression::new(
-            ExprKind::NamedArg {
-                name: name.clone(),
+            ExprKind::NamedArg(Box::new(NamedArgData {
+                name: na.name.clone(),
                 expr: Some(Box::new(fold_class_param_arg(x, params))),
-            },
+            })),
             arg.span,
         );
     }
     let mut reads_param = false;
     for_each_sub_expr(arg, &mut |e| {
-        if let ExprKind::Ident(h) = &e.kind {
+        if let ExprKind::Ident(__b1) = &e.kind { let (h) = (&**__b1); 
             if h.path.len() == 1 && params.contains_key(&h.path[0].name.name) {
                 reads_param = true;
             }
@@ -1426,13 +1427,13 @@ pub(super) fn fold_class_param_arg(
     match const_eval_i64_with_params(arg, Some(params)) {
         Some(n) => {
             let lit = Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: None,
                     signed: false,
                     base: NumberBase::Decimal,
                     value: n.unsigned_abs().to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                }),
+                })),
                 arg.span,
             );
             if n < 0 {

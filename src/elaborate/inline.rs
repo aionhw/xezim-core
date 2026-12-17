@@ -1085,7 +1085,7 @@ fn inline_instantiations_inner(
                                     for (i, item_expr) in init_items.iter().enumerate() {
                                         let lval = Expression::new(ExprKind::Index {
                                             expr: Box::new(make_ident_expr(&decl.name.name)),
-                                            index: Box::new(Expression::new(ExprKind::Number(crate::ast::expr::NumberLiteral::Integer { size: None, signed: false, base: crate::ast::expr::NumberBase::Decimal, value: i.to_string(), cached_val: crate::ast::cache::LiteralCache::new(None) }), Span::dummy())),
+                                            index: Box::new(Expression::new(ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer { size: None, signed: false, base: crate::ast::expr::NumberBase::Decimal, value: i.to_string(), cached_val: crate::ast::cache::LiteralCache::new(None) })), Span::dummy())),
                                         }, Span::dummy());
                                         stmts.push(Statement::new(
                                             StatementKind::BlockingAssign {

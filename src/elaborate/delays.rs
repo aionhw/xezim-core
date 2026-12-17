@@ -351,10 +351,10 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
     match &mut e.kind {
         // VALUE-position time literal: absolute seconds, scaled to the
         // scope's unit rounded at its precision (§5.8).
-        ExprKind::Number(NumberLiteral::Time(secs)) => {
-            e.kind = ExprKind::Number(NumberLiteral::Real(time_literal_in_units(*secs, u, p)));
+        ExprKind::Number(__b0) if matches!(&**__b0, NumberLiteral::Time(secs))  => { let NumberLiteral::Time(secs) = &mut **__b0 else { unreachable!() }; 
+            e.kind = ExprKind::Number(Box::new(NumberLiteral::Real(time_literal_in_units(*secs, u, p))));
         }
-        ExprKind::SystemCall { name, args } => {
+        ExprKind::SystemCall(__b0) => {let (name, args) = (&mut __b0.name, &mut __b0.args); 
             if args.is_empty() && matches!(name.as_str(), "$time" | "$stime" | "$realtime") {
                 // §20.3.2: `$stime` keeps its own name, the 32-bit read.
                 *name = match name.as_str() {
@@ -364,7 +364,7 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
                 }
                 .to_string();
                 args.push(Expression::new(
-                    ExprKind::Number(NumberLiteral::Real(u as f64)),
+                    ExprKind::Number(Box::new(NumberLiteral::Real(u as f64))),
                     e.span,
                 ));
             } else if !unevaluated_operand_call(name) {
@@ -380,13 +380,14 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
             ex(left);
             ex(right);
         }
-        ExprKind::Unary { operand: x, .. }
-        | ExprKind::Paren(x)
-        | ExprKind::MemberAccess { expr: x, .. }
-        | ExprKind::Matches { expr: x, .. }
-        | ExprKind::ShallowCopy { source: x }
-        | ExprKind::TypedPattern { pattern: x, .. } => ex(x),
-        ExprKind::NamedArg { expr: Some(x), .. } | ExprKind::Tagged { inner: Some(x), .. } => ex(x),
+        ExprKind::Unary { operand: x, .. } => { ex(x) },
+            ExprKind::Paren(x) => { ex(x) },
+            ExprKind::MemberAccess(__b1) => { let (x) = (&mut __b1.expr); ex(x) },
+            ExprKind::Matches { expr: x, .. } => { ex(x) },
+            ExprKind::ShallowCopy { source: x } => { ex(x) },
+            ExprKind::TypedPattern { pattern: x, .. } => { ex(x) },
+        ExprKind::NamedArg(__b2) if __b2.expr.is_some() => { let Some(x) = __b2.expr.as_mut() else { unreachable!() }; ex(x) },
+            ExprKind::Tagged(__b3) if __b3.inner.is_some() => { let Some(x) = __b3.inner.as_mut() else { unreachable!() }; ex(x) },
         ExprKind::Conditional {
             condition,
             then_expr,
@@ -396,12 +397,12 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
             ex(then_expr);
             ex(else_expr);
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(__b4) => {let (func, args) = (&mut __b4.func, &mut __b4.args); 
             ex(func);
             args.iter_mut().for_each(ex);
         }
         ExprKind::Concatenation(parts) => parts.iter_mut().for_each(ex),
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(__b5) => {let (count, exprs) = (&mut __b5.count, &mut __b5.exprs); 
             ex(count);
             exprs.iter_mut().for_each(ex);
         }
@@ -419,7 +420,7 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
                 }
             }
         }
-        ExprKind::Inside { expr, ranges } => {
+        ExprKind::Inside(__b6) => {let (expr, ranges) = (&mut __b6.expr, &mut __b6.ranges); 
             ex(expr);
             ranges.iter_mut().for_each(ex);
         }
@@ -427,9 +428,7 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
             ex(expr);
             ex(index);
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(__b7) => {let (expr, left, right) = (&mut __b7.expr, &mut __b7.left, &mut __b7.right); 
             ex(expr);
             ex(left);
             ex(right);
@@ -438,10 +437,8 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
             ex(expr);
             ex(filter);
         }
-        ExprKind::RandomizeWith { call, .. } => ex(call),
-        ExprKind::StreamOp {
-            slice_size, exprs, ..
-        } => {
+        ExprKind::RandomizeWith(__b8) => { let (call) = (&mut __b8.call); ex(call) },
+        ExprKind::StreamOp(__b9) => {let (slice_size, exprs) = (&mut __b9.slice_size, &mut __b9.exprs); 
             if let Some(s) = slice_size.as_mut() {
                 ex(s);
             }
@@ -622,7 +619,7 @@ pub fn scope_time_decl_inits(items: &mut [ModuleItem], unit_exp: i32, prec_exp: 
                         }
                         // §5.8: scale a time literal in the connecting scope
                         // before a port substitutes it into another scope.
-                        if matches!(literal.kind, ExprKind::Number(NumberLiteral::Time(_))) {
+                        if matches!(&literal.kind, ExprKind::Number(__tm) if matches!(&**__tm, NumberLiteral::Time(_))) {
                             scope_time_expr(actual, unit_exp, prec_exp);
                         }
                     }
@@ -965,32 +962,32 @@ fn rewrite_delay_expr(d: &mut Expression, unit_s: f64, prec_s: f64, tick_s: f64)
     match &d.kind {
         // §3.14.3 / A.2.2.3: `1step` is the global time precision, one tick,
         // whatever the scope's own unit and precision (#615).
-        ExprKind::Ident(h)
-            if h.path.len() == 1 && h.path[0].name.name == crate::ast::decl::CLOCKING_ONE_STEP =>
-        {
+        ExprKind::Ident(__b1)
+            if (&**__b1).path.len() == 1 && (&**__b1).path[0].name.name == crate::ast::decl::CLOCKING_ONE_STEP =>
+        { let (h) = (&**__b1); 
             // The runtime rounds a delay to the running scope's precision;
             // a step is exempt, so it stays a marker the simulator reads as
             // one unrounded tick.
             *d = Expression::new(
-                ExprKind::SystemCall {
+                ExprKind::SystemCall(Box::new(SystemCallData {
                     name: ONE_STEP_DELAY.to_string(),
                     args: Vec::new(),
-                },
+                })),
                 d.span,
             );
         }
-        ExprKind::Number(NumberLiteral::Time(s)) => {
+        ExprKind::Number(__b2) if matches!(&**__b2, NumberLiteral::Time(s))  => { let NumberLiteral::Time(s) = &**__b2 else { unreachable!() }; 
             // Absolute time literal → ticks, on the precision grid.
             let ticks = quant(scale_pow10(*s, -p));
-            *d = Expression::new(ExprKind::Number(NumberLiteral::Real(ticks)), d.span);
+            *d = Expression::new(ExprKind::Number(Box::new(NumberLiteral::Real(ticks))), d.span);
         }
         // A FRACTIONAL bare delay is the only bare form the precision grid
         // can move (an integer count of timeunits is always on it): fold
         // and quantize now. Integer and non-constant delays keep the
         // multiply-by-scale form (+ runtime quantization).
-        ExprKind::Number(NumberLiteral::Real(r)) => {
+        ExprKind::Number(__b3) if matches!(&**__b3, NumberLiteral::Real(r))  => { let NumberLiteral::Real(r) = &**__b3 else { unreachable!() }; 
             let ticks = quant(scale_pow10(*r, u - p));
-            *d = Expression::new(ExprKind::Number(NumberLiteral::Real(ticks)), d.span);
+            *d = Expression::new(ExprKind::Number(Box::new(NumberLiteral::Real(ticks))), d.span);
         }
         _ => {
             // Bare delay (count of the module timeunit) → ticks.
@@ -1022,7 +1019,7 @@ fn rewrite_delay_expr(d: &mut Expression, unit_s: f64, prec_s: f64, tick_s: f64)
                         op: BinaryOp::Mul,
                         left: Box::new(inner),
                         right: Box::new(Expression::new(
-                            ExprKind::Number(scale_lit),
+                            ExprKind::Number(Box::new(scale_lit)),
                             span,
                         )),
                     },
@@ -1117,7 +1114,7 @@ pub(super) fn net_delay_of(
 /// their first arg is a delay in module timeunits and must be scaled like
 /// any other delay.
 fn rewrite_intra_marker_delay(e: &mut Expression, unit_s: f64, prec_s: f64, tick_s: f64) {
-    if let ExprKind::SystemCall { name, args } = &mut e.kind {
+    if let ExprKind::SystemCall(__b10) = &mut e.kind {let (name, args) = (&mut __b10.name, &mut __b10.args); 
         if name == "$__xz_intra_delay" && args.len() == 2 {
             rewrite_delay_expr(&mut args[0], unit_s, prec_s, tick_s);
         }

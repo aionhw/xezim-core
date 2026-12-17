@@ -8,7 +8,7 @@ pub(super) fn port_conn_width(e: &Expression, elab: &ElaboratedModule) -> Option
     use crate::ast::expr::ExprKind as EK;
     match &e.kind {
         EK::Paren(inner) => port_conn_width(inner, elab),
-        EK::Ident(h) => {
+        EK::Ident(__b0) => { let (h) = (&**__b0); 
             if h.path.iter().any(|s| !s.selects.is_empty()) {
                 return None;
             }
@@ -38,7 +38,7 @@ pub(super) fn port_conn_width(e: &Expression, elab: &ElaboratedModule) -> Option
             // A bit-select of a packed vector is 1 bit; an element-select of
             // an unpacked array or multi-dim packed vector is the ELEMENT
             // width. Skip (None) when the base isn't resolvable.
-            if let EK::Ident(h) = &base.kind {
+            if let EK::Ident(__b0) = &base.kind { let (h) = (&**__b0); 
                 let name = h
                     .path
                     .iter()
@@ -68,13 +68,7 @@ pub(super) fn port_conn_width(e: &Expression, elab: &ElaboratedModule) -> Option
             }
             None
         }
-        EK::RangeSelect {
-            expr: base,
-            left,
-            right,
-            kind,
-            ..
-        } => {
+        EK::RangeSelect(__b0) => {let (base, left, right, kind) = (&__b0.expr, &__b0.left, &__b0.right, &__b0.kind); 
             let r = const_eval_i64_with_params(right, Some(&elab.parameters))?;
             let count = match kind {
                 crate::ast::expr::RangeKind::Constant => {
@@ -88,7 +82,7 @@ pub(super) fn port_conn_width(e: &Expression, elab: &ElaboratedModule) -> Option
             // ELEMENTS, so the connection carries count × elem_w bits.
             // `.p(arr[1:0])` on a packed array of 128-bit structs is 256
             // bits, and reporting 2 here mis-sized the port cont-assign.
-            if let EK::Ident(h) = &base.kind {
+            if let EK::Ident(__b1) = &base.kind { let (h) = (&**__b1); 
                 let name = h
                     .path
                     .iter()
@@ -109,7 +103,13 @@ pub(super) fn port_conn_width(e: &Expression, elab: &ElaboratedModule) -> Option
             }
             Some(count)
         }
-        EK::Number(crate::ast::expr::NumberLiteral::Integer { size: Some(sz), .. }) => Some(*sz),
+        EK::Number(__b1)
+            if matches!(&**__b1, crate::ast::expr::NumberLiteral::Integer { size: Some(_), .. }) =>
+        {
+            let crate::ast::expr::NumberLiteral::Integer { size: Some(sz), .. } = &**__b1
+                else { unreachable!() };
+            Some(*sz)
+        },
         EK::Concatenation(parts) => {
             let mut total = 0u32;
             for p in parts {
@@ -181,11 +181,11 @@ pub(super) fn port_literal_for_formal(
     while let ExprKind::Paren(inner) = &literal.kind {
         literal = inner;
     }
-    if !matches!(
-        literal.kind,
-        ExprKind::Number(NumberLiteral::Integer { .. } | NumberLiteral::Real(_))
-            | ExprKind::StringLiteral(_)
-    ) {
+    if !(matches!(
+        &literal.kind,
+        ExprKind::Number(__px)
+            if matches!(&**__px, NumberLiteral::Integer { .. } | NumberLiteral::Real(_))
+    ) || matches!(&literal.kind, ExprKind::StringLiteral(_))) {
         return None;
     }
     let formal_name = cat2(prefix, port);
@@ -199,54 +199,65 @@ pub(super) fn port_literal_for_formal(
             || (!is_net_name(elab, &formal_name) && !formal.value.has_xz())
     };
     let mut value = match &literal.kind {
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(__b2) if (|| match &**__b2 {
+            NumberLiteral::Integer { size: Some(size), value, .. } => {
+            *size == formal.width
+                && !formal.is_real
+                && !(value.contains(['x', 'X', 'z', 'Z', '?']) && is_two_state())
+            }
+            _ => false,
+            })() =>
+        {let NumberLiteral::Integer { 
             size: Some(size),
             signed,
             base,
             value,
             cached_val,
-        }) if *size == formal.width
-            && !formal.is_real
-            && !(value.contains(['x', 'X', 'z', 'Z', '?']) && is_two_state()) =>
-        {
+         } = &**__b2 else { unreachable!() }; 
             if *signed == formal.is_signed {
                 return Some(literal.clone());
             }
             // At equal width the cached bits are independent of the sign.
             return Some(Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: Some(*size),
                     signed: formal.is_signed,
                     base: *base,
                     value: value.clone(),
                     cached_val: cached_val.clone(),
-                }),
+                })),
                 literal.span,
             ));
         }
         // An unsized nonnegative decimal has enough bits for its magnitude.
         // Sizing its digits directly is equivalent to extending or truncating
         // that value. This also covers the common .en(1) and .rst(0) tie-offs.
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(__b3) if !formal.is_real
+            && (|| match &**__b3 {
+                NumberLiteral::Integer { value, .. } => {
+                    value.starts_with(|c: char| c.is_ascii_digit())
+                }
+                _ => false,
+            })() => {let NumberLiteral::Integer { 
             size: None,
             base: NumberBase::Decimal,
             value,
             ..
-        }) if !formal.is_real && value.starts_with(|c: char| c.is_ascii_digit()) => {
+         } = &**__b3 else { unreachable!() }; 
             return Some(Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: Some(formal.width),
                     signed: formal.is_signed,
                     base: NumberBase::Decimal,
                     value: value.clone(),
                     cached_val: Default::default(),
-                }),
+                })),
                 actual.span,
             ));
         }
         ExprKind::Number(
-            num @ NumberLiteral::Integer { size, signed, base, value, .. },
-        ) => {
+            __b1,
+        ) if matches!(&**__b1, NumberLiteral::Integer { size, signed, base, value, .. })  => { let (num) = (&**__b1); let NumberLiteral::Integer { size, signed, base, value, .. } = &**__b1 else { unreachable!() }; 
             let width = number_literal_width(num);
             let radix = match base {
                 NumberBase::Binary => 2,
@@ -265,7 +276,7 @@ pub(super) fn port_literal_for_formal(
             v.is_signed = *signed;
             v
         }
-        ExprKind::Number(NumberLiteral::Real(value)) if !formal.is_real => {
+        ExprKind::Number(__b2) if (matches!(&**__b2, NumberLiteral::Real(value))) && (!formal.is_real) => { let NumberLiteral::Real(value) = &**__b2 else { unreachable!() }; 
             Value::from_real_wrapped(*value, formal.width)
         }
         ExprKind::StringLiteral(value) => Value::from_string(value),
@@ -284,13 +295,13 @@ pub(super) fn port_literal_for_formal(
         return const_value_literal(&value, actual.span);
     }
     Some(Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: Some(value.width),
             signed: value.is_signed,
             base: NumberBase::Hex,
             value: value.to_hex(),
             cached_val: Default::default(),
-        }),
+        })),
         actual.span,
     ))
 }
@@ -349,15 +360,16 @@ pub(super) fn warn_port_width_mismatch(
 fn explain_conn_width(actual: &Expression, elab: &ElaboratedModule, parent_def: &str) -> String {
     fn conn_root(expr: &Expression) -> Option<String> {
         match &expr.kind {
-            ExprKind::Ident(h) => Some(
+            ExprKind::Ident(__b3) => { let (h) = (&**__b3); Some(
                 h.path
                     .iter()
                     .map(|s| s.name.name.as_str())
                     .collect::<Vec<_>>()
                     .join("."),
-            ),
-            ExprKind::MemberAccess { expr, .. } | ExprKind::Index { expr, .. } => conn_root(expr),
-            ExprKind::RangeSelect { expr, .. } => conn_root(expr),
+            ) },
+            ExprKind::MemberAccess(__b4) => { let (expr) = (&__b4.expr); conn_root(expr) },
+            ExprKind::Index { expr, .. } => { conn_root(expr) },
+            ExprKind::RangeSelect(__b5) => { let (expr) = (&__b5.expr); conn_root(expr) },
             _ => None,
         }
     }

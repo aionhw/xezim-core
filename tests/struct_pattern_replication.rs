@@ -73,9 +73,10 @@ endmodule
         let AssignmentPatternItem::Ordered(e) = &items[0] else {
             panic!("ordered");
         };
-        let ExprKind::Replication { count, .. } = &e.kind else {
+        let ExprKind::Replication(repl) = &e.kind else {
             panic!("replication");
         };
+        let count = &repl.count;
         assert!(xezim_core::elaborate::struct_pattern_count(count).is_some());
         assert!(xezim_core::elaborate::struct_pattern_replication(items, 4).is_none());
     }

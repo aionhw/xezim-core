@@ -220,7 +220,7 @@ fn collect_alias_slices(
     out: &mut Vec<(String, i64, u64)>,
 ) -> Result<(), ()> {
     match &expr.kind {
-        ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+        ExprKind::Ident(_) => {
             let name = ident_flat_name(expr).ok_or(())?;
             let flat = name.as_str();
             let width = match elab.signals.get(flat) {
@@ -233,7 +233,21 @@ fn collect_alias_slices(
             }
             out.push((n, 0, width as u64));
             Ok(())
-        }
+         },
+            ExprKind::MemberAccess(__b0) => {
+            let name = ident_flat_name(expr).ok_or(())?;
+            let flat = name.as_str();
+            let width = match elab.signals.get(flat) {
+                Some(s) if s.width > 0 => s.width,
+                _ => return Err(()),
+            };
+            let n = flat.to_owned();
+            if !is_net_name(elab, &n) {
+                return Err(());
+            }
+            out.push((n, 0, width as u64));
+            Ok(())
+         }
         ExprKind::Index { expr: base, index } => {
             // Constant bit-select of a planar packed net: slice (net, i, 1).
             let label = const_eval_i64_with_params(index, Some(&elab.parameters)).ok_or(())?;
@@ -249,12 +263,7 @@ fn collect_alias_slices(
             }
             Ok(())
         }
-        ExprKind::RangeSelect {
-            expr: base,
-            left,
-            right,
-            kind,
-        } => {
+        ExprKind::RangeSelect(__b1) => {let (base, left, right, kind) = (&__b1.expr, &__b1.left, &__b1.right, &__b1.kind); 
             let (flat, width) = packed_net_base(elab, base).ok_or(())?;
             let l = const_eval_i64_with_params(left, Some(&elab.parameters)).ok_or(())?;
             let r = const_eval_i64_with_params(right, Some(&elab.parameters)).ok_or(())?;
@@ -299,7 +308,7 @@ fn packed_net_base(elab: &ElaboratedModule, base: &Expression) -> Option<(String
 
 pub(super) fn make_ident_expr(name: &str) -> Expression {
     Expression::new(
-        ExprKind::Ident(HierarchicalIdentifier {
+        ExprKind::Ident(Box::new(HierarchicalIdentifier {
             root: None,
             module_scoped: false,
             path: vec![HierPathSegment {
@@ -313,7 +322,7 @@ pub(super) fn make_ident_expr(name: &str) -> Expression {
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
             cached_resolved_name: crate::ast::cache::NameCache::new(),
             bound: crate::ast::binding::Bound::UNSET,
-        }),
+        })),
         Span::dummy(),
     )
 }
@@ -343,13 +352,13 @@ pub(super) fn same_const_expr(a: &Expression, b: &Expression) -> bool {
 fn same_expr(a: &Expression, b: &Expression) -> bool {
     fn flat(e: &Expression) -> Option<String> {
         match &e.kind {
-            ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => Some(
+            ExprKind::Ident(__b0) if (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let (h) = (&**__b0); Some(
                 h.path
                     .iter()
                     .map(|s| s.name.name.as_str())
                     .collect::<Vec<_>>()
                     .join("."),
-            ),
+            ) },
             _ => None,
         }
     }
@@ -377,7 +386,7 @@ pub(super) fn same_const_range(a: &Expression, b: &Expression) -> bool {    let 
 
 pub(super) fn whole_net_ident_name(expr: &Expression) -> Option<String> {
     match &expr.kind {
-        ExprKind::Ident(hier) => {
+        ExprKind::Ident(__b1) => { let (hier) = (&**__b1); 
             // Root-TOLERANT on purpose: a rooted whole-net ident (a substituted
             // actual whose name collided with a child declaration — see
             // `rewrite_expr_impl`) is still the same physical net under the
@@ -423,7 +432,7 @@ pub(super) fn scope_indexed_flat_name_params(
 ) -> Option<String> {
     match &expr.kind {
         // A bare scope name: the base of an indexed scope.
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(__b2) => { let (h) = (&**__b2); 
             let mut flat = String::new();
             for seg in &h.path {
                 if !flat.is_empty() {
@@ -443,7 +452,7 @@ pub(super) fn scope_indexed_flat_name_params(
             let idx = const_eval_i64_with_params(index, Some(params))?;
             Some(format!("{prefix}[{idx}]"))
         }
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess(__b2) => {let (base, member) = (&__b2.expr, &__b2.member); 
             let prefix = scope_indexed_flat_name_params(base, params)?;
             Some(format!("{prefix}.{}", member.name))
         }
@@ -538,8 +547,9 @@ pub(super) fn user_nettype_of(elab: &ElaboratedModule, name: &str) -> Option<Str
 /// scope `g`, `a.b.c` names `a`. `None` for anything that is not a path.
 pub(super) fn path_head_name(expr: &Expression) -> Option<String> {
     match &expr.kind {
-        ExprKind::Ident(h) => h.path.first().map(|s| s.name.name.clone()),
-        ExprKind::Index { expr, .. } | ExprKind::MemberAccess { expr, .. } => path_head_name(expr),
+        ExprKind::Ident(__b3) => { let (h) = (&**__b3); h.path.first().map(|s| s.name.name.clone()) },
+        ExprKind::Index { expr, .. } => { path_head_name(expr) },
+            ExprKind::MemberAccess(__b3) => { let (expr) = (&__b3.expr); path_head_name(expr) },
         _ => None,
     }
 }
@@ -567,9 +577,9 @@ pub(super) fn whole_net_ident_name_scoped(
 /// scope-indexed flat name — its own segments already are the path.
 fn path_has_index_step(expr: &Expression) -> bool {
     match &expr.kind {
-        ExprKind::Ident(h) => h.path.iter().any(|s| !s.selects.is_empty()),
+        ExprKind::Ident(__b4) => { let (h) = (&**__b4); h.path.iter().any(|s| !s.selects.is_empty()) },
         ExprKind::Index { .. } => true,
-        ExprKind::MemberAccess { expr: base, .. } => path_has_index_step(base),
+        ExprKind::MemberAccess(__b4) => { let (base) = (&__b4.expr); path_has_index_step(base) },
         _ => false,
     }
 }
@@ -581,13 +591,16 @@ fn path_has_index_step(expr: &Expression) -> bool {
 /// the former can name a whole net.
 fn scope_index_selects_scopes(expr: &Expression, elab: &ElaboratedModule) -> bool {
     match &expr.kind {
-        ExprKind::Ident(h) => match h.path.first() {
+        ExprKind::Ident(__b5) => { let (h) = (&**__b5); match h.path.first() {
             Some(first) => !is_unpacked_array_name(elab, &first.name.name),
             None => true,
-        },
-        ExprKind::Index { expr: base, .. } | ExprKind::MemberAccess { expr: base, .. } => {
+        } },
+        ExprKind::Index { expr: base, .. } => {
             scope_index_selects_scopes(base, elab)
-        }
+         },
+            ExprKind::MemberAccess(__b5) => {let (base) = (&__b5.expr); 
+            scope_index_selects_scopes(base, elab)
+         }
         _ => true,
     }
 }
@@ -607,9 +620,12 @@ pub(super) fn is_unpacked_array_name(elab: &ElaboratedModule, name: &str) -> boo
 /// here the SIZE/realness has to live on the base array net itself.
 pub(super) fn interconnect_array_base_name(expr: &Expression) -> Option<String> {
     match &expr.kind {
-        ExprKind::Index { expr: base, .. } | ExprKind::RangeSelect { expr: base, .. } => {
+        ExprKind::Index { expr: base, .. } => {
             whole_net_ident_name(base)
-        }
+         },
+            ExprKind::RangeSelect(__b6) => {let (base) = (&__b6.expr); 
+            whole_net_ident_name(base)
+         }
         _ => None,
     }
 }
@@ -694,7 +710,7 @@ pub(super) fn root_mark_hier_ca_rhs(
     /// writes a data element, not a scope, and must never root its RHS.
     fn hier_lhs(e: &Expression, is_struct: &dyn Fn(&str) -> bool, crossed_member: bool) -> bool {
         match &e.kind {
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(__b6) => { let (h) = (&**__b6); 
                 h.path.len() > 1
                     || h.path.first().is_some_and(|s| s.name.name.contains('.'))
                     // A member access on a bare identifier that is NOT a
@@ -705,10 +721,13 @@ pub(super) fn root_mark_hier_ca_rhs(
             }
             // `tb.uut.u_core.sig = x` parses the LHS as a MemberAccess chain,
             // not a multi-segment Ident.
-            ExprKind::MemberAccess { expr, .. } => hier_lhs(expr, is_struct, true),
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+            ExprKind::MemberAccess(__b7) => { let (expr) = (&__b7.expr); hier_lhs(expr, is_struct, true) },
+            ExprKind::Index { expr, .. } => {
                 hier_lhs(expr, is_struct, crossed_member)
-            }
+             },
+            ExprKind::RangeSelect(__b8) => {let (expr) = (&__b8.expr); 
+                hier_lhs(expr, is_struct, crossed_member)
+             }
             _ => false,
         }
     }
@@ -819,7 +838,7 @@ pub(super) fn upward_scope_rewrite(
     new_hier.root = Some(crate::ast::expr::HierRoot::Root);
     new_hier.cached_signal_id = crate::ast::cache::SignalCache::new(None);
     new_hier.cached_resolved_name = crate::ast::cache::NameCache::new();
-    Some(ExprKind::Ident(new_hier))
+    Some(ExprKind::Ident(Box::new(new_hier)))
 }
 
 /// §23.8.1: the key of the subroutine a bare name the binder left to the
@@ -909,7 +928,7 @@ pub(super) fn resolve_upward_module_name(
 /// member (`pkg::member`, §26.3) names no scope path and stays unrooted.
 pub(super) fn mark_actual_rooted(e: &mut Expression, is_package: &dyn Fn(&str) -> bool) {
     match &mut e.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(__b7) => { let (mut h) = (&mut **__b7); 
             if h.root.is_none() && !(h.path.len() > 1 && is_package(&h.path[0].name.name)) {
                 h.root = Some(crate::ast::expr::HierRoot::Root);
             }
@@ -939,16 +958,16 @@ pub(super) fn mark_actual_rooted(e: &mut Expression, is_package: &dyn Fn(&str) -
                 mark_actual_rooted(p, is_package);
             }
         }
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(__b9) => {let (count, exprs) = (&mut __b9.count, &mut __b9.exprs); 
             mark_actual_rooted(count, is_package);
             for p in exprs {
                 mark_actual_rooted(p, is_package);
             }
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(__b10) => {let (func, args) = (&mut __b10.func, &mut __b10.args); 
             // The callee name is not a net reference — leave it resolvable
             // through the normal function tables; its selects/args are values.
-            if let ExprKind::Ident(h) = &mut func.kind {
+            if let ExprKind::Ident(__b0) = &mut func.kind { let (mut h) = (&mut **__b0); 
                 for seg in &mut h.path {
                     for sel in &mut seg.selects {
                         mark_actual_rooted(sel, is_package);
@@ -961,7 +980,7 @@ pub(super) fn mark_actual_rooted(e: &mut Expression, is_package: &dyn Fn(&str) -
                 mark_actual_rooted(a, is_package);
             }
         }
-        ExprKind::SystemCall { args, .. } => {
+        ExprKind::SystemCall(__b11) => {let (args) = (&mut __b11.args); 
             for a in args {
                 mark_actual_rooted(a, is_package);
             }
@@ -970,14 +989,12 @@ pub(super) fn mark_actual_rooted(e: &mut Expression, is_package: &dyn Fn(&str) -
             mark_actual_rooted(expr, is_package);
             mark_actual_rooted(index, is_package);
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(__b12) => {let (expr, left, right) = (&mut __b12.expr, &mut __b12.left, &mut __b12.right); 
             mark_actual_rooted(expr, is_package);
             mark_actual_rooted(left, is_package);
             mark_actual_rooted(right, is_package);
         }
-        ExprKind::MemberAccess { expr, .. } => {
+        ExprKind::MemberAccess(__b13) => {let (expr) = (&mut __b13.expr); 
             if !matches!(&expr.kind, ExprKind::Ident(h)
                 if h.path.len() == 1 && is_package(&h.path[0].name.name))
             {

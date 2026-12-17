@@ -478,7 +478,7 @@ pub(super) fn package_referenced_names(
 ) -> crate::hasher::HashSet<String> {
     fn walk_expr(e: &Expression, out: &mut crate::hasher::HashSet<String>) {
         match &e.kind {
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
                 for seg in &h.path {
                     out.insert(seg.name.name.clone());
                     for sel in &seg.selects {
@@ -506,19 +506,19 @@ pub(super) fn package_referenced_names(
                     walk_expr(p, out);
                 }
             }
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(__b0) => {let (count, exprs) = (&__b0.count, &__b0.exprs); 
                 walk_expr(count, out);
                 for p in exprs {
                     walk_expr(p, out);
                 }
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(__b1) => {let (func, args) = (&__b1.func, &__b1.args); 
                 walk_expr(func, out);
                 for a in args {
                     walk_expr(a, out);
                 }
             }
-            ExprKind::SystemCall { args, .. } => {
+            ExprKind::SystemCall(__b2) => {let (args) = (&__b2.args); 
                 for a in args {
                     walk_expr(a, out);
                 }
@@ -527,7 +527,7 @@ pub(super) fn package_referenced_names(
                 walk_expr(expr, out);
                 walk_expr(index, out);
             }
-            ExprKind::MemberAccess { expr, .. } => walk_expr(expr, out),
+            ExprKind::MemberAccess(__b3) => { let (expr) = (&__b3.expr); walk_expr(expr, out) },
             _ => {}
         }
     }

@@ -573,7 +573,7 @@ fn collect_block_shapes(
 fn decl_shape_operand_name(e: &Expression) -> Option<String> {
     fn block_path(e: &Expression, out: &mut String) -> Option<()> {
         match &e.kind {
-            ExprKind::Ident(h) if h.root.is_none() => {
+            ExprKind::Ident(__b0) if (&**__b0).root.is_none() => { let (h) = (&**__b0); 
                 for (i, seg) in h.path.iter().enumerate() {
                     if i > 0 {
                         out.push('.');
@@ -592,7 +592,7 @@ fn decl_shape_operand_name(e: &Expression) -> Option<String> {
                 out.push_str(&format!("[{i}]"));
                 Some(())
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
                 block_path(expr, out)?;
                 out.push('.');
                 out.push_str(&member.name);
@@ -603,10 +603,10 @@ fn decl_shape_operand_name(e: &Expression) -> Option<String> {
     }
     let mut name = String::new();
     match &e.kind {
-        ExprKind::Ident(h) if h.path.last().is_some_and(|s| s.selects.is_empty()) => {
+        ExprKind::Ident(__b1) if (&**__b1).path.last().is_some_and(|s| s.selects.is_empty()) => { let (h) = (&**__b1); 
             block_path(e, &mut name)?
         }
-        ExprKind::MemberAccess { .. } => block_path(e, &mut name)?,
+        ExprKind::MemberAccess(__b1) => { block_path(e, &mut name)? },
         _ => return None,
     }
     Some(name)
@@ -993,12 +993,7 @@ pub(super) fn decl_select_bits<P: ParamLookup>(e: &Expression, params: Option<&P
     // A final part-select (`pk[3:2]`, `pk[i +: 2]`) keeps that many elements
     // of the next dimension.
     let (mut cur, slice) = match &e.kind {
-        ExprKind::RangeSelect {
-            expr,
-            kind,
-            left,
-            right,
-        } => {
+        ExprKind::RangeSelect(__b2) => {let (expr, kind, left, right) = (&__b2.expr, &__b2.kind, &__b2.left, &__b2.right); 
             let n = match kind {
                 crate::ast::expr::RangeKind::Constant => {
                     let l = const_eval_i64_with_params_env(left, params)?;
@@ -1049,9 +1044,9 @@ pub(super) fn unwrap_type_op_expr(mut e: &Expression) -> &Expression {
     loop {
         match &e.kind {
             ExprKind::Paren(inner) => e = inner,
-            ExprKind::SystemCall { name, args }
-                if name == "$__xz_type_op" && args.len() == 1 =>
-            {
+            ExprKind::SystemCall(__b3)
+                if __b3.name == "$__xz_type_op" && __b3.args.len() == 1 =>
+            {let (name, args) = (&__b3.name, &__b3.args); 
                 e = &args[0];
             }
             _ => return e,
@@ -1162,7 +1157,7 @@ pub(super) fn decl_has_unpacked_dims(arg: &Expression) -> bool {
 pub(super) fn is_decl_shape_operand(arg: &Expression) -> bool {
     let arg = unwrap_type_op_expr(arg);
     match &arg.kind {
-        ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+        ExprKind::Ident(_) => {
             let Some(shape) = decl_shape_operand_name(arg).and_then(|n| decl_shape_of(&n)) else {
                 return false;
             };
@@ -1210,7 +1205,56 @@ pub(super) fn is_decl_shape_operand(arg: &Expression) -> bool {
                 }),
                 _ => true,
             }
-        }
+         },
+            ExprKind::MemberAccess(__b4) => {
+            let Some(shape) = decl_shape_operand_name(arg).and_then(|n| decl_shape_of(&n)) else {
+                return false;
+            };
+            // `[K]` naming a TYPE is a real associative dimension.
+            if shape
+                .unpacked
+                .iter()
+                .filter_map(size_param_of_dim)
+                .any(|n| {
+                    TYPEDEF_SHAPES_TLS.with(|c| c.borrow().0.contains_key(n))
+                        || TYPEDEFS_TLS
+                            .with(|t| t.borrow().as_ref().is_some_and(|m| m.contains_key(n)))
+                })
+            {
+                return false;
+            }
+            // A named element type must be a known typedef whose own
+            // unpacked dimensions are fixed too. An instance's local typedefs
+            // are known by width only while its parameters resolve.
+            match &shape.data_type {
+                DataType::TypeReference { name, .. } if shape.by_type_param => {
+                    TYPEDEFS_TLS.with(|t| {
+                        t.borrow()
+                            .as_ref()
+                            .is_some_and(|m| m.contains_key(&name.name.name))
+                    })
+                }
+                DataType::TypeReference { name, .. } => TYPEDEF_SHAPES_TLS.with(|c| {
+                    let c = c.borrow();
+                    (c.0.contains_key(&name.name.name)
+                        || TYPEDEFS_TLS.with(|t| {
+                            t.borrow()
+                                .as_ref()
+                                .is_some_and(|m| m.contains_key(&name.name.name))
+                        }))
+                        && c.1.get(&name.name.name).is_none_or(|d| {
+                            d.iter().all(|d| {
+                                matches!(
+                                    d,
+                                    UnpackedDimension::Range { .. }
+                                        | UnpackedDimension::Expression { .. }
+                                )
+                            })
+                        })
+                }),
+                _ => true,
+            }
+         }
         _ => false,
     }
 }

@@ -752,11 +752,11 @@ pub(super) fn inline_instantiation_items(
                             port_defaults.push((name.clone(), def.as_ref().clone(), is_string));
                         } else if let Some(pull1) = pulled {
                             let lit = Expression::new(
-                                ExprKind::Number(NumberLiteral::UnbasedUnsized(if pull1 {
+                                ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized(if pull1 {
                                     '1'
                                 } else {
                                     '0'
-                                })),
+                                }))),
                                 port.name.span,
                             );
                             port_map.insert(name.clone(), lit);
@@ -852,7 +852,7 @@ pub(super) fn inline_instantiation_items(
                     );
                 }
                 let expr_as_type_ref = |v: &Expression| -> Option<DataType> {
-                    if let ExprKind::Ident(hier) = &v.kind {
+                    if let ExprKind::Ident(__b0) = &v.kind { let (hier) = (&**__b0); 
                         // §26.3 / §8.23: `T`, `pkg::T`, `pkg::cls::T` — the
                         // parser never fills `hier.root` for `::`, and every
                         // `::`/`.` segment lands in `path`. A chain of ANY
@@ -6373,8 +6373,7 @@ pub(super) fn inline_instantiation_items(
                                 if let Some(zw) = zfill_width {
                                     let span = parent_expr.span;
                                     let zfill = Expression::new(
-                                        ExprKind::Number(
-                                            crate::ast::expr::NumberLiteral::Integer {
+                                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                                 size: Some(zw),
                                                 signed: false,
                                                 base: crate::ast::expr::NumberBase::Binary,
@@ -6382,8 +6381,7 @@ pub(super) fn inline_instantiation_items(
                                                 cached_val: crate::ast::cache::LiteralCache::new(
                                                     None,
                                                 ),
-                                            },
-                                        ),
+                                            })),
                                         span,
                                     );
                                     rhs = Expression::new(
@@ -6460,10 +6458,10 @@ pub(super) fn inline_instantiation_items(
                         && string_ports.contains(pname.as_str())
                     {
                         let actual_is_string_var = match &actual.kind {
-                            ExprKind::Ident(h)
-                                if h.root.is_none()
-                                    && h.path.iter().all(|s| s.selects.is_empty()) =>
-                            {
+                            ExprKind::Ident(__b0)
+                                if (&**__b0).root.is_none()
+                                    && (&**__b0).path.iter().all(|s| s.selects.is_empty()) =>
+                            { let (h) = (&**__b0); 
                                 let flat = h
                                     .path
                                     .iter()
@@ -6583,22 +6581,22 @@ pub(super) fn inline_instantiation_items(
                     // formal, converts through the connection assign. A
                     // literal is converted in place (`port_literal_for_formal`).
                     if is_input
-                        && let ExprKind::Ident(h) = &literal_actual.kind
+                        && let ExprKind::Ident(__b1) = &literal_actual.kind
                         && let Some(n) = whole_net_ident_name(literal_actual)
                         && let Some(actual_real) = match elab.signals.get(&n) {
                             Some(s) => Some(s.is_real),
-                            None => port_actual_param(h, local_params, elab).map(|v| v.is_real),
+                            None => port_actual_param((&**__b1), local_params, elab).map(|v| v.is_real),
                         }
                         && elab.signals.get(&array_formal).is_some_and(|f| {
                             f.is_real != actual_real
-                                // §6.12, §23.3.3.8: a shortreal formal rounds a
+                                // ÃÂÃÂ§6.12, ÃÂÃÂ§23.3.3.8: a shortreal formal rounds a
                                 // real actual to binary32, so it keeps its own
                                 // storage too (and a real formal a shortreal one).
                                 || (f.is_real
                                     && signal_is_shortreal(elab, &array_formal)
                                         != signal_is_shortreal(elab, &n))
                         })
-                    {
+                    { let (h) = (&**__b1); 
                         no_subst_ports.insert(pname.clone());
                     }
                     // §23.3.3.8: "The sign attribute shall not cross hierarchy".
@@ -6692,7 +6690,8 @@ pub(super) fn inline_instantiation_items(
                         && formal != 0
                         && matches!(
                             &fill_actual.kind,
-                            ExprKind::Number(NumberLiteral::UnbasedUnsized(_))
+                            ExprKind::Number(__nb)
+                                if matches!(&**__nb, NumberLiteral::UnbasedUnsized(_))
                         )
                     {
                         no_subst_ports.insert(pname.clone());
@@ -6738,8 +6737,8 @@ pub(super) fn inline_instantiation_items(
                         let mut root: &Expression = actual;
                         loop {
                             match &root.kind {
-                                ExprKind::Index { expr, .. }
-                                | ExprKind::RangeSelect { expr, .. } => root = expr,
+                                ExprKind::Index { expr, .. } => { root = expr },
+            ExprKind::RangeSelect(__b0) => { let (expr) = (&__b0.expr); root = expr },
                                 ExprKind::Paren(inner) => root = inner,
                                 _ => break,
                             }
@@ -6978,7 +6977,7 @@ pub(super) fn inline_instantiation_items(
                                     let bare_same_name = rewrite_port_map
                                         .get(pname.as_str())
                                         .is_some_and(|m| match &m.kind {
-                                            ExprKind::Ident(h) => {
+                                            ExprKind::Ident(__b1) => { let (h) = (&**__b1); 
                                                 h.root.is_none()
                                                     && h.path.len() == 1
                                                     && h.path[0].selects.is_empty()
@@ -7274,7 +7273,7 @@ pub(super) fn inline_instantiation_items(
                             };
                             Some((
                                 k.clone(),
-                                Expression::new(ExprKind::Number(literal), Span::dummy()),
+                                Expression::new(ExprKind::Number(Box::new(literal)), Span::dummy()),
                             ))
                         })
                         .collect()
@@ -7671,11 +7670,11 @@ pub(super) fn inline_instantiation_items(
                         if let Some(clk) = &cd.clock_signal {
                             let clock = rewrite(&make_ident_expr(&clk.name));
                             let name = match &clock.kind {
-                                ExprKind::Ident(h) => h.path
+                                ExprKind::Ident(__b2) => { let (h) = (&**__b2); h.path
                                     .iter()
                                     .map(|s| s.name.name.as_str())
                                     .collect::<Vec<_>>()
-                                    .join("."),
+                                    .join(".") },
                                 _ => cat2(&inst_prefix, &clk.name),
                             };
                             new_cd.clock_signal = Some(crate::ast::Identifier {
@@ -7690,7 +7689,7 @@ pub(super) fn inline_instantiation_items(
                             }
                             let mut reference = make_ident_expr(&s.name.name);
                             reference.span = s.name.span;
-                            if let ExprKind::Ident(h) = &mut reference.kind {
+                            if let ExprKind::Ident(__b2) = &mut reference.kind { let (mut h) = (&mut **__b2); 
                                 h.bound = s.bound;
                             }
                             let signal = rewrite(&reference);

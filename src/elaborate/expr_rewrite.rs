@@ -26,7 +26,7 @@ pub(super) fn rewrite_expr_impl(
     interface_map: &HashMap<String, String>,
 ) -> Expression {
     let new_kind = match &expr.kind {
-        ExprKind::Ident(hier) => {
+        ExprKind::Ident(__b0) => { let (hier) = (&**__b0); 
             if hier.root.is_some() {
                 return expr.clone();
             }
@@ -52,14 +52,14 @@ pub(super) fn rewrite_expr_impl(
                 if gen_rename_declares(bare) {
                     let mut rooted = hier.clone();
                     rooted.root = Some(crate::ast::expr::HierRoot::Root);
-                    return Expression::new(ExprKind::Ident(rooted), expr.span);
+                    return Expression::new(ExprKind::Ident(Box::new(rooted)), expr.span);
                 }
                 if !local_names.contains(hier.path[0].name.name.as_str()) {
                     let mut new_hier = hier.clone();
                     new_hier.path[0].name.name = bare.to_string();
                     new_hier.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                     new_hier.cached_resolved_name = crate::ast::cache::NameCache::new();
-                    let bare_expr = Expression::new(ExprKind::Ident(new_hier), expr.span);
+                    let bare_expr = Expression::new(ExprKind::Ident(Box::new(new_hier)), expr.span);
                     return rewrite_expr_impl(
                         &bare_expr,
                         prefix,
@@ -116,7 +116,7 @@ pub(super) fn rewrite_expr_impl(
                 }
                 let mut new_hier = hier.clone();
                 new_hier.path[0].name.name = if_prefix.clone();
-                return Expression::new(ExprKind::Ident(new_hier), expr.span);
+                return Expression::new(ExprKind::Ident(Box::new(new_hier)), expr.span);
             }
             // §6.20.2: `Cfg.VLEN` names a MEMBER of a packed-struct
             // parameter, mapped under its dotted spelling. Substitute the
@@ -148,10 +148,10 @@ pub(super) fn rewrite_expr_impl(
                 h.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 h.cached_resolved_name = crate::ast::cache::NameCache::new();
                 if h.path.len() > 1 || !h.path[0].selects.is_empty() {
-                    return Expression::new(ExprKind::Ident(h), expr.span);
+                    return Expression::new(ExprKind::Ident(Box::new(h)), expr.span);
                 }
                 h.span = Span::dummy();
-                return Expression::new(ExprKind::Ident(h), Span::dummy());
+                return Expression::new(ExprKind::Ident(Box::new(h)), Span::dummy());
             }
             if let Some(mapped) = port_map.get(name).filter(|_| !genvar_hidden(hier.bound)) {
                 // §11.13: a free identifier of a design-element `let` body
@@ -241,7 +241,7 @@ pub(super) fn rewrite_expr_impl(
                 // slice instead of ELEMENT 11 (§11.5.1 keeps element labels).
                 // Selected connections fall through to the Index-node path
                 // below, which the evaluator normalizes correctly.
-                if let ExprKind::Ident(mut mhier) = mapped.kind.clone() {
+                if let ExprKind::Ident(__b0) = mapped.kind.clone() { let (mut mhier) = (*__b0); 
                     // Colliding actual under a member/select tail: root the
                     // grafted head too — the appended segments name FIELDS of
                     // the actual's net, so the whole path stays absolute.
@@ -299,7 +299,7 @@ pub(super) fn rewrite_expr_impl(
                     // one span, and a cache keyed by it answered `p.b.size()`
                     // with `p.a`'s queue (§6.21).
                     mhier.span = hier.span;
-                    return Expression::new(ExprKind::Ident(mhier), expr.span);
+                    return Expression::new(ExprKind::Ident(Box::new(mhier)), expr.span);
                 }
                 // Non-ident mapped target (e.g. an Index/part-select/concat
                 // connection): rebuild the reference over the mapped
@@ -326,10 +326,10 @@ pub(super) fn rewrite_expr_impl(
                 }
                 for seg in &hier.path[1..] {
                     acc = Expression::new(
-                        ExprKind::MemberAccess {
+                        ExprKind::MemberAccess(Box::new(MemberAccessData {
                             expr: Box::new(acc),
                             member: seg.name.clone(),
-                        },
+                        })),
                         expr.span,
                     );
                     for sel in &seg.selects {
@@ -354,7 +354,7 @@ pub(super) fn rewrite_expr_impl(
             if local_names.contains(name) {
                 let mut new_hier = hier.clone();
                 new_hier.path[0].name.name = cat2(&prefix, &name);
-                ExprKind::Ident(new_hier)
+                ExprKind::Ident(Box::new(new_hier))
             } else if let Some(e) = unit_storage::bare(hier, prefix, expr.span, &|s| {
                 rewrite_expr_impl(s, prefix, port_map, local_names, interface_map)
             }) {
@@ -366,7 +366,7 @@ pub(super) fn rewrite_expr_impl(
                 new_hier.path[0].name.name = key;
                 new_hier.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 new_hier.cached_resolved_name = crate::ast::cache::NameCache::new();
-                ExprKind::Ident(new_hier)
+                ExprKind::Ident(Box::new(new_hier))
             } else if let Some(upward) = upward_scope_rewrite(hier, prefix) {
                 // §23.8: a name headed by an enclosing scope (the bind
                 // target's module name, a sibling instance, ...) resolves
@@ -439,7 +439,7 @@ pub(super) fn rewrite_expr_impl(
         // §11.4.13: the tested operand and the set members are references
         // like any other — `bus.addr inside {[LO:HI]}` over an interface
         // port kept the port name and read x, so the test was always false.
-        ExprKind::Inside { expr: e, ranges } => ExprKind::Inside {
+        ExprKind::Inside(__b0) => { let (e, ranges) = (&__b0.expr, &__b0.ranges); ExprKind::Inside(Box::new(InsideData {
             expr: Box::new(rewrite_expr_impl(
                 e,
                 prefix,
@@ -451,7 +451,7 @@ pub(super) fn rewrite_expr_impl(
                 .iter()
                 .map(|r| rewrite_expr_impl(r, prefix, port_map, local_names, interface_map))
                 .collect(),
-        },
+        })) },
         ExprKind::Range(lo, hi) => ExprKind::Range(
             Box::new(rewrite_expr_impl(
                 lo,
@@ -468,7 +468,7 @@ pub(super) fn rewrite_expr_impl(
                 interface_map,
             )),
         ),
-        ExprKind::Replication { count, exprs } => ExprKind::Replication {
+        ExprKind::Replication(__b1) => { let (count, exprs) = (&__b1.count, &__b1.exprs); ExprKind::Replication(Box::new(ReplicationData {
             count: Box::new(rewrite_expr_impl(
                 count,
                 prefix,
@@ -480,7 +480,7 @@ pub(super) fn rewrite_expr_impl(
                 .iter()
                 .map(|e| rewrite_expr_impl(e, prefix, port_map, local_names, interface_map))
                 .collect(),
-        },
+        })) },
         ExprKind::Index { expr: base, index } => {
             if let Some(view) = interface_arrays::bare_view(interface_map, base) {
                 let index = rewrite_expr_impl(index, prefix, port_map, local_names, interface_map);
@@ -496,20 +496,20 @@ pub(super) fn rewrite_expr_impl(
             // base — fold it so the select stays a plain, assignable
             // bit-select instead of an index over a part-select value.
             if from_modport
-                && let ExprKind::RangeSelect {
-                    expr: inner,
-                    kind: RangeKind::Constant,
-                    left,
-                    right,
-                } = &nb.kind
+                && let ExprKind::RangeSelect(rs) = &nb.kind
+                && matches!(
+                    &**rs,
+                    RangeSelectData { kind: RangeKind::Constant, .. }
+                )
             {
                 let lit = |e: &Expression| match &e.kind {
-                    ExprKind::Number(NumberLiteral::Integer { value, .. }) => {
+                    ExprKind::Number(__b11)
+                        if matches!(&**__b11, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer {  value, ..  } = &**__b11 else { unreachable!() }; 
                         value.parse::<i64>().ok()
                     }
                     _ => None,
                 };
-                if let (Some(l), Some(r)) = (lit(left), lit(right)) {
+                if let (Some(l), Some(r)) = (lit(&rs.left), lit(&rs.right)) {
                     let lo = l.min(r);
                     let idx = match lit(&ni) {
                         Some(k) => make_i64_literal(lo + k, ni.span),
@@ -524,7 +524,7 @@ pub(super) fn rewrite_expr_impl(
                     };
                     return Expression::new(
                         ExprKind::Index {
-                            expr: inner.clone(),
+                            expr: Box::new(rs.expr.as_ref().clone()),
                             index: Box::new(idx),
                         },
                         expr.span,
@@ -536,12 +536,7 @@ pub(super) fn rewrite_expr_impl(
                 index: Box::new(ni),
             }
         }
-        ExprKind::RangeSelect {
-            expr: base,
-            kind,
-            left,
-            right,
-        } => {
+        ExprKind::RangeSelect(__b2) => {let (base, kind, left, right) = (&__b2.expr, &__b2.kind, &__b2.left, &__b2.right); 
             if *kind == RangeKind::Constant
                 && let Some(view) = interface_arrays::bare_view(interface_map, base)
             {
@@ -561,28 +556,20 @@ pub(super) fn rewrite_expr_impl(
             // below read z instead of the driven value. ONE level was fine —
             // it takes two to stack. Differently-bounded ranges are left
             // alone; they genuinely re-select.
-            if let ExprKind::RangeSelect {
-                kind: ik,
-                left: il,
-                right: ir,
-                ..
-            } = &nb.kind
-            {
+            if let ExprKind::RangeSelect(__b12) = &nb.kind
+            {let (ik, il, ir) = (&__b12.kind, &__b12.left, &__b12.right); 
                 if ik == kind && same_const_expr(il, &nl) && same_const_expr(ir, &nr) {
                     return nb;
                 }
             }
-            ExprKind::RangeSelect {
+            ExprKind::RangeSelect(Box::new(RangeSelectData {
                 expr: Box::new(nb),
                 kind: *kind,
                 left: Box::new(nl),
                 right: Box::new(nr),
-            }
+            }))
         }
-        ExprKind::Specialization {
-            base,
-            type_args_text,
-        } => ExprKind::Specialization {
+        ExprKind::Specialization(__b3) => { let (base, type_args_text) = (&__b3.base, &__b3.type_args_text); ExprKind::Specialization(Box::new(SpecializationData {
             base: Box::new(module_class_scope::specialized_receiver(
                 base,
                 prefix,
@@ -591,22 +578,22 @@ pub(super) fn rewrite_expr_impl(
                 interface_map,
             )),
             type_args_text: module_class_scope::spec_args_text(type_args_text, prefix, local_names),
-        },
-        ExprKind::MemberAccess { expr: base, member } => {
+        })) },
+        ExprKind::MemberAccess(__b4) => {let (base, member) = (&__b4.expr, &__b4.member); 
             // §6.20.2: `Cfg.VLEN` as member access on a packed-struct
             // parameter — the member is mapped under its dotted spelling
             // (see the Ident arm); take it whole.
             if prefix.is_empty()
                 && !port_map.is_empty()
-                && let ExprKind::Ident(h) = &base.kind
-                && h.root.is_none()
-                && h.path.iter().all(|s| s.selects.is_empty())
+                && let ExprKind::Ident(__b1) = &base.kind
+                && (&**__b1).root.is_none()
+                && (&**__b1).path.iter().all(|s| s.selects.is_empty())
                 && let Some(mapped) = param_member_replacement(
                     port_map,
-                    h.path.iter().map(|s| s.name.name.as_str())
+                    (&**__b1).path.iter().map(|s| s.name.name.as_str())
                         .chain(std::iter::once(member.name.as_str())),
                 )
-            {
+            { let (h) = (&**__b1); 
                 return mapped.clone();
             }
             let rewritten_base =
@@ -624,14 +611,14 @@ pub(super) fn rewrite_expr_impl(
                 });
             if keep {
                 return Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(rewritten_base),
                         member: member.clone(),
-                    },
+                    })),
                     expr.span,
                 );
             }
-            if let ExprKind::Ident(mut hier) = rewritten_base.kind {
+            if let ExprKind::Ident(__b2) = rewritten_base.kind { let (mut hier) = (*__b2); 
                 // §25.5.4: `p.b` where `p` rewrote to an interface instance
                 // and `b` is a modport EXPRESSION member — substitute the
                 // registered expression (see `register_modport_expressions`).
@@ -653,13 +640,13 @@ pub(super) fn rewrite_expr_impl(
                 // body declares was prefixed above and is skipped there.
                 match upward_scope_rewrite(&hier, prefix) {
                     Some(upward) => upward,
-                    None => ExprKind::Ident(hier),
+                    None => ExprKind::Ident(Box::new(hier)),
                 }
             } else {
-                ExprKind::MemberAccess {
+                ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(rewritten_base),
                     member: member.clone(),
-                }
+                }))
             }
         }
         ExprKind::Paren(inner) => ExprKind::Paren(Box::new(rewrite_expr_impl(
@@ -669,7 +656,7 @@ pub(super) fn rewrite_expr_impl(
             local_names,
             interface_map,
         ))),
-        ExprKind::Call { func, args } => ExprKind::Call {
+        ExprKind::Call(__b5) => { let (func, args) = (&__b5.func, &__b5.args); ExprKind::Call(Box::new(CallData {
             func: Box::new(rewrite_expr_impl(
                 func,
                 prefix,
@@ -681,20 +668,20 @@ pub(super) fn rewrite_expr_impl(
                 .iter()
                 .map(|a| rewrite_expr_impl(a, prefix, port_map, local_names, interface_map))
                 .collect(),
-        },
-        ExprKind::SystemCall { name, args } => {
+        })) },
+        ExprKind::SystemCall(__b6) => {let (name, args) = (&__b6.name, &__b6.args); 
             // `$bits(T)` / `$left(T)` / … on a bound type parameter fold here,
             // before the ident could be prefixed into a nonexistent signal.
             if let Some(v) = query_of_bound_type_param(name, args) {
                 return make_i64_literal(v, expr.span);
             }
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: name.clone(),
                 args: args
                     .iter()
                     .map(|a| rewrite_expr_impl(a, prefix, port_map, local_names, interface_map))
                     .collect(),
-            }
+            }))
         }
         // LRM §16.5 SVA property body — substitute formal-arg
         // references in both the clock signal and the body. Without
@@ -703,7 +690,7 @@ pub(super) fn rewrite_expr_impl(
         // would keep references to formal `in_a`/`in_b` after the
         // port-substitution pass, causing the sva site to read
         // non-existent signals.
-        ExprKind::SvaClocked { events, body } => {
+        ExprKind::SvaClocked(__b7) => {let (events, body) = (&__b7.events, &__b7.body); 
             let events = events
                 .iter()
                 .map(|event| {
@@ -718,7 +705,7 @@ pub(super) fn rewrite_expr_impl(
                     // §17.2: a checker event formal carries its actual edge as
                     // a marker call; retain that edge on every event-list term.
                     if edge.is_none() {
-                        if let ExprKind::SystemCall { name, args } = &expr.kind {
+                        if let ExprKind::SystemCall(__b13) = &expr.kind {let (name, args) = (&__b13.name, &__b13.args); 
                             if args.len() == 1 {
                                 let actual = match name.as_str() {
                                     "$__posedge" => Some(Edge::Posedge),
@@ -743,7 +730,7 @@ pub(super) fn rewrite_expr_impl(
                     }
                 })
                 .collect();
-            ExprKind::SvaClocked {
+            ExprKind::SvaClocked(Box::new(SvaClockedData {
                 events,
                 body: Box::new(rewrite_expr_impl(
                     body,
@@ -752,7 +739,7 @@ pub(super) fn rewrite_expr_impl(
                     local_names,
                     interface_map,
                 )),
-            }
+            }))
         }
         // §10.9.2: an assignment pattern is an EXPRESSION, and its items name
         // parameters and signals of the module it was written in. Falling
@@ -783,19 +770,19 @@ pub(super) fn rewrite_expr_impl(
                             // type query must not admit a nonliteral count to
                             // literal-only structure expansion. Parentheses
                             // retain its value for the existing handling.
-                            if let ExprKind::Replication { count, .. } = &e.kind
+                            if let ExprKind::Replication(__b14) = &e.kind
                                 && !matches!(
-                                    count.kind,
-                                    ExprKind::Number(NumberLiteral::Integer { .. })
+                                    &__b14.count.kind,
+                                    ExprKind::Number(__ni)
+                                        if matches!(&**__ni, NumberLiteral::Integer { .. })
                                 )
-                                && let ExprKind::Replication {
-                                    count: new_count, ..
-                                } = &mut rewritten.kind
+                                && let ExprKind::Replication(__b15) = &mut rewritten.kind
                                 && matches!(
-                                    new_count.kind,
-                                    ExprKind::Number(NumberLiteral::Integer { .. })
+                                    &__b15.count.kind,
+                                    ExprKind::Number(__ni)
+                                        if matches!(&**__ni, NumberLiteral::Integer { .. })
                                 )
-                            {
+                            {let (count) = (&__b14.count); let (new_count) = (&mut __b15.count); 
                                 **new_count =
                                     Expression::new(ExprKind::Paren(new_count.clone()), count.span);
                             }
@@ -866,7 +853,7 @@ pub(super) fn rewrite_expr_impl(
         },
         // A named class-parameter value `#(.W(N))`: `N` is scoped like any
         // positional value.
-        ExprKind::NamedArg { name, expr: inner } => ExprKind::NamedArg {
+        ExprKind::NamedArg(__b8) => { let (name, inner) = (&__b8.name, &__b8.expr); ExprKind::NamedArg(Box::new(NamedArgData {
             name: name.clone(),
             expr: inner.as_ref().map(|x| {
                 Box::new(rewrite_expr_impl(
@@ -877,7 +864,7 @@ pub(super) fn rewrite_expr_impl(
                     interface_map,
                 ))
             }),
-        },
+        })) },
         // §7.12 / §18.7 / §18.12: an array method's `with (expr)` clause and
         // a `randomize(...) with { ... }` call name the instance's own objects
         // like any other operand, so they take the instance prefix (see
@@ -888,7 +875,7 @@ pub(super) fn rewrite_expr_impl(
         ExprKind::WithClause { .. } => {
             return rescope_expr(expr, prefix, port_map, local_names, interface_map);
         }
-        ExprKind::RandomizeWith { call, constraints } => ExprKind::RandomizeWith {
+        ExprKind::RandomizeWith(__b9) => { let (call, constraints) = (&__b9.call, &__b9.constraints); ExprKind::RandomizeWith(Box::new(RandomizeWithData {
             call: Box::new(rescope_expr(
                 call,
                 prefix,
@@ -900,7 +887,7 @@ pub(super) fn rewrite_expr_impl(
                 .iter()
                 .map(|c| rewrite_constraint_item(c, prefix, port_map, local_names, interface_map))
                 .collect(),
-        },
+        })) },
         // §11.3.6: an assignment used as an expression (`i = i + 1` as a
         // `for` step, `(a += 1)`) names its target and operand like the
         // assignment statement does. Cloned verbatim, a renamed block local
@@ -942,11 +929,7 @@ pub(super) fn rewrite_expr_impl(
         // §11.4.14: a streaming concatenation's operands (and slice size)
         // name variables like any operand. Cloned verbatim, a renamed block
         // local (§6.21) inside `{<<{a}}` kept its old name.
-        ExprKind::StreamOp {
-            left_to_right,
-            slice_size,
-            exprs,
-        } => ExprKind::StreamOp {
+        ExprKind::StreamOp(__b10) => { let (left_to_right, slice_size, exprs) = (&__b10.left_to_right, &__b10.slice_size, &__b10.exprs); ExprKind::StreamOp(Box::new(StreamOpData {
             left_to_right: *left_to_right,
             slice_size: slice_size.as_ref().map(|e| {
                 Box::new(rewrite_expr(
@@ -961,7 +944,7 @@ pub(super) fn rewrite_expr_impl(
                 .iter()
                 .map(|e| rewrite_expr(e, prefix, port_map, local_names, interface_map))
                 .collect(),
-        },
+        })) },
         other => other.clone(),
     };
     Expression::new(new_kind, expr.span)
@@ -984,7 +967,7 @@ fn rescope_expr(
     let rx = |x: &Expression| rescope_expr(x, prefix, port_map, local_names, interface_map);
     let bx = |x: &Expression| Box::new(rx(x));
     let kind = match &e.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(__b1) => { let (h) = (&**__b1); 
             let mut h = h.clone();
             // The selects held on the path name instance objects too; a
             // port-mapped head is substituted whole below instead, which
@@ -1008,41 +991,41 @@ fn rescope_expr(
                         seg.name.name = cat2(prefix, &seg.name.name);
                     }
                 }
-                return Expression::new(ExprKind::Ident(h), e.span);
+                return Expression::new(ExprKind::Ident(Box::new(h)), e.span);
             }
-            let renamed = Expression::new(ExprKind::Ident(h), e.span);
+            let renamed = Expression::new(ExprKind::Ident(Box::new(h)), e.span);
             return rewrite_expr_impl(&renamed, prefix, port_map, local_names, interface_map);
         }
-        ExprKind::MemberAccess { expr: base, member } => ExprKind::MemberAccess {
+        ExprKind::MemberAccess(__b16) => { let (base, member) = (&__b16.expr, &__b16.member); ExprKind::MemberAccess(Box::new(MemberAccessData {
             expr: bx(base),
             member: member.clone(),
-        },
+        })) },
         ExprKind::WithClause { expr: base, filter } => {
             // The iterator (`item`, or the method's single identifier
             // argument) is a declaration bound by the clause: it is left as
             // written and shadows a same-named instance object in the filter.
             let iter_arg = match &base.kind {
-                ExprKind::Call { args, .. } => match args.as_slice() {
+                ExprKind::Call(__b22) => { let (args) = (&__b22.args); match args.as_slice() {
                     [a] => match &a.kind {
-                        ExprKind::Ident(h)
-                            if h.root.is_none()
-                                && h.path.len() == 1
-                                && h.path[0].selects.is_empty() =>
-                        {
+                        ExprKind::Ident(__b2)
+                            if (&**__b2).root.is_none()
+                                && (&**__b2).path.len() == 1
+                                && (&**__b2).path[0].selects.is_empty() =>
+                        { let (h) = (&**__b2); 
                             Some(h.path[0].name.name.clone())
                         }
                         _ => None,
                     },
                     _ => None,
-                },
+                } },
                 _ => None,
             };
             let base_out = match (&base.kind, &iter_arg) {
-                (ExprKind::Call { func, args }, Some(_)) => Expression::new(
-                    ExprKind::Call {
-                        func: bx(func),
-                        args: args.clone(),
-                    },
+                (ExprKind::Call(cd), Some(_)) => Expression::new(
+                    ExprKind::Call(Box::new(CallData {
+                        func: bx(cd.func.as_ref()),
+                        args: cd.args.clone(),
+                    })),
                     base.span,
                 ),
                 _ => rx(base),
@@ -1056,10 +1039,10 @@ fn rescope_expr(
                 filter: Box::new(filter_out),
             }
         }
-        ExprKind::Call { func, args } => ExprKind::Call {
+        ExprKind::Call(__b17) => { let (func, args) = (&__b17.func, &__b17.args); ExprKind::Call(Box::new(CallData {
             func: bx(func),
             args: args.iter().map(rx).collect(),
-        },
+        })) },
         ExprKind::Unary { op, operand } => ExprKind::Unary {
             op: *op,
             operand: bx(operand),
@@ -1079,14 +1062,14 @@ fn rescope_expr(
             else_expr: bx(else_expr),
         },
         ExprKind::Concatenation(parts) => ExprKind::Concatenation(parts.iter().map(rx).collect()),
-        ExprKind::Replication { count, exprs } => ExprKind::Replication {
+        ExprKind::Replication(__b18) => { let (count, exprs) = (&__b18.count, &__b18.exprs); ExprKind::Replication(Box::new(ReplicationData {
             count: bx(count),
             exprs: exprs.iter().map(rx).collect(),
-        },
-        ExprKind::Inside { expr: x, ranges } => ExprKind::Inside {
+        })) },
+        ExprKind::Inside(__b19) => { let (x, ranges) = (&__b19.expr, &__b19.ranges); ExprKind::Inside(Box::new(InsideData {
             expr: bx(x),
             ranges: ranges.iter().map(rx).collect(),
-        },
+        })) },
         ExprKind::Range(lo, hi) => ExprKind::Range(bx(lo), bx(hi)),
         // §23.3.3.5: select in the formal's index space before rebuilding
         // a method receiver. Rewriting the base alone creates a whole-array
@@ -1097,20 +1080,20 @@ fn rescope_expr(
             }
             ExprKind::Index { expr: bx(x), index: bx(index) }
         }
-        ExprKind::RangeSelect { expr: x, kind, left, right } => {
+        ExprKind::RangeSelect(__b20) => {let (x, kind, left, right) = (&__b20.expr, &__b20.kind, &__b20.left, &__b20.right); 
             if *kind == RangeKind::Constant
                 && let Some(view) = interface_arrays::bare_view(interface_map, x)
             {
                 return view.range(rx(left), rx(right), e.span);
             }
-            ExprKind::RangeSelect { expr: bx(x), kind: *kind, left: bx(left), right: bx(right) }
+            ExprKind::RangeSelect(Box::new(RangeSelectData { expr: bx(x), kind: *kind, left: bx(left), right: bx(right) }))
         }
         ExprKind::Paren(x) => ExprKind::Paren(bx(x)),
-        ExprKind::SystemCall { name, args } if query_of_bound_type_param(name, args).is_none() => {
-            ExprKind::SystemCall {
+        ExprKind::SystemCall(__b21) if query_of_bound_type_param(&__b21.name, &__b21.args).is_none() => {let (name, args) = (&__b21.name, &__b21.args); 
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: name.clone(),
                 args: args.iter().map(rx).collect(),
-            }
+            }))
         }
         _ => return rewrite_expr_impl(e, prefix, port_map, local_names, interface_map),
     };

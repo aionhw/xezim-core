@@ -72,7 +72,7 @@ pub fn rename_process_shadowed_locals(
                     };
                     map.insert(
                         d.name.name.clone(),
-                        Expression::new(ExprKind::Ident(hier), d.name.span),
+                        Expression::new(ExprKind::Ident(Box::new(hier)), d.name.span),
                     );
                     renames.insert(d.name.name.clone(), fresh);
                 }
@@ -851,7 +851,7 @@ pub(super) fn rewrite_stmt(
                     cat2(prefix, &name.name)
                 } else if let Some(k) = target.as_deref().and_then(|t| match &t.kind {
                     // The parser's name of a one-name target (§15.5.1).
-                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].name.name == name.name => {
+                    ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].name.name == name.name => { let (h) = (&**__b0); 
                         gen_renamed(h.bound, &name.name, |_| true)
                     }
                     _ => None,
@@ -934,9 +934,9 @@ fn rewrite_disable(
 /// `posedge x`, `negedge x` or `edge x`, which the instance carries as a
 /// marker call.
 fn edge_marker(e: &Expression) -> Option<(Edge, &Expression)> {
-    let ExprKind::SystemCall { name, args } = &e.kind else {
+    let ExprKind::SystemCall(__b0) = &e.kind else {
         return None;
-    };
+    };let (name, args) = (&__b0.name, &__b0.args); 
     let [inner] = args.as_slice() else {
         return None;
     };

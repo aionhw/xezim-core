@@ -675,7 +675,7 @@ pub(super) fn pack_packed_dt_pattern(
         }
         match it {
             AssignmentPatternItem::Ordered(v) => {
-                if let ExprKind::Replication { count, exprs } = &v.kind {
+                if let ExprKind::Replication(__b0) = &v.kind {let (count, exprs) = (&__b0.count, &__b0.exprs); 
                     let reps = const_eval_i64_with_params_env(count, Some(&params))?;
                     if reps < 0 {
                         return None;
@@ -778,9 +778,9 @@ fn pack_param_pattern(
             pack_typed_pattern(dt, init, params, typedefs, typedef_types)
         }
         ExprKind::Paren(inner) => pack_param_pattern(dt, inner, params, typedefs, typedef_types),
-        ExprKind::SystemCall { name, args }
-            if args.len() == 2 && (name == "$__xz_type_cast" || name == "$__xz_named_cast") =>
-        {
+        ExprKind::SystemCall(__b1)
+            if __b1.args.len() == 2 && (__b1.name == "$__xz_type_cast" || __b1.name == "$__xz_named_cast") =>
+        {let (name, args) = (&__b1.name, &__b1.args); 
             let cast_dt = match &args[0].kind {
                 ExprKind::TypeLiteral(ty) => ty.as_ref(),
                 _ => {
@@ -843,8 +843,8 @@ pub(super) fn eval_param_init(
     let typed = !matches!(dt, DataType::Implicit { dimensions, .. } if dimensions.is_empty());
     let mut v = if typed
         && !matches!(
-            init.kind,
-            ExprKind::Number(NumberLiteral::UnbasedUnsized(_))
+            &init.kind,
+            ExprKind::Number(__nb) if matches!(&**__nb, NumberLiteral::UnbasedUnsized(_))
         ) {
         eval_const_expr_val_ctx(init, params, width).resize_for_assign(width)
     } else {

@@ -174,24 +174,24 @@ fn add_construct_bound_names(s: &Statement, locals: &mut HashSet<String>) {
         for_each_sub_expr(e, &mut |x| {
             let args = match &x.kind {
                 ExprKind::WithClause { expr, .. } => match &expr.kind {
-                    ExprKind::Call { args, .. } => args,
+                    ExprKind::Call(__b1) => { let (args) = (&__b1.args); args },
                     _ => return,
                 },
                 // §18.11: `obj.randomize(v, w)` names members of `obj`.
-                ExprKind::Call { func, args } => match &func.kind {
-                    ExprKind::MemberAccess { member, .. } if member.name == "randomize" => args,
-                    ExprKind::Ident(h)
-                        if h.path.len() > 1
-                            && h.path.last().is_some_and(|s| s.name.name == "randomize") =>
-                    {
+                ExprKind::Call(__b0) => { let (func, args) = (&__b0.func, &__b0.args); match &func.kind {
+                    ExprKind::MemberAccess(__b2) if __b2.member.name == "randomize" => { let (member) = (&__b2.member); args },
+                    ExprKind::Ident(__b0)
+                        if (&**__b0).path.len() > 1
+                            && (&**__b0).path.last().is_some_and(|s| s.name.name == "randomize") =>
+                    { let (h) = (&**__b0); 
                         args
                     }
                     _ => return,
-                },
+                } },
                 _ => return,
             };
             for a in args {
-                if let ExprKind::Ident(h) = &a.kind {
+                if let ExprKind::Ident(__b0) = &a.kind { let (h) = (&**__b0); 
                     if h.path.len() == 1 {
                         locals.insert(h.path[0].name.name.clone());
                     }

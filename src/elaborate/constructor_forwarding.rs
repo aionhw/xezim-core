@@ -20,7 +20,7 @@ use crate::ast::decl::{
     ClassDeclaration, ClassItem, ClassMethodKind, ClassQualifier, FunctionDeclaration, FunctionPort,
     ModuleItem, PackageItem,
 };
-use crate::ast::expr::{ExprKind, Expression, HierPathSegment, HierarchicalIdentifier};
+use crate::ast::expr::{CallData, ExprKind, Expression, HierPathSegment, HierarchicalIdentifier};
 use crate::ast::stmt::{Statement, StatementKind};
 use crate::ast::types::DataType;
 use crate::hasher::{HashMap, HashSet};
@@ -130,7 +130,7 @@ fn items(body: &mut [ModuleItem], f: &mut dyn FnMut(Site<'_>)) {
 
 fn ident(path: &[&str], span: crate::ast::Span) -> Expression {
     Expression::new(
-        ExprKind::Ident(HierarchicalIdentifier {
+        ExprKind::Ident(Box::new(HierarchicalIdentifier {
             root: None,
             module_scoped: false,
             path: path
@@ -147,7 +147,7 @@ fn ident(path: &[&str], span: crate::ast::Span) -> Expression {
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
             cached_resolved_name: crate::ast::cache::NameCache::new(),
             bound: crate::ast::binding::Bound::UNSET,
-        }),
+        })),
         span,
     )
 }
@@ -162,14 +162,14 @@ fn is_default_ident(e: &Expression) -> bool {
 
 /// The argument list of a `super.new(...)` call expression.
 fn super_new_args(e: &mut Expression) -> Option<&mut Vec<Expression>> {
-    let ExprKind::Call { func, args } = &mut e.kind else {
+    let ExprKind::Call(__b0) = &mut e.kind else {
         return None;
-    };
+    };let (func, args) = (&mut __b0.func, &mut __b0.args); 
     let is_super_new = match &func.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
             h.path.len() == 2 && h.path[0].name.name == "super" && h.path[1].name.name == "new"
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess(__b1) => {let (expr, member) = (&__b1.expr, &__b1.member); 
             member.name == "new"
                 && matches!(&expr.kind, ExprKind::Ident(h)
                     if h.path.len() == 1 && h.path[0].name.name == "super")
@@ -254,7 +254,7 @@ fn expr_refs_local(
         return None;
     }
     match &e.kind {
-        ExprKind::Ident(h) if h.root.is_none() => {
+        ExprKind::Ident(__b1) if (&**__b1).root.is_none() => { let (h) = (&**__b1); 
             let first = h.path.first()?.name.name.as_str();
             if first == "this" {
                 let second = h.path.get(1)?.name.name.as_str();
@@ -298,15 +298,15 @@ fn expr_refs_local(
             .iter()
             .find_map(|it| expr_refs_local(it.expr(), locals)),
         ExprKind::TypedPattern { pattern, .. } => expr_refs_local(pattern, locals),
-        ExprKind::Replication { count, exprs } => expr_refs_local(count, locals)
-            .or_else(|| exprs.iter().find_map(|x| expr_refs_local(x, locals))),
-        ExprKind::Call { func, args } => expr_refs_local(func, locals)
-            .or_else(|| args.iter().find_map(|x| expr_refs_local(x, locals))),
-        ExprKind::NamedArg { expr, .. } => expr
+        ExprKind::Replication(__b2) => { let (count, exprs) = (&__b2.count, &__b2.exprs); expr_refs_local(count, locals)
+            .or_else(|| exprs.iter().find_map(|x| expr_refs_local(x, locals))) },
+        ExprKind::Call(__b3) => { let (func, args) = (&__b3.func, &__b3.args); expr_refs_local(func, locals)
+            .or_else(|| args.iter().find_map(|x| expr_refs_local(x, locals))) },
+        ExprKind::NamedArg(__b4) => { let (expr) = (&__b4.expr); expr
             .as_deref()
-            .and_then(|x| expr_refs_local(x, locals)),
-        ExprKind::SystemCall { args, .. } => args.iter().find_map(|x| expr_refs_local(x, locals)),
-        ExprKind::MemberAccess { expr, member } => {
+            .and_then(|x| expr_refs_local(x, locals)) },
+        ExprKind::SystemCall(__b5) => { let (args) = (&__b5.args); args.iter().find_map(|x| expr_refs_local(x, locals)) },
+        ExprKind::MemberAccess(__b6) => {let (expr, member) = (&__b6.expr, &__b6.member); 
             if matches!(&expr.kind, ExprKind::This) && locals.contains(&member.name) {
                 return Some(member.name.clone());
             }
@@ -315,11 +315,9 @@ fn expr_refs_local(
         ExprKind::Index { expr, index } => {
             expr_refs_local(expr, locals).or_else(|| expr_refs_local(index, locals))
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => expr_refs_local(expr, locals)
+        ExprKind::RangeSelect(__b7) => { let (expr, left, right) = (&__b7.expr, &__b7.left, &__b7.right); expr_refs_local(expr, locals)
             .or_else(|| expr_refs_local(left, locals))
-            .or_else(|| expr_refs_local(right, locals)),
+            .or_else(|| expr_refs_local(right, locals)) },
         _ => None,
     }
 }
@@ -446,10 +444,10 @@ fn apply(
     }
     if forwards && has_base && !saw_super_new {
         let call = Expression::new(
-            ExprKind::Call {
+            ExprKind::Call(Box::new(CallData {
                 func: Box::new(ident(&["super", "new"], span)),
                 args: super_actuals,
-            },
+            })),
             span,
         );
         f.items

@@ -2074,7 +2074,7 @@ impl<'a> Binder<'a> {
             tail: &mut Vec<Result<&'a Identifier, &'a Expression>>,
         ) -> Option<&'a HierarchicalIdentifier> {
             match &e.kind {
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
                     tail.push(Ok(member));
                     collect(expr, tail)
                 }
@@ -2082,7 +2082,7 @@ impl<'a> Binder<'a> {
                     tail.push(Err(index));
                     collect(expr, tail)
                 }
-                ExprKind::Ident(h) => Some(h),
+                ExprKind::Ident(__b0) => { let (h) = (&**__b0); Some(h) },
                 _ => None,
             }
         }
@@ -2134,10 +2134,14 @@ impl<'a> Binder<'a> {
     fn procedural_target(&mut self, e: &mut Expression) {
         fn normalize(this: &Binder<'_>, e: &mut Expression) {
             match &mut e.kind {
-                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                ExprKind::Index { expr, .. } => {
                     normalize(this, expr);
                     return;
-                }
+                 },
+            ExprKind::RangeSelect(__b1) => {let (expr) = (&mut __b1.expr); 
+                    normalize(this, expr);
+                    return;
+                 }
                 ExprKind::Concatenation(parts) => {
                     for part in parts {
                         normalize(this, part);
@@ -2148,7 +2152,8 @@ impl<'a> Binder<'a> {
                     normalize(this, inner);
                     return;
                 }
-                ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {}
+                ExprKind::Ident(_) => { },
+            ExprKind::MemberAccess(__b2) => { }
                 _ => return,
             }
             let Some(mut path) = this.top_member_path(e) else { return };
@@ -2190,7 +2195,7 @@ impl<'a> Binder<'a> {
             } else {
                 Vec::new()
             };
-            let mut target = Expression::new(ExprKind::Ident(path), e.span);
+            let mut target = Expression::new(ExprKind::Ident(Box::new(path)), e.span);
             for index in selections {
                 target = Expression::new(ExprKind::Index {
                     expr: Box::new(target),
@@ -2212,7 +2217,7 @@ impl<'a> Binder<'a> {
             | ExprKind::This
             | ExprKind::Empty => {}
             ExprKind::TypeLiteral(t) => self.data_type(t),
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(__b1) => { let (mut h) = (&mut **__b1); 
                 self.head(h);
                 for seg in &mut h.path {
                     seg.selects.iter_mut().for_each(|s| self.expr(s));
@@ -2236,7 +2241,7 @@ impl<'a> Binder<'a> {
                 self.expr(else_expr);
             }
             ExprKind::Concatenation(parts) => parts.iter_mut().for_each(|p| self.expr(p)),
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(__b3) => {let (count, exprs) = (&mut __b3.count, &mut __b3.exprs); 
                 self.expr(count);
                 exprs.iter_mut().for_each(|p| self.expr(p));
             }
@@ -2263,7 +2268,7 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(__b4) => {let (func, args) = (&mut __b4.func, &mut __b4.args); 
                 self.callee = matches!(func.kind, ExprKind::Ident(_));
                 self.expr(func);
                 self.callee = false;
@@ -2279,17 +2284,14 @@ impl<'a> Binder<'a> {
             }
             // §16.10: `$sva_locals(<locals>..., body)` carries an assertion's
             // local variables, each visible after its declaration.
-            ExprKind::SystemCall { name, args } => {
+            ExprKind::SystemCall(__b5) => {let (name, args) = (&mut __b5.name, &mut __b5.args); 
                 let mark = self.hidden.len();
                 for a in args.iter_mut() {
-                    if let ExprKind::SystemCall {
-                        name: n,
-                        args: decl,
-                    } = &a.kind
-                        && n == "$sva_local"
+                    if let ExprKind::SystemCall(__b15) = &a.kind
+                        && __b15.name == "$sva_local"
                         && name == "$sva_locals"
-                        && let Some(ExprKind::Ident(h)) = decl.get(1).map(|d| &d.kind)
-                    {
+                        && let Some(ExprKind::Ident(__b0)) = __b15.args.get(1).map(|d| &d.kind)
+                    { let (h) = (&**__b0); let (n, decl) = (&__b15.name, &__b15.args); 
                         let local = h.path[0].name.name.clone();
                         self.hide(&local, Hide::Local);
                     }
@@ -2297,12 +2299,12 @@ impl<'a> Binder<'a> {
                 }
                 self.hidden.truncate(mark);
             }
-            ExprKind::NamedArg { expr, .. } => {
+            ExprKind::NamedArg(__b6) => {let (expr) = (&mut __b6.expr); 
                 if let Some(v) = expr {
                     self.expr(v);
                 }
             }
-            ExprKind::Inside { expr, ranges } => {
+            ExprKind::Inside(__b7) => {let (expr, ranges) = (&mut __b7.expr, &mut __b7.ranges); 
                 self.expr(expr);
                 ranges.iter_mut().for_each(|r| self.expr(r));
             }
@@ -2310,15 +2312,13 @@ impl<'a> Binder<'a> {
                 self.expr(expr);
                 self.pattern_exprs(pattern);
             }
-            ExprKind::MemberAccess { expr, .. } => self.expr(expr),
-            ExprKind::Specialization { base, .. } => self.expr(base),
+            ExprKind::MemberAccess(__b8) => { let (expr) = (&mut __b8.expr); self.expr(expr) },
+            ExprKind::Specialization(__b9) => { let (base) = (&mut __b9.base); self.expr(base) },
             ExprKind::Index { expr, index } => {
                 self.expr(expr);
                 self.expr(index);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(__b10) => {let (expr, left, right) = (&mut __b10.expr, &mut __b10.left, &mut __b10.right); 
                 self.expr(expr);
                 self.expr(left);
                 self.expr(right);
@@ -2333,9 +2333,9 @@ impl<'a> Binder<'a> {
                 let mark = self.hidden.len();
                 self.hide("item", Hide::Iterator);
                 self.hide("index", Hide::Iterator);
-                if let ExprKind::Call { args, .. } = &expr.kind {
+                if let ExprKind::Call(__b16) = &expr.kind {let (args) = (&__b16.args); 
                     for a in args {
-                        if let ExprKind::Ident(h) = &a.kind {
+                        if let ExprKind::Ident(__b1) = &a.kind { let (h) = (&**__b1); 
                             if h.path.len() == 1 {
                                 self.hide(&h.path[0].name.name, Hide::Iterator);
                             }
@@ -2348,7 +2348,7 @@ impl<'a> Binder<'a> {
             }
             // §18.7: an object's class comes first. Where the class is not
             // found, any name a class declares stays unbound.
-            ExprKind::RandomizeWith { call, constraints } => {
+            ExprKind::RandomizeWith(__b11) => {let (call, constraints) = (&mut __b11.call, &mut __b11.constraints); 
                 self.expr(call);
                 let mark = self.hidden.len();
                 let unknown = self.unknown_members;
@@ -2361,20 +2361,18 @@ impl<'a> Binder<'a> {
                 self.expr(lvalue);
                 self.expr(rvalue);
             }
-            ExprKind::StreamOp {
-                slice_size, exprs, ..
-            } => {
+            ExprKind::StreamOp(__b12) => {let (slice_size, exprs) = (&mut __b12.slice_size, &mut __b12.exprs); 
                 if let Some(s) = slice_size {
                     self.expr(s);
                 }
                 exprs.iter_mut().for_each(|x| self.expr(x));
             }
-            ExprKind::Tagged { inner, .. } => {
+            ExprKind::Tagged(__b13) => {let (inner) = (&mut __b13.inner); 
                 if let Some(i) = inner {
                     self.with_pos("tagged", |b| b.expr(i));
                 }
             }
-            ExprKind::SvaClocked { events, body } => {
+            ExprKind::SvaClocked(__b14) => {let (events, body) = (&mut __b14.events, &mut __b14.body); 
                 events.iter_mut().for_each(|ev| self.event_expr(ev));
                 self.expr(body);
             }
@@ -2443,15 +2441,15 @@ fn is_keyword_name(name: &str) -> bool {
 /// The method a `randomize` call or a bare `obj.randomize` names.
 fn randomize_target(call: &Expression) -> &Expression {
     match &call.kind {
-        ExprKind::Call { func, .. } => func,
+        ExprKind::Call(__b17) => { let (func) = (&__b17.func); func },
         _ => call,
     }
 }
 
 fn is_randomize(target: &Expression) -> bool {
     match &target.kind {
-        ExprKind::Ident(h) => h.path.last().is_some_and(|s| s.name.name == "randomize"),
-        ExprKind::MemberAccess { member, .. } => member.name == "randomize",
+        ExprKind::Ident(__b2) => { let (h) = (&**__b2); h.path.last().is_some_and(|s| s.name.name == "randomize") },
+        ExprKind::MemberAccess(__b18) => { let (member) = (&__b18.member); member.name == "randomize" },
         _ => false,
     }
 }
@@ -2459,8 +2457,8 @@ fn is_randomize(target: &Expression) -> bool {
 /// Whether a `randomize` method is on an object, not `std::randomize` or bare.
 fn has_receiver(target: &Expression) -> bool {
     match &target.kind {
-        ExprKind::Ident(h) => h.path.len() > 1 && h.path[0].name.name != "std",
-        ExprKind::MemberAccess { expr, .. } => {
+        ExprKind::Ident(__b3) => { let (h) = (&**__b3); h.path.len() > 1 && h.path[0].name.name != "std" },
+        ExprKind::MemberAccess(__b19) => {let (expr) = (&__b19.expr); 
             !matches!(&expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "std")
         }
         _ => false,
@@ -2471,15 +2469,15 @@ fn has_receiver(target: &Expression) -> bool {
 fn receiver_name(target: &Expression) -> Option<&str> {
     let head = |h: &'_ HierarchicalIdentifier| h.root.is_none() && h.path[0].selects.is_empty();
     match &target.kind {
-        ExprKind::Ident(h)
-            if h.path.len() == 2 && h.path[1].name.name == "randomize" && head(h) =>
-        {
+        ExprKind::Ident(__b4)
+            if (&**__b4).path.len() == 2 && (&**__b4).path[1].name.name == "randomize" && head((&**__b4)) =>
+        { let (h) = (&**__b4); 
             Some(&h.path[0].name.name)
         }
-        ExprKind::MemberAccess { expr, member } if member.name == "randomize" => match &expr.kind {
-            ExprKind::Ident(h) if h.path.len() == 1 && head(h) => Some(&h.path[0].name.name),
+        ExprKind::MemberAccess(__b20) if __b20.member.name == "randomize" => { let (expr, member) = (&__b20.expr, &__b20.member); match &expr.kind {
+            ExprKind::Ident(__b5) if (&**__b5).path.len() == 1 && head((&**__b5)) => { let (h) = (&**__b5); Some(&h.path[0].name.name) },
             _ => None,
-        },
+        } },
         _ => None,
     }
 }
@@ -2634,12 +2632,13 @@ fn path_task(
 /// An unsized decimal literal.
 fn literal_index(e: &Expression) -> Option<i64> {
     match &e.kind {
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(__b21)
+            if matches!(&**__b21, NumberLiteral::Integer { size: None, base: NumberBase::Decimal, .. }) => { let NumberLiteral::Integer { 
             size: None,
             base: NumberBase::Decimal,
             value,
             ..
-        }) => value.replace('_', "").parse().ok(),
+         } = &**__b21 else { unreachable!() }; value.replace('_', "").parse().ok() },
         _ => None,
     }
 }

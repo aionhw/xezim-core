@@ -231,7 +231,7 @@ pub(super) fn expr_to_arg_string(ex: &Expression) -> String {
 fn expr_to_arg_string_inner(ex: &Expression) -> String {
     use crate::ast::expr::{BinaryOp, ExprKind, NumberBase, NumberLiteral, UnaryOp};
     match &ex.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
             if h.path.len() == 1 && h.root.is_none() {
                 h.path[0].name.name.clone()
             } else {
@@ -248,13 +248,14 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
             }
             _ => "<unknown>".to_string(),
         },
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(__b0)
+            if matches!(&**__b0, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer { 
             size,
             signed,
             base,
             value,
             ..
-        }) => {
+         } = &**__b0 else { unreachable!() }; 
             if size.is_none() && *signed && matches!(base, NumberBase::Decimal) {
                 return value.clone();
             }
@@ -275,7 +276,7 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
                 value
             )
         }
-        ExprKind::Number(NumberLiteral::UnbasedUnsized(bit)) => format!("'{}'", bit),
+        ExprKind::Number(__b1) if matches!(&**__b1, NumberLiteral::UnbasedUnsized(bit))  => { let NumberLiteral::UnbasedUnsized(bit) = &**__b1 else { unreachable!() }; format!("'{}'", bit) },
         // §8.25: a value parameter bound by an arithmetic expression in an
         // `extends` clause (`extends Stack#(W*2)`, `extends B#(W-1)`). Render
         // with parentheses for precedence safety; the simulator substitutes
@@ -340,7 +341,7 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
             expr_to_arg_string_inner(else_expr)
         ),
         // `pkg::P`-style constant, or `C::member`: keep the qualified spelling.
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess(__b1) => {let (expr, member) = (&__b1.expr, &__b1.member); 
             let base = expr_to_arg_string_inner(expr);
             if base == "<unknown>" {
                 return "<unknown>".to_string();
@@ -349,10 +350,7 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
         }
         // §8.25 named argument `.NAME(value)`: keep the name, so the
         // simulator can move the value to NAME's slot in the base's list.
-        ExprKind::NamedArg {
-            name,
-            expr: Some(x),
-        } => {
+        ExprKind::NamedArg(__b2) if __b2.expr.is_some() => {let Some(x) = __b2.expr.as_ref() else { unreachable!() }; let (name) = (&__b2.name); 
             let v = match &x.kind {
                 ExprKind::TypeLiteral(dt) => {
                     data_type_to_spec_fragment(dt).unwrap_or_else(|| "<unknown>".to_string())
@@ -364,12 +362,8 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
         // Nested parameterized type arg in an `extends` clause, e.g.
         // `class X extends Y#(Z#(T))`. Per-specialization keying relies on
         // the rendered arg matching the specialization text used elsewhere.
-        ExprKind::Specialization {
-            base,
-            type_args_text,
-            ..
-        } => {
-            if let ExprKind::Ident(h) = &base.kind {
+        ExprKind::Specialization(__b3) => {let (base, type_args_text) = (&__b3.base, &__b3.type_args_text); 
+            if let ExprKind::Ident(__b0) = &base.kind { let (h) = (&**__b0); 
                 if let Some(last) = h.path.last() {
                     return format!("{}#({})", last.name.name, type_args_text);
                 }

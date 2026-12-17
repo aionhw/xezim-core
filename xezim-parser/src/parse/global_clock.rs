@@ -14,7 +14,7 @@
 //! `$global_clock` unresolved and say so with a warning.
 
 use super::*;
-use crate::ast::expr::{ExprKind, Expression};
+use crate::ast::expr::{ExprKind, Expression, SystemCallData};
 use crate::ast::stmt::Edge;
 
 /// The event of a global clocking, as far as it can be resolved.
@@ -129,8 +129,8 @@ impl<'a> Parser<'a> {
 
     /// Whether `expr` is a call of `$global_clock`.
     fn is_global_clock_call(expr: &Expression) -> bool {
-        matches!(&expr.kind, ExprKind::SystemCall { name, args }
-            if name == "$global_clock" && args.is_empty())
+        matches!(&expr.kind, ExprKind::SystemCall(__d)
+            if __d.name.as_str() == "$global_clock" && __d.args.is_empty())
     }
 
     /// Resolve a `$global_clock` event term to the declared event: the edge
@@ -152,7 +152,7 @@ impl<'a> Parser<'a> {
             }) => {
                 *edge = e;
                 *expr = Expression::new(
-                    ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                    ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                         root: None,
                         module_scoped: false,
                         path: vec![crate::ast::expr::HierPathSegment {
@@ -163,7 +163,7 @@ impl<'a> Parser<'a> {
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
                         cached_resolved_name: crate::ast::cache::NameCache::new(),
                         bound: crate::ast::binding::Bound::UNSET,
-                    }),
+                    })),
                     span,
                 );
             }
@@ -207,10 +207,10 @@ impl<'a> Parser<'a> {
         }
         let mut edge = None;
         let mut clk = Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: "$global_clock".to_string(),
                 args: Vec::new(),
-            },
+            })),
             span,
         );
         self.resolve_global_clock_term(&mut edge, &mut clk);
@@ -224,22 +224,22 @@ impl<'a> Parser<'a> {
             _ => 0,
         };
         let clocking = Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: "$__xz_clocking_arg".to_string(),
                 args: vec![
                     Expression::new(
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                             size: None,
                             signed: false,
                             base: crate::ast::expr::NumberBase::Decimal,
                             value: code.to_string(),
                             cached_val: crate::ast::cache::LiteralCache::new(None),
-                        }),
+                        })),
                         span,
                     ),
                     clk,
                 ],
-            },
+            })),
             span,
         );
         if base == "$past" {

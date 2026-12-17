@@ -348,7 +348,7 @@ fn mark_free_ident_scopes(e: &mut Expression, formals: &std::collections::HashSe
         ExprKind::Concatenation(parts) => {
             parts.iter_mut().for_each(|p| mark_free_ident_scopes(p, formals, 0));
         }
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(__b0) => {let (count, exprs) = (&mut __b0.count, &mut __b0.exprs); 
             mark_free_ident_scopes(count, formals, 0);
             exprs.iter_mut().for_each(|p| mark_free_ident_scopes(p, formals, 0));
         }
@@ -366,35 +366,33 @@ fn mark_free_ident_scopes(e: &mut Expression, formals: &std::collections::HashSe
                 }
             }
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(__b1) => {let (func, args) = (&mut __b1.func, &mut __b1.args); 
             // A plain single-segment callee is a subroutine, not a module read.
             if !matches!(&func.kind, ExprKind::Ident(h) if h.path.len() == 1) {
                 mark_free_ident_scopes(func, formals, 0);
             }
             args.iter_mut().for_each(|a| mark_free_ident_scopes(a, formals, 0));
         }
-        ExprKind::SystemCall { args, .. } => {
+        ExprKind::SystemCall(__b2) => {let args = &mut __b2.args; 
             args.iter_mut().for_each(|a| mark_free_ident_scopes(a, formals, 0));
         }
-        ExprKind::NamedArg { expr, .. } => {
+        ExprKind::NamedArg(__b3) => {let expr = &mut __b3.expr; 
             if let Some(x) = expr {
                 mark_free_ident_scopes(x, formals, 0);
             }
         }
-        ExprKind::Inside { expr, ranges } => {
+        ExprKind::Inside(__b4) => {let (expr, ranges) = (&mut __b4.expr, &mut __b4.ranges); 
             mark_free_ident_scopes(expr, formals, 0);
             ranges.iter_mut().for_each(|r| mark_free_ident_scopes(r, formals, 0));
         }
         ExprKind::Matches { expr, .. } => mark_free_ident_scopes(expr, formals, 0),
-        ExprKind::MemberAccess { expr, .. } => mark_free_ident_scopes(expr, formals, 0),
-        ExprKind::Specialization { base, .. } => mark_free_ident_scopes(base, formals, 0),
+        ExprKind::MemberAccess(__b5) => { let expr = &mut __b5.expr; mark_free_ident_scopes(expr, formals, 0) },
+        ExprKind::Specialization(__b6) => { let base = &mut __b6.base; mark_free_ident_scopes(base, formals, 0) },
         ExprKind::Index { expr, index } => {
             mark_free_ident_scopes(expr, formals, 0);
             mark_free_ident_scopes(index, formals, 0);
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(__b7) => {let (expr, left, right) = (&mut __b7.expr, &mut __b7.left, &mut __b7.right); 
             mark_free_ident_scopes(expr, formals, 0);
             mark_free_ident_scopes(left, formals, 0);
             mark_free_ident_scopes(right, formals, 0);
@@ -408,25 +406,23 @@ fn mark_free_ident_scopes(e: &mut Expression, formals: &std::collections::HashSe
             mark_free_ident_scopes(expr, formals, 0);
             mark_free_ident_scopes(filter, formals, 0);
         }
-        ExprKind::RandomizeWith { call, .. } => mark_free_ident_scopes(call, formals, 0),
+        ExprKind::RandomizeWith(__b8) => { let call = &mut __b8.call; mark_free_ident_scopes(call, formals, 0) },
         ExprKind::AssignExpr { lvalue, rvalue } => {
             mark_free_ident_scopes(lvalue, formals, 0);
             mark_free_ident_scopes(rvalue, formals, 0);
         }
-        ExprKind::StreamOp {
-            slice_size, exprs, ..
-        } => {
+        ExprKind::StreamOp(__b9) => {let (slice_size, exprs) = (&mut __b9.slice_size, &mut __b9.exprs); 
             if let Some(s) = slice_size {
                 mark_free_ident_scopes(s, formals, 0);
             }
             exprs.iter_mut().for_each(|x| mark_free_ident_scopes(x, formals, 0));
         }
-        ExprKind::Tagged { inner, .. } => {
+        ExprKind::Tagged(__b10) => {let inner = &mut __b10.inner; 
             if let Some(x) = inner {
                 mark_free_ident_scopes(x, formals, 0);
             }
         }
-        ExprKind::SvaClocked { events, body } => {
+        ExprKind::SvaClocked(__b11) => {let (events, body) = (&mut __b11.events, &mut __b11.body); 
             for event in events {
                 mark_free_ident_scopes(&mut event.expr, formals, 0);
                 if let Some(guard) = &mut event.iff {

@@ -3954,15 +3954,15 @@ fn parse_and_elaborate(
             // table. Defer the expression to typed elaboration (§6.18, §26.3)
             // before an unknown operand becomes a literal typedef bound.
             fn early_integer(expr: &ast::expr::Expression, table: &PTable) -> Option<i64> {
-                use ast::expr::ExprKind;
+                use ast::expr::{ExprKind, MemberAccessData};
                 let mut bound = true;
                 elaborate::for_each_sub_expr(expr, &mut |node| match &node.kind {
-                    ExprKind::Ident(h) => {
+                    ExprKind::Ident(__b0) => { let (h) = (&**__b0); 
                         bound &= h.root.is_none()
                             && matches!(h.path.as_slice(), [seg]
                                 if seg.selects.is_empty() && table.contains_key(&seg.name.name));
                     }
-                    ExprKind::MemberAccess { .. } => bound = false,
+                    ExprKind::MemberAccess(__b0) => { bound = false },
                     _ => {}
                 });
                 if bound {
@@ -3983,13 +3983,13 @@ fn parse_and_elaborate(
                         // UNSIZED literal — a sized one would trip the
                         // §6.19 enum-member width check against narrow
                         // base types.
-                        ast::expr::ExprKind::Number(ast::expr::NumberLiteral::Integer {
+                        ast::expr::ExprKind::Number(Box::new(ast::expr::NumberLiteral::Integer {
                             size: None,
                             signed: true,
                             base: ast::expr::NumberBase::Decimal,
                             value: v.to_string(),
                             cached_val: crate::ast::cache::LiteralCache::new(None),
-                        }),
+                        })),
                         e.span,
                     );
                     return;
@@ -4035,13 +4035,13 @@ fn parse_and_elaborate(
                         bound: crate::ast::binding::Bound::UNSET,
                     };
                     *x = ast::expr::Expression::new(
-                        ast::expr::ExprKind::MemberAccess {
+                        ast::expr::ExprKind::MemberAccess(Box::new(ast::expr::MemberAccessData {
                             expr: Box::new(ast::expr::Expression::new(
-                                ast::expr::ExprKind::Ident(pkg),
+                                ast::expr::ExprKind::Ident(Box::new(pkg)),
                                 span,
                             )),
                             member,
-                        },
+                        })),
                         span,
                     );
                 });
@@ -4076,15 +4076,13 @@ fn parse_and_elaborate(
                                 if let Some(n) = v.to_u64() {
                                     *d = ast::types::UnpackedDimension::Expression {
                                         expr: Box::new(ast::expr::Expression::new(
-                                            ast::expr::ExprKind::Number(
-                                                ast::expr::NumberLiteral::Integer {
+                                            ast::expr::ExprKind::Number(Box::new(ast::expr::NumberLiteral::Integer {
                                                     size: None,
                                                     signed: true,
                                                     base: ast::expr::NumberBase::Decimal,
                                                     value: n.to_string(),
                                                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                                                },
-                                            ),
+                                                })),
                                             *span,
                                         )),
                                         span: *span,

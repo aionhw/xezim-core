@@ -12,9 +12,9 @@ pub(super) fn specialized_receiver(
     local_names: &std::collections::HashSet<String>,
     interfaces: &HashMap<String, String>,
 ) -> Expression {
-    if let ExprKind::MemberAccess { expr, member } = &e.kind {
+    if let ExprKind::MemberAccess(__b0) = &e.kind {let (expr, member) = (&__b0.expr, &__b0.member); 
         Expression::new(
-            ExprKind::MemberAccess {
+            ExprKind::MemberAccess(Box::new(MemberAccessData {
                 expr: Box::new(specialized_receiver(
                     expr,
                     prefix,
@@ -23,7 +23,7 @@ pub(super) fn specialized_receiver(
                     interfaces,
                 )),
                 member: member.clone(),
-            },
+            })),
             e.span,
         )
     } else {
@@ -97,7 +97,7 @@ pub(super) fn spec_args_text(
 
 fn receiver_text(e: &Expression) -> Option<String> {
     match &e.kind {
-        ExprKind::Ident(h) if h.root.is_none() && h.path.iter().all(|p| p.selects.is_empty()) => {
+        ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.iter().all(|p| p.selects.is_empty()) => { let (h) = (&**__b0); 
             Some(
                 h.path
                     .iter()
@@ -106,13 +106,10 @@ fn receiver_text(e: &Expression) -> Option<String> {
                     .join("::"),
             )
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess(__b1) => {let (expr, member) = (&__b1.expr, &__b1.member); 
             Some(format!("{}::{}", receiver_text(expr)?, member.name))
         }
-        ExprKind::Specialization {
-            base,
-            type_args_text,
-        } => Some(format!("{}#({})", receiver_text(base)?, type_args_text)),
+        ExprKind::Specialization(__b2) => { let (base, type_args_text) = (&__b2.base, &__b2.type_args_text); Some(format!("{}#({})", receiver_text(base)?, type_args_text)) },
         _ => None,
     }
 }
@@ -172,10 +169,10 @@ pub(super) fn receiver(dt: &DataType) -> Option<Expression> {
     {
         let base = if let Some(expr) = result {
             Expression::new(
-                ExprKind::MemberAccess {
+                ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(expr),
                     member: name.clone(),
-                },
+                })),
                 name.span,
             )
         } else {
@@ -185,10 +182,10 @@ pub(super) fn receiver(dt: &DataType) -> Option<Expression> {
             base
         } else {
             Expression::new(
-                ExprKind::Specialization {
+                ExprKind::Specialization(Box::new(SpecializationData {
                     base: Box::new(base),
                     type_args_text: args.iter().map(argument_text).collect::<Vec<_>>().join(","),
-                },
+                })),
                 name.span,
             )
         });

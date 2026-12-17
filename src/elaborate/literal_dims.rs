@@ -353,7 +353,7 @@ fn lsdd_names_value(expr: &Expression) -> bool {
 fn lsdd_all_names(expr: &Expression, names: &mut Vec<String>) {
     collect_ident_names(expr, names);
     for_each_sub_expr(expr, &mut |e| {
-        if let ExprKind::SystemCall { args, .. } = &e.kind {
+        if let ExprKind::SystemCall(__b0) = &e.kind {let (args) = (&__b0.args); 
             for a in args {
                 collect_ident_names(a, names);
             }
@@ -368,9 +368,9 @@ fn lsdd_all_names(expr: &Expression, names: &mut Vec<String>) {
 fn lsdd_queries_a_declaration(expr: &Expression, env: &HashMap<String, Value>) -> bool {
     let mut found = false;
     for_each_sub_expr(expr, &mut |e| {
-        if let ExprKind::SystemCall { name, args } = &e.kind
-            && lsdd_is_decl_query(name)
-        {
+        if let ExprKind::SystemCall(__b1) = &e.kind
+            && lsdd_is_decl_query(&__b1.name)
+        {let (name, args) = (&__b1.name, &__b1.args); 
             let mut names = Vec::new();
             for a in args {
                 lsdd_all_names(a, &mut names);
@@ -386,7 +386,7 @@ fn lsdd_queries_a_declaration(expr: &Expression, env: &HashMap<String, Value>) -
 /// parameter's original width and sign for enclosing casts and operations.
 fn lsdd_bind_query_operands(e: &mut Expression, env: &HashMap<String, Value>) {
     match &mut e.kind {
-        ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() => {
+        ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() => { let (mut h) = (&mut **__b0); 
             if let Some(bound) = env.get(&h.path[0].name.name).and_then(|v| const_value_literal(v, e.span)) {
                 *e = bound;
             }
@@ -401,7 +401,7 @@ fn lsdd_bind_query_operands(e: &mut Expression, env: &HashMap<String, Value>) {
                 lsdd_bind_query_operands(part, env);
             }
         }
-        ExprKind::SystemCall { name, args } if !lsdd_is_decl_query(name) => {
+        ExprKind::SystemCall(__b2) if !lsdd_is_decl_query(&__b2.name) => {let (name, args) = (&mut __b2.name, &mut __b2.args); 
             for arg in args {
                 lsdd_bind_query_operands(arg, env);
             }
@@ -431,13 +431,13 @@ fn lsdd_is_decl_query(name: &str) -> bool {
 
 /// A decimal literal the i64 dimension evaluators read back as `v`.
 fn lsdd_literal(v: i64) -> ExprKind {
-    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+    ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
         size: None,
         signed: true,
         base: crate::ast::expr::NumberBase::Decimal,
         value: v.to_string(),
         cached_val: crate::ast::cache::LiteralCache::new(None),
-    })
+    }))
 }
 
 /// Const-evaluate a dimension endpoint in this scope. §11.7: `$signed(x)`
@@ -450,8 +450,8 @@ fn lsdd_eval(e: &Expression, env: &HashMap<String, Value>) -> Option<i64> {
     let mut sized = false;
     let mut call = false;
     for_each_sub_expr(e, &mut |x| {
-        sized |= matches!(&x.kind, ExprKind::SystemCall { name, .. }
-            if name == "$signed" || name == "$unsigned" || lsdd_is_decl_query(name));
+        sized |= matches!(&x.kind, ExprKind::SystemCall(sc)
+            if sc.name == "$signed" || sc.name == "$unsigned" || lsdd_is_decl_query(sc.name.as_str()));
         call |= matches!(x.kind, ExprKind::Call { .. });
     });
     // The plain reading must resolve too: the sized evaluator reads what it
@@ -894,7 +894,7 @@ mod prepared_callable_ownership_tests {
             assert_eq!(folded(8), None);
             let mut remaining = Vec::new();
             for_each_sub_expr(&left(8), &mut |x| {
-                if let ExprKind::Ident(h) = &x.kind {
+                if let ExprKind::Ident(__b0) = &x.kind { let (h) = (&**__b0); 
                     remaining.push(h.path[0].name.name.clone());
                 }
             });
