@@ -1403,19 +1403,86 @@ impl<'a> Design<'a> {
     }
 
     /// Module type of the instance at `path` (segments) below `from`.
+    ///
+    /// UPF element paths name module instances, but an element may also point
+    /// into a generate scope or an instance array (e.g. `u_dut/g[0]/u`,
+    /// `u_dut/arr[0]`). Elaboration renders those as dotted paths (`g[0].u`)
+    /// and per-element names (`arr[0]`), so match against the expanded list
+    /// and step transparently through generate-scope segments.
     fn module_at(
         &self,
         from: &'a ModuleDeclaration,
         path: &[String],
     ) -> Option<&'a ModuleDeclaration> {
         let mut cur = from;
+        // Generate-scope segments accumulated so far; they are not module
+        // instances and only contribute a prefix to the next lookup.
+        let mut scope: Vec<String> = Vec::new();
         for seg in path {
-            let (_, mname, _) = Self::instances(cur)
-                .into_iter()
-                .find(|(n, _, _)| n == seg)?;
-            cur = self.modules.get(&mname)?;
+            let insts = Self::corruptible_instances(cur);
+            let candidate = if scope.is_empty() {
+                seg.clone()
+            } else {
+                format!("{}.{}", scope.join("."), seg)
+            };
+            if let Some((_, mname, _)) = insts.iter().find(|(n, _, _)| n == &candidate) {
+                cur = self.modules.get(mname)?;
+                scope.clear();
+                continue;
+            }
+            scope.push(seg.clone());
+            let prefix = format!("{}.", scope.join("."));
+            if !insts.iter().any(|(n, _, _)| n.starts_with(&prefix)) {
+                return None;
+            }
         }
-        Some(cur)
+        if scope.is_empty() { Some(cur) } else { None }
+    }
+
+    /// Resolve a full instance path (segments below `from`) to the module that
+    /// declares the instance, the instantiated module, and the AST instance.
+    /// Unlike [`Self::module_at`], intermediate generate-scope segments are
+    /// fine as long as the path ends at a real module instance.
+    fn instance_at(
+        &self,
+        from: &'a ModuleDeclaration,
+        path: &[String],
+    ) -> Option<(
+        &'a ModuleDeclaration,
+        &'a ModuleDeclaration,
+        &'a crate::ast::decl::HierarchicalInstance,
+    )> {
+        type Entry<'b> = (
+            String,
+            &'b ModuleDeclaration,
+            &'b ModuleDeclaration,
+            &'b crate::ast::decl::HierarchicalInstance,
+        );
+        fn collect<'b>(
+            design: &Design<'b>,
+            m: &'b ModuleDeclaration,
+            prefix: &str,
+            depth: usize,
+            out: &mut Vec<Entry<'b>>,
+        ) {
+            if depth > 32 {
+                return;
+            }
+            for (name, mname, hi) in Design::corruptible_instances(m) {
+                let full = Design::child_path(prefix, &name);
+                if let Some(sub) = design.modules.get(&mname) {
+                    out.push((full.clone(), m, sub, hi));
+                    collect(design, sub, &full, depth + 1, out);
+                }
+            }
+        }
+        let target = path.join(".");
+        let mut entries = Vec::new();
+        collect(self, from, "", 0, &mut entries);
+        entries
+            .into_iter()
+            .find(|(p, _, _, _)| p == &target)
+            .map(|(_, owner, sub, hi)| (owner, sub, hi))
     }
 
     /// First instance path (from `top`) whose module type is `target`.
@@ -2026,19 +2093,11 @@ fn generate(
                     .filter(|s| !s.is_empty())
                     .map(String::from),
             );
-            let Some((leaf, parent_segs)) = full_segs.split_last() else {
-                continue;
-            };
-            let Some(parent_mod) = design.module_at(top, parent_segs) else {
-                continue;
-            };
-            let Some(sub_mod) = design.module_at(top, &full_segs) else {
-                continue;
-            };
-            let Some((_, _, hi)) = Design::instances(parent_mod)
-                .into_iter()
-                .find(|(n, _, _)| n == leaf)
-            else {
+            // Resolve in one shot: the leaf instance may sit inside a generate
+            // scope or be an instance-array element, in which case a step-wise
+            // `module_at` on the parent path fails (the parent ends in a scope).
+            let parent_segs = &full_segs[..full_segs.len().saturating_sub(1)];
+            let Some((parent_mod, sub_mod, hi)) = design.instance_at(top, &full_segs) else {
                 continue;
             };
             let formal = Design::child_path(&full_segs.join("."), &port);
@@ -2807,6 +2866,41 @@ create_power_domain PD_SW  -elements {u_sw} -supply {primary SS_SW}
             .find(|r| r.starts_with("power domain PD_AON:"))
             .expect("PD_AON report");
         assert!(aon_report.contains("power VDD, ground VSS"), "{aon_report}");
+    }
+
+    /// IEEE 1801 §5.3.3 / §6.41: a domain element may point into a generate
+    /// scope or be an instance-array element. Isolation must reach the leaf
+    /// instance even though the path segment is not a plain module instance.
+    #[test]
+    fn isolation_reaches_generate_and_array_domain_elements() {
+        let design = "
+module leaf(input logic a, output logic q);
+  assign q = a;
+endmodule
+module tb;
+  logic a = 1'b1, q, iso = 1'b0;
+  generate
+    if (1) begin : gg
+      leaf gu(.a(a), .q(q));
+    end
+  endgenerate
+  leaf arr [0:0] (.a(a), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top tb
+create_power_domain PD -elements {gg/gu arr[0]}
+create_supply_net VDD
+create_supply_net VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to inputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_for(design, "tb", upf, None);
+        for want in ["force gg.gu.a = '0;", "force arr[0].a = '0;"] {
+            assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
+        }
     }
 
     /// IEEE 1801 §6.41 (core#328): `set_isolation -applies_to outputs` on a
