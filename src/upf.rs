@@ -1262,7 +1262,7 @@ impl<'a> Design<'a> {
         for item in items {
             let params = locals.as_ref().unwrap_or(inherited);
             match item {
-                ModuleItem::ParameterDeclaration(decl) => {
+                ModuleItem::ParameterDeclaration(decl) | ModuleItem::LocalparamDeclaration(decl) => {
                     if let ParameterKind::Data { assignments, .. } = &decl.kind {
                         let params = locals.get_or_insert_with(|| inherited.clone());
                         for assignment in assignments {
@@ -1370,10 +1370,9 @@ impl<'a> Design<'a> {
         let mut params = UpfParams::default();
         let mut ordered = 0;
         let body = m.items.iter().filter_map(|item| {
-            if let ModuleItem::ParameterDeclaration(p) = item {
-                Some(p)
-            } else {
-                None
+            match item {
+                ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => Some(p),
+                _ => None,
             }
         });
         for decl in m.params.iter().chain(body) {

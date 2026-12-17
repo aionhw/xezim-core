@@ -558,6 +558,7 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
                 }
             }
             for hi in &mut new_mi.instances {
+                hi.dimensions = gen_dims(&hi.dimensions);
                 // Instance names are NOT suffixed: each generate-for iteration
                 // gets a distinct `scope[i].` prefix (§27.6), which both keeps
                 // iterations unique and reports the LRM hierarchical path
