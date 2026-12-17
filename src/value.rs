@@ -6999,7 +6999,7 @@ mod tests {
         // both operands are signed, the narrower operand's bits beyond its own
         // width come from sign-extension of its MSB; otherwise zero-extension.
         // (The old reference zero-extended unconditionally, which is the bug
-        // fixed for issue #2026 #8 and contradicts QuestaSim.)
+        // fixed for issue #2026 #8 and contradicts the reference simulator.)
         let per_bit = |a: &Value, b: &Value, op: &dyn Fn(LogicBit, LogicBit) -> LogicBit| {
             let w = a.width.max(b.width) as usize;
             let mut r = Value::zero(w as u32);

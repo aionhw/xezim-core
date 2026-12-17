@@ -36,12 +36,17 @@ fn a_free_checker_variable_starts_random_unless_initialized() {
         .collect();
     assert_eq!(decls.len(), 3);
     let random = |e: &Option<Box<sv_parser::ast::expr::Expression>>| {
-        matches!(e.as_deref().map(|e| &e.kind), Some(ExprKind::Concatenation(w)) if w.len() == 4)
+        matches!(e.as_deref().map(|e| &e.kind),
+            Some(ExprKind::SystemCall { name, args })
+                if name == "$__xz_checker_random_value" && args.len() == 1)
     };
     assert!(random(&decls[0].declarators[0].init), "r");
     assert!(decls[1].const_kw);
     assert!(random(&decls[1].declarators[0].init), "k");
-    assert!(!random(&decls[1].declarators[1].init), "v keeps its initializer");
+    assert!(
+        !random(&decls[1].declarators[1].init),
+        "v keeps its initializer"
+    );
     assert!(decls[2].declarators[0].init.is_none(), "plain is not free");
 }
 

@@ -1699,15 +1699,21 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let span = v.span;
-            let word = || Expression::new(
+            let width = Expression::new(
                 ExprKind::SystemCall {
-                    name: "$urandom".to_string(),
-                    args: Vec::new(),
+                    name: "$bits".to_string(),
+                    args: vec![Expression::new(
+                        ExprKind::TypeLiteral(Box::new(d.data_type.clone())),
+                        span,
+                    )],
                 },
                 span,
             );
             v.init = Some(Box::new(Expression::new(
-                ExprKind::Concatenation(vec![word(), word(), word(), word()]),
+                ExprKind::SystemCall {
+                    name: "$__xz_checker_random_value".to_string(),
+                    args: vec![width],
+                },
                 span,
             )));
         }

@@ -1949,7 +1949,9 @@ impl Preprocessor {
                 .into_iter()
                 .find(|kw| directive_word(trimmed, kw))
             {
-                let mut rest = trimmed[kw.len()..].trim_start().splitn(2, char::is_whitespace);
+                let expanded = self.expand_macros(trimmed[kw.len()..].trim_start());
+                self.flush_expansion_diagnostics();
+                let mut rest = expanded.trim_start().splitn(2, char::is_whitespace);
                 rest.next();
                 if let Some(tail) = rest.next().map(str::trim_start).filter(|t| !t.is_empty()) {
                     if crate::strict_checks() {

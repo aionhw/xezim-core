@@ -30,3 +30,13 @@ fn code_after_the_argument_is_kept() {
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     assert_eq!(r.source.descriptions.len(), 1);
 }
+
+#[test]
+fn the_argument_and_following_source_expand_macros() {
+    let r = parse(
+        "`define DECAY 10\n`define TOP m\n`default_decay_time `DECAY module `TOP; endmodule\n",
+    );
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert!(matches!(&r.source.descriptions[..],
+        [sv_parser::ast::Description::Module(m)] if m.name.name == "m"));
+}

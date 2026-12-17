@@ -427,7 +427,9 @@ pub use value::Value;
 ///         `cb::name`, clocked by the block's event (§14.3, §16.14.6).
 ///         v0x93: a free checker variable (`rand` in a checker) starts with a
 ///         random value unless initialized (§17.7, §17.7.2).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x93";
+///         v0x94: sampled value functions retain global clocking and edge kind.
+///         v0x95: hierarchical identifiers retain design-scope let bindings.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x95";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of

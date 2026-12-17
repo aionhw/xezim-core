@@ -1327,7 +1327,7 @@ impl<'a> Parser<'a> {
             // §16.9.3 sampled-value function clocking argument:
             // `$rose(x, @(posedge clk))` — parse `@(edge sig)` into the
             // internal marker call `$__xz_clocking_arg(edge_code, sig)`
-            // (0 = any change, 1 = posedge, 2 = negedge) so the simulator
+            // (0 = any change, 1 = posedge, 2 = negedge, 3 = edge) so the simulator
             // can key its sampled history on the explicit clock.
             TokenKind::At if !self.in_sva_seq => {
                 self.bump(); // @
@@ -1344,6 +1344,7 @@ impl<'a> Parser<'a> {
                             self.bump();
                         }
                         TokenKind::KwEdge => {
+                            edge_code = 3;
                             self.bump();
                         }
                         _ => {}
@@ -1366,12 +1367,14 @@ impl<'a> Parser<'a> {
                 let mut edge = match edge_code {
                     1 => Some(crate::ast::stmt::Edge::Posedge),
                     2 => Some(crate::ast::stmt::Edge::Negedge),
+                    3 => Some(crate::ast::stmt::Edge::Edge),
                     _ => None,
                 };
                 self.resolve_global_clock_term(&mut edge, &mut clk);
                 edge_code = match edge {
                     Some(crate::ast::stmt::Edge::Posedge) => 1,
                     Some(crate::ast::stmt::Edge::Negedge) => 2,
+                    Some(crate::ast::stmt::Edge::Edge) => 3,
                     _ => 0,
                 };
                 let span = self.span_from(start);

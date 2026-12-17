@@ -220,6 +220,7 @@ impl<'a> Parser<'a> {
         let code = match edge {
             Some(Edge::Posedge) => 1,
             Some(Edge::Negedge) => 2,
+            Some(Edge::Edge) => 3,
             _ => 0,
         };
         let clocking = Expression::new(
