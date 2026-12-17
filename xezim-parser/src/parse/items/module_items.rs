@@ -67,6 +67,16 @@ impl<'a> Parser<'a> {
         }
 
         match self.current_kind() {
+            // §17.7: `rand [const] data_declaration` in a checker declares
+            // free checker variables.
+            TokenKind::KwRand if self.checker_depth > 0 => {
+                self.bump();
+                let mut item = self.parse_module_item();
+                if let Some(ModuleItem::DataDeclaration(d)) = &mut item {
+                    Self::randomize_free_variables(d);
+                }
+                item
+            }
             // §23.4 nested module declaration — parsed whole and hoisted to
             // the definitions map by the top-level pipeline.
             TokenKind::KwModule | TokenKind::KwMacromodule => {
@@ -1269,7 +1279,9 @@ impl<'a> Parser<'a> {
                 let ports = self.parse_port_list();
                 self.expect(TokenKind::Semicolon);
                 self.push_let_scope();
+                self.checker_depth += 1;
                 let items = self.parse_module_items_until(TokenKind::KwEndchecker);
+                self.checker_depth -= 1;
                 self.pop_let_scope();
                 self.expect(TokenKind::KwEndchecker);
                 let endlabel = self.parse_end_label();
@@ -1667,6 +1679,37 @@ impl<'a> Parser<'a> {
                 _ => continue,
             }
             self.pending_module_items.push(item);
+        }
+    }
+
+    /// §17.7.2: a free checker variable not initialized in its declaration
+    /// starts with an unconstrained random value. An integral scalar gets
+    /// 128 random bits, truncated to its width on assignment; a checker
+    /// without assume statements (an empty assume set) never draws again.
+    fn randomize_free_variables(d: &mut crate::ast::decl::DataDeclaration) {
+        use crate::ast::types::DataType;
+        if !matches!(
+            d.data_type,
+            DataType::IntegerVector { .. } | DataType::IntegerAtom { .. }
+        ) {
+            return;
+        }
+        for v in d.declarators.iter_mut() {
+            if v.init.is_some() || !v.dimensions.is_empty() {
+                continue;
+            }
+            let span = v.span;
+            let word = || Expression::new(
+                ExprKind::SystemCall {
+                    name: "$urandom".to_string(),
+                    args: Vec::new(),
+                },
+                span,
+            );
+            v.init = Some(Box::new(Expression::new(
+                ExprKind::Concatenation(vec![word(), word(), word(), word()]),
+                span,
+            )));
         }
     }
 }
