@@ -797,7 +797,7 @@ pub(super) fn check_module_use_before_decl(
                         self.range(r, scope);
                     }
                     for w in dist_weights.iter().flatten() {
-                        let (DistWeight::Each(e) | DistWeight::Total(e)) = w;
+                        let (DistWeight::Each(e) | DistWeight::Total(e) | DistWeight::Default(e)) = w;
                         self.expr(e, scope);
                     }
                 }

@@ -1192,6 +1192,7 @@ pub(super) fn rewrite_constraint_item(
                     w.as_ref().map(|w| match w {
                         DistWeight::Each(e) => DistWeight::Each(rx(e)),
                         DistWeight::Total(e) => DistWeight::Total(rx(e)),
+                        DistWeight::Default(e) => DistWeight::Default(rx(e)),
                     })
                 })
                 .collect(),
