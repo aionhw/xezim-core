@@ -7095,6 +7095,36 @@ pub(super) fn inline_instantiation_items(
                 // §23.3.3 (#721): the table is complete. The deferred bodies
                 // of this instance and its input-port actuals read this one
                 // copy; each used to retain a deep copy of every actual.
+                // §23.3.3.3: selects of an inout port connected to a
+                // concatenation name the nets behind it.
+                let concat_bits: Vec<_> = rewrite_port_map
+                    .iter()
+                    .filter(|(name, _)| {
+                        prepared_sub.port_directions.get(name.as_str())
+                            == Some(&PortDirection::Inout)
+                    })
+                    .filter_map(|(name, actual)| {
+                        let bits = expr_rewrite::inout_concat_bits(
+                            actual,
+                            &cat2(&inst_prefix, name),
+                            elab,
+                        )?;
+                        Some((expr_rewrite::port_bits_key(name), bits))
+                    })
+                    .collect();
+                if !concat_bits.is_empty() {
+                    for (name, value) in &sub_merged_params {
+                        if !value.is_real
+                            && let Some(v) = value.to_i64()
+                        {
+                            rewrite_port_map.insert(
+                                expr_rewrite::param_value_key(&cat2(&inst_prefix, name)),
+                                make_i64_literal(v, Span::dummy()),
+                            );
+                        }
+                    }
+                    rewrite_port_map.extend(concat_bits);
+                }
                 let rewrite_port_map = Rc::new(rewrite_port_map);
                 for (formal, name_start, two_state) in input_actuals {
                     let actual = match displaced_actuals.remove(&formal[name_start..]) {
