@@ -44,7 +44,7 @@ fn render(e: &Expression) -> String {
         },
         ExprKind::Dollar => "$".to_string(),
         ExprKind::Paren(inner) => render(inner),
-        ExprKind::SvaClocked(__b0) => { let (body) = (&__b0.body); render(body) },
+        ExprKind::SvaClocked(__b0) => { let body = &__b0.body; render(body) },
         ExprKind::Unary { op, operand } => format!("({op:?} {})", render(operand)),
         ExprKind::Binary { op, left, right } => {
             format!("({op:?} {} {})", render(left), render(right))

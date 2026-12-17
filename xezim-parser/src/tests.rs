@@ -930,7 +930,7 @@ fn constraint_block_item_lbrace_is_concatenation() {
         other => panic!("{other:?}"),
     };
     let inner = match &expr.kind {
-        crate::ast::expr::ExprKind::Inside(__b0) => { let (expr) = (&__b0.expr); expr },
+        crate::ast::expr::ExprKind::Inside(__b0) => { let expr = &__b0.expr; expr },
         other => panic!("{other:?}"),
     };
     assert!(
