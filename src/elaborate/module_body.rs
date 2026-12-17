@@ -84,7 +84,7 @@ pub fn elaborate_module_with_defs(
         // parameter "resolved to -6" and five 7-bit fields clamping to 1 bit,
         // narrowing a struct port's testbench side by exactly 30 bits while
         // the DUT side (healed by the child fixpoint) stayed correct.
-        hoist_package_params(defs, &mut elab);
+        hoist_package_params(defs, &mut elab)?;
         // §8.23: class constants next, so a `cls::N` dimension sizes before
         // any class or module declaration is elaborated.
         hoist_class_consts(defs, &mut elab);
@@ -124,7 +124,7 @@ pub fn elaborate_module_with_defs(
                     if matches!(data_type, DataType::TypeReference { .. } | DataType::Struct(_))
                     && assignments.iter().any(|a| !a.dimensions.is_empty())))))
         }) {
-            hoist_package_params(defs, &mut elab);
+            hoist_package_params(defs, &mut elab)?;
         }
         for def in defs.values() {
             match def {
@@ -274,7 +274,7 @@ pub fn elaborate_module_with_defs(
         // (`localparam cache_type_t T = config_pkg::WT`) folded to 0 — and a
         // struct parameter built from it (CVA6's `DCacheType`) picked the
         // wrong generate branch. Then the struct parameters themselves.
-        hoist_package_params(defs, &mut elab);
+        hoist_package_params(defs, &mut elab)?;
         hoist_package_struct_params(defs, &mut elab);
         // §6.19, §26.3: a `$unit` enum member initialized from a package
         // parameter that this hoist has just settled (`A = p::K`, with
@@ -521,6 +521,18 @@ pub fn elaborate_module_with_defs(
                     &elab.typedef_types,
                 );
                 let ov = param_overrides.get(&assign.name.name).cloned();
+                // §6.20.1 (issue #2029 #1): a tagged-union initializer for a
+                // data parameter is not a constant — the reference rejects it
+                // (`localparam u_t P = tagged V 3;`). Reject instead of
+                // folding the `tagged` constructor to 0.
+                if let Some(init) = &assign.init
+                    && param_init_is_tagged_value(init)
+                {
+                    return Err(format!(
+                        "Parameter value must be constant: parameter '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+                        assign.name.name
+                    ));
+                }
                 let res = resolve_param_decl_value(
                     &mut elab,
                     data_type,
@@ -882,6 +894,17 @@ pub fn elaborate_module_with_defs(
                             DataType::Implicit { dimensions, .. } if dimensions.is_empty()
                         );
                         for assign in assignments {
+                            // §6.20 (issue #2029 #1): reject a package data
+                            // parameter initialized with a tagged-union value,
+                            // which is not a legal constant.
+                            if let Some(init) = &assign.init
+                                && param_init_is_tagged_value(init)
+                            {
+                                return Err(format!(
+                                    "Parameter value must be constant: parameter '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+                                    assign.name.name
+                                ));
+                            }
                             if register_visible_array_param(
                                 &mut elab,
                                 &p.name.name,
@@ -4446,6 +4469,18 @@ pub fn elaborate_module_with_defs(
                         // registry (package `let`s imported under bare names so
                         // far) before resolving this parameter's value.
                         crate::elaborate::set_let_fallback(&elab.lets);
+                        // §6.20 (issue #2029 #1): a body localparam/parameter
+                        // initialized with a tagged-union value is not a legal
+                        // constant; the reference rejects it. Reject rather
+                        // than folding the `tagged` constructor to 0.
+                        if let Some(init) = &assign.init
+                            && param_init_is_tagged_value(init)
+                        {
+                            return Err(format!(
+                                "Parameter value must be constant: localparam '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+                                assign.name.name
+                            ));
+                        }
                         let res = resolve_param_decl_value(
                             &mut elab,
                             data_type,
