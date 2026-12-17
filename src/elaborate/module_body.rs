@@ -4946,13 +4946,28 @@ pub fn elaborate_module_with_defs(
             // is_property: true → SvaClocked, the executor adds a
             // clocked-site that fires every clock cycle).
             ModuleItem::AssertionItem(a) => {
-                elab.initial_blocks.push(InitialBlock {
-                    stmt: crate::ast::stmt::Statement::new(
-                        crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
-                        a.span,
-                    ),
-                    scope: String::new(),
-                });
+                let stmt = crate::ast::stmt::Statement::new(
+                    crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
+                    a.span,
+                );
+                // IEEE 1800-2017 §16.4.3: a deferred immediate assertion
+                // (`assert #0` / `assert final`) declared outside a procedural
+                // block behaves as if in an always_comb and must re-evaluate
+                // whenever an operand changes. Concurrent assertions (a
+                // property/sequence) keep the initial hoist that registers
+                // them as clocked sites.
+                if !a.is_property && !a.is_sequence && a.deferred.is_some() {
+                    elab.always_blocks.push(AlwaysBlock {
+                        kind: crate::elaborate::AlwaysKind::AlwaysComb,
+                        stmt,
+                        scope: String::new(),
+                    });
+                } else {
+                    elab.initial_blocks.push(InitialBlock {
+                        stmt,
+                        scope: String::new(),
+                    });
+                }
             }
             ModuleItem::FinalConstruct(fc) => {
                 // LRM §9.2.3 — `final` executes once after the event loop

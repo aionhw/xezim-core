@@ -1320,13 +1320,25 @@ pub(super) fn elaborate_items(
             // so module-level `assert/assume/cover property (…)` inside
             // generate blocks or checker bodies fires too.
             ModuleItem::AssertionItem(a) => {
-                elab.initial_blocks.push(InitialBlock {
-                    stmt: crate::ast::stmt::Statement::new(
-                        crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
-                        a.span,
-                    ),
-                    scope: String::new(),
-                });
+                let stmt = crate::ast::stmt::Statement::new(
+                    crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
+                    a.span,
+                );
+                // §16.4.3: a module/generate-level deferred immediate assertion
+                // re-evaluates like always_comb; concurrent property/sequence
+                // assertions keep the initial hoist as clocked sites.
+                if !a.is_property && !a.is_sequence && a.deferred.is_some() {
+                    elab.always_blocks.push(AlwaysBlock {
+                        kind: crate::elaborate::AlwaysKind::AlwaysComb,
+                        stmt,
+                        scope: String::new(),
+                    });
+                } else {
+                    elab.initial_blocks.push(InitialBlock {
+                        stmt,
+                        scope: String::new(),
+                    });
+                }
             }
             ModuleItem::FinalConstruct(fc) => {
                 validate_final_procedure(&fc.stmt)?;

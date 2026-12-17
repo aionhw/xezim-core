@@ -7954,7 +7954,16 @@ pub(super) fn inline_instantiation_items(
                         }).collect();
                         record_alias_slices(elab, &operands)?;
                     }
-                    if matches!(sub_item, ModuleItem::AlwaysConstruct(_)) {
+                    // §16.4.3: an inlined deferred immediate assertion is lowered
+                    // to BodySource::Always(AlwaysComb), so route it like an
+                    // always_comb to re-evaluate on operand changes. Concurrent
+                    // property/sequence assertions stay on the Initial path below.
+                    let assertion_is_deferred = matches!(
+                        sub_item,
+                        ModuleItem::AssertionItem(a)
+                            if !a.is_property && !a.is_sequence && a.deferred.is_some()
+                    );
+                    if matches!(sub_item, ModuleItem::AlwaysConstruct(_)) || assertion_is_deferred {
                         if let BodySource::Always(kind, stmt_rc, gen_scope) = body_src {
                             elab.pending_always.push(PendingAlways {
                                 kind: *kind,
@@ -7967,7 +7976,8 @@ pub(super) fn inline_instantiation_items(
                     if matches!(
                         sub_item,
                         ModuleItem::InitialConstruct(_) | ModuleItem::AssertionItem(_)
-                    ) {
+                    ) && !assertion_is_deferred
+                    {
                         if let BodySource::Initial(stmt_rc, gen_scope) = body_src {
                             if std::env::var("XEZIM_TRACE_INIT").ok().as_deref() == Some("1") {
                                 eprintln!(

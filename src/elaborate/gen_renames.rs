@@ -1381,12 +1381,25 @@ pub(super) fn assertion_item_in_gen_scope(item: &mut ModuleItem, scope: &str) {
             crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
             span,
         );
-        *item = ModuleItem::InitialConstruct(Box::new(crate::ast::decl::InitialConstruct {
-            stmt,
-            span,
-            gen_scope: scope.to_string(),
-            label_decls: Vec::new(),
-        }));
+        // §16.4.3: a deferred immediate assertion in a generate block behaves
+        // like always_comb and must re-evaluate on operand changes, so hoist it
+        // as an always_comb rather than the initial used for concurrent ones.
+        if !a.is_property && !a.is_sequence && a.deferred.is_some() {
+            *item = ModuleItem::AlwaysConstruct(Box::new(AlwaysConstruct {
+                kind: AlwaysKind::AlwaysComb,
+                stmt,
+                span,
+                gen_scope: scope.to_string(),
+                label_decls: Vec::new(),
+            }));
+        } else {
+            *item = ModuleItem::InitialConstruct(Box::new(crate::ast::decl::InitialConstruct {
+                stmt,
+                span,
+                gen_scope: scope.to_string(),
+                label_decls: Vec::new(),
+            }));
+        }
     }
 }
 
