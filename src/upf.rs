@@ -1250,6 +1250,158 @@ impl<'a> Design<'a> {
         out
     }
 
+    /// Like [`Self::instances`], but expands generate constructs and instance
+    /// arrays the way elaboration does, so power-domain corruption reaches
+    /// storage inside generated scopes (IEEE 1801 §4.4 / §9.5.3). Names use
+    /// `.` separators, matching the elaborated hierarchical path used by the
+    /// generated glue; each generation keeps a borrow of the body instance
+    /// for port connections.
+    fn corruptible_instances(
+        m: &'a ModuleDeclaration,
+    ) -> Vec<(String, String, &'a crate::ast::decl::HierarchicalInstance)> {
+        use crate::ast::decl::{GenerateCase, GenerateFor, GenerateIf, ModuleItem};
+        use crate::elaborate::const_eval_i64_with_params;
+        type Inst<'a> = (String, String, &'a crate::ast::decl::HierarchicalInstance);
+
+        fn scope_name(label: Option<&String>, implicit: &str) -> String {
+            label.cloned().unwrap_or_else(|| implicit.to_string())
+        }
+
+        fn join(prefix: &str, name: &str) -> String {
+            if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}.{}", prefix, name)
+            }
+        }
+
+        fn walk<'a>(items: &'a [ModuleItem], prefix: &str, out: &mut Vec<Inst<'a>>) {
+            for it in items {
+                match it {
+                    ModuleItem::ModuleInstantiation(mi) => {
+                        let base = &mi.module_name.name;
+                        for hi in &mi.instances {
+                            let names = unpacked_elem_names(&hi.name.name, &hi.dimensions)
+                                .unwrap_or_else(|| vec![hi.name.name.clone()]);
+                            for n in names {
+                                out.push((join(prefix, &n), base.clone(), hi));
+                            }
+                        }
+                    }
+                    ModuleItem::GenerateRegion(gr) => walk(&gr.items, prefix, out),
+                    ModuleItem::GenerateIf(gi) => {
+                        walk_generate_if(gi, prefix, out);
+                    }
+                    ModuleItem::GenerateFor(gf) => {
+                        walk_generate_for(gf, prefix, out);
+                    }
+                    ModuleItem::GenerateCase(gc) => {
+                        walk_generate_case(gc, prefix, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn walk_generate_if<'a>(gi: &'a GenerateIf, prefix: &str, out: &mut Vec<Inst<'a>>) {
+            let empty: crate::hasher::HashMap<String, crate::Value> = Default::default();
+            for (bi, (cond, items)) in gi.branches.iter().enumerate() {
+                let take = match cond {
+                    Some(e) => const_eval_i64_with_params(e, Some(&empty)).unwrap_or(0) != 0,
+                    None => true,
+                };
+                if !take {
+                    continue;
+                }
+                let direct = gi.branch_direct.get(bi).copied().unwrap_or(false);
+                let next = if direct {
+                    prefix.to_string()
+                } else {
+                    let scope = gi
+                        .branch_labels
+                        .get(bi)
+                        .and_then(|l| l.as_ref())
+                        .cloned()
+                        .unwrap_or_else(|| gi.implicit_name.clone());
+                    join(prefix, &scope)
+                };
+                walk(items, &next, out);
+                break;
+            }
+        }
+
+        fn walk_generate_for<'a>(gf: &'a GenerateFor, prefix: &str, out: &mut Vec<Inst<'a>>) {
+            let mut params: crate::hasher::HashMap<String, crate::Value> = Default::default();
+            let mut i = crate::elaborate::generate_for_start(gf, &params);
+            let scope = scope_name(gf.name.as_ref(), &gf.implicit_name);
+            // Bound iterations to avoid a runaway loop on non-constant bounds.
+            for _ in 0..4096 {
+                let mut gv = crate::Value::from_u64(i as u64 as u32 as u64, 32);
+                gv.is_signed = true;
+                params.insert(gf.var.clone(), gv);
+                if const_eval_i64_with_params(&gf.cond, Some(&params)).unwrap_or(0) == 0 {
+                    break;
+                }
+                let iter_scope = format!("{}[{}]", scope, i);
+                walk(&gf.items, &join(prefix, &iter_scope), out);
+                // §27.4: i++/i-- or folded `i = <expr>` with the genvar set
+                // to i in the parameter table (mirrors generate_for_next).
+                i = match &gf.incr.kind {
+                    crate::ast::expr::ExprKind::Unary {
+                        op: crate::ast::expr::UnaryOp::PostIncr
+                        | crate::ast::expr::UnaryOp::PreIncr,
+                        ..
+                    } => i + 1,
+                    crate::ast::expr::ExprKind::Unary {
+                        op: crate::ast::expr::UnaryOp::PostDecr
+                        | crate::ast::expr::UnaryOp::PreDecr,
+                        ..
+                    } => i - 1,
+                    _ => {
+                        let next = const_eval_i64_with_params(&gf.incr, Some(&params)).unwrap_or(i);
+                        if next == i { i + 1 } else { next }
+                    }
+                };
+            }
+        }
+
+        fn walk_generate_case<'a>(
+            gc: &'a GenerateCase,
+            prefix: &str,
+            out: &mut Vec<Inst<'a>>,
+        ) {
+            let empty: crate::hasher::HashMap<String, crate::Value> = Default::default();
+            let sel = const_eval_i64_with_params(&gc.selector, Some(&empty)).unwrap_or(0);
+            let mut chosen: Option<&'a crate::ast::decl::GenerateCaseArm> = None;
+            let mut fallback: Option<&'a crate::ast::decl::GenerateCaseArm> = None;
+            for arm in &gc.arms {
+                if arm.values.is_empty() {
+                    fallback = Some(arm);
+                    continue;
+                }
+                let hit = arm.values.iter().any(|v| {
+                    const_eval_i64_with_params(v, Some(&empty)).map(|x| x == sel).unwrap_or(false)
+                });
+                if hit {
+                    chosen = Some(arm);
+                    break;
+                }
+            }
+            let Some(arm) = chosen.or(fallback) else { return };
+            let next = if arm.direct {
+                prefix.to_string()
+            } else {
+                let scope = arm.label.clone().unwrap_or_else(|| gc.implicit_name.clone());
+                join(prefix, &scope)
+            };
+            walk(&arm.items, &next, out);
+        }
+
+        let mut out = Vec::new();
+        walk(&m.items, "", &mut out);
+        out
+    }
+
     /// Module type of the instance at `path` (segments) below `from`.
     fn module_at(
         &self,
@@ -1465,10 +1617,7 @@ impl<'a> Design<'a> {
                 _ => {}
             }
         }
-        for (iname, mname, hi) in Self::instances(m) {
-            if !hi.dimensions.is_empty() {
-                continue;
-            }
+        for (iname, mname, _hi) in Self::corruptible_instances(m) {
             if let Some(sub) = self.modules.get(&mname) {
                 self.corruptible(sub, &Self::child_path(prefix, &iname), skip, out, depth + 1);
             }
@@ -2509,6 +2658,70 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
             "{}",
             glue.items
         );
+    }
+
+    /// IEEE 1801 §4.4 / §9.5.3: storage inside an instance array must be
+    /// corrupted when its domain powers down, just like scalar instances.
+    #[test]
+    fn instance_array_storage_is_corrupted() {
+        let design = "
+module leaf;
+  logic q;
+endmodule
+module dut;
+  leaf arr [0:1] ();
+endmodule
+module top;
+  dut u_dut();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_dut}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(glue.items.contains("force u_dut.arr[0].q = 'x;"), "{}", glue.items);
+        assert!(glue.items.contains("force u_dut.arr[1].q = 'x;"), "{}", glue.items);
+    }
+
+    /// IEEE 1801 §4.4 / §9.5.3: generate-for and generate-if scopes are
+    /// elaborated when the design is simulated; UPF corruption must reach
+    /// their instances too.
+    #[test]
+    fn generate_scope_storage_is_corrupted() {
+        let design = "
+module leaf;
+  logic q;
+endmodule
+module dut;
+  genvar i;
+  generate
+    for (i = 0; i < 2; i = i + 1) begin : g
+      leaf u ();
+    end
+    if (1) begin : gg
+      leaf v ();
+    end
+  endgenerate
+endmodule
+module top;
+  dut u_dut();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_dut}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(glue.items.contains("force u_dut.g[0].u.q = 'x;"), "{}", glue.items);
+        assert!(glue.items.contains("force u_dut.g[1].u.q = 'x;"), "{}", glue.items);
+        assert!(glue.items.contains("force u_dut.gg.v.q = 'x;"), "{}", glue.items);
     }
 
     /// IEEE 1801 Annex G (core#326): unknown supply paths must report `$error`
