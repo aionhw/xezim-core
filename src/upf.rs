@@ -41,7 +41,8 @@ use std::sync::Mutex;
 
 use crate::ast::Description;
 use crate::ast::decl::{
-    ImportDeclaration, ModuleItem, PackageItem, PortConnection, TypedefDeclaration,
+    ImportDeclaration, ModuleItem, PackageItem, ParamConnection, ParamValue, ParameterKind,
+    PortConnection, TypedefDeclaration,
 };
 use crate::ast::expr::ExprKind;
 use crate::ast::module::{ModuleDeclaration, PackageDeclaration, PortList};
@@ -888,17 +889,25 @@ fn parse_upf_file(
 /// dimension is not statically bounded (queue, associative, dynamic array)
 /// or the expansion would be unreasonably large.
 fn unpacked_elem_names(name: &str, dims: &[UnpackedDimension]) -> Option<Vec<String>> {
+    unpacked_elem_names_with_params(name, dims, None)
+}
+
+fn unpacked_elem_names_with_params(
+    name: &str,
+    dims: &[UnpackedDimension],
+    params: Option<&UpfParams>,
+) -> Option<Vec<String>> {
     const MAX_ELEMS: usize = 4096;
     let mut names = vec![name.to_string()];
     for d in dims {
         let (lo, hi) = match d {
             UnpackedDimension::Range { left, right, .. } => {
-                let l = crate::elaborate::const_eval_i64_with_params(left, None)?;
-                let r = crate::elaborate::const_eval_i64_with_params(right, None)?;
+                let l = crate::elaborate::const_eval_i64_with_params(left, params)?;
+                let r = crate::elaborate::const_eval_i64_with_params(right, params)?;
                 (l.min(r), l.max(r))
             }
             UnpackedDimension::Expression { expr, .. } => {
-                let n = crate::elaborate::const_eval_i64_with_params(expr, None)?;
+                let n = crate::elaborate::const_eval_i64_with_params(expr, params)?;
                 if n <= 0 {
                     return None;
                 }
@@ -1104,6 +1113,22 @@ enum TypedefScope<'a> {
     Unit,
 }
 
+type UpfParams = crate::hasher::HashMap<String, crate::Value>;
+
+fn signed_value(raw: i64, width: u32) -> crate::Value {
+    let mut value = crate::Value::from_u64(raw as u64, width);
+    value.is_signed = true;
+    value
+}
+
+struct UpfInstance<'a> {
+    owner: &'a ModuleDeclaration,
+    module: &'a ModuleDeclaration,
+    ast: &'a crate::ast::decl::HierarchicalInstance,
+    path: String,
+    params: UpfParams,
+}
+
 struct Design<'a> {
     modules: HashMap<String, &'a ModuleDeclaration>,
     packages: HashMap<String, &'a PackageDeclaration>,
@@ -1226,287 +1251,328 @@ impl<'a> Design<'a> {
         }
         self.resolve_from_imports(self.unit_imports.iter().copied(), name)
     }
-    fn instances(
-        m: &'a ModuleDeclaration,
-    ) -> Vec<(String, String, &'a crate::ast::decl::HierarchicalInstance)> {
-        let mut out = Vec::new();
-        fn walk<'b>(
-            items: &'b [ModuleItem],
-            out: &mut Vec<(String, String, &'b crate::ast::decl::HierarchicalInstance)>,
-        ) {
-            for it in items {
-                match it {
-                    ModuleItem::ModuleInstantiation(mi) => {
-                        for hi in &mi.instances {
-                            out.push((hi.name.name.clone(), mi.module_name.name.clone(), hi));
-                        }
-                    }
-                    ModuleItem::GenerateRegion(gr) => walk(&gr.items, out),
-                    _ => {}
-                }
-            }
-        }
-        walk(&m.items, &mut out);
-        out
-    }
-
-    /// Like [`Self::instances`], but expands generate constructs and instance
-    /// arrays the way elaboration does, so power-domain corruption reaches
-    /// storage inside generated scopes (IEEE 1801 §4.4 / §9.5.3). Names use
-    /// `.` separators, matching the elaborated hierarchical path used by the
-    /// generated glue; each generation keeps a borrow of the body instance
-    /// for port connections.
-    fn corruptible_instances(
-        m: &'a ModuleDeclaration,
-    ) -> Vec<(String, String, &'a crate::ast::decl::HierarchicalInstance)> {
-        use crate::ast::decl::{GenerateCase, GenerateFor, GenerateIf, ModuleItem};
-        use crate::elaborate::const_eval_i64_with_params;
-        type Inst<'a> = (String, String, &'a crate::ast::decl::HierarchicalInstance);
-
-        fn scope_name(label: Option<&String>, implicit: &str) -> String {
-            label.cloned().unwrap_or_else(|| implicit.to_string())
-        }
-
-        fn join(prefix: &str, name: &str) -> String {
-            if prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{}.{}", prefix, name)
-            }
-        }
-
-        fn walk<'a>(items: &'a [ModuleItem], prefix: &str, out: &mut Vec<Inst<'a>>) {
-            for it in items {
-                match it {
-                    ModuleItem::ModuleInstantiation(mi) => {
-                        let base = &mi.module_name.name;
-                        for hi in &mi.instances {
-                            let names = unpacked_elem_names(&hi.name.name, &hi.dimensions)
-                                .unwrap_or_else(|| vec![hi.name.name.clone()]);
-                            for n in names {
-                                out.push((join(prefix, &n), base.clone(), hi));
+    fn scoped_items(
+        items: &'a [ModuleItem],
+        scope: &str,
+        inherited: &UpfParams,
+        visit: &mut impl FnMut(&'a ModuleItem, &str, &UpfParams),
+    ) {
+        use crate::elaborate::{const_eval_i64_with_params as fold, generate_for_next};
+        let mut locals = None;
+        for item in items {
+            let params = locals.as_ref().unwrap_or(inherited);
+            match item {
+                ModuleItem::ParameterDeclaration(decl) => {
+                    if let ParameterKind::Data { assignments, .. } = &decl.kind {
+                        let params = locals.get_or_insert_with(|| inherited.clone());
+                        for assignment in assignments {
+                            if !params.contains_key(&assignment.name.name)
+                                && let Some(init) = &assignment.init
+                                && let Some(value) = fold(init, Some(params))
+                            {
+                                params
+                                    .insert(assignment.name.name.clone(), signed_value(value, 64));
                             }
                         }
                     }
-                    ModuleItem::GenerateRegion(gr) => walk(&gr.items, prefix, out),
-                    ModuleItem::GenerateIf(gi) => {
-                        walk_generate_if(gi, prefix, out);
-                    }
-                    ModuleItem::GenerateFor(gf) => {
-                        walk_generate_for(gf, prefix, out);
-                    }
-                    ModuleItem::GenerateCase(gc) => {
-                        walk_generate_case(gc, prefix, out);
-                    }
-                    _ => {}
                 }
+                ModuleItem::GenerateRegion(region) => {
+                    Self::scoped_items(&region.items, scope, params, visit);
+                }
+                ModuleItem::GenerateIf(gi) => {
+                    for (i, (condition, body)) in gi.branches.iter().enumerate() {
+                        if let Some(condition) = condition {
+                            match fold(condition, Some(params)) {
+                                Some(0) => continue,
+                                Some(_) => {}
+                                None => break,
+                            }
+                        }
+                        let direct = gi.branch_direct.get(i) == Some(&true);
+                        let label = gi.branch_labels.get(i).and_then(Option::as_deref);
+                        let name = label.unwrap_or(&gi.implicit_name);
+                        let nested = if direct {
+                            scope.to_owned()
+                        } else {
+                            Self::child_path(scope, name)
+                        };
+                        Self::scoped_items(body, &nested, params, visit);
+                        break;
+                    }
+                }
+                ModuleItem::GenerateFor(gf) => {
+                    let mut iteration = params.clone();
+                    let mut index = match &gf.init {
+                        Some(init) => match fold(init, Some(params)) {
+                            Some(index) => index,
+                            None => continue,
+                        },
+                        None => gf.init_val,
+                    };
+                    let name = gf.name.as_deref().unwrap_or(&gf.implicit_name);
+                    for _ in 0..10_000 {
+                        iteration.insert(gf.var.clone(), signed_value(index, 32));
+                        if !fold(&gf.cond, Some(&iteration)).is_some_and(|v| v != 0) {
+                            break;
+                        }
+                        let nested = Self::child_path(scope, &format!("{name}[{index}]"));
+                        Self::scoped_items(&gf.items, &nested, &iteration, visit);
+                        index = generate_for_next(gf, index, &iteration);
+                    }
+                }
+                ModuleItem::GenerateCase(gc) => {
+                    let Some(selector) = fold(&gc.selector, Some(params)) else {
+                        continue;
+                    };
+                    let mut chosen = None;
+                    let mut fallback = None;
+                    let mut unresolved = false;
+                    'arms: for arm in &gc.arms {
+                        if arm.values.is_empty() {
+                            fallback = Some(arm);
+                            continue;
+                        }
+                        for value in &arm.values {
+                            match fold(value, Some(params)) {
+                                Some(v) if v == selector => {
+                                    chosen = Some(arm);
+                                    break 'arms;
+                                }
+                                Some(_) => {}
+                                None => {
+                                    unresolved = true;
+                                    break 'arms;
+                                }
+                            }
+                        }
+                    }
+                    if !unresolved && let Some(arm) = chosen.or(fallback) {
+                        let name = arm.label.as_deref().unwrap_or(&gc.implicit_name);
+                        let nested = if arm.direct {
+                            scope.to_owned()
+                        } else {
+                            Self::child_path(scope, name)
+                        };
+                        Self::scoped_items(&arm.items, &nested, params, visit);
+                    }
+                }
+                _ => visit(item, scope, params),
             }
         }
-
-        fn walk_generate_if<'a>(gi: &'a GenerateIf, prefix: &str, out: &mut Vec<Inst<'a>>) {
-            let empty: crate::hasher::HashMap<String, crate::Value> = Default::default();
-            for (bi, (cond, items)) in gi.branches.iter().enumerate() {
-                let take = match cond {
-                    Some(e) => const_eval_i64_with_params(e, Some(&empty)).unwrap_or(0) != 0,
-                    None => true,
-                };
-                if !take {
-                    continue;
-                }
-                let direct = gi.branch_direct.get(bi).copied().unwrap_or(false);
-                let next = if direct {
-                    prefix.to_string()
-                } else {
-                    let scope = gi
-                        .branch_labels
-                        .get(bi)
-                        .and_then(|l| l.as_ref())
-                        .cloned()
-                        .unwrap_or_else(|| gi.implicit_name.clone());
-                    join(prefix, &scope)
-                };
-                walk(items, &next, out);
-                break;
-            }
-        }
-
-        fn walk_generate_for<'a>(gf: &'a GenerateFor, prefix: &str, out: &mut Vec<Inst<'a>>) {
-            let mut params: crate::hasher::HashMap<String, crate::Value> = Default::default();
-            let mut i = crate::elaborate::generate_for_start(gf, &params);
-            let scope = scope_name(gf.name.as_ref(), &gf.implicit_name);
-            // Bound iterations to avoid a runaway loop on non-constant bounds.
-            for _ in 0..4096 {
-                let mut gv = crate::Value::from_u64(i as u64 as u32 as u64, 32);
-                gv.is_signed = true;
-                params.insert(gf.var.clone(), gv);
-                if const_eval_i64_with_params(&gf.cond, Some(&params)).unwrap_or(0) == 0 {
-                    break;
-                }
-                let iter_scope = format!("{}[{}]", scope, i);
-                walk(&gf.items, &join(prefix, &iter_scope), out);
-                // §27.4: i++/i-- or folded `i = <expr>` with the genvar set
-                // to i in the parameter table (mirrors generate_for_next).
-                i = match &gf.incr.kind {
-                    crate::ast::expr::ExprKind::Unary {
-                        op: crate::ast::expr::UnaryOp::PostIncr
-                        | crate::ast::expr::UnaryOp::PreIncr,
-                        ..
-                    } => i + 1,
-                    crate::ast::expr::ExprKind::Unary {
-                        op: crate::ast::expr::UnaryOp::PostDecr
-                        | crate::ast::expr::UnaryOp::PreDecr,
-                        ..
-                    } => i - 1,
-                    _ => {
-                        let next = const_eval_i64_with_params(&gf.incr, Some(&params)).unwrap_or(i);
-                        if next == i { i + 1 } else { next }
-                    }
-                };
-            }
-        }
-
-        fn walk_generate_case<'a>(
-            gc: &'a GenerateCase,
-            prefix: &str,
-            out: &mut Vec<Inst<'a>>,
-        ) {
-            let empty: crate::hasher::HashMap<String, crate::Value> = Default::default();
-            let sel = const_eval_i64_with_params(&gc.selector, Some(&empty)).unwrap_or(0);
-            let mut chosen: Option<&'a crate::ast::decl::GenerateCaseArm> = None;
-            let mut fallback: Option<&'a crate::ast::decl::GenerateCaseArm> = None;
-            for arm in &gc.arms {
-                if arm.values.is_empty() {
-                    fallback = Some(arm);
-                    continue;
-                }
-                let hit = arm.values.iter().any(|v| {
-                    const_eval_i64_with_params(v, Some(&empty)).map(|x| x == sel).unwrap_or(false)
-                });
-                if hit {
-                    chosen = Some(arm);
-                    break;
-                }
-            }
-            let Some(arm) = chosen.or(fallback) else { return };
-            let next = if arm.direct {
-                prefix.to_string()
-            } else {
-                let scope = arm.label.clone().unwrap_or_else(|| gc.implicit_name.clone());
-                join(prefix, &scope)
-            };
-            walk(&arm.items, &next, out);
-        }
-
-        let mut out = Vec::new();
-        walk(&m.items, "", &mut out);
-        out
     }
 
-    /// Module type of the instance at `path` (segments) below `from`.
-    ///
-    /// UPF element paths name module instances, but an element may also point
-    /// into a generate scope or an instance array (e.g. `u_dut/g[0]/u`,
-    /// `u_dut/arr[0]`). Elaboration renders those as dotted paths (`g[0].u`)
-    /// and per-element names (`arr[0]`), so match against the expanded list
-    /// and step transparently through generate-scope segments.
+    fn module_params(
+        m: &ModuleDeclaration,
+        connections: &[ParamConnection],
+        outer: &UpfParams,
+    ) -> UpfParams {
+        use crate::elaborate::const_eval_i64_with_params as fold;
+        let mut params = UpfParams::default();
+        let mut ordered = 0;
+        let body = m.items.iter().filter_map(|item| {
+            if let ModuleItem::ParameterDeclaration(p) = item {
+                Some(p)
+            } else {
+                None
+            }
+        });
+        for decl in m.params.iter().chain(body) {
+            if let ParameterKind::Data { assignments, .. } = &decl.kind {
+                for assignment in assignments {
+                    let name = &assignment.name.name;
+                    let actual = if decl.local {
+                        None
+                    } else {
+                        let actual = connections
+                            .iter()
+                            .find_map(|connection| match connection {
+                                ParamConnection::Named {
+                                    name: key,
+                                    value: Some(ParamValue::Expr(expr)),
+                                } if key.name == *name => Some(expr),
+                                _ => None,
+                            })
+                            .or_else(|| match connections.get(ordered) {
+                                Some(ParamConnection::Ordered(Some(ParamValue::Expr(expr)))) => {
+                                    Some(expr)
+                                }
+                                _ => None,
+                            });
+                        ordered += 1;
+                        actual
+                    };
+                    let resolved = match actual {
+                        Some(actual) => fold(actual, Some(outer)),
+                        None => assignment
+                            .init
+                            .as_ref()
+                            .and_then(|init| fold(init, Some(&params))),
+                    };
+                    if let Some(value) = resolved {
+                        params.insert(name.clone(), signed_value(value, 64));
+                    }
+                }
+            } else if let ParameterKind::Type { assignments } = &decl.kind
+                && !decl.local
+            {
+                ordered += assignments.len();
+            }
+        }
+        params
+    }
+
+    fn find_instance(
+        &self,
+        top: &'a ModuleDeclaration,
+        params: &UpfParams,
+        target: &str,
+    ) -> Option<UpfInstance<'a>> {
+        let mut found = None;
+        Self::scoped_items(&top.items, "", params, &mut |item, scope, params| {
+            if found.is_some() {
+                return;
+            }
+            if let ModuleItem::ModuleInstantiation(mi) = item
+                && let Some(&module) = self.modules.get(&mi.module_name.name)
+            {
+                for instance in &mi.instances {
+                    let base = Self::child_path(scope, &instance.name.name);
+                    if target != base
+                        && !target
+                            .strip_prefix(&base)
+                            .is_some_and(|suffix| suffix.starts_with(['.', '[']))
+                    {
+                        continue;
+                    }
+                    let Some(elements) =
+                        unpacked_elem_names_with_params(&base, &instance.dimensions, Some(params))
+                    else {
+                        continue;
+                    };
+                    for path in elements {
+                        if target == path
+                            || target
+                                .strip_prefix(&path)
+                                .is_some_and(|suffix| suffix.starts_with('.'))
+                        {
+                            found = Some(UpfInstance {
+                                owner: top,
+                                module,
+                                ast: instance,
+                                path,
+                                params: Self::module_params(
+                                    module,
+                                    mi.params.as_deref().unwrap_or_default(),
+                                    params,
+                                ),
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        found
+    }
+
     fn module_at(
         &self,
         from: &'a ModuleDeclaration,
         path: &[String],
-    ) -> Option<&'a ModuleDeclaration> {
-        let mut cur = from;
-        // Generate-scope segments accumulated so far; they are not module
-        // instances and only contribute a prefix to the next lookup.
-        let mut scope: Vec<String> = Vec::new();
-        for seg in path {
-            let insts = Self::corruptible_instances(cur);
-            let candidate = if scope.is_empty() {
-                seg.clone()
-            } else {
-                format!("{}.{}", scope.join("."), seg)
-            };
-            if let Some((_, mname, _)) = insts.iter().find(|(n, _, _)| n == &candidate) {
-                cur = self.modules.get(mname)?;
-                scope.clear();
-                continue;
-            }
-            scope.push(seg.clone());
-            let prefix = format!("{}.", scope.join("."));
-            if !insts.iter().any(|(n, _, _)| n.starts_with(&prefix)) {
-                return None;
-            }
-        }
-        if scope.is_empty() { Some(cur) } else { None }
+    ) -> Option<(&'a ModuleDeclaration, UpfParams)> {
+        self.module_at_with_params(
+            from,
+            Self::module_params(from, &[], &UpfParams::default()),
+            path,
+        )
     }
 
-    /// Resolve a full instance path (segments below `from`) to the module that
-    /// declares the instance, the instantiated module, and the AST instance.
-    /// Unlike [`Self::module_at`], intermediate generate-scope segments are
-    /// fine as long as the path ends at a real module instance.
+    fn module_at_with_params(
+        &self,
+        mut module: &'a ModuleDeclaration,
+        mut params: UpfParams,
+        path: &[String],
+    ) -> Option<(&'a ModuleDeclaration, UpfParams)> {
+        let mut remaining = path.join(".");
+        while !remaining.is_empty() {
+            let instance = self.find_instance(module, &params, &remaining)?;
+            remaining = remaining[instance.path.len()..]
+                .trim_start_matches('.')
+                .to_string();
+            module = instance.module;
+            params = instance.params;
+        }
+        Some((module, params))
+    }
+
     fn instance_at(
         &self,
-        from: &'a ModuleDeclaration,
+        top: &'a ModuleDeclaration,
         path: &[String],
-    ) -> Option<(
-        &'a ModuleDeclaration,
-        &'a ModuleDeclaration,
-        &'a crate::ast::decl::HierarchicalInstance,
-    )> {
-        type Entry<'b> = (
-            String,
-            &'b ModuleDeclaration,
-            &'b ModuleDeclaration,
-            &'b crate::ast::decl::HierarchicalInstance,
-        );
-        fn collect<'b>(
-            design: &Design<'b>,
-            m: &'b ModuleDeclaration,
-            prefix: &str,
-            depth: usize,
-            out: &mut Vec<Entry<'b>>,
-        ) {
-            if depth > 32 {
-                return;
-            }
-            for (name, mname, hi) in Design::corruptible_instances(m) {
-                let full = Design::child_path(prefix, &name);
-                if let Some(sub) = design.modules.get(&mname) {
-                    out.push((full.clone(), m, sub, hi));
-                    collect(design, sub, &full, depth + 1, out);
-                }
-            }
-        }
+    ) -> Option<(UpfInstance<'a>, String, UpfParams)> {
+        let mut module = top;
+        let mut params = Self::module_params(top, &[], &UpfParams::default());
         let target = path.join(".");
-        let mut entries = Vec::new();
-        collect(self, from, "", 0, &mut entries);
-        entries
-            .into_iter()
-            .find(|(p, _, _, _)| p == &target)
-            .map(|(_, owner, sub, hi)| (owner, sub, hi))
+        let mut remaining = target.as_str();
+        loop {
+            let instance = self.find_instance(module, &params, remaining)?;
+            let consumed = instance.path.len();
+            if consumed == remaining.len() {
+                let owner_path = target[..target.len() - remaining.len()].trim_end_matches('.');
+                return Some((instance, owner_path.to_owned(), params));
+            }
+            remaining = remaining.get(consumed + 1..)?;
+            module = instance.module;
+            params = instance.params;
+        }
     }
 
-    /// First instance path (from `top`) whose module type is `target`.
+    /// First selected instance path whose module type is `target`.
     fn find_by_type(
         &self,
         top: &'a ModuleDeclaration,
+        params: &UpfParams,
         target: &str,
         depth: usize,
     ) -> Option<Vec<String>> {
         if depth > 32 {
             return None;
         }
-        for (iname, mname, _) in Self::instances(top) {
-            if mname == target {
-                return Some(vec![iname]);
+        let mut found = None;
+        Self::scoped_items(&top.items, "", params, &mut |item, scope, params| {
+            if found.is_some() {
+                return;
             }
-            if let Some(m) = self.modules.get(&mname) {
-                if let Some(mut rest) = self.find_by_type(m, target, depth + 1) {
-                    rest.insert(0, iname);
-                    return Some(rest);
+            if let ModuleItem::ModuleInstantiation(mi) = item
+                && let Some(&module) = self.modules.get(&mi.module_name.name)
+            {
+                let child_params =
+                    Self::module_params(module, mi.params.as_deref().unwrap_or_default(), params);
+                for instance in &mi.instances {
+                    let base = Self::child_path(scope, &instance.name.name);
+                    let Some(paths) =
+                        unpacked_elem_names_with_params(&base, &instance.dimensions, Some(params))
+                    else {
+                        continue;
+                    };
+                    // All elements of the array have the same module and
+                    // parameters. The first path suffices for type lookup.
+                    let Some(path) = paths.first() else { continue };
+                    let mut steps: Vec<String> = path.split('.').map(str::to_owned).collect();
+                    if module.name.name == target {
+                        found = Some(steps);
+                        return;
+                    }
+                    if let Some(rest) = self.find_by_type(module, &child_params, target, depth + 1)
+                    {
+                        steps.extend(rest);
+                        found = Some(steps);
+                        return;
+                    }
                 }
             }
-        }
-        None
+        });
+        found
     }
 
     fn port_order(m: &ModuleDeclaration) -> Vec<String> {
@@ -1622,6 +1688,67 @@ impl<'a> Design<'a> {
         targets
     }
 
+    fn generated_actual(
+        &self,
+        module: &'a ModuleDeclaration,
+        params: &UpfParams,
+        instance: &str,
+        owner_path: &str,
+        actual: &str,
+    ) -> Vec<CorruptSignal> {
+        let Some((instance_scope, _)) = instance.rsplit_once('.') else {
+            return self.isolation_targets(module, actual, &Self::child_path(owner_path, actual));
+        };
+        let mut local = None;
+        Self::scoped_items(&module.items, "", params, &mut |item, scope, _| {
+            if scope.is_empty()
+                || !(instance_scope == scope
+                    || instance_scope
+                        .strip_prefix(scope)
+                        .is_some_and(|tail| tail.starts_with('.')))
+                || local
+                    .as_ref()
+                    .is_some_and(|(found, _, _): &(String, _, _)| found.len() >= scope.len())
+            {
+                return;
+            }
+            let shape = match item {
+                ModuleItem::NetDeclaration(decl) => decl
+                    .declarators
+                    .iter()
+                    .find(|d| d.name.name == actual)
+                    .map(|d| (d.dimensions.as_slice(), &decl.data_type)),
+                ModuleItem::DataDeclaration(decl) => decl
+                    .declarators
+                    .iter()
+                    .find(|d| d.name.name == actual)
+                    .map(|d| (d.dimensions.as_slice(), &decl.data_type)),
+                _ => None,
+            };
+            if let Some((dims, data_type)) = shape {
+                local = Some((scope.to_owned(), dims, data_type));
+            }
+        });
+        if let Some((scope, dims, data_type)) = local {
+            let path = Self::child_path(&Self::child_path(owner_path, &scope), actual);
+            let mut targets = Vec::new();
+            corrupt_decl(
+                self,
+                TypedefScope::Module(module),
+                &path,
+                dims,
+                Some(data_type),
+                &[],
+                &[],
+                &mut targets,
+                0,
+            );
+            targets
+        } else {
+            self.isolation_targets(module, actual, &Self::child_path(owner_path, actual))
+        }
+    }
+
     /// `prefix.name`, or `name` when `prefix` is empty. The glue sits in the
     /// root module, so with the root as the UPF scope (`-elements {.}`) a
     /// signal is named by itself; joining the empty prefix gave `.clk`, which
@@ -1629,6 +1756,8 @@ impl<'a> Design<'a> {
     fn child_path(prefix: &str, name: &str) -> String {
         if prefix.is_empty() {
             name.to_string()
+        } else if name.is_empty() {
+            prefix.to_string()
         } else {
             format!("{}.{}", prefix, name)
         }
@@ -1639,6 +1768,7 @@ impl<'a> Design<'a> {
     fn corruptible(
         &self,
         m: &'a ModuleDeclaration,
+        params: &UpfParams,
         prefix: &str,
         skip: &[String],
         out: &mut Vec<CorruptSignal>,
@@ -1648,9 +1778,9 @@ impl<'a> Design<'a> {
             return;
         }
         let inputs = Self::input_ports(m);
-        let push_decl = |name: &str, dims: &'a [UnpackedDimension], dt: Option<&'a DataType>, out: &mut Vec<CorruptSignal>| {
-            if !inputs.iter().any(|i| i == name) {
-                corrupt_decl(self, TypedefScope::Module(m), &Self::child_path(prefix, name), dims, dt, skip, &[], out, 0);
+        let push_decl = |scope: &str, name: &str, dims: &'a [UnpackedDimension], dt: Option<&'a DataType>, out: &mut Vec<CorruptSignal>| {
+            if !scope.is_empty() || !inputs.iter().any(|i| i == name) {
+                corrupt_decl(self, TypedefScope::Module(m), &Self::child_path(&Self::child_path(prefix, scope), name), dims, dt, skip, &[], out, 0);
             }
         };
         if let PortList::Ansi(ps) = &m.ports {
@@ -1660,35 +1790,43 @@ impl<'a> Design<'a> {
                     last = p.direction;
                 }
                 if matches!(last, Some(PortDirection::Output)) {
-                    push_decl(&p.name.name, &p.dimensions, p.data_type.as_ref(), out);
+                    push_decl("", &p.name.name, &p.dimensions, p.data_type.as_ref(), out);
                 }
             }
         }
-        for it in &m.items {
+        Self::scoped_items(&m.items, "", params, &mut |it, scope, params| {
             match it {
                 ModuleItem::NetDeclaration(nd) => {
                     for d in &nd.declarators {
-                        push_decl(&d.name.name, &d.dimensions, Some(&nd.data_type), out);
+                        push_decl(scope, &d.name.name, &d.dimensions, Some(&nd.data_type), out);
                     }
                 }
                 ModuleItem::DataDeclaration(dd) => {
                     for d in &dd.declarators {
-                        push_decl(&d.name.name, &d.dimensions, Some(&dd.data_type), out);
+                        push_decl(scope, &d.name.name, &d.dimensions, Some(&dd.data_type), out);
                     }
                 }
                 ModuleItem::PortDeclaration(pd) if pd.direction == PortDirection::Output => {
                     for d in &pd.declarators {
-                        push_decl(&d.name.name, &d.dimensions, Some(&pd.data_type), out);
+                        push_decl(scope, &d.name.name, &d.dimensions, Some(&pd.data_type), out);
+                    }
+                }
+                ModuleItem::ModuleInstantiation(mi) => {
+                    if let Some(&sub) = self.modules.get(&mi.module_name.name) {
+                        let sub_params = Self::module_params(sub, mi.params.as_deref().unwrap_or_default(), params);
+                        for instance in &mi.instances {
+                            let path = Self::child_path(scope, &instance.name.name);
+                            if let Some(elements) = unpacked_elem_names_with_params(&path, &instance.dimensions, Some(params)) {
+                                for name in elements {
+                                    self.corruptible(sub, &sub_params, &Self::child_path(prefix, &name), skip, out, depth + 1);
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
             }
-        }
-        for (iname, mname, _hi) in Self::corruptible_instances(m) {
-            if let Some(sub) = self.modules.get(&mname) {
-                self.corruptible(sub, &Self::child_path(prefix, &iname), skip, out, depth + 1);
-            }
-        }
+        });
     }
 
     /// Parent-side net connected to an instance port.
@@ -1830,7 +1968,7 @@ fn generate(
         if dt == top_name {
             Vec::new()
         } else {
-            design.find_by_type(top, dt, 0).ok_or_else(|| {
+            design.find_by_type(top, &Design::module_params(top, &[], &UpfParams::default()), dt, 0).ok_or_else(|| {
                 format!(
                     "UPF: no instance of design top '{}' found below '{}'",
                     dt, top_name
@@ -1840,7 +1978,7 @@ fn generate(
     } else {
         Vec::new()
     };
-    let scope_mod = design
+    let (scope_mod, scope_params) = design
         .module_at(top, &scope_path)
         .ok_or_else(|| format!("UPF: scope path '{}' does not exist", scope_path.join(".")))?;
     let scope_dot = if scope_path.is_empty() {
@@ -2063,11 +2201,11 @@ fn generate(
         let mut targets = Vec::new();
         let elements = if iso.elements.is_empty() { &dom.elements } else { &iso.elements };
         for element in elements {
-            if let Some(m) = design.module_at(scope_mod, &path(element)) {
+            if let Some((m, _)) = design.module_at_with_params(scope_mod, scope_params.clone(), &path(element)) {
                 targets.extend(selected_ports(m).into_iter().map(|(port, input)| (element.clone(), port, input)));
             } else if !iso.elements.is_empty() {
                 let (instance, port) = element.rsplit_once('/').unwrap_or(("", element));
-                if let Some(m) = design.module_at(scope_mod, &path(instance))
+                if let Some((m, _)) = design.module_at_with_params(scope_mod, scope_params.clone(), &path(instance))
                     && let Some((_, input)) = selected_ports(m).into_iter().find(|(name, _)| name == port)
                 {
                     targets.push((instance.to_owned(), port.to_owned(), input));
@@ -2096,10 +2234,10 @@ fn generate(
             // Resolve in one shot: the leaf instance may sit inside a generate
             // scope or be an instance-array element, in which case a step-wise
             // `module_at` on the parent path fails (the parent ends in a scope).
-            let parent_segs = &full_segs[..full_segs.len().saturating_sub(1)];
-            let Some((parent_mod, sub_mod, hi)) = design.instance_at(top, &full_segs) else {
+            let Some((instance, owner_path, owner_params)) = design.instance_at(top, &full_segs) else {
                 continue;
             };
+            let (parent_mod, sub_mod, hi) = (instance.owner, instance.module, instance.ast);
             let formal = Design::child_path(&full_segs.join("."), &port);
             let targets = if input {
                 design.isolation_targets(sub_mod, &port, &formal)
@@ -2108,8 +2246,11 @@ fn generate(
                     warnings.push(format!("isolation strategy '{}': port '{}' actual is not a plain net; not simulated", iso.name, key));
                     continue;
                 };
-                let path = Design::child_path(&parent_segs.join("."), &actual);
-                design.isolation_targets(parent_mod, &actual, &path)
+                if !hi.dimensions.is_empty() {
+                    warnings.push(format!("isolation strategy '{}': output '{}' needs instance-array port lane mapping", iso.name, key));
+                    continue;
+                }
+                design.generated_actual(parent_mod, &owner_params, &instance.path, &owner_path, &actual)
             };
             if targets.is_empty() {
                 warnings.push(format!("isolation strategy '{}': port '{}' has no supported storage to clamp", iso.name, key));
@@ -2237,10 +2378,10 @@ fn generate(
                 .map(String::from)
                 .collect();
             // `-elements {.}`: the scope instance itself.
-            match design.module_at(scope_mod, &segs) {
-                Some(m) => {
+            match design.module_at_with_params(scope_mod, scope_params.clone(), &segs) {
+                Some((m, params)) => {
                     let prefix = hier(e);
-                    design.corruptible(m, &prefix, &domain_exclusions, &mut targets, 0);
+                    design.corruptible(m, &params, &prefix, &domain_exclusions, &mut targets, 0);
                 }
                 None => warnings.push(format!(
                     "power domain '{}': element '{}' not found",
@@ -2781,6 +2922,84 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
         assert!(glue.items.contains("force u_dut.g[0].u.q = 'x;"), "{}", glue.items);
         assert!(glue.items.contains("force u_dut.g[1].u.q = 'x;"), "{}", glue.items);
         assert!(glue.items.contains("force u_dut.gg.v.q = 'x;"), "{}", glue.items);
+    }
+
+    #[test]
+    fn parameter_overrides_and_outer_genvars_select_corruption_targets() {
+        let design = "
+module leaf;
+  logic q;
+endmodule
+module dut #(parameter int N = 1);
+  for (genvar i = 0; i < N; ++i) begin : bank
+    logic state;
+    if (i == N - 1) begin : chosen
+      leaf arr [0:i] ();
+    end else begin : other
+      leaf u ();
+    end
+  end
+endmodule
+module top;
+  dut #(.N(2)) u_dut();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_dut}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        for target in [
+            "bank[0].state",
+            "bank[1].state",
+            "bank[0].other.u.q",
+            "bank[1].chosen.arr[0].q",
+            "bank[1].chosen.arr[1].q",
+        ] {
+            assert!(
+                glue.items.contains(&format!("force u_dut.{target} = 'x;")),
+                "{}",
+                glue.items
+            );
+        }
+        assert!(
+            !glue.items.contains("u_dut.bank[0].chosen"),
+            "{}",
+            glue.items
+        );
+    }
+
+    #[test]
+    fn generated_output_isolation_uses_the_actuals_lexical_scope() {
+        let design = "
+module leaf(output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic q, other_q, iso;
+  if (1) begin : g
+    logic q;
+    leaf local_output(.q(q));
+    leaf outer_output(.q(other_q));
+  end
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {g/local_output g/outer_output}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(glue.items.contains("force g.q = '0;"), "{}", glue.items);
+        assert!(glue.items.contains("force other_q = '0;"), "{}", glue.items);
+        assert!(!glue.items.contains("force g.other_q"), "{}", glue.items);
+        assert!(!glue.items.contains("force q = '0;"), "{}", glue.items);
     }
 
     /// IEEE 1801 Annex G (core#326): unknown supply paths must report `$error`

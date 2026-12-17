@@ -430,7 +430,7 @@ pub use value::Value;
 ///         v0x94: sampled value functions retain global clocking and edge kind.
 ///         v0x95: hierarchical identifiers retain design-scope let bindings.
 ///         v0x96: dist default weights (§18.5.3).
-///         v0x97: resistive MOS switches drive their output at pull strength (§28.14).
+///         v0x97: resistive MOS pull strength and generated UPF targets.
 pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x97";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
