@@ -234,9 +234,12 @@ pub(super) fn port_literal_for_formal(
         // that value. This also covers the common .en(1) and .rst(0) tie-offs.
         ExprKind::Number(__b3) if !formal.is_real
             && (|| match &**__b3 {
-                NumberLiteral::Integer { value, .. } => {
-                    value.starts_with(|c: char| c.is_ascii_digit())
-                }
+                NumberLiteral::Integer {
+                    size: None,
+                    base: NumberBase::Decimal,
+                    value,
+                    ..
+                } => value.starts_with(|c: char| c.is_ascii_digit()),
                 _ => false,
             })() => {let NumberLiteral::Integer { 
             size: None,
