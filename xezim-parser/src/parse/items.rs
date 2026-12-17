@@ -75,6 +75,7 @@ impl<'a> Parser<'a> {
                 };
                 let hier = HierarchicalIdentifier {
                     root: None,
+                    module_scoped: false,
                     path: vec![HierPathSegment {
                         name: Identifier {
                             name: crate::ast::decl::CLOCKING_ONE_STEP.to_string(),
@@ -107,6 +108,7 @@ impl<'a> Parser<'a> {
             let sp = id.span;
             let hier = HierarchicalIdentifier {
                 root: None,
+                module_scoped: false,
                 path: vec![HierPathSegment {
                     name: id,
                     selects: Vec::new(),
@@ -366,7 +368,7 @@ impl<'a> Parser<'a> {
 
         // §11.13: a design element is a let scope.
         let outer_global_clock = self.enter_global_clock_scope(TokenKind::KwEndmodule);
-        self.push_let_scope();
+        self.push_design_let_scope();
         let mut items = self.parse_module_items();
         self.pop_let_scope();
         self.global_clock = outer_global_clock;
@@ -418,7 +420,7 @@ impl<'a> Parser<'a> {
 
         // §11.13: a design element is a let scope.
         let outer_global_clock = self.enter_global_clock_scope(TokenKind::KwEndinterface);
-        self.push_let_scope();
+        self.push_design_let_scope();
         let mut items = self.parse_module_items();
         self.pop_let_scope();
         self.global_clock = outer_global_clock;
@@ -464,7 +466,7 @@ impl<'a> Parser<'a> {
 
         // §11.13: a design element is a let scope.
         let outer_global_clock = self.enter_global_clock_scope(TokenKind::KwEndprogram);
-        self.push_let_scope();
+        self.push_design_let_scope();
         let mut items = self.parse_module_items();
         self.pop_let_scope();
         self.global_clock = outer_global_clock;
@@ -584,7 +586,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Semicolon);
 
         let mut items = Vec::new();
-        self.push_let_scope();
+        self.push_design_let_scope();
         while !self.at(TokenKind::KwEndpackage) && !self.at(TokenKind::Eof) {
             if self.at(TokenKind::KwConstraint) {
                 self.parse_package_ooc_constraint(&mut items);

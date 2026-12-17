@@ -499,6 +499,7 @@ impl<'a> Parser<'a> {
         Expression::new(
             ExprKind::Ident(HierarchicalIdentifier {
                 root: None,
+                module_scoped: false,
                 path: vec![HierPathSegment {
                     name: id,
                     selects: Vec::new(),

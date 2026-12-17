@@ -850,23 +850,15 @@ pub(super) fn string_literal_width(init: &Expression) -> Option<u32> {
 pub fn untyped_param_width(e: &Expression, params: &HashMap<String, Value>) -> Option<u32> {
     let w = |x: &Expression| untyped_param_width(x, params);
     match &e.kind {
-        ExprKind::Number(NumberLiteral::Integer {
-            size,
-            signed,
-            base,
-            value,
-            ..
-        }) => {
-            let radix = match base {
-                NumberBase::Binary => 2,
-                NumberBase::Octal => 8,
-                NumberBase::Hex => 16,
-                NumberBase::Decimal => 10,
-            };
-            Some(size.unwrap_or_else(|| Value::unsized_integer_width(value, radix, *signed)))
+        ExprKind::Number(num @ NumberLiteral::Integer { .. }) => {
+            // §5.7.1 — share the literals' width oracle (Part 3.2) rather
+            // than re-inlining `unsized_integer_width`.
+            Some(number_literal_width(num))
         }
-        ExprKind::StringLiteral(t) if !t.is_empty() && !t.contains('\\') => {
-            Some(8 * t.len() as u32)
+        ExprKind::StringLiteral(t) if !t.contains('\\') => {
+            // An empty literal `""` is a single NUL byte, width 8 (§6.16 /
+            // issue #2029 #2), so never report a zero-width string.
+            Some(8 * t.len().max(1) as u32)
         }
         ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
             if !h.path[0].selects.is_empty() {

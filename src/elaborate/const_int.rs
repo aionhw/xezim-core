@@ -857,10 +857,31 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                             l.checked_pow(e)
                         }
                         BinaryOp::ShiftLeft | BinaryOp::ArithShiftLeft => {
-                            Some(l.wrapping_shl(r as u32))
+                            // Overshifting a 64-bit const past its width leaves
+                            // 0 (all bits shifted out). `wrapping_shl(r as u32)`
+                            // masked mod 64 and turned `(1 << 64)` into `1`,
+                            // inflating packed/generate range bounds (issue
+                            // #2026 #7).
+                            if r >= 64 {
+                                Some(0)
+                            } else {
+                                Some(l.wrapping_shl(r as u32))
+                            }
                         }
-                        BinaryOp::ShiftRight => Some((l as u64).wrapping_shr(r as u32) as i64),
-                        BinaryOp::ArithShiftRight => Some(l.wrapping_shr(r as u32)),
+                        BinaryOp::ShiftRight => {
+                            if r >= 64 {
+                                Some(0)
+                            } else {
+                                Some((l as u64).wrapping_shr(r as u32) as i64)
+                            }
+                        }
+                        BinaryOp::ArithShiftRight => {
+                            if r >= 64 {
+                                Some(if l < 0 { -1 } else { 0 })
+                            } else {
+                                Some(l.wrapping_shr(r as u32))
+                            }
+                        }
                         BinaryOp::BitAnd => Some(l & r),
                         BinaryOp::BitOr => Some(l | r),
                         BinaryOp::BitXor => Some(l ^ r),

@@ -546,6 +546,7 @@ fn bare_ident_map(
     for (from, to) in map {
         let hier = crate::ast::expr::HierarchicalIdentifier {
             root: None,
+            module_scoped: false,
             path: vec![crate::ast::expr::HierPathSegment {
                 name: crate::ast::Identifier {
                     name: to.clone(),

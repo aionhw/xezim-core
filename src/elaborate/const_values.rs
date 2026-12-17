@@ -143,12 +143,23 @@ pub(super) fn const_real_math_arity(name: &str) -> Option<usize> {
     }
 }
 
+/// Evaluate `expr` to a constant against a name→`Value` environment, with
+/// no caller-provided context width and a fresh inference cache.
+///
+/// This is the single canonical entry: every sibling convenience signed/
+/// width/inner-cache entry points below funnel through it, so the four
+/// engines (elaborator, bytecode compiler, simulator, lint) all read the
+/// same width/signedness model. The `&HashMap` variant is the common case
+/// (`ParamLookup::get` on a plain table); the generic one accepts any
+/// [`ParamLookup`] (an overlay, the bytecode compiler's resolution, …).
 pub fn eval_const_expr_val_env<P: ParamLookup>(expr: &Expression, params: &P) -> Value {
     eval_const_expr_val_with_ctx(expr, params, None, &mut const_context::Types::default())
 }
 
+/// The `&HashMap` specialization of [`eval_const_expr_val_env`]: identical
+/// semantics, the callers with a plain parameter table read it directly.
 pub(super) fn eval_const_expr_val(expr: &Expression, params: &HashMap<String, Value>) -> Value {
-    eval_const_expr_val_with_ctx(expr, params, None, &mut const_context::Types::default())
+    eval_const_expr_val_env(expr, params)
 }
 
 #[inline]
@@ -158,6 +169,31 @@ pub(super) fn eval_const_expr_val_inner<P: ParamLookup>(
     types: &mut const_context::Types,
 ) -> Value {
     eval_const_expr_val_with_ctx(expr, params, None, types)
+}
+
+/// §11.13 (issue #2029 #6): fold a zero-arity package/unit `let` referenced as
+/// a bare identifier in a constant expression (`localparam int C = ZERO`).
+/// Expands the empty formal list and re-enters const-eval on the body within
+/// the caller's parameter scope. `LET_FOLD_CHAIN_TLS` guards a recursive body
+/// so a `let` (mutually) naming itself folds to the 0 default instead of
+/// overflowing the stack.
+fn const_fold_zero_arg_let<P: ParamLookup>(
+    ld: LetDeclaration,
+    name: &str,
+    params: &P,
+    types: &mut const_context::Types,
+) -> Option<Value> {
+    if LET_FOLD_CHAIN_TLS.with(|c| c.borrow().iter().any(|n| n == name)) {
+        return None;
+    }
+    let span = ld.span;
+    let e = ld.expand(&[], span).ok()?;
+    LET_FOLD_CHAIN_TLS.with(|c| c.borrow_mut().push(name.to_string()));
+    let v = eval_const_expr_val_with_ctx(&e, params, None, types);
+    LET_FOLD_CHAIN_TLS.with(|c| {
+        c.borrow_mut().pop();
+    });
+    Some(v)
 }
 
 pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
@@ -179,6 +215,23 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 return value;
             }
         }
+    }
+    // §6.16 / issue #2029 #2: a concatenation is BIT concatenation here
+    // whenever it is consumed by a sized integral context (`ctx_w` is Some).
+    // The general `eval_const_expr_val_inner` treats an all-string-literal
+    // concatenation as TEXT concatenation — right for a `string` parameter,
+    // but wrong for `bit[15:0] C = {"A",""}`, which must be the 16-bit
+    // 8'h41 || 8'h00 = 16'h4100, not the 8-bit string "A". `string` targets
+    // never reach this function (`eval_param_init` returns `string_param_value`
+    // up front), so a Some width here means the concat is integral.
+    if let ExprKind::Concatenation(parts) = &expr.kind
+        && ctx_w.is_some()
+    {
+        let mut r = Value::zero(0);
+        for p in parts.iter().rev() {
+            r = eval_const_expr_val_inner(p, params, types).concat_with(&r);
+        }
+        return r;
     }
     // §25.5: a parameter reached through an interface PORT formal
     // (`c.DEPTH`) parses as MemberAccess; the child's param map carries
@@ -204,7 +257,6 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         ExprKind::Number(num) => {
             match num {
                 NumberLiteral::Integer {
-                    size,
                     signed,
                     base,
                     value,
@@ -216,7 +268,10 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                         NumberBase::Hex => 16,
                         NumberBase::Decimal => 10,
                     };
-                    let w = size.unwrap_or_else(|| Value::unsized_integer_width(value, r, *signed));
+                    // §5.7.1 — share the literals' width oracle (Part 3.2
+                    // ConstEnv consolidation) instead of re-inlining
+                    // `unsized_integer_width`.
+                    let w = number_literal_width(num);
                     // A NEGATIVE genvar substituted into a generate body
                     // (`genvar_const_expr`, §27.4) spells its value `-2`; the
                     // radix parse has no sign and read it as x.
@@ -239,7 +294,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 NumberLiteral::UnbasedUnsized(c) => Value::fill_of(*c),
             }
         }
-        ExprKind::StringLiteral(s) => Value::from_string(s),
+        ExprKind::StringLiteral(s) => Value::from_sv_string_literal(s),
         ExprKind::Ident(hier) => {
             // Multi-segment hierarchical ident: `pt.FIELD` (a struct parameter's
             // field, parsed as a path rather than MemberAccess). Slice the field
@@ -306,6 +361,14 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     })
                     .or_else(|| param_fallback_get(name));
                 resolved.unwrap_or_else(|| {
+                    // §11.13 (issue #2029 #6): a zero-arity package/unit `let`
+                    // used bare in a constant (`localparam int C = ZERO`) is
+                    // not a parameter; expand and fold its body in this scope.
+                    if let Some(ld) = let_fallback_get(name) {
+                        if let Some(v) = const_fold_zero_arg_let(ld, name, params, types) {
+                            return v;
+                        }
+                    }
                     // XEZIM_TRACE_PARAM: this silent zero-default is the
                     // classic seed of a `[N-1:0]` underflow (`LOG_X - 6`
                     // with `LOG_X` unresolved → −6). Loud only when traced.
@@ -616,6 +679,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                         None => 0,
                     }
                 }
+                ExprKind::StringLiteral(s) => 8 * s.len().max(1) as u32,
                 _ => 0,
             };
             Value::from_u64(w as u64, 32)
@@ -1336,8 +1400,19 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             }
             if lo >= 0 && hi >= lo && (hi as u32) < base_val.width {
                 base_val.range_select(hi as usize, lo as usize)
+            } else if hi >= lo {
+                // §11.5.1 partial/full overrun: keep the in-range low bits and
+                // read x in the out-of-range bits. `Value::zero` here had
+                // zeroed the WHOLE result — even the in-range bits — so a
+                // 4-state base `localparam P = V[8:6]` was 0 instead of the
+                // reference's `0x10`. `range_select_signed` fills only the OOB
+                // positions with x; a 2-state base value already coerces its
+                // own OOB region to 0, and a 2-state parameter target's
+                // downstream `to_two_state` maps the marker back to 0, so a
+                // `bit` base/target reads 0 in the OOB bits (issue #2028 #2).
+                base_val.range_select_signed(hi, lo)
             } else {
-                Value::zero(((hi - lo + 1).max(1)) as u32)
+                Value::zero(0)
             }
         }
         // §13.4.3: a user constant-function call in a value context — e.g. a

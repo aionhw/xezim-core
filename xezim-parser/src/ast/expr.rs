@@ -456,6 +456,14 @@ pub struct HierarchicalIdentifier {
     pub root: Option<HierRoot>,
     pub path: Vec<HierPathSegment>,
     pub span: Span,
+    /// §11.13: this identifier is a FREE reference in a design-element (module
+    /// / interface / program / package) `let` body: it must bind in the let's
+    /// declaring scope (the containing design scope), not at a call site.
+    /// Internal marker set while parsing a design-scope let declaration;
+    /// the binder and both runtimes (interpreter + bytecode JIT) route such a
+    /// bare read to the module/package scope, ignoring caller-block locals.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub module_scoped: bool,
     /// Cached signal ID for fast lookup during simulation (set on first access).
     #[cfg_attr(feature = "serde", serde(skip))]
     pub cached_signal_id: SignalCache,

@@ -132,6 +132,7 @@ fn ident(path: &[&str], span: crate::ast::Span) -> Expression {
     Expression::new(
         ExprKind::Ident(HierarchicalIdentifier {
             root: None,
+            module_scoped: false,
             path: path
                 .iter()
                 .map(|n| HierPathSegment {

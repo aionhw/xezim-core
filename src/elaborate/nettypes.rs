@@ -466,6 +466,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
         return Expression::new(
             ExprKind::Ident(HierarchicalIdentifier {
                 root: None,
+                module_scoped: false,
                 path,
                 span,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),

@@ -1143,6 +1143,11 @@ pub(super) fn elaborate_items(
                                         &elab.arrays,
                                     )
                                 });
+                            // §11.13 / issue #2029 #6: the module's `import`
+                            // items (which register package `let`s under their
+                            // bare names) have run by now, so refresh the
+                            // const-eval let registry for this scope.
+                            crate::elaborate::set_let_fallback(&elab.lets);
                             let res = resolve_param_decl_value(
                                 elab,
                                 data_type,

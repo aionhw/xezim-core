@@ -183,6 +183,19 @@ thread_local! {
     /// the imported package parameter still resolves.
     static PARAM_FALLBACK_TLS: std::cell::RefCell<HashMap<String, Value>>
         = std::cell::RefCell::new(HashMap::default());
+    /// Global zero-argument package/unit let registry for const-eval (issue
+    /// #2029 #6): a `localparam int C = ZERO;` where `ZERO` is a zero-arity
+    /// `let` resolves the name here, expanding and folding its body in the
+    /// caller's parameter scope, instead of silently defaulting to 0. Snapshot
+    /// taken with `set_param_fallback` once the package/unit lets are known.
+    pub(super) static LET_FALLBACK_TLS: std::cell::RefCell<HashMap<String, LetDeclaration>>
+        = std::cell::RefCell::new(HashMap::default());
+    /// Names of `let`s currently being expanded by const-eval, deepest last
+    /// (issue #2029 #7): a `let` body that (mutually) names itself as a
+    /// constant is recursive and cannot fold. Guarded here so a cycle reports
+    /// cleanly instead of overflowing the stack.
+    pub(super) static LET_FOLD_CHAIN_TLS: std::cell::RefCell<Vec<String>>
+        = const { std::cell::RefCell::new(Vec::new()) };
     /// §26.3: the `import` items of each inlined definition, by definition
     /// name: `(package, Some(item))` for `import p::x`, `(package, None)` for
     /// `import p::*`. Read by `imported_array_element`.
@@ -214,6 +227,8 @@ thread_local! {
 /// previous one's until it installed its own (#739).
 pub(crate) fn reset_const_eval_snapshots() {
     PARAM_FALLBACK_TLS.with(|c| c.borrow_mut().clear());
+    LET_FALLBACK_TLS.with(|c| c.borrow_mut().clear());
+    LET_FOLD_CHAIN_TLS.with(|c| c.borrow_mut().clear());
     DEF_IMPORTS_TLS.with(|c| c.borrow_mut().clear());
     TYPEDEF_TYPES_TLS.with(|c| *c.borrow_mut() = None);
     TYPEDEF_WIDTHS_TLS.with(|c| *c.borrow_mut() = None);
@@ -223,6 +238,18 @@ pub(crate) fn reset_const_eval_snapshots() {
 /// `Ident` lookups that miss the scoped map. Idempotent overwrite.
 pub(super) fn set_param_fallback(params: &HashMap<String, Value>) {
     PARAM_FALLBACK_TLS.with(|c| *c.borrow_mut() = params.clone());
+}
+
+/// Install the global zero-argument package/unit `let` registry for const-eval
+/// (see [`LET_FALLBACK_TLS`]). Idempotent overwrite.
+pub(super) fn set_let_fallback(lets: &HashMap<String, LetDeclaration>) {
+    LET_FALLBACK_TLS.with(|c| {
+        *c.borrow_mut() = lets
+            .iter()
+            .filter(|(_, l)| l.formals().is_empty())
+            .map(|(name, l)| (name.clone(), l.clone()))
+            .collect()
+    });
 }
 
 pub(super) fn set_typedef_types_tls(types: &SharedMap<DataType>) {
@@ -236,6 +263,11 @@ pub(super) fn set_typedef_widths_tls(widths: &TypedefTable) {
 /// Look up `name` in the global parameter fallback (package/$unit params).
 pub(super) fn param_fallback_get(name: &str) -> Option<Value> {
     PARAM_FALLBACK_TLS.with(|c| c.borrow().get(name).cloned())
+}
+
+/// Look up a zero-arity package/unit `let` by its bare name (issue #2029 #6).
+pub(super) fn let_fallback_get(name: &str) -> Option<LetDeclaration> {
+    LET_FALLBACK_TLS.with(|c| c.borrow().get(name).cloned())
 }
 
 /// §26.3: an instance's items are read with its definition's imports in

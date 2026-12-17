@@ -70,23 +70,10 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
     }
     let mut cached = None;
     let ty = match &expr.kind {
-        ExprKind::Number(NumberLiteral::Integer {
-            size,
-            signed,
-            base,
-            value,
-            ..
-        }) => {
-            let radix = match base {
-                NumberBase::Binary => 2,
-                NumberBase::Octal => 8,
-                NumberBase::Hex => 16,
-                NumberBase::Decimal => 10,
-            };
-            Type::integer(
-                size.unwrap_or_else(|| Value::unsized_integer_width(value, radix, *signed)),
-                *signed,
-            )
+        ExprKind::Number(num @ NumberLiteral::Integer { signed, .. }) => {
+            // §5.7.1 — share the literals' width oracle (Part 3.2) rather
+            // than re-inlining `unsized_integer_width`.
+            Type::integer(number_literal_width(num), *signed)
         }
         ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => Type::integer(1, false),
         ExprKind::Number(NumberLiteral::Real(_)) => Type {
@@ -96,7 +83,9 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
             real: true,
         },
         ExprKind::StringLiteral(text) => Type {
-            width: text.len() as u32 * 8,
+            // An empty literal `""` is a single NUL byte, width 8 (§6.16 /
+            // issue #2029 #2).
+            width: text.len().max(1) as u32 * 8,
             signed: false,
             integral: false,
             real: false,

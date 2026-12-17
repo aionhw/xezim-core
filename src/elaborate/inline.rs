@@ -1171,6 +1171,7 @@ fn inline_instantiations_inner(
     // context, which only carries the sub-instance's own params) can still
     // resolve imported package parameters like black-parrot's `all_cfgs_gp`.
     set_param_fallback(&top_params);
+    set_let_fallback(&elab.lets);
     set_typedef_types_tls(&elab.typedef_types);
     set_typedef_widths_tls(&elab.typedefs);
     let mut cache = InlineCache {

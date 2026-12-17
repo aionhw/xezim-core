@@ -40,6 +40,37 @@ pub trait ParamLookup {
     }
 }
 
+/// The one constant-expression evaluation surface the Chapter 11 audit
+/// (#2025 / #2030 Part 3.2) calls a `ConstEnv`: a name→`Value` lookup plus
+/// the *type* questions the §11.8.1/§11.8.2 evaluators ask about a bound
+/// name before applying an operator. Extends [`ParamLookup`] so every
+/// existing environment (a bare `&HashMap`, `ParamEnv`, an overlay, or the
+/// bytecode compiler's resolution) already implements it. The two type
+/// queries default to the historical answers so adopting the trait never
+/// changes an evaluator's behaviour on its own.
+pub trait ConstEnv: ParamLookup {
+    /// Whether the bound name holds a String-typed value used as a literal
+    /// in the constant expression (a string is not integral, so it is
+    /// excluded from width/signedness joins). Defaults to the subsystem's
+    /// `thread_local` string-parameter registry, preserving the current
+    /// behaviour for environments that do not track it explicitly.
+    fn name_is_string(&self, name: &str) -> bool {
+        crate::elaborate::const_tls::tls_is_string_param(name)
+    }
+
+    /// Signedness of an *unnamed* intermediate result at a node, when the
+    /// environment knows it better than the node shape alone (§11.8.1).
+    /// Most evaluators use the classic integral-to-binary rule and do not
+    /// need this; the default `None` leaves the shape-driven rule in charge.
+    #[inline]
+    fn node_signed_hint(&self, _kind: &crate::ast::expr::ExprKind) -> Option<bool> {
+        None
+    }
+}
+
+impl<T: ConstEnv + ?Sized> ConstEnv for &T {}
+impl ConstEnv for HashMap<String, Value> {}
+
 impl ParamLookup for HashMap<String, Value> {
     #[inline]
     fn get(&self, key: &str) -> Option<&Value> {
@@ -120,6 +151,8 @@ impl ParamLookup for StackedParamEnv<'_> {
     }
 }
 
+impl ConstEnv for StackedParamEnv<'_> {}
+
 /// A parameter environment: one table, or one laid over a base (top wins).
 #[derive(Clone, Copy)]
 pub enum ParamEnv<'a> {
@@ -190,6 +223,8 @@ impl<'a> ParamLookup for ParamEnv<'a> {
         }
     }
 }
+
+impl ConstEnv for ParamEnv<'_> {}
 
 /// Resolve the width of a data type.
 pub fn resolve_type_width(

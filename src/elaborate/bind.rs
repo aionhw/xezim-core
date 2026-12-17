@@ -549,10 +549,21 @@ impl<'a> Binder<'a> {
     /// the hierarchy (§23.8.1). `bare`: the name is the whole reference, not
     /// the head of a path (`a.b`).
     fn resolve(&self, name: &str, bare: bool) -> Outcome {
-        self.resolve_at(name, bare, None)
+        self.resolve_at(name, bare, None, false)
     }
 
-    fn resolve_at(&self, name: &str, bare: bool, site: Option<Span>) -> Outcome {
+    /// `module_scoped`: §11.13 — a free identifier of a design-element `let`
+    /// body. It binds in the let's declaring design scope, so the call site's
+    /// procedural locals, block/loop variables, subroutine formals, and class
+    /// members do not shadow it: skip those and walk from the tree's root
+    /// scope instead of the current (`self.scope`) scope.
+    fn resolve_at(
+        &self,
+        name: &str,
+        bare: bool,
+        site: Option<Span>,
+        module_scoped: bool,
+    ) -> Outcome {
         // A.2.2.3: the delay value `1step` is carried as a name.
         if name.is_empty()
             || name.contains("::")
@@ -562,18 +573,25 @@ impl<'a> Binder<'a> {
         {
             return Outcome::None(Hide::Qualified);
         }
-        if let Some((_, why, _)) = self.hidden.find(name) {
-            return Outcome::None(*why);
-        }
-        if self.unknown_members > 0 && self.names.any_member.contains(name) {
-            return Outcome::None(Hide::Member);
+        if !module_scoped {
+            if let Some((_, why, _)) = self.hidden.find(name) {
+                return Outcome::None(*why);
+            }
+            if self.unknown_members > 0 && self.names.any_member.contains(name) {
+                return Outcome::None(Hide::Member);
+            }
         }
         // §6.10: an implicit net is declared only where no other name is
         // found.
         let mut implicit = None;
-        let chains =
-            std::iter::once((self.tree, self.scope)).chain(self.outer.iter().rev().copied());
-        for (depth, (tree, from)) in chains.enumerate() {
+        let chain_elems: Vec<(&ScopeTree, ScopeId)> = if module_scoped {
+            vec![(self.tree, self.tree.root)]
+        } else {
+            std::iter::once((self.tree, self.scope))
+                .chain(self.outer.iter().rev().copied())
+                .collect()
+        };
+        for (depth, (tree, from)) in chain_elems.into_iter().enumerate() {
             let mut at = Some(from);
             while let Some(s) = at {
                 let scope = &tree.scopes[s.0 as usize];
@@ -629,7 +647,7 @@ impl<'a> Binder<'a> {
         if let Some(d) = implicit {
             return Outcome::Decl(d);
         }
-        if self.formals.iter().any(|f| f == name) {
+        if self.formals.iter().any(|f| f == name) && !module_scoped {
             return Outcome::None(Hide::Formal);
         }
         Outcome::Upward
@@ -692,7 +710,7 @@ impl<'a> Binder<'a> {
             Outcome::None(Hide::Qualified)
         } else {
             let site = (self.pos == "assign-delay" && !self.callee).then_some(first.name.span);
-            self.resolve_at(&first.name.name, h.path.len() == 1, site)
+            self.resolve_at(&first.name.name, h.path.len() == 1, site, h.module_scoped)
         };
         let bound = match outcome {
             Outcome::Decl(d) => {
@@ -2102,6 +2120,7 @@ impl<'a> Binder<'a> {
         Some(HierarchicalIdentifier {
             path,
             root: None,
+            module_scoped: false,
             span: e.span,
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
             cached_resolved_name: crate::ast::cache::NameCache::new(),

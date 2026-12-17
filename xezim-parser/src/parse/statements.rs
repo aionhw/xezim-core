@@ -2866,6 +2866,7 @@ fn rs_integer(value: usize, span: crate::ast::Span) -> Expression {
 fn rs_name(name: &str, span: crate::ast::Span) -> Expression {
     Expression::new(ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
         root: None,
+        module_scoped: false,
         path: vec![crate::ast::expr::HierPathSegment {
             name: crate::ast::Identifier { name: name.to_string(), span },
             selects: Vec::new(),

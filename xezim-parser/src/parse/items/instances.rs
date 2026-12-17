@@ -137,6 +137,7 @@ impl<'a> Parser<'a> {
         };
         let hier = HierarchicalIdentifier {
             root: None,
+            module_scoped: false,
             path: vec![HierPathSegment {
                 name: PIdent { name: leaf, span },
                 selects: Vec::new(),

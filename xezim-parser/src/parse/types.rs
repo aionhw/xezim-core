@@ -409,6 +409,7 @@ impl<'a> Parser<'a> {
                             };
                             let hier = crate::ast::expr::HierarchicalIdentifier {
                                 root: None,
+                                module_scoped: false,
                                 path: vec![crate::ast::expr::HierPathSegment {
                                     name: id,
                                     selects: Vec::new(),
@@ -498,6 +499,7 @@ impl<'a> Parser<'a> {
         };
         let hier = crate::ast::expr::HierarchicalIdentifier {
             root: None,
+            module_scoped: false,
             path: vec![crate::ast::expr::HierPathSegment {
                 name: id,
                 selects: Vec::new(),
