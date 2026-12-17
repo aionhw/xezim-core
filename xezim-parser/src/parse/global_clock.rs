@@ -180,4 +180,74 @@ impl<'a> Parser<'a> {
             )),
         }
     }
+
+    /// §16.9.4: a global clocking past sampled value function is defined as
+    /// the sampled value function clocked by the global clock:
+    /// `$past_gclk(v)` is `$past(v,,, @$global_clock)` and `$rose_gclk(v)`
+    /// is `$rose(v, @$global_clock)`, as are `$fell_gclk`, `$stable_gclk` and
+    /// `$changed_gclk`. The call is rewritten to that form when the global
+    /// clock resolves; otherwise it is left as it is, with the warning
+    /// `resolve_global_clock_term` gives.
+    pub(super) fn desugar_past_gclk(
+        &mut self,
+        name: &mut String,
+        args: &mut Vec<Expression>,
+        span: crate::ast::Span,
+    ) {
+        let base = match name.as_str() {
+            "$past_gclk" => "$past",
+            "$rose_gclk" => "$rose",
+            "$fell_gclk" => "$fell",
+            "$stable_gclk" => "$stable",
+            "$changed_gclk" => "$changed",
+            _ => return,
+        };
+        if args.len() != 1 {
+            return;
+        }
+        let mut edge = None;
+        let mut clk = Expression::new(
+            ExprKind::SystemCall {
+                name: "$global_clock".to_string(),
+                args: Vec::new(),
+            },
+            span,
+        );
+        self.resolve_global_clock_term(&mut edge, &mut clk);
+        if Self::is_global_clock_call(&clk) {
+            return;
+        }
+        let code = match edge {
+            Some(Edge::Posedge) => 1,
+            Some(Edge::Negedge) => 2,
+            Some(Edge::Edge) => 3,
+            _ => 0,
+        };
+        let clocking = Expression::new(
+            ExprKind::SystemCall {
+                name: "$__xz_clocking_arg".to_string(),
+                args: vec![
+                    Expression::new(
+                        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                            size: None,
+                            signed: false,
+                            base: crate::ast::expr::NumberBase::Decimal,
+                            value: code.to_string(),
+                            cached_val: crate::ast::cache::LiteralCache::new(None),
+                        }),
+                        span,
+                    ),
+                    clk,
+                ],
+            },
+            span,
+        );
+        if base == "$past" {
+            let empty = || Expression::new(ExprKind::Empty, span);
+            args.extend([empty(), empty(), clocking]);
+        } else {
+            args.push(clocking);
+        }
+        *name = base.to_string();
+    }
 }

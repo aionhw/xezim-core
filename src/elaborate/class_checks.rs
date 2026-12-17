@@ -329,35 +329,42 @@ fn resolve_typedef_alias<'a>(
     sub_cls: &ElaboratedClass,
     anc_cls: &ElaboratedClass,
 ) -> Option<&'a DataType> {
-    let mut hops = 0;
-    loop {
-        match dt {
-            DataType::TypeReference { name, dimensions, .. } => {
-                if name.has_scope() || !dimensions.is_empty() {
-                    return Some(dt);
-                }
-                let tname = name.name.name.as_str();
-                if sub_cls.type_param_names.iter().any(|p| p == tname)
-                    || anc_cls.type_param_names.iter().any(|p| p == tname)
-                {
-                    return None;
-                }
-                if elab.classes.contains_key(tname) {
-                    return Some(dt);
-                }
-                if let Some(next) = elab.typedef_types.get(tname) {
-                    hops += 1;
-                    if hops > 8 {
-                        return None;
-                    }
-                    dt = next;
-                    continue;
-                }
-                return None;
-            }
-            _ => return Some(dt),
+    for _ in 0..=8 {
+        let DataType::TypeReference { name, dimensions, .. } = dt else {
+            return Some(dt);
+        };
+        if !dimensions.is_empty() {
+            return Some(dt);
         }
+        if name.has_scope() {
+            // §8.20, §26.3: an explicitly qualified package typedef is
+            // the same type as when the declaring package uses its bare
+            // name. Look up the complete key to avoid binding a homonym.
+            if let Some(scope) = name.single_scope()
+                && elab.packages.contains(&scope.name)
+                && !name.has_specialized_scope()
+                && let Some(target) = elab.typedef_types.get(&name.qualified())
+                // A forward class declaration occupies the typedef table
+                // with a void placeholder. Keep the class reference.
+                && !matches!(target, DataType::Void(_))
+            {
+                dt = target;
+                continue;
+            }
+            return Some(dt);
+        }
+        let tname = name.name.name.as_str();
+        if sub_cls.type_param_names.iter().any(|p| p == tname)
+            || anc_cls.type_param_names.iter().any(|p| p == tname)
+        {
+            return None;
+        }
+        if elab.classes.contains_key(tname) {
+            return Some(dt);
+        }
+        dt = elab.typedef_types.get(tname)?;
     }
+    None
 }
 
 fn normalized_atom_signing(

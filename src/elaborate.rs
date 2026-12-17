@@ -4601,6 +4601,9 @@ struct PreparedModuleItems {
 /// instance.
 #[derive(Default)]
 struct InlineCache {
+    /// IEEE 1801 §6.41: the UPF isolation boundary must retain distinct
+    /// storage on either side of the port connection.
+    isolated_ports: HashSet<String>,
     /// Portless compilation-unit binds keyed by target definition (§23.11).
     unit_module_binds: HashMap<String, Vec<crate::ast::decl::BindDirective>>,
     /// Prepared bodies (`prepare_module_items`).

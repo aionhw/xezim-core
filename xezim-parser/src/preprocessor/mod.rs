@@ -1941,6 +1941,28 @@ impl Preprocessor {
                 output.push('\n');
                 continue;
             }
+            // Annex E.2, E.3 (informative): `default_decay_time` takes an
+            // integer, a real or `infinite`, and `default_trireg_strength` an
+            // integer. Neither is applied; the argument is consumed with the
+            // directive so it does not reach the parser as a stray token.
+            if let Some(kw) = ["`default_decay_time", "`default_trireg_strength"]
+                .into_iter()
+                .find(|kw| directive_word(trimmed, kw))
+            {
+                let expanded = self.expand_macros(trimmed[kw.len()..].trim_start());
+                self.flush_expansion_diagnostics();
+                let mut rest = expanded.trim_start().splitn(2, char::is_whitespace);
+                rest.next();
+                if let Some(tail) = rest.next().map(str::trim_start).filter(|t| !t.is_empty()) {
+                    if crate::strict_checks() {
+                        Self::update_design_depth(tail, &mut self.design_element_depth);
+                    }
+                    self.note_design_elements(tail);
+                    output.push_str(tail);
+                }
+                output.push('\n');
+                continue;
+            }
             if directive_word(trimmed, "`default_nettype") {
                 if crate::strict_checks() && self.design_element_depth > 0 {
                     self.push_error_here(
