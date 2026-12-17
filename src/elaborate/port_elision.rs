@@ -559,3 +559,213 @@ pub(super) fn port_actual_may_carry_xz(
         _ => true,
     }
 }
+
+/// §7.4.1: a packed shape as `packed_full_dims` records it, with the
+/// unrecorded default (one `[N:0]` dimension, or none) as the empty list.
+pub(super) fn normalized_packed_shape(dims: Option<&[(i64, i64)]>) -> Vec<(i64, i64)> {
+    match dims {
+        Some([(l, 0)]) if *l >= 0 => Vec::new(),
+        Some(d) => d.to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// True when `actual` is a select chain whose root is not an unpacked array
+/// or struct member access. When `actual_packed_shape` cannot resolve the
+/// post-select dimensions of such a select, keeping the formal net avoids
+/// silently re-indexing child selects against unknown parent packed dimensions.
+pub(super) fn actual_is_risky_packed_select(
+    actual: &Expression,
+    elab: &ElaboratedModule,
+) -> bool {
+    let mut bare = actual;
+    while let ExprKind::Paren(inner) = &bare.kind {
+        bare = inner;
+    }
+    if matches!(&bare.kind, ExprKind::MemberAccess { .. }) {
+        return false;
+    }
+    let select_shaped = matches!(
+        &bare.kind,
+        ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+    ) || matches!(
+        &bare.kind,
+        ExprKind::Ident(h) if h.path.last().is_some_and(|s| !s.selects.is_empty())
+    );
+    if !select_shaped {
+        return false;
+    }
+    let mut walk = bare;
+    let root_ident = loop {
+        match &walk.kind {
+            ExprKind::Ident(h) => break Some(h),
+            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => walk = expr,
+            _ => break None,
+        }
+    };
+    let unpacked_root = root_ident.is_some_and(|h| {
+        h.path.iter().any(|seg| {
+            let n = seg.name.name.as_str();
+            elab.arrays.contains_key(n)
+                || elab.arrays_2d.contains_key(n)
+                || elab.arrays_nd.contains_key(n)
+        })
+    });
+    !unpacked_root
+}
+
+/// §7.4.1, §23.3.3: the normalized packed dimensions a port actual still has
+/// after its selects: a whole net's own, or what is left of a packed
+/// multi-dimensional net's after its leading element/range selects. `None`
+/// when that is not known here (struct members, unpacked arrays, unresolved
+/// expressions).
+pub(super) fn actual_packed_shape(
+    actual: &Expression,
+    elab: &ElaboratedModule,
+    params: &HashMap<String, Value>,
+) -> Option<Vec<(i64, i64)>> {
+    actual_raw_packed_dims(actual, elab, params)
+        .map(|d| normalized_packed_shape(Some(d.as_slice())))
+}
+
+fn actual_raw_packed_dims(
+    e: &Expression,
+    elab: &ElaboratedModule,
+    params: &HashMap<String, Value>,
+) -> Option<Vec<(i64, i64)>> {
+    match &e.kind {
+        ExprKind::Paren(inner) => actual_raw_packed_dims(inner, elab, params),
+        ExprKind::Ident(h) if !h.path.is_empty() => {
+            if h.path[..h.path.len() - 1]
+                .iter()
+                .any(|s| !s.selects.is_empty())
+            {
+                return None;
+            }
+            let last = h.path.last().unwrap();
+            let joined: String = h
+                .path
+                .iter()
+                .map(|s| s.name.name.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            let mut candidates: Vec<String> = vec![joined];
+            if h.path.len() > 1 {
+                candidates.push(
+                    h.path[1..]
+                        .iter()
+                        .map(|s| s.name.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("."),
+                );
+            }
+            if h.root.is_some() && h.path.len() > 1 {
+                candidates.push(
+                    h.path[..h.path.len() - 1]
+                        .iter()
+                        .map(|s| s.name.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("."),
+                );
+            }
+            candidates.push(last.name.name.to_string());
+            let mut found: Option<Vec<(i64, i64)>> = None;
+            for name in &candidates {
+                if elab.arrays.contains_key(name.as_str())
+                    || elab.arrays_2d.contains_key(name.as_str())
+                    || elab.arrays_nd.contains_key(name.as_str())
+                {
+                    return None;
+                }
+                if let Some(d) = elab.packed_full_dims.get(name.as_str()) {
+                    found = Some(d.to_vec());
+                    break;
+                }
+                if let Some(s) = elab.signals.get(name.as_str()) {
+                    found = Some(vec![(i64::from(s.width) - 1, 0)]);
+                    break;
+                }
+            }
+            let mut dims = found?;
+            for sel in &last.selects {
+                dims = packed_dims_after_select(dims, sel, params)?;
+            }
+            Some(dims)
+        }
+        ExprKind::Index { expr, index } => {
+            let dims = actual_raw_packed_dims(expr, elab, params)?;
+            packed_dims_after_select(dims, index, params)
+        }
+        ExprKind::RangeSelect {
+            expr,
+            kind,
+            left,
+            right,
+        } => {
+            let base = actual_raw_packed_dims(expr, elab, params)?;
+            let elem_w: i64 = base
+                .get(1..)
+                .unwrap_or(&[])
+                .iter()
+                .map(|(l, r)| (l - r).abs() + 1)
+                .product();
+            let n = match kind {
+                RangeKind::Constant => {
+                    let l = eval_const_expr_val(left, params).to_i64()?;
+                    let r = eval_const_expr_val(right, params).to_i64()?;
+                    (l - r).abs() + 1
+                }
+                RangeKind::IndexedUp | RangeKind::IndexedDown => {
+                    eval_const_expr_val(right, params).to_i64()?
+                }
+            };
+            let w = n * elem_w;
+            (w > 0).then(|| vec![(w - 1, 0)])
+        }
+        _ => None,
+    }
+}
+
+fn packed_dims_after_select(
+    mut dims: Vec<(i64, i64)>,
+    sel: &Expression,
+    params: &HashMap<String, Value>,
+) -> Option<Vec<(i64, i64)>> {
+    if dims.is_empty() {
+        return None;
+    }
+    match &sel.kind {
+        ExprKind::Range(l, r) => {
+            let lv = eval_const_expr_val(l, params).to_i64()?;
+            let rv = eval_const_expr_val(r, params).to_i64()?;
+            let elem_w: i64 = dims[1..]
+                .iter()
+                .map(|(l, r)| (l - r).abs() + 1)
+                .product();
+            let w = ((lv - rv).abs() + 1) * elem_w;
+            Some(vec![(w - 1, 0)])
+        }
+        ExprKind::RangeSelect { kind, left, right, .. } => {
+            let elem_w: i64 = dims[1..]
+                .iter()
+                .map(|(l, r)| (l - r).abs() + 1)
+                .product();
+            let n = match kind {
+                RangeKind::Constant => {
+                    let lv = eval_const_expr_val(left, params).to_i64()?;
+                    let rv = eval_const_expr_val(right, params).to_i64()?;
+                    (lv - rv).abs() + 1
+                }
+                RangeKind::IndexedUp | RangeKind::IndexedDown => {
+                    eval_const_expr_val(right, params).to_i64()?
+                }
+            };
+            let w = n * elem_w;
+            (w > 0).then(|| vec![(w - 1, 0)])
+        }
+        _ => {
+            dims.remove(0);
+            Some(if dims.is_empty() { vec![(0, 0)] } else { dims })
+        }
+    }
+}
