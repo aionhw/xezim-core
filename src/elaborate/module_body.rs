@@ -4964,11 +4964,31 @@ pub fn elaborate_module_with_defs(
             // (expression reads, function bodies included) is the
             // "implicit always-like process" the clause requires.
             ModuleItem::AssertionItem(a) => {
-                let stmt = crate::ast::stmt::Statement::new(
+                let mut stmt = crate::ast::stmt::Statement::new(
                     crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
                     a.span,
                 );
                 if a.deferred.is_some() && !a.is_property {
+                    // §21.2.1.7 (#1997): a LABELLED module-scope deferred
+                    // assertion is wrapped in a named block, so the label
+                    // becomes the leaf of the %m hierarchy — the reference
+                    // simulator's hierarchical assertion name (tb.p5,
+                    // tb.u_l8.g0.l8). A labelled PROCEDURAL assertion gets
+                    // this from the parser's §9.3.1 named-block wrap; a
+                    // module item has none, so lower it here. The default
+                    // $error a failure with no else clause reports (§16.3)
+                    // then prints the label as its scope leaf, and the
+                    // SeqBlock arm's assert_wrap_label lends the same site
+                    // label the item's own would give.
+                    if let Some(label) = &a.label {
+                        stmt = crate::ast::stmt::Statement::new(
+                            crate::ast::stmt::StatementKind::SeqBlock {
+                                name: Some(label.clone()),
+                                stmts: vec![stmt].into(),
+                            },
+                            a.span,
+                        );
+                    }
                     elab.always_blocks.push(AlwaysBlock {
                         kind: crate::ast::decl::AlwaysKind::AlwaysComb,
                         stmt,

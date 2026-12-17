@@ -1225,18 +1225,31 @@ pub(super) fn prepare_module_items(
                 // gives it implicit sensitivity to the expression (reads
                 // inside called functions included) and one t=0 execution.
                 ModuleItem::AssertionItem(a) => {
-                    let stmt = std::rc::Rc::new(crate::ast::stmt::Statement::new(
+                    let mut stmt = crate::ast::stmt::Statement::new(
                         crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
                         a.span,
-                    ));
+                    );
                     if a.deferred.is_some() && !a.is_property {
+                        // §21.2.1.7 (#1997): wrap a LABELLED one in a named
+                        // block so the label is the %m leaf (the reference
+                        // simulator's hierarchical assertion name) — mirrors
+                        // the fix in elaborate_module_with_defs.
+                        if let Some(label) = &a.label {
+                            stmt = crate::ast::stmt::Statement::new(
+                                crate::ast::stmt::StatementKind::SeqBlock {
+                                    name: Some(label.clone()),
+                                    stmts: vec![stmt].into(),
+                                },
+                                a.span,
+                            );
+                        }
                         BodySource::Always(
                             crate::ast::decl::AlwaysKind::AlwaysComb,
-                            cache.process_bodies.intern(stmt),
+                            cache.process_bodies.intern(std::rc::Rc::new(stmt)),
                             String::new(),
                         )
                     } else {
-                        BodySource::Initial(stmt, String::new())
+                        BodySource::Initial(std::rc::Rc::new(stmt), String::new())
                     }
                 }
                 _ => BodySource::Other,

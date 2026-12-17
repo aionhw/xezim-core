@@ -1382,11 +1382,24 @@ fn prefix_defparam_target(target: &mut Expression, scope: &str, instances: &[Str
 pub(super) fn assertion_item_in_gen_scope(item: &mut ModuleItem, scope: &str) {
     if let ModuleItem::AssertionItem(a) = item {
         let span = a.span;
-        let stmt = crate::ast::stmt::Statement::new(
+        let mut stmt = crate::ast::stmt::Statement::new(
             crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
             span,
         );
         if a.deferred.is_some() && !a.is_property {
+            // §21.2.1.7 (#1997): wrap a LABELLED one in a named block so the
+            // label is the %m leaf under the generate scope (the reference
+            // simulator's hierarchical name, tb.u_l8.g0.l8) — mirrors the
+            // fix in elaborate_module_with_defs; see there for details.
+            if let Some(label) = &a.label {
+                stmt = crate::ast::stmt::Statement::new(
+                    crate::ast::stmt::StatementKind::SeqBlock {
+                        name: Some(label.clone()),
+                        stmts: vec![stmt].into(),
+                    },
+                    span,
+                );
+            }
             *item = ModuleItem::AlwaysConstruct(Box::new(crate::ast::decl::AlwaysConstruct {
                 kind: crate::ast::decl::AlwaysKind::AlwaysComb,
                 stmt,
