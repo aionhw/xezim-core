@@ -958,11 +958,14 @@ fn unpacked_elem_names_with_params(
 
 struct CorruptSignal {
     path: String,
-    value: &'static str,
+    value: CorruptValue,
     indices: Vec<ArrayIndex>,
-    /// Associative arrays cannot be cleared with `force a = '{}` in SystemVerilog;
-    /// their HDL default (empty) requires the built-in `delete()` method.
-    delete: bool,
+}
+
+enum CorruptValue {
+    Scalar(&'static str),
+    Sequence,
+    Associative,
 }
 
 #[derive(Clone)]
@@ -973,18 +976,27 @@ struct ArrayIndex {
 }
 
 impl CorruptSignal {
-    fn statement(&self, operation: &str, guard: Option<&str>) -> String {
-        if self.delete && !operation.starts_with("force ") {
-            // A released or held associative array needs no statement: there
-            // is no forced value to lift, and writes after power-up resume
-            // normally.
-            return String::new();
-        }
-        let body = if self.delete {
-            format!("{}.delete()", self.path)
-        } else {
-            operation.to_owned()
+    fn corruption_statement(&self, guard: Option<&str>) -> String {
+        let operation = match self.value {
+            CorruptValue::Scalar(value) => format!("force {} = {value}", self.path),
+            // IEEE 1801 §4.4: delete the stored elements on each transition.
+            // Forcing an empty value failed on selected rows and after a release.
+            CorruptValue::Sequence | CorruptValue::Associative => format!("{}.delete()", self.path),
         };
+        self.statement(&operation, guard)
+    }
+
+    fn isolation_statement(&self, clamp: Option<&str>) -> String {
+        let operation = match (&self.value, clamp) {
+            (CorruptValue::Associative, Some(_)) => format!("{}.delete()", self.path),
+            (CorruptValue::Associative, None) => return String::new(),
+            (_, Some(value)) => format!("force {} = {value}", self.path),
+            (_, None) => format!("release {}", self.path),
+        };
+        self.statement(&operation, None)
+    }
+
+    fn statement(&self, operation: &str, guard: Option<&str>) -> String {
         let mut text = String::new();
         if !self.indices.is_empty() {
             text.push_str("      begin\n");
@@ -1000,7 +1012,7 @@ impl CorruptSignal {
         if let Some(guard) = guard {
             text.push_str(&format!("        if ({guard})\n"));
         }
-        text.push_str(&format!("        {body};\n"));
+        text.push_str(&format!("        {operation};\n"));
         if !self.indices.is_empty() {
             text.push_str("      end\n");
         }
@@ -1073,13 +1085,16 @@ fn corrupt_decl<'a>(
                 | UnpackedDimension::Associative { .. }
         )
     {
-        let delete = matches!(first, UnpackedDimension::Associative { .. });
+        let value = if matches!(first, UnpackedDimension::Associative { .. }) {
+            CorruptValue::Associative
+        } else {
+            CorruptValue::Sequence
+        };
         if !out.iter().any(|signal| signal.path == path) {
             out.push(CorruptSignal {
                 path: path.to_string(),
-                value: if delete { "" } else { "'{}" },
+                value,
                 indices: indices.to_vec(),
-                delete,
             });
         }
         return;
@@ -1179,9 +1194,8 @@ fn corrupt_decl<'a>(
     if !out.iter().any(|signal| signal.path == path) {
         out.push(CorruptSignal {
             path: path.to_string(),
-            value,
+            value: CorruptValue::Scalar(value),
             indices: indices.to_vec(),
-            delete: false,
         });
     }
 }
@@ -2496,7 +2510,7 @@ fn generate(
         let mut body = format!("    if ({sig} === {active}) begin\n");
         for p in ports {
             for target in &p.targets {
-                body.push_str(&target.statement(&format!("force {} = {}", target.path, p.clamp), None));
+                body.push_str(&target.isolation_statement(Some(&p.clamp)));
             }
             body.push_str(&format!(
                 "      $display(\"[UPF] Time: %0t, Isolation enabled (strategy {}) on port '{}', clamp {}\", $time);\n",
@@ -2506,7 +2520,7 @@ fn generate(
         body.push_str(&format!("    end else if ({sig} === {inactive}) begin\n"));
         for p in ports {
             for target in &p.targets {
-                body.push_str(&target.statement(&format!("release {}", target.path), None));
+                body.push_str(&target.isolation_statement(None));
             }
             body.push_str(&format!(
                 "      $display(\"[UPF] Time: %0t, Isolation disabled (strategy {}) on port '{}'\", $time);\n",
@@ -2517,7 +2531,7 @@ fn generate(
         body.push_str("    end else begin\n");
         for p in ports {
             for target in &p.targets {
-                body.push_str(&target.statement(&format!("force {} = 'x", target.path), None));
+                body.push_str(&target.isolation_statement(Some("'x")));
             }
         }
         body.push_str("    end\n");
@@ -2607,9 +2621,9 @@ fn generate(
                     owned |= *domain == &dom.name;
                 }
             }
-            // An associative array cannot be held with `force a = a`; omitting
-            // its `delete()` preserves its contents when retained.
-            if owned && !signal.delete {
+            // Skip delete() to retain a collection. Applying `force a = a`
+            // to a collection can discard its elements.
+            if owned && matches!(signal.value, CorruptValue::Scalar(_)) {
                 ret_targets.push(signal.path.clone());
             }
             !kept
@@ -2629,15 +2643,10 @@ fn generate(
         let mut holds = String::new();
         let mut releases = String::new();
         for target in &targets {
-            let force = format!("force {} = {}", target.path, target.value);
-            let release = format!("release {}", target.path);
             if target.indices.is_empty() {
-                if target.delete {
-                    // Emptied by delete(); release/hold are no-ops.
-                    forces.push_str(&target.statement(&force, None));
-                } else {
-                    forces.push_str(&format!("      {force};\n"));
-                    releases.push_str(&format!("      {release};\n"));
+                forces.push_str(&target.corruption_statement(None));
+                if matches!(target.value, CorruptValue::Scalar(_)) {
+                    releases.push_str(&format!("      release {};\n", target.path));
                 }
                 continue;
             }
@@ -2657,11 +2666,12 @@ fn generate(
             let retained = retained.join(" || ");
             let owned = owned.join(" || ");
             let corrupt = format!("!({excluded}) && !({retained})");
-            forces.push_str(&target.statement(&force, Some(&corrupt)));
-            if target.delete {
+            forces.push_str(&target.corruption_statement(Some(&corrupt)));
+            if !matches!(target.value, CorruptValue::Scalar(_)) {
                 continue;
             }
             let unfreeze = format!("!({excluded}) && (!({retained}) || ({owned}))");
+            let release = format!("release {}", target.path);
             releases.push_str(&target.statement(&release, Some(&unfreeze)));
             if owned != "1'b0" {
                 let hold = format!("force {} = {}", target.path, target.path);
@@ -3769,9 +3779,9 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
 ";
         let glue = glue_for(design, "top", upf, None);
         for want in [
-            "force u_dut.q = '{};",
-            "force u_dut.da = '{};",
-            "force u_dut.tq = '{};",
+            "u_dut.q.delete();",
+            "u_dut.da.delete();",
+            "u_dut.tq.delete();",
             "u_dut.aa.delete();",
         ] {
             assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
@@ -4112,14 +4122,15 @@ set_domain_supply_net PD_CHILD -primary_power_net VDD_C -primary_ground_net VSS
         );
     }
 
-    /// IEEE 1801 §6.49 & §4.4: retained associative arrays must not be deleted
-    /// on power-down, and fixed outer arrays of queues/associative arrays must
-    /// expand their fixed dimensions before emitting per-element corruption.
+    /// IEEE 1801 §6.49 and §4.4: retain selected collections and expand
+    /// leading fixed dimensions before clearing each unretained collection.
     #[test]
     fn retained_assoc_and_fixed_outer_dynamic_arrays_are_handled_correctly() {
         let design = "
 module dut #(parameter int N = 2);
   int kept_aa[string];
+  int kept_q[$];
+  int kept_da[];
   int drop_aa[string];
   logic [3:0] fixed_q[2][$];
   int fixed_aa[2][int];
@@ -4135,23 +4146,14 @@ create_power_domain PD -elements {u_dut}
 create_supply_net VDD -domain PD
 create_supply_net VSS -domain PD
 set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
-set_retention RET -domain PD -elements {u_dut/kept_aa}
+set_retention RET -domain PD -elements {u_dut/kept_aa u_dut/kept_q u_dut/kept_da}
 ";
         let glue = glue_for(design, "top", upf, None);
-        assert!(
-            !glue.items.contains("u_dut.kept_aa.delete()"),
-            "retained associative array must not be deleted:\n{}",
-            glue.items
-        );
-        assert!(
-            !glue.items.contains("force u_dut.kept_aa ="),
-            "retained associative array must not be forced:\n{}",
-            glue.items
-        );
+        assert!(!glue.items.contains("u_dut.kept_"), "{}", glue.items);
         for want in [
             "u_dut.drop_aa.delete();",
-            "force u_dut.fixed_q[0] = '{};",
-            "force u_dut.fixed_q[1] = '{};",
+            "u_dut.fixed_q[0].delete();",
+            "u_dut.fixed_q[1].delete();",
             "u_dut.fixed_aa[0].delete();",
             "u_dut.fixed_aa[1].delete();",
             "longint __upf_index_0;",
