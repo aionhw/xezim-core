@@ -6552,6 +6552,28 @@ pub(super) fn inline_instantiation_items(
                     if is_input && !formal_is_net && actual_is_net {
                         no_subst_ports.insert(pname.clone());
                     }
+                    // §23.3.3.2, §38.34: a select of a net (`.p(tv[1])`)
+                    // feeds an input net through a continuous assignment;
+                    // it is no whole-net merge. With foreign (VPI) code
+                    // loaded the formal net keeps its own storage: a deposit
+                    // on `l1.p` must reach every name of that net below it
+                    // (`l1.i.q`) until `tv[1]` changes. Substituting the
+                    // select renamed the body's reads onto the parent bit,
+                    // so the deposit reached only the unused port signal.
+                    if is_input
+                        && formal_is_net
+                        && vpi_net_drivers()
+                        && whole_net_ident_name_scoped(actual, elab).is_none()
+                        && match &actual.kind {
+                            ExprKind::Ident(h) => {
+                                h.path.last().is_some_and(|s| !s.selects.is_empty())
+                            }
+                            ExprKind::Index { .. } | ExprKind::RangeSelect { .. } => true,
+                            _ => false,
+                        }
+                    {
+                        no_subst_ports.insert(pname.clone());
+                    }
                     // §6.7.1: an input port whose net keeps a net delay (see
                     // the port-collapsing note above) is read THROUGH that
                     // delay; substituting the actual would read around it.
