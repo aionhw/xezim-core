@@ -54,6 +54,7 @@ pub fn strict_diagnostics(descriptions: &[Description]) -> Vec<Diagnostic> {
     // *overridable* parameter (not a localparam, and it must exist). Built
     // from the modules declared in THIS file; instantiations of modules
     // defined elsewhere are skipped (can't resolve, so no false positive).
+    check_class_use_before_declaration(descriptions, &mut out);
     let overridable = build_module_overridable_params(descriptions);
     for d in descriptions {
         if let Description::Module(m) = d {
@@ -619,4 +620,222 @@ mod tests {
         let s = slots("module m #(localparam X = 1); parameter B = 2; endmodule");
         assert!(s.is_empty(), "{s:?}");
     }
+}
+
+/// §8.27, §6.18: a class name is a type identifier, so a class must be
+/// declared before another class names it as a type, or be forward-declared
+/// first with `typedef class name;`. Checks the compilation-unit classes of
+/// one file, and the classes of each package, against the classes declared
+/// later in the same scope: a property, a method's return or port type, a
+/// subroutine-local variable or an `extends` that names such a class
+/// unqualified, with no earlier forward typedef, is an error. A name the
+/// class itself declares (a type parameter, a typedef, a nested class), or
+/// a method body declares, hides the outer one, and so does a type name the
+/// class inherits (§8.13, §23.9). When a base class is not one of the
+/// classes seen here its names are unknown, and only the `extends` name is
+/// checked. Classes declared in other files or scopes are never compared,
+/// so a design split over files is not affected.
+fn check_class_use_before_declaration(descriptions: &[Description], out: &mut Vec<Diagnostic>) {
+    use crate::ast::decl::{ClassDeclaration, ForwardTypedefKind, TypedefDeclaration};
+
+    enum Entry<'a> {
+        Class(&'a ClassDeclaration),
+        Forward(&'a TypedefDeclaration),
+    }
+
+    fn type_ref(dt: &crate::ast::types::DataType) -> Option<(&str, crate::ast::Span)> {
+        match dt {
+            crate::ast::types::DataType::TypeReference { name, .. } if name.scopes.is_empty() => {
+                Some((name.name.name.as_str(), name.name.span))
+            }
+            _ => None,
+        }
+    }
+
+    /// The type names class `c` itself declares: its type parameters,
+    /// typedefs and nested classes.
+    fn declared_types(c: &ClassDeclaration) -> HashSet<&str> {
+        let mut names: HashSet<&str> = HashSet::new();
+        for p in &c.params {
+            if let ParameterKind::Type { assignments } = &p.kind {
+                names.extend(assignments.iter().map(|d| d.name.name.as_str()));
+            }
+        }
+        for it in &c.items {
+            match it {
+                ClassItem::Typedef(td) => {
+                    names.insert(td.name.name.as_str());
+                }
+                ClassItem::Nettype(nt) => {
+                    names.insert(nt.name.name.as_str());
+                }
+                ClassItem::Class(n) => {
+                    names.insert(n.name.name.as_str());
+                }
+                ClassItem::Parameter(p) => {
+                    if let ParameterKind::Type { assignments } = &p.kind {
+                        names.extend(assignments.iter().map(|d| d.name.name.as_str()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        names
+    }
+
+    /// The type names `c` inherits from its base classes (§8.13), or `None`
+    /// when a base is not one of `classes` (the classes of this scope, by
+    /// name): it may supply any name. A base that is a type parameter
+    /// (`extends T`) or is named through a scope is unknown too.
+    fn inherited_types<'a>(
+        c: &'a ClassDeclaration,
+        classes: &HashMap<&str, &'a ClassDeclaration>,
+    ) -> Option<HashSet<&'a str>> {
+        let mut names: HashSet<&str> = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut cur = c;
+        while let Some(ext) = &cur.extends {
+            let base = ext.name.name.as_str();
+            if !ext.scopes.is_empty() || declared_types(cur).contains(base) {
+                return None;
+            }
+            // A cycle is reported elsewhere (§8.13).
+            if !seen.insert(base) {
+                break;
+            }
+            cur = classes.get(base)?;
+            names.extend(declared_types(cur));
+        }
+        Some(names)
+    }
+
+    fn uses_of<'a>(
+        c: &'a ClassDeclaration,
+        classes: &HashMap<&str, &'a ClassDeclaration>,
+    ) -> Vec<(&'a str, crate::ast::Span)> {
+        let mut shadow = declared_types(c);
+        shadow.insert(c.name.name.as_str());
+        let mut uses: Vec<(&str, crate::ast::Span)> = Vec::new();
+        if let Some(ext) = &c.extends
+            && ext.scopes.is_empty()
+        {
+            uses.push((ext.name.name.as_str(), ext.name.span));
+        }
+        uses.retain(|(n, _)| !shadow.contains(n));
+        // An import inside the class, like an unknown base, may supply any
+        // name.
+        let Some(inherited) = inherited_types(c, classes) else {
+            return uses;
+        };
+        if c.items.iter().any(|it| matches!(it, ClassItem::Import(_))) {
+            return uses;
+        }
+        shadow.extend(inherited);
+        // A body's own typedef or import hides the class for the
+        // declarations after it (§6.21, §26.3).
+        let body = |stmts: &'a [Statement], uses: &mut Vec<(&'a str, crate::ast::Span)>| {
+            let mut local: HashSet<&str> = HashSet::new();
+            for st in stmts {
+                match &st.kind {
+                    StatementKind::VarDecl { data_type, .. } => {
+                        uses.extend(type_ref(data_type).filter(|(n, _)| !local.contains(n)));
+                    }
+                    StatementKind::Typedef(td) => {
+                        local.insert(td.name.name.as_str());
+                    }
+                    StatementKind::Import(_) => return,
+                    _ => {}
+                }
+            }
+        };
+        for it in &c.items {
+            match it {
+                ClassItem::Property(p) => uses.extend(type_ref(&p.data_type)),
+                ClassItem::Typedef(td) if td.forward_kind == ForwardTypedefKind::None => {
+                    uses.extend(type_ref(&td.data_type));
+                }
+                ClassItem::Method(m) => match &m.kind {
+                    ClassMethodKind::Function(f)
+                    | ClassMethodKind::PureVirtual(f)
+                    | ClassMethodKind::Extern(f) => {
+                        uses.extend(type_ref(&f.return_type));
+                        uses.extend(f.ports.iter().filter_map(|p| type_ref(&p.data_type)));
+                        body(&f.items, &mut uses);
+                    }
+                    ClassMethodKind::Task(t) => {
+                        uses.extend(t.ports.iter().filter_map(|p| type_ref(&p.data_type)));
+                        body(&t.items, &mut uses);
+                    }
+                },
+                _ => {}
+            }
+        }
+        uses.retain(|(n, _)| !shadow.contains(n));
+        uses
+    }
+
+    fn check_scope(entries: &[Entry<'_>], out: &mut Vec<Diagnostic>) {
+        let mut first_class: HashMap<&str, usize> = HashMap::new();
+        let mut first_fwd: HashMap<&str, usize> = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            match e {
+                Entry::Class(c) => {
+                    first_class.entry(c.name.name.as_str()).or_insert(i);
+                }
+                Entry::Forward(td) => {
+                    first_fwd.entry(td.name.name.as_str()).or_insert(i);
+                }
+            }
+        }
+        let classes: HashMap<&str, &ClassDeclaration> = entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Class(c) => Some((c.name.name.as_str(), *c)),
+                Entry::Forward(_) => None,
+            })
+            .collect();
+        for (i, e) in entries.iter().enumerate() {
+            let Entry::Class(c) = e else { continue };
+            for (n, span) in uses_of(c, &classes) {
+                let Some(&decl) = first_class.get(n) else { continue };
+                if decl <= i || first_fwd.get(n).is_some_and(|&f| f < i) {
+                    continue;
+                }
+                out.push(Diagnostic::error(
+                    format!(
+                        "class '{n}' is used in class '{}' before it is declared; declare it \
+                         first or forward-declare it with 'typedef class {n};' (§8.27, §6.18)",
+                        c.name.name
+                    ),
+                    span,
+                ));
+            }
+        }
+    }
+
+    let fwd = |td: &TypedefDeclaration| td.forward_kind != ForwardTypedefKind::None;
+    let mut unit: Vec<Entry<'_>> = Vec::new();
+    for d in descriptions {
+        match d {
+            Description::Class(c) => unit.push(Entry::Class(c)),
+            Description::TypedefDecl(td) if fwd(td) => unit.push(Entry::Forward(td)),
+            Description::PackageItem(PackageItem::Typedef(td)) if fwd(td) => {
+                unit.push(Entry::Forward(td))
+            }
+            Description::PackageItem(PackageItem::Class(c)) => unit.push(Entry::Class(c)),
+            Description::Package(p) => {
+                let mut entries: Vec<Entry<'_>> = Vec::new();
+                for it in &p.items {
+                    match it {
+                        PackageItem::Class(c) => entries.push(Entry::Class(c)),
+                        PackageItem::Typedef(td) if fwd(td) => entries.push(Entry::Forward(td)),
+                        _ => {}
+                    }
+                }
+                check_scope(&entries, out);
+            }
+            _ => {}
+        }
+    }
+    check_scope(&unit, out);
 }
