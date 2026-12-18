@@ -2279,16 +2279,20 @@ fn generate(
         }
         // `det` is True whenever the output supply is UNDETERMINED:
         //  - on/off conflict, or neither holds (explicit off_state case), or
-        //  - an unknown control value makes the on_state condition unknown.
+        //  - an unknown control value makes the on_state condition unknown,
+        //    but only while the input supply port's net state is not OFF
+        //    (IEEE 1801-2018 §6.22: the contributed value is UNDETERMINED only
+        //    when that input is other than OFF; an OFF input yields OFF).
+        let (i, o) = (sup(&in_net), sup(&out_net));
+        let on_unknown = format!("(({on}) !== 1'b1 && ({on}) !== 1'b0) && ({i}) !== 1'b0", on = cond, i = i);
         let det = if has_off {
             format!(
-                "(({on}) === 1'b1 && ({off}) === 1'b1) || (({on}) === 1'b0 && ({off}) === 1'b0) || (({on}) !== 1'b1 && ({on}) !== 1'b0)",
-                on = cond, off = off
+                "(({on}) === 1'b1 && ({off}) === 1'b1) || (({on}) === 1'b0 && ({off}) === 1'b0) || {on_unknown}",
+                on = cond, off = off, on_unknown = on_unknown
             )
         } else {
-            format!("(({on}) !== 1'b1 && ({on}) !== 1'b0)", on = cond)
+            on_unknown
         };
-        let (i, o) = (sup(&in_net), sup(&out_net));
         items.push_str(&format!(
             "  assign {o} = ({det}) ? 1'bx : (({c}) ? {i} : 1'b0);\n  always @* {o}_v = ({det}) ? 0.0 : (({c}) ? {i}_v : 0.0);\n",
             o = o, i = i, det = det, c = cond
@@ -3758,6 +3762,26 @@ create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout V
         assert!(
             glue.items.contains("state UNDETERMINED"),
             "switch state reporting must include UNDETERMINED:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801-2018 §6.22: an unknown control yields a contributed value of
+    /// UNDETERMINED only while the input supply port's net state is other
+    /// than OFF; an OFF input means the output is OFF, not UNDETERMINED.
+    #[test]
+    fn switch_unknown_control_with_input_off_is_off() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {a clk} -on_state {s1 vin {a}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.items.contains("&& (upf__VDD) !== 1'b0"),
+            "unknown-control UNDETERMINED must be gated by the input not being OFF:\n{}",
             glue.items
         );
     }
