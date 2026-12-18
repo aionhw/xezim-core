@@ -6622,6 +6622,24 @@ pub(super) fn inline_instantiation_items(
                     {
                         no_subst_ports.insert(pname.clone());
                     }
+                    // §23.3.3.2, §6.5: an input whose net the body also
+                    // drives (through a child's inout or output port, say)
+                    // stays a net of its own when its actual is a VARIABLE.
+                    // The connection is a continuous assignment from the
+                    // variable; substituting the variable made it the child's
+                    // net, so a `z` driver below overwrote the parent's `reg`.
+                    let driven_input = matches!(
+                        prepared_sub.port_directions.get(pname.as_str()),
+                        Some(PortDirection::Input)
+                    ) && prepared_sub.body_driven_ports.contains(pname.as_str());
+                    if driven_input
+                        && formal_is_net
+                        && whole_net_ident_name_scoped(actual, elab).is_some_and(|n| {
+                            elab.signals.contains_key(&n) && !is_net_name(elab, &n)
+                        })
+                    {
+                        no_subst_ports.insert(pname.clone());
+                    }
                     // §6.7.1: an input port whose net keeps a net delay (see
                     // the port-collapsing note above) is read THROUGH that
                     // delay; substituting the actual would read around it.
