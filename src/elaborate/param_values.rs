@@ -802,7 +802,7 @@ fn pack_param_pattern(
 /// int P = A + B` over 8-bit A and B is 300, not the 8-bit wrap 44. An untyped
 /// parameter keeps its value's self-determined width, and a real target takes
 /// no integral context.
-pub(super) fn eval_param_init(
+pub(crate) fn eval_param_init(
     dt: &DataType,
     init: &Expression,
     params: &HashMap<String, Value>,

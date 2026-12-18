@@ -1147,6 +1147,34 @@ fn signed_value(raw: i64, width: u32) -> crate::Value {
     value
 }
 
+fn upf_parameter_value(
+    data_type: &crate::ast::types::DataType,
+    init: &crate::ast::expr::Expression,
+    expression_scope: &UpfParams,
+    declaration_scope: &UpfParams,
+) -> Option<crate::Value> {
+    use crate::ast::types::DataType;
+    use crate::elaborate::{const_eval_i64_with_params, eval_param_init, resolve_type_width};
+    let raw = const_eval_i64_with_params(init, Some(expression_scope))?;
+    // §6.20.2: generate conditions see a typed parameter after assignment
+    // conversion. The instance's scope still determines the declared width.
+    let integral_type = matches!(
+        data_type,
+        DataType::IntegerAtom { .. } | DataType::IntegerVector { .. }
+    ) || matches!(data_type, DataType::Implicit { dimensions, .. } if !dimensions.is_empty());
+    if !integral_type {
+        return Some(signed_value(raw, 64));
+    }
+    let width = resolve_type_width(data_type, Some(declaration_scope), None).max(1);
+    Some(eval_param_init(
+        data_type,
+        init,
+        expression_scope,
+        &Default::default(),
+        width,
+    ))
+}
+
 struct UpfInstance<'a> {
     owner: &'a ModuleDeclaration,
     module: &'a ModuleDeclaration,
@@ -1281,6 +1309,7 @@ impl<'a> Design<'a> {
         items: &'a [ModuleItem],
         scope: &str,
         inherited: &UpfParams,
+        module_scope: bool,
         visit: &mut impl FnMut(&'a ModuleItem, &str, &UpfParams),
     ) {
         use crate::elaborate::{const_eval_i64_with_params as fold, generate_for_next};
@@ -1289,21 +1318,23 @@ impl<'a> Design<'a> {
             let params = locals.as_ref().unwrap_or(inherited);
             match item {
                 ModuleItem::ParameterDeclaration(decl) | ModuleItem::LocalparamDeclaration(decl) => {
-                    if let ParameterKind::Data { assignments, .. } = &decl.kind {
+                    if let ParameterKind::Data { data_type, assignments } = &decl.kind {
                         let params = locals.get_or_insert_with(|| inherited.clone());
                         for assignment in assignments {
-                            if !params.contains_key(&assignment.name.name)
+                            // §23.9, §27.4: a nested declaration shadows a
+                            // parent parameter. Module defaults, on the other
+                            // hand, must preserve resolved instance overrides.
+                            if (!module_scope || !params.contains_key(&assignment.name.name))
                                 && let Some(init) = &assignment.init
-                                && let Some(value) = fold(init, Some(params))
+                                && let Some(value) = upf_parameter_value(data_type, init, params, params)
                             {
-                                params
-                                    .insert(assignment.name.name.clone(), signed_value(value, 64));
+                                params.insert(assignment.name.name.clone(), value);
                             }
                         }
                     }
                 }
                 ModuleItem::GenerateRegion(region) => {
-                    Self::scoped_items(&region.items, scope, params, visit);
+                    Self::scoped_items(&region.items, scope, params, module_scope, visit);
                 }
                 ModuleItem::GenerateIf(gi) => {
                     for (i, (condition, body)) in gi.branches.iter().enumerate() {
@@ -1322,7 +1353,7 @@ impl<'a> Design<'a> {
                         } else {
                             Self::child_path(scope, name)
                         };
-                        Self::scoped_items(body, &nested, params, visit);
+                        Self::scoped_items(body, &nested, params, false, visit);
                         break;
                     }
                 }
@@ -1342,7 +1373,7 @@ impl<'a> Design<'a> {
                             break;
                         }
                         let nested = Self::child_path(scope, &format!("{name}[{index}]"));
-                        Self::scoped_items(&gf.items, &nested, &iteration, visit);
+                        Self::scoped_items(&gf.items, &nested, &iteration, false, visit);
                         index = generate_for_next(gf, index, &iteration);
                     }
                 }
@@ -1379,7 +1410,7 @@ impl<'a> Design<'a> {
                         } else {
                             Self::child_path(scope, name)
                         };
-                        Self::scoped_items(&arm.items, &nested, params, visit);
+                        Self::scoped_items(&arm.items, &nested, params, false, visit);
                     }
                 }
                 _ => visit(item, scope, params),
@@ -1392,7 +1423,6 @@ impl<'a> Design<'a> {
         connections: &[ParamConnection],
         outer: &UpfParams,
     ) -> UpfParams {
-        use crate::elaborate::const_eval_i64_with_params as fold;
         let mut params = UpfParams::default();
         let mut ordered = 0;
         let body = m.items.iter().filter_map(|item| {
@@ -1402,7 +1432,7 @@ impl<'a> Design<'a> {
             }
         });
         for decl in m.params.iter().chain(body) {
-            if let ParameterKind::Data { assignments, .. } = &decl.kind {
+            if let ParameterKind::Data { data_type, assignments } = &decl.kind {
                 for assignment in assignments {
                     let name = &assignment.name.name;
                     let actual = if decl.local {
@@ -1427,14 +1457,14 @@ impl<'a> Design<'a> {
                         actual
                     };
                     let resolved = match actual {
-                        Some(actual) => fold(actual, Some(outer)),
+                        Some(actual) => upf_parameter_value(data_type, actual, outer, &params),
                         None => assignment
                             .init
                             .as_ref()
-                            .and_then(|init| fold(init, Some(&params))),
+                            .and_then(|init| upf_parameter_value(data_type, init, &params, &params)),
                     };
                     if let Some(value) = resolved {
-                        params.insert(name.clone(), signed_value(value, 64));
+                        params.insert(name.clone(), value);
                     }
                 }
             } else if let ParameterKind::Type { assignments } = &decl.kind
@@ -1453,7 +1483,7 @@ impl<'a> Design<'a> {
         target: &str,
     ) -> Option<UpfInstance<'a>> {
         let mut found = None;
-        Self::scoped_items(&top.items, "", params, &mut |item, scope, params| {
+        Self::scoped_items(&top.items, "", params, true, &mut |item, scope, params| {
             if found.is_some() {
                 return;
             }
@@ -1564,7 +1594,7 @@ impl<'a> Design<'a> {
             return None;
         }
         let mut found = None;
-        Self::scoped_items(&top.items, "", params, &mut |item, scope, params| {
+        Self::scoped_items(&top.items, "", params, true, &mut |item, scope, params| {
             if found.is_some() {
                 return;
             }
@@ -1725,7 +1755,7 @@ impl<'a> Design<'a> {
             return self.isolation_targets(module, actual, &Self::child_path(owner_path, actual));
         };
         let mut local = None;
-        Self::scoped_items(&module.items, "", params, &mut |item, scope, _| {
+        Self::scoped_items(&module.items, "", params, true, &mut |item, scope, _| {
             if scope.is_empty()
                 || !(instance_scope == scope
                     || instance_scope
@@ -1819,7 +1849,7 @@ impl<'a> Design<'a> {
                 }
             }
         }
-        Self::scoped_items(&m.items, "", params, &mut |it, scope, params| {
+        Self::scoped_items(&m.items, "", params, true, &mut |it, scope, params| {
             match it {
                 ModuleItem::NetDeclaration(nd) => {
                     for d in &nd.declarators {

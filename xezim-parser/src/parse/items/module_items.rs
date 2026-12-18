@@ -1730,10 +1730,13 @@ impl<'a> Parser<'a> {
     /// without assume statements (an empty assume set) never draws again.
     fn randomize_free_variables(d: &mut crate::ast::decl::DataDeclaration) {
         use crate::ast::types::DataType;
-        if !matches!(
-            d.data_type,
-            DataType::IntegerVector { .. } | DataType::IntegerAtom { .. }
-        ) {
+        let integral_or_named = matches!(
+            &d.data_type,
+            DataType::IntegerVector { .. }
+                | DataType::IntegerAtom { .. }
+                | DataType::TypeReference { .. }
+        ) || matches!(&d.data_type, DataType::Struct(su) if su.packed);
+        if !integral_or_named {
             return;
         }
         for v in d.declarators.iter_mut() {

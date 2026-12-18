@@ -433,7 +433,8 @@ pub use value::Value;
 ///         v0x97: resistive MOS pull strength and generated UPF targets.
 ///         v0x98: stage strength-marked concatenation drivers once.
 ///         v0x99: preserve elaborated port shapes, driver stages, type scopes, and delays.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x99";
+///         v0x9a: retain nested bit-concatenation widths and randomize typed checker variables.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9a";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
