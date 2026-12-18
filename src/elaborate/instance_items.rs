@@ -723,7 +723,7 @@ pub(super) fn inline_instantiation_items(
                 // connection list) that declares a default value is driven by
                 // that default. Its sub-scope constant is substituted for the
                 // port name throughout the inlined body.
-                let mut port_defaults: Vec<(String, Expression, bool)> = Vec::new();
+                let mut port_defaults: Vec<(String, Expression, bool, Vec<UnpackedDimension>)> = Vec::new();
                 if let PortList::Ansi(ports) = sub_mod.ports() {
                     // §22.9: if this module was declared inside an active
                     // `unconnected_drive region, its unconnected INPUT ports
@@ -749,7 +749,12 @@ pub(super) fn inline_instantiation_items(
                                 .data_type
                                 .as_ref()
                                 .is_some_and(|dt| is_type_string_resolved(dt, &elab.typedef_types));
-                            port_defaults.push((name.clone(), def.as_ref().clone(), is_string));
+                            port_defaults.push((
+                                name.clone(),
+                                def.as_ref().clone(),
+                                is_string,
+                                port.dimensions.clone(),
+                            ));
                         } else if let Some(pull1) = pulled {
                             let lit = Expression::new(
                                 ExprKind::Number(NumberLiteral::UnbasedUnsized(if pull1 {
@@ -2655,7 +2660,16 @@ pub(super) fn inline_instantiation_items(
                 // parameter `F`, per instance). The port map holds PARENT-scope
                 // actuals, so a default that names anything is folded to its
                 // value here; a literal default is kept as written.
-                for (name, def, is_string) in port_defaults {
+                for (name, def, is_string, dims) in port_defaults {
+                    // §23.2.2.4, §10.9.1: an UNPACKED default (an assignment
+                    // pattern, or an unpacked-array parameter) is folded in
+                    // the child's scope to a pattern of literal elements.
+                    if let Some(pattern) =
+                        unpacked_port_default(&def, &dims, &sub_local_params, elab, &inst_prefix)
+                    {
+                        port_map.insert(name, pattern);
+                        continue;
+                    }
                     let child_const = is_const_expr(&def, &sub_local_params);
                     if !child_const && !is_const_expr(&def, &elab.parameters) {
                         return Err(format!(
@@ -8322,4 +8336,114 @@ fn own_class_decl_type(
     let scoped = module_class_scope::class(cd, inst_prefix, &HashMap::default());
     let cls = elaborate_class_with_params(&scoped, Some(&elab.parameters));
     specialized_decl_type_of_class(dt, &link.name.name, &cls, elab, scope)
+}
+
+/// §23.2.2.4, §10.9.1, §6.20.2: an unconnected unpacked input port's default
+/// as a pattern of literal elements, evaluated in the CHILD's scope: an
+/// assignment pattern whose items (and replication counts) are constant
+/// expressions, or the name of the child's one-dimensional unpacked-array
+/// parameter. The port map holds parent-scope actuals, so the child's
+/// parameters are folded here; a `'{N{v}}` replication is expanded to its N
+/// items. `None` for any other default (scalar defaults keep their path).
+fn unpacked_port_default(
+    def: &Expression,
+    dims: &[UnpackedDimension],
+    params: &HashMap<String, Value>,
+    elab: &ElaboratedModule,
+    inst_prefix: &str,
+) -> Option<Expression> {
+    let mut d = def;
+    while let ExprKind::Paren(inner) = &d.kind {
+        d = inner;
+    }
+    let fold = |e: &Expression| -> Option<Expression> {
+        if matches!(e.kind, ExprKind::StringLiteral(_)) {
+            return Some(e.clone());
+        }
+        if !is_const_expr(e, params) {
+            return None;
+        }
+        const_value_literal(&eval_const_expr_val(e, params), e.span)
+    };
+    match &d.kind {
+        ExprKind::AssignmentPattern(items) => {
+            let mut out = Vec::new();
+            for it in items {
+                match it {
+                    AssignmentPatternItem::Ordered(e) => match &e.kind {
+                        // A bare replication item is the §10.9.1 multiplier.
+                        ExprKind::Replication { count, exprs } => {
+                            if !is_const_expr(count, params) {
+                                return None;
+                            }
+                            let n = eval_const_expr_val(count, params).to_u64()?;
+                            if n > 1 << 20 {
+                                return None;
+                            }
+                            let folded: Vec<Expression> =
+                                exprs.iter().map(&fold).collect::<Option<_>>()?;
+                            for _ in 0..n {
+                                for f in &folded {
+                                    out.push(AssignmentPatternItem::Ordered(f.clone()));
+                                }
+                            }
+                        }
+                        ExprKind::AssignmentPattern(_) => return None,
+                        _ => out.push(AssignmentPatternItem::Ordered(fold(e)?)),
+                    },
+                    // `'{default: v}` alone fills every element of a
+                    // one-dimensional port (§10.9.1).
+                    AssignmentPatternItem::Default(e) if items.len() == 1 => {
+                        let v = fold(e)?;
+                        let n = match dims {
+                            [UnpackedDimension::Expression { expr, .. }] => {
+                                if !is_const_expr(expr, params) {
+                                    return None;
+                                }
+                                eval_const_expr_val(expr, params).to_u64()?
+                            }
+                            [UnpackedDimension::Range { left, right, .. }] => {
+                                if !is_const_expr(left, params) || !is_const_expr(right, params) {
+                                    return None;
+                                }
+                                let l = eval_const_expr_val(left, params).to_i64()?;
+                                let r = eval_const_expr_val(right, params).to_i64()?;
+                                l.abs_diff(r) + 1
+                            }
+                            _ => return None,
+                        };
+                        if n > 1 << 20 {
+                            return None;
+                        }
+                        for _ in 0..n {
+                            out.push(AssignmentPatternItem::Ordered(v.clone()));
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(Expression::new(ExprKind::AssignmentPattern(out), d.span))
+        }
+        ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() => {
+            let full = cat2(inst_prefix, &h.path[0].name.name);
+            let shape = elab.unpacked_decl_dims.get(&full)?;
+            let [(left, right)] = shape.as_slice() else {
+                return None;
+            };
+            let (left, right) = (*left, *right);
+            let step: i64 = if left <= right { 1 } else { -1 };
+            let mut out = Vec::new();
+            let mut i = left;
+            loop {
+                let v = elab.parameters.get(&format!("{full}[{i}]"))?;
+                out.push(AssignmentPatternItem::Ordered(const_value_literal(v, d.span)?));
+                if i == right {
+                    break;
+                }
+                i += step;
+            }
+            Some(Expression::new(ExprKind::AssignmentPattern(out), d.span))
+        }
+        _ => None,
+    }
 }
