@@ -879,7 +879,7 @@ fn resolve_const_integral_shape(
     fn expr_refs_class_param(e: &Expression, ec: &ElaboratedClass) -> bool {
         fn has_ident(e: &Expression, names: &HashSet<&str>) -> bool {
             match &e.kind {
-                ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+                ExprKind::Ident(bx_ident) if (&**bx_ident).root.is_none() && (&**bx_ident).path.len() == 1 => { let h = &**bx_ident; 
                     names.contains(h.path[0].name.name.as_str())
                 }
                 ExprKind::Binary { left, right, .. } => {
@@ -1091,11 +1091,11 @@ fn check_resolver_no_formal_mutation(
 ) -> Result<(), String> {
     fn lvalue_root_ident(e: &Expression) -> Option<&str> {
         match &e.kind {
-            ExprKind::Ident(h) if h.root.is_none() => h.path.first().map(|s| s.name.name.as_str()),
-            ExprKind::Index { expr, .. }
-            | ExprKind::RangeSelect { expr, .. }
-            | ExprKind::MemberAccess { expr, .. }
-            | ExprKind::Paren(expr) => lvalue_root_ident(expr),
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).root.is_none() => { let h = &**bx_ident1; h.path.first().map(|s| s.name.name.as_str()) },
+            ExprKind::Index { expr, .. } => { lvalue_root_ident(expr) },
+            ExprKind::RangeSelect(bx_range_select) => { let expr = &bx_range_select.expr; lvalue_root_ident(expr) },
+            ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; lvalue_root_ident(expr) },
+            ExprKind::Paren(expr) => { lvalue_root_ident(expr) },
             _ => None,
         }
     }
@@ -1130,30 +1130,30 @@ fn check_resolver_no_formal_mutation(
                 }
                 walk_expr(operand, formal, nettype, resolver)?;
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args); 
                 let mutating_method = match &func.kind {
-                    ExprKind::MemberAccess { expr, member }
-                        if lvalue_root_ident(expr) == Some(formal)
+                    ExprKind::MemberAccess(bx_member_access1)
+                        if lvalue_root_ident(&bx_member_access1.expr) == Some(formal)
                             && matches!(
-                                member.name.as_str(),
+                                bx_member_access1.member.name.as_str(),
                                 "delete" | "push_back" | "push_front" | "pop_back" | "pop_front"
                                     | "insert" | "sort" | "rsort" | "reverse" | "shuffle"
                             ) =>
-                    {
+                    {let (_expr, _member) = (&bx_member_access1.expr, &bx_member_access1.member); 
                         true
                     }
-                    ExprKind::Ident(h)
-                        if h.root.is_none()
-                            && h.path.len() >= 2
-                            && h.path[0].name.name == formal
+                    ExprKind::Ident(bx_ident2)
+                        if (&**bx_ident2).root.is_none()
+                            && (&**bx_ident2).path.len() >= 2
+                            && (&**bx_ident2).path[0].name.name == formal
                             && matches!(
-                                h.path.last().map(|s| s.name.name.as_str()),
+                                (&**bx_ident2).path.last().map(|s| s.name.name.as_str()),
                                 Some(
                                     "delete" | "push_back" | "push_front" | "pop_back" | "pop_front"
                                         | "insert" | "sort" | "rsort" | "reverse" | "shuffle"
                                 )
                             ) =>
-                    {
+                    { let _h = &**bx_ident2; 
                         true
                     }
                     _ => false,
@@ -1179,16 +1179,17 @@ fn check_resolver_no_formal_mutation(
                 walk_expr(then_expr, formal, nettype, resolver)?;
                 walk_expr(else_expr, formal, nettype, resolver)?;
             }
-            ExprKind::Paren(x) | ExprKind::MemberAccess { expr: x, .. } => {
+            ExprKind::Paren(x) => {
                 walk_expr(x, formal, nettype, resolver)?;
-            }
+             },
+            ExprKind::MemberAccess(bx_member_access2) => {let x = &bx_member_access2.expr; 
+                walk_expr(x, formal, nettype, resolver)?;
+             }
             ExprKind::Index { expr, index } => {
                 walk_expr(expr, formal, nettype, resolver)?;
                 walk_expr(index, formal, nettype, resolver)?;
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&bx_range_select1.expr, &bx_range_select1.left, &bx_range_select1.right); 
                 walk_expr(expr, formal, nettype, resolver)?;
                 walk_expr(left, formal, nettype, resolver)?;
                 walk_expr(right, formal, nettype, resolver)?;
@@ -1206,7 +1207,7 @@ fn check_resolver_no_formal_mutation(
             ExprKind::TypedPattern { pattern, .. } => {
                 walk_expr(pattern, formal, nettype, resolver)?;
             }
-            ExprKind::SystemCall { args, .. } => {
+            ExprKind::SystemCall(bx_system_call) => {let args = &bx_system_call.args; 
                 for a in args {
                     walk_expr(a, formal, nettype, resolver)?;
                 }
@@ -1651,13 +1652,14 @@ pub fn untyped_param_is_signed(init: &Expression, params: &HashMap<String, Value
     match &init.kind {
         // An unsized decimal is signed, an unsized based literal (`'hFF`)
         // is not unless it carries `s` (§5.7.1) — the parser records both.
-        ExprKind::Number(NumberLiteral::Integer { signed, .. }) => *signed,
+        ExprKind::Number(bx_number)
+            if matches!(&**bx_number, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  signed, ..  } = &**bx_number else { unreachable!() }; *signed },
         ExprKind::Paren(inner) => s(inner),
-        ExprKind::StringLiteral(_)
-        | ExprKind::Concatenation(_)
-        | ExprKind::Replication { .. }
-        | ExprKind::RangeSelect { .. } => false,
-        ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+        ExprKind::StringLiteral(_) => false,
+            ExprKind::Concatenation(_) => false,
+            ExprKind::Replication(_bx_replication) => false,
+            ExprKind::RangeSelect(_bx_range_select2) => false,
+        ExprKind::Ident(bx_ident3) if (&**bx_ident3).root.is_none() && (&**bx_ident3).path.len() == 1 => { let h = &**bx_ident3; 
             if !h.path[0].selects.is_empty() {
                 return true;
             }
@@ -1666,12 +1668,12 @@ pub fn untyped_param_is_signed(init: &Expression, params: &HashMap<String, Value
                 .or_else(|| lookup(crate::sv_parser::strip_unit_scope_name(raw).unwrap_or(raw)))
                 .unwrap_or(true)
         }
-        ExprKind::MemberAccess { expr, member } => match &expr.kind {
-            ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+        ExprKind::MemberAccess(bx_member_access3) => { let (expr, member) = (&bx_member_access3.expr, &bx_member_access3.member); match &expr.kind {
+            ExprKind::Ident(bx_ident4) if (&**bx_ident4).root.is_none() && (&**bx_ident4).path.len() == 1 => { let h = &**bx_ident4; 
                 lookup(&format!("{}::{}", h.path[0].name.name, member.name)).unwrap_or(true)
             }
             _ => true,
-        },
+        } },
         ExprKind::Unary { op, operand } => match op {
             UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot => s(operand),
             UnaryOp::LogNot
@@ -1719,13 +1721,13 @@ pub fn untyped_param_is_signed(init: &Expression, params: &HashMap<String, Value
             else_expr,
             ..
         } => s(then_expr) && s(else_expr),
-        ExprKind::SystemCall { name, .. } if name == "$unsigned" => false,
+        ExprKind::SystemCall(bx_system_call1) if bx_system_call1.name == "$unsigned" => { let _name = &bx_system_call1.name; false },
         // §11.4.13: `inside` is an unsigned bit; §13.4.1: a call has its
         // function's return type, the same one `untyped_param_width` sizes by.
-        ExprKind::Inside { .. } => false,
-        ExprKind::Call { func, .. } => const_context::function_type_resolved(func, params)
+        ExprKind::Inside(_bx_inside) => { false },
+        ExprKind::Call(bx_call1) => { let func = &bx_call1.func; const_context::function_type_resolved(func, params)
             .filter(|t| t.integral)
-            .is_none_or(|t| t.signed),
+            .is_none_or(|t| t.signed) },
         _ => true,
     }
 }

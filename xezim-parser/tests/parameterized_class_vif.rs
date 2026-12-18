@@ -40,13 +40,14 @@ fn named_parameterized_class_vif_reproducer() {
     for (arg, (expected_name, expected_value)) in
         type_args.iter().zip([("WIDTH", "16"), ("LANES", "2")])
     {
-        let ExprKind::NamedArg { name, expr } = &arg.kind else {
+        let ExprKind::NamedArg(__d) = &arg.kind else {
             panic!("expected named parameter: {arg:?}");
         };
-        assert_eq!(name.name, expected_name);
-        let ExprKind::Number(NumberLiteral::Integer { value, .. }) =
-            &expr.as_ref().expect("parameter value").kind
-        else {
+        assert_eq!(__d.name.name, expected_name);
+        let ExprKind::Number(__b) = &__d.expr.as_ref().expect("parameter value").kind else {
+            panic!("expected integer parameter value: {arg:?}");
+        };
+        let NumberLiteral::Integer { value, .. } = &**__b else {
             panic!("expected integer parameter value: {arg:?}");
         };
         assert_eq!(value, expected_value);

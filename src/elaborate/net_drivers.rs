@@ -439,12 +439,8 @@ fn collect_lvalue_bits(
             out.push((name, bit));
             Some(())
         }
-        ExprKind::RangeSelect {
-            expr: base,
-            left,
-            right,
-            kind,
-        } => {
+        ExprKind::RangeSelect(bx_range_select) => {
+            let (base, left, right, kind) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right, &bx_range_select.kind);
             let l = const_eval_i64_with_params(left, Some(&elab.parameters))?;
             let r = const_eval_i64_with_params(right, Some(&elab.parameters))?;
             let (lo, hi) = match kind {
@@ -891,15 +887,17 @@ fn gate_tristate_parts(ca: &ContinuousAssignment) -> Option<(&Expression, &Expre
             condition,
             then_expr,
             else_expr,
-        } if matches!(
-            else_expr.kind,
-            ExprKind::Number(NumberLiteral::UnbasedUnsized('z'))
-        ) =>
+        } if is_unbased_z(else_expr) =>
         {
             Some((condition, then_expr))
         }
         _ => None,
     }
+}
+
+/// True if `e` is the unbased unsized `'z` literal.
+fn is_unbased_z(e: &Expression) -> bool {
+    matches!(&e.kind, ExprKind::Number(n) if matches!(&**n, NumberLiteral::UnbasedUnsized('z')))
 }
 
 /// §28.14: a resistive MOS switch is a tristate gate whose value is driven
@@ -912,13 +910,16 @@ fn pulled_tristate_gate(ca: &ContinuousAssignment) -> bool {
         return false;
     }
     match &f.rhs.kind {
-        ExprKind::SystemCall { name, args } if name == "$__pull" => args.first().is_some_and(|v| {
-            matches!(
-                &v.kind,
-                ExprKind::Conditional { else_expr, .. }
-                    if matches!(else_expr.kind, ExprKind::Number(NumberLiteral::UnbasedUnsized('z')))
-            )
-        }),
+        ExprKind::SystemCall(bx_system_call) => {
+            let (name, args) = (&bx_system_call.name, &bx_system_call.args);
+            name == "$__pull"
+                && args.first().is_some_and(|v| {
+                    matches!(
+                        &v.kind,
+                        ExprKind::Conditional { else_expr, .. } if is_unbased_z(else_expr)
+                    )
+                })
+        }
         _ => false,
     }
 }
@@ -926,13 +927,13 @@ fn pulled_tristate_gate(ca: &ContinuousAssignment) -> bool {
 /// A `k`-bit all-z literal.
 fn make_z_fill(k: u32, span: Span) -> Expression {
     Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: Some(k),
             signed: false,
             base: NumberBase::Binary,
             value: "z".repeat(k as usize),
             cached_val: crate::ast::cache::LiteralCache::new(None),
-        }),
+        })),
         span,
     )
 }
@@ -968,12 +969,8 @@ pub(super) fn cont_assign_net_span(
             let i = const_eval_i64_with_params(index, Some(&elab.parameters))?;
             (expr, i, i)
         }
-        ExprKind::RangeSelect {
-            expr,
-            kind,
-            left,
-            right,
-        } => {
+        ExprKind::RangeSelect(bx_range_select1) => {
+            let (expr, kind, left, right) = (&bx_range_select1.expr, &bx_range_select1.kind, &bx_range_select1.left, &bx_range_select1.right);
             let a = const_eval_i64_with_params(left, Some(&elab.parameters))?;
             let b = const_eval_i64_with_params(right, Some(&elab.parameters))?;
             match kind {
@@ -1039,7 +1036,10 @@ fn packed_member_net_span(
                 .join(".");
             (base, member)
         }
-        ExprKind::MemberAccess { expr, member } => (ident_flat_name(expr)?, member.name.clone()),
+        ExprKind::MemberAccess(bx_member_access) => {
+            let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
+            (ident_flat_name(expr)?, member.name.clone())
+        }
         _ => return None,
     };
     // The base must be a WHOLE net: a further select addresses a part of
@@ -1239,8 +1239,8 @@ fn widen_overlapping_select_drivers(elab: &mut ElaboratedModule, include: impl F
     let ca_has_strength = |ca: &ContinuousAssignment| {
         matches!(
             &ca.rhs_expr().kind,
-            ExprKind::SystemCall { name, .. }
-                if matches!(name.as_str(), "$__supply" | "$__drive" | "$__pull" | "$__weak")
+            ExprKind::SystemCall(bx_system_call1)
+                if matches!(bx_system_call1.name.as_str(), "$__supply" | "$__drive" | "$__pull" | "$__weak")
         )
     };
     let strength_driver_nets: HashSet<String> = elab
@@ -1348,12 +1348,13 @@ fn widen_overlapping_select_drivers(elab: &mut ElaboratedModule, include: impl F
         // `$__pull`) stays outermost so the fold still sees the driver's
         // strength; only its value is widened.
         let (marker, rhs) = match rhs.kind {
-            ExprKind::SystemCall { name, mut args }
+            ExprKind::SystemCall(bx_system_call2)
                 if matches!(
-                    name.as_str(),
+                    bx_system_call2.name.as_str(),
                     "$__supply" | "$__drive" | "$__pull" | "$__weak"
-                ) && !args.is_empty() =>
+                ) && !bx_system_call2.args.is_empty() =>
             {
+                let SystemCallData { name, mut args } = *bx_system_call2;
                 let inner = args.remove(0);
                 (Some((name, args)), inner)
             }
@@ -1761,8 +1762,8 @@ use selected_port_drivers::project_selected_port_drivers;
 fn has_strength_marker(e: &Expression) -> bool {
     matches!(
         &e.kind,
-        ExprKind::SystemCall { name, .. }
-            if matches!(name.as_str(), "$__supply" | "$__drive" | "$__pull" | "$__weak")
+        ExprKind::SystemCall(bx_system_call3)
+            if matches!(bx_system_call3.name.as_str(), "$__supply" | "$__drive" | "$__pull" | "$__weak")
     )
 }
 
@@ -1805,8 +1806,10 @@ fn split_net_concat_drivers(elab: &mut ElaboratedModule) {
             }
         }
         let strength = match &f.rhs.kind {
-            ExprKind::SystemCall { name, args } if has_strength_marker(&f.rhs) => {
-                args.split_first().map(|(inner, rest)| (name, inner, rest))
+            ExprKind::SystemCall(bx_system_call4) if has_strength_marker(&f.rhs) => {
+                bx_system_call4.args
+                    .split_first()
+                    .map(|(inner, rest)| (&bx_system_call4.name, inner, rest))
             }
             _ => None,
         };
@@ -1846,12 +1849,12 @@ fn split_net_concat_drivers(elab: &mut ElaboratedModule) {
             let upper = offset - 1;
             offset -= width;
             let rhs = Expression::new(
-                ExprKind::RangeSelect {
+                ExprKind::RangeSelect(Box::new(crate::ast::expr::RangeSelectData {
                     expr: Box::new(staged.clone()),
                     left: Box::new(make_udp_int_expr(i64::from(upper))),
                     right: Box::new(make_udp_int_expr(i64::from(offset))),
                     kind: crate::ast::expr::RangeKind::Constant,
-                },
+                })),
                 part.span,
             );
             // Each leaf retains its explicit strength. Place the RHS and its
@@ -2025,10 +2028,10 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
     // The strength level a driver's marker gives it: 0 supply, 1 strong
     // (unmarked), 2 pull, 3 weak.
     let marker_level = |e: &Expression| match &e.kind {
-        ExprKind::SystemCall { name, .. } if name == "$__supply" => Some(0u8),
-        ExprKind::SystemCall { name, .. } if name == "$__drive" => Some(1),
-        ExprKind::SystemCall { name, .. } if name == "$__pull" => Some(2),
-        ExprKind::SystemCall { name, .. } if name == "$__weak" => Some(3),
+        ExprKind::SystemCall(bx_system_call5) if bx_system_call5.name == "$__supply" => Some(0u8),
+        ExprKind::SystemCall(bx_system_call6) if bx_system_call6.name == "$__drive" => Some(1),
+        ExprKind::SystemCall(bx_system_call7) if bx_system_call7.name == "$__pull" => Some(2),
+        ExprKind::SystemCall(bx_system_call8) if bx_system_call8.name == "$__weak" => Some(3),
         _ => None,
     };
     // §28.12: a driver with a strength inside an instance joins the roster
@@ -2095,14 +2098,15 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
                     s1: 6,
                 },
             ));
-        } else if let ExprKind::SystemCall { name, args } = &f.rhs.kind
+        } else if let ExprKind::SystemCall(bx_system_call9) = &f.rhs.kind
             && matches!(
-                name.as_str(),
+                bx_system_call9.name.as_str(),
                 "$__supply" | "$__drive" | "$__pull" | "$__weak"
             )
             && let (Some(v), Some(code)) = (
-                args.first(),
-                args.get(1)
+                bx_system_call9.args.first(),
+                bx_system_call9.args
+                    .get(1)
                     .and_then(|c| const_eval_i64_with_params(c, None)),
             )
         {
@@ -2170,7 +2174,8 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
     // unmarked one is strong.
     let marker_code = |e: &Expression| -> Option<u8> {
         match &e.kind {
-            ExprKind::SystemCall { args, .. } if marker_level(e).is_some() => args
+            ExprKind::SystemCall(bx_system_call10) if marker_level(e).is_some() => bx_system_call10
+                .args
                 .get(1)
                 .and_then(|c| const_eval_i64_with_params(c, None))
                 .map(|c| c as u8),
@@ -2448,14 +2453,15 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
             // A strength marker stays on the folded driver (its level and
             // §28.12 pair); the delayed driver net carries the bare value.
             let marked = match &ca_full.rhs.kind {
-                ExprKind::SystemCall { name: m, args } if marker_level(&ca_full.rhs).is_some() => {
-                    delayed_full.rhs = args
+                ExprKind::SystemCall(bx_system_call11) if marker_level(&ca_full.rhs).is_some() => {
+                    delayed_full.rhs = bx_system_call11
+                        .args
                         .first()
                         .cloned()
                         .unwrap_or_else(|| make_z_expr(ca_full.rhs.span));
                     let mut margs = vec![Expression::new(rhs.kind.clone(), ca_full.rhs.span)];
-                    margs.extend(args.iter().skip(1).cloned());
-                    Some(make_syscall(m, margs, ca_full.rhs.span))
+                    margs.extend(bx_system_call11.args.iter().skip(1).cloned());
+                    Some(make_syscall(&bx_system_call11.name, margs, ca_full.rhs.span))
                 }
                 _ => None,
             };
@@ -2494,9 +2500,7 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
         let marked = marker_level(&ca_full.rhs);
         let code = marker_code(&ca_full.rhs).unwrap_or(6 * 8 + 6);
         let drive = match &ca_full.rhs.kind {
-            ExprKind::SystemCall { args, .. } if marked.is_some() => {
-                args.first().unwrap_or(&ca_full.rhs)
-            }
+            ExprKind::SystemCall(bx_system_call12) if marked.is_some() => bx_system_call12.args.first().unwrap_or(&ca_full.rhs),
             _ => &ca_full.rhs,
         };
         let net_kind = elab.resolved_net_kinds.get(&name);
@@ -2507,10 +2511,7 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
                     then_expr: data,
                     else_expr,
                 } = &drive.kind
-                && matches!(
-                    else_expr.kind,
-                    ExprKind::Number(NumberLiteral::UnbasedUnsized('z'))
-                )
+                && is_unbased_z(else_expr)
             {
                 slot.tri.push((ctl.as_ref().clone(), data.as_ref().clone()));
                 let e = strength.entry(name.clone()).or_default();
@@ -2527,8 +2528,8 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
         // Unwrap a strength marker into the raw value for its level's chain.
         let level = marked.unwrap_or(1);
         let rhs = if marked.is_some() {
-            if let ExprKind::SystemCall { args, .. } = ca_full.rhs.kind {
-                args.into_iter().next().unwrap_or_else(|| make_z_expr(span))
+            if let ExprKind::SystemCall(bx_system_call13) = ca_full.rhs.kind {
+                bx_system_call13.args.into_iter().next().unwrap_or_else(|| make_z_expr(span))
             } else {
                 make_z_expr(span)
             }
@@ -2576,10 +2577,10 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
                 span,
             ),
             Some(mut acc) => {
-                if let ExprKind::SystemCall { name, args } = &mut acc.kind
-                    && name == fold_op
+                if let ExprKind::SystemCall(bx_system_call14) = &mut acc.kind
+                    && bx_system_call14.name == fold_op
                 {
-                    args.push(rhs);
+                    bx_system_call14.args.push(rhs);
                     acc
                 } else {
                     make_syscall(fold_op, vec![acc, rhs], span)
@@ -2949,14 +2950,16 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
 
         let ctl = sw.ctl.unwrap_or_else(|| {
             Expression::new(
-                ExprKind::Number(crate::ast::expr::NumberLiteral::UnbasedUnsized('1')),
+                ExprKind::Number(Box::new(
+                    crate::ast::expr::NumberLiteral::UnbasedUnsized('1'),
+                )),
                 span,
             )
         });
         let active = Expression::new(
-            ExprKind::Number(crate::ast::expr::NumberLiteral::UnbasedUnsized(
+            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::UnbasedUnsized(
                 if sw.active_high { '1' } else { '0' },
-            )),
+            ))),
             span,
         );
         let rhs_a = make_syscall(
@@ -3014,7 +3017,9 @@ mod tran_switch_dsu_tests {
         elab.continuous_assigns.push(ContinuousAssignment::plain_scoped(
             make_ident_expr("n0"),
             Expression::new(
-                ExprKind::Number(crate::ast::expr::NumberLiteral::UnbasedUnsized('1')),
+                ExprKind::Number(Box::new(
+                    crate::ast::expr::NumberLiteral::UnbasedUnsized('1'),
+                )),
                 span,
             ),
             false,
@@ -3030,7 +3035,7 @@ mod tran_switch_dsu_tests {
         resolve_bidirectional_switches(&mut elab);
         assert_eq!(elab.continuous_assigns.len(), 8);
         let has_tranif = elab.continuous_assigns.iter().any(|ca| {
-            matches!(&ca.rhs_expr().kind, ExprKind::SystemCall { name, .. } if name == "$__tranif")
+            matches!(&ca.rhs_expr().kind, ExprKind::SystemCall(bx_system_call15) if bx_system_call15.name == "$__tranif")
         });
         assert!(!has_tranif, "pure unconditional tran chain should collapse via DSU");
 
@@ -3057,7 +3062,7 @@ mod tran_switch_dsu_tests {
             .continuous_assigns
             .iter()
             .filter(|ca| {
-                matches!(&ca.rhs_expr().kind, ExprKind::SystemCall { name, .. } if name == "$__tranif")
+                matches!(&ca.rhs_expr().kind, ExprKind::SystemCall(bx_system_call16) if bx_system_call16.name == "$__tranif")
             })
             .count();
         assert!(tranif_count >= 2, "conditional island must keep $__tranif");

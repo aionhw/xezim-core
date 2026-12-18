@@ -9,6 +9,7 @@ pub fn elaborate_module_with_defs(
     seed_ooc_constraints: &[(String, String, Vec<crate::ast::decl::ConstraintItem>)],
 ) -> Result<ElaboratedModule, String> {
     PACKED_WIDTH_ERROR.with(|slot| slot.take());
+    clear_class_const_error();
     let _design_ast_blob_guard = DesignAstBlobGuard::enter();
     let _oom_trace = crate::oom_trace::session();
     let _oom_definition = crate::oom_trace::definition(module, "elaborate module", module.name());
@@ -84,7 +85,7 @@ pub fn elaborate_module_with_defs(
         // parameter "resolved to -6" and five 7-bit fields clamping to 1 bit,
         // narrowing a struct port's testbench side by exactly 30 bits while
         // the DUT side (healed by the child fixpoint) stayed correct.
-        hoist_package_params(defs, &mut elab);
+        hoist_package_params(defs, &mut elab)?;
         // §8.23: class constants next, so a `cls::N` dimension sizes before
         // any class or module declaration is elaborated.
         hoist_class_consts(defs, &mut elab);
@@ -124,7 +125,7 @@ pub fn elaborate_module_with_defs(
                     if matches!(data_type, DataType::TypeReference { .. } | DataType::Struct(_))
                     && assignments.iter().any(|a| !a.dimensions.is_empty())))))
         }) {
-            hoist_package_params(defs, &mut elab);
+            hoist_package_params(defs, &mut elab)?;
         }
         for def in defs.values() {
             match def {
@@ -274,7 +275,7 @@ pub fn elaborate_module_with_defs(
         // (`localparam cache_type_t T = config_pkg::WT`) folded to 0 — and a
         // struct parameter built from it (CVA6's `DCacheType`) picked the
         // wrong generate branch. Then the struct parameters themselves.
-        hoist_package_params(defs, &mut elab);
+        hoist_package_params(defs, &mut elab)?;
         hoist_package_struct_params(defs, &mut elab);
         // §6.19, §26.3: a `$unit` enum member initialized from a package
         // parameter that this hoist has just settled (`A = p::K`, with
@@ -521,6 +522,18 @@ pub fn elaborate_module_with_defs(
                     &elab.typedef_types,
                 );
                 let ov = param_overrides.get(&assign.name.name).cloned();
+                // §6.20.1 (issue #2029 #1): a tagged-union initializer for a
+                // data parameter is not a constant — the reference rejects it
+                // (`localparam u_t P = tagged V 3;`). Reject instead of
+                // folding the `tagged` constructor to 0.
+                if let Some(init) = &assign.init
+                    && param_init_is_tagged_value(init)
+                {
+                    return Err(format!(
+                        "Parameter value must be constant: parameter '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+                        assign.name.name
+                    ));
+                }
                 let res = resolve_param_decl_value(
                     &mut elab,
                     data_type,
@@ -550,7 +563,7 @@ pub fn elaborate_module_with_defs(
                     && param_overrides.get(&assign.name.name).is_none()
                 {
                     if let Some(init) = &assign.init {
-                        if let ExprKind::Number(NumberLiteral::UnbasedUnsized(c)) = &init.kind {
+                        if let ExprKind::Number(bx_number) = &init.kind && matches!(&**bx_number, NumberLiteral::UnbasedUnsized(_c)) { let NumberLiteral::UnbasedUnsized(c) = &**bx_number else { unreachable!() }; 
                             // §6.20.2 self-determined: 1-bit, unsigned, plain.
                             val = Value::fill_of(*c);
                             val.is_fill = false;
@@ -882,6 +895,17 @@ pub fn elaborate_module_with_defs(
                             DataType::Implicit { dimensions, .. } if dimensions.is_empty()
                         );
                         for assign in assignments {
+                            // §6.20 (issue #2029 #1): reject a package data
+                            // parameter initialized with a tagged-union value,
+                            // which is not a legal constant.
+                            if let Some(init) = &assign.init
+                                && param_init_is_tagged_value(init)
+                            {
+                                return Err(format!(
+                                    "Parameter value must be constant: parameter '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+                                    assign.name.name
+                                ));
+                            }
                             if register_visible_array_param(
                                 &mut elab,
                                 &p.name.name,
@@ -3527,15 +3551,13 @@ pub fn elaborate_module_with_defs(
                                         ExprKind::Index {
                                             expr: Box::new(make_ident_expr(&decl.name.name)),
                                             index: Box::new(Expression::new(
-                                                ExprKind::Number(
-                                                    crate::ast::expr::NumberLiteral::Integer {
+                                                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                                         size: None,
                                                         signed: false,
                                                         base: crate::ast::expr::NumberBase::Decimal,
                                                         value: idx_i.to_string(),
                                                         cached_val: crate::ast::cache::LiteralCache::new(None),
-                                                    },
-                                                ),
+                                                    })),
                                                 Span::dummy(),
                                             )),
                                         },
@@ -4446,6 +4468,18 @@ pub fn elaborate_module_with_defs(
                         // registry (package `let`s imported under bare names so
                         // far) before resolving this parameter's value.
                         crate::elaborate::set_let_fallback(&elab.lets);
+                        // §6.20 (issue #2029 #1): a body localparam/parameter
+                        // initialized with a tagged-union value is not a legal
+                        // constant; the reference rejects it. Reject rather
+                        // than folding the `tagged` constructor to 0.
+                        if let Some(init) = &assign.init
+                            && param_init_is_tagged_value(init)
+                        {
+                            return Err(format!(
+                                "Parameter value must be constant: localparam '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+                                assign.name.name
+                            ));
+                        }
                         let res = resolve_param_decl_value(
                             &mut elab,
                             data_type,
@@ -4481,9 +4515,9 @@ pub fn elaborate_module_with_defs(
                             && !elab.parameters.contains_key(&assign.name.name)
                         {
                             if let Some(init) = &assign.init {
-                                if let ExprKind::Number(NumberLiteral::UnbasedUnsized(c)) =
-                                    &init.kind
-                                {
+                                if let ExprKind::Number(bx_number1) =
+                                    &init.kind && matches!(&**bx_number1, NumberLiteral::UnbasedUnsized(_c))
+                                { let NumberLiteral::UnbasedUnsized(c) = &**bx_number1 else { unreachable!() }; 
                                     val = Value::fill_of(*c);
                                     val.is_fill = false; // materialize at 1 bit
                                     // The registered signal must match, or a
@@ -4863,7 +4897,7 @@ pub fn elaborate_module_with_defs(
                     // §10.3.1 / §21.2.1.5: record the drive strength pair on
                     // the target net so `%v` can report it (e.g. "Pu0").
                     if let Some(s) = &ca.strength {
-                        if let ExprKind::Ident(h) = &lhs.kind {
+                        if let ExprKind::Ident(bx_ident) = &lhs.kind { let h = &**bx_ident; 
                             if h.path.len() == 1 {
                                 let mut s1 = String::new();
                                 let mut s0 = String::new();
@@ -5682,6 +5716,7 @@ pub fn elaborate_module_with_defs(
     });
 
     check_packed_widths()?;
+    check_class_const_error()?;
     Ok(elab)
 }
 
@@ -5707,7 +5742,7 @@ fn init_refers_to_deferred_pkg_let(
             return;
         }
         match &e.kind {
-            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 && (&**bx_ident1).path[0].selects.is_empty() => { let h = &**bx_ident1; 
                 let bare = h.path[0].name.name.as_str();
                 if !params.contains_key(bare)
                     && lets.keys().any(|k| {
@@ -5821,13 +5856,13 @@ fn real_cast_expr(e: Expression) -> Expression {
         span,
     };
     Expression::new(
-        ExprKind::SystemCall {
+        ExprKind::SystemCall(Box::new(SystemCallData {
             name: "$__xz_type_cast".to_string(),
             args: vec![
                 Expression::new(ExprKind::TypeLiteral(Box::new(real)), span),
                 e,
             ],
-        },
+        })),
         span,
     )
 }
@@ -5843,7 +5878,7 @@ fn names_any(e: &Expression) -> bool {
             then_expr,
             else_expr,
         } => names_any(condition) || names_any(then_expr) || names_any(else_expr),
-        ExprKind::SystemCall { args, .. } => args.iter().any(names_any),
+        ExprKind::SystemCall(bx_system_call) => { let args = &bx_system_call.args; args.iter().any(names_any) },
         _ => true,
     }
 }

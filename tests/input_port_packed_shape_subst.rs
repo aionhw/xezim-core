@@ -71,7 +71,8 @@ fn base(e: &Expression) -> String {
             .map(|s| s.name.name.as_str())
             .collect::<Vec<_>>()
             .join("."),
-        ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => base(expr),
+        ExprKind::Index { expr, .. } => base(expr),
+        ExprKind::RangeSelect(__b12) => base(&__b12.expr),
         _ => String::new(),
     }
 }

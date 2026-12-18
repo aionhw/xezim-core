@@ -5,18 +5,18 @@ use super::*;
 /// width. Used as the implicit weak driver of a tri0/tri1 net (§6.6.3).
 pub(super) fn make_fill_expr(one: bool, span: Span) -> Expression {
     Expression::new(
-        ExprKind::Number(crate::ast::expr::NumberLiteral::UnbasedUnsized(if one {
+        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::UnbasedUnsized(if one {
             '1'
         } else {
             '0'
-        })),
+        }))),
         span,
     )
 }
 
 pub(super) fn make_z_expr(span: Span) -> Expression {
     Expression::new(
-        ExprKind::Number(crate::ast::expr::NumberLiteral::UnbasedUnsized('z')),
+        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::UnbasedUnsized('z'))),
         span,
     )
 }
@@ -48,7 +48,7 @@ pub(super) fn gate_inst_to_assign_pairs(gi: &GateInstantiation) -> Vec<(Expressi
                         '0'
                     };
                     let lit = Expression::new(
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::UnbasedUnsized(v)),
+                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::UnbasedUnsized(v))),
                         net.span,
                     );
                     // §28.4: pullup/pulldown are WEAK (pull strength). Tag the
@@ -355,14 +355,14 @@ pub(super) fn rewrite_module_item_subst(
 /// (`top.inst.net`), so fold both shapes.
 pub(super) fn ident_flat_name(e: &Expression) -> Option<String> {
     match &e.kind {
-        ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => Some(
+        ExprKind::Ident(bx_ident) if (&**bx_ident).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident; Some(
             h.path
                 .iter()
                 .map(|s| s.name.name.as_str())
                 .collect::<Vec<_>>()
                 .join("."),
-        ),
-        ExprKind::MemberAccess { expr, member } => {
+        ) },
+        ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
             Some(format!("{}.{}", ident_flat_name(expr)?, member.name))
         }
         _ => None,
@@ -467,10 +467,10 @@ fn strength_is_weak(s: &str) -> bool {
 
 pub(super) fn make_syscall(name: &str, args: Vec<Expression>, span: Span) -> Expression {
     Expression::new(
-        ExprKind::SystemCall {
+        ExprKind::SystemCall(Box::new(SystemCallData {
             name: name.to_string(),
             args,
-        },
+        })),
         span,
     )
 }
@@ -554,7 +554,7 @@ pub(super) fn lower_udp_instances(
                         left,
                         right,
                     } => match &right.kind {
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::Real(s)) => {
+                        ExprKind::Number(bx_number) if matches!(&**bx_number, crate::ast::expr::NumberLiteral::Real(_s))  => { let crate::ast::expr::NumberLiteral::Real(s) = &**bx_number else { unreachable!() }; 
                             (left.as_ref(), *s)
                         }
                         _ => (e, 1.0),
@@ -632,7 +632,7 @@ pub(super) fn lower_udp_instances(
             // (instance arrays excluded: their terminals are vectors that get
             // bit-selected per element — a 1-bit implicit net would be wrong)
             for t in &terms {
-                if let ExprKind::Ident(h) = &t.kind {
+                if let ExprKind::Ident(bx_ident1) = &t.kind { let h = &**bx_ident1; 
                     if h.path.iter().all(|seg| seg.selects.is_empty()) {
                         let name = h
                             .path
@@ -746,13 +746,13 @@ pub(super) fn make_udp_int_expr(v: i64) -> Expression {
     // A leading minus belongs to a unary expression, never to a numeric
     // token (§5.7.1). Preserve it when synthesizing negative unpacked indices.
     let number = Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: (v < 0).then_some(64),
             signed: true,
             base: NumberBase::Decimal,
             value: v.unsigned_abs().to_string(),
             cached_val: crate::ast::cache::LiteralCache::new(None),
-        }),
+        })),
         Span::dummy(),
     );
     if v < 0 {

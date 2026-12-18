@@ -351,9 +351,9 @@ fn const_fn_packed_slot(name: &str, width: u32, idx: u64) -> Option<(u32, u32)> 
 /// with a select along the way.
 fn const_fn_member_target(target: &Expression) -> Option<(String, String)> {
     match &target.kind {
-        ExprKind::Ident(h)
-            if h.path.len() >= 2 && h.path.iter().all(|s| s.selects.is_empty()) =>
-        {
+        ExprKind::Ident(bx_ident)
+            if (&**bx_ident).path.len() >= 2 && (&**bx_ident).path.iter().all(|s| s.selects.is_empty()) =>
+        { let h = &**bx_ident; 
             let field = h.path[1..]
                 .iter()
                 .map(|s| s.name.name.as_str())
@@ -361,15 +361,15 @@ fn const_fn_member_target(target: &Expression) -> Option<(String, String)> {
                 .join(".");
             Some((h.path[0].name.name.clone(), field))
         }
-        ExprKind::MemberAccess { expr, member } => match &expr.kind {
-            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+        ExprKind::MemberAccess(bx_member_access) => { let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); match &expr.kind {
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 && (&**bx_ident1).path[0].selects.is_empty() => { let h = &**bx_ident1; 
                 Some((h.path[0].name.name.clone(), member.name.clone()))
             }
             _ => {
                 let (root, field) = const_fn_member_target(expr)?;
                 Some((root, format!("{}.{}", field, member.name)))
             }
-        },
+        } },
         _ => None,
     }
 }
@@ -677,12 +677,12 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         elab: &ElaboratedModule,
         depth: u32,
     ) -> Option<Value> {
-        if let ExprKind::Ident(h) = &target.kind
-            && h.root.is_none()
-            && h.path.len() == 1
-            && h.path[0].selects.is_empty()
-            && let Some(storage) = locals.get(&h.path[0].name.name)
-        {
+        if let ExprKind::Ident(bx_ident2) = &target.kind
+            && (&**bx_ident2).root.is_none()
+            && (&**bx_ident2).path.len() == 1
+            && (&**bx_ident2).path[0].selects.is_empty()
+            && let Some(storage) = locals.get(&(&**bx_ident2).path[0].name.name)
+        { let h = &**bx_ident2; 
             if h.path[0].name.name == fd.name.name.name {
                 return eval_for_declared_storage(rhs, storage, &fd.return_type, locals, elab, depth);
             }
@@ -728,7 +728,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 }
                 Some(())
             }
-            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+            ExprKind::Ident(bx_ident3) if (&**bx_ident3).path.len() == 1 && (&**bx_ident3).path[0].selects.is_empty() => { let h = &**bx_ident3; 
                 let name = &h.path[0].name.name;
                 for (t, s) in tuples.iter().zip(slots.iter_mut()) {
                     *s = locals.get(&const_fn_array_key(name, t))?.clone();
@@ -768,7 +768,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             return Some(());
         }
         match &target.kind {
-            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+            ExprKind::Ident(bx_ident4) if (&**bx_ident4).path.len() == 1 && (&**bx_ident4).path[0].selects.is_empty() => { let h = &**bx_ident4; 
                 let name = h.path[0].name.name.clone();
                 if let Some(old) = locals.get(&name) {
                     let value = store_value(rhs, old);
@@ -782,7 +782,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             // member's bit range of the packed struct local.
             // §7.4.2: an unpacked-array element write `a[i] = v` spelled as
             // an identifier with one index select lands on the element local.
-            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.len() == 1 => {
+            ExprKind::Ident(bx_ident5) if (&**bx_ident5).path.len() == 1 && (&**bx_ident5).path[0].selects.len() == 1 => { let h = &**bx_ident5; 
                 let name = h.path[0].name.name.clone();
                 let idx = eval_fn_expr(&h.path[0].selects[0], locals, elab, depth)?.to_i64()?;
                 let key = format!("{name}[{idx}]");
@@ -810,7 +810,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 value.set_bit(idx as usize, rhs.get_bit(0));
                 Some(())
             }
-            ExprKind::MemberAccess { .. } | ExprKind::Ident(_) => {
+            ExprKind::MemberAccess(_bx_member_access1) => {
                 let (name, field) = const_fn_member_target(target)?;
                 let (off, w) = STRUCT_FIELDS_TLS.with(|c| {
                     c.borrow().get(&name).and_then(|layout| {
@@ -829,10 +829,30 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     value.set_bit((off + bit) as usize, rhs.get_bit(bit as usize));
                 }
                 Some(())
-            }
+             },
+            ExprKind::Ident(_) => {
+                let (name, field) = const_fn_member_target(target)?;
+                let (off, w) = STRUCT_FIELDS_TLS.with(|c| {
+                    c.borrow().get(&name).and_then(|layout| {
+                        layout
+                            .iter()
+                            .find(|(f, _, _)| *f == field)
+                            .map(|&(_, o, w)| (o, w))
+                    })
+                })?;
+                let value = locals.get_mut(&name)?;
+                if w == 0 || off + w > value.width {
+                    return None;
+                }
+                let rhs = rhs.resize(w);
+                for bit in 0..w {
+                    value.set_bit((off + bit) as usize, rhs.get_bit(bit as usize));
+                }
+                Some(())
+             }
             ExprKind::Index { expr, index } => {
                 let name = match &expr.kind {
-                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                    ExprKind::Ident(bx_ident6) if (&**bx_ident6).path.len() == 1 && (&**bx_ident6).path[0].selects.is_empty() => { let h = &**bx_ident6; 
                         h.path[0].name.name.clone()
                     }
                     _ => return None,
@@ -864,14 +884,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 value.set_bit(idx as usize, rhs.get_bit(0));
                 Some(())
             }
-            ExprKind::RangeSelect {
-                expr,
-                left,
-                right,
-                kind,
-            } => {
+            ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right, kind) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right, &bx_range_select.kind); 
                 let name = match &expr.kind {
-                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                    ExprKind::Ident(bx_ident7) if (&**bx_ident7).path.len() == 1 && (&**bx_ident7).path[0].selects.is_empty() => { let h = &**bx_ident7; 
                         h.path[0].name.name.clone()
                     }
                     _ => return None,
@@ -1049,13 +1064,13 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             }
             SK::BlockingAssign { lvalue, rvalue } => {
                 let arr_target: Option<(String, Option<(i64, i64)>)> = match &lvalue.kind {
-                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                    ExprKind::Ident(bx_ident8) if (&**bx_ident8).path.len() == 1 && (&**bx_ident8).path[0].selects.is_empty() => { let h = &**bx_ident8; 
                         let name = &h.path[0].name.name;
                         CONST_FN_ARRAY_LOCALS
                             .with(|c| c.borrow().contains_key(name))
                             .then(|| (name.clone(), None))
                     }
-                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.len() == 1 => {
+                    ExprKind::Ident(bx_ident9) if (&**bx_ident9).path.len() == 1 && (&**bx_ident9).path[0].selects.len() == 1 => { let h = &**bx_ident9; 
                         let name = &h.path[0].name.name;
                         if let ExprKind::Range(left, right) = &h.path[0].selects[0].kind
                             && CONST_FN_ARRAY_LOCALS.with(|c| c.borrow().contains_key(name))
@@ -1067,20 +1082,18 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             None
                         }
                     }
-                    ExprKind::RangeSelect {
-                        expr,
-                        left,
-                        right,
-                        kind: crate::ast::expr::RangeKind::Constant,
-                    } => match &expr.kind {
-                        ExprKind::Ident(h)
-                            if h.path.len() == 1
-                                && h.path[0].selects.is_empty()
+                    ExprKind::RangeSelect(rs) if matches!(
+                        &**rs,
+                        crate::ast::expr::RangeSelectData { kind: crate::ast::expr::RangeKind::Constant, .. }
+                    ) => match &rs.expr.kind {
+                        ExprKind::Ident(bx_ident10)
+                            if (&**bx_ident10).path.len() == 1
+                                && (&**bx_ident10).path[0].selects.is_empty()
                                 && CONST_FN_ARRAY_LOCALS
-                                    .with(|c| c.borrow().contains_key(&h.path[0].name.name)) =>
-                        {
-                            let l = eval_fn_expr(left, locals, elab, depth)?.to_i64()?;
-                            let r = eval_fn_expr(right, locals, elab, depth)?.to_i64()?;
+                                    .with(|c| c.borrow().contains_key(&(&**bx_ident10).path[0].name.name)) =>
+                        { let h = &**bx_ident10; 
+                            let l = eval_fn_expr(&rs.left, locals, elab, depth)?.to_i64()?;
+                            let r = eval_fn_expr(&rs.right, locals, elab, depth)?.to_i64()?;
                             Some((h.path[0].name.name.clone(), Some((l, r))))
                         }
                         _ => None,
@@ -1249,7 +1262,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     ) || items.iter().flat_map(|item| &item.patterns).any(|pat| {
                         matches!(
                             unparenthesized(pat),
-                            ExprKind::Number(NumberLiteral::UnbasedUnsized(_))
+                            ExprKind::Number(__nb)
+                                if matches!(&**__nb, NumberLiteral::UnbasedUnsized(_))
                         )
                     });
                     let context = (sized && common.integral).then_some((common.width, None));
@@ -1355,7 +1369,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         op,
                         UnaryOp::PostIncr | UnaryOp::PreIncr | UnaryOp::PostDecr | UnaryOp::PreDecr
                     ) {
-                        if let ExprKind::Ident(h) = &operand.kind {
+                        if let ExprKind::Ident(bx_ident11) = &operand.kind { let h = &**bx_ident11; 
                             if h.path.len() == 1 && h.path[0].selects.is_empty() {
                                 let n = h.path[0].name.name.clone();
                                 let cur_v = locals.get(&n)?.clone();
@@ -1409,7 +1423,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     UnaryOp::PostIncr | UnaryOp::PreIncr | UnaryOp::PostDecr | UnaryOp::PreDecr
                 ) =>
             {
-                if let ExprKind::Ident(h) = &operand.kind {
+                if let ExprKind::Ident(bx_ident12) = &operand.kind { let h = &**bx_ident12; 
                     if h.path.len() == 1 && h.path[0].selects.is_empty() {
                         let n = h.path[0].name.name.clone();
                         let cur_v = locals.get(&n)?.clone();
@@ -1473,7 +1487,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     cur = expr.as_ref();
                 }
                 ExprKind::Paren(inner) => cur = inner,
-                ExprKind::Ident(h) => {
+                ExprKind::Ident(bx_ident13) => { let h = &**bx_ident13; 
                     if h.path.len() != 1 || h.root.is_some() {
                         return None;
                     }
@@ -1531,10 +1545,10 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         let mut has_cast = false;
         let mut has_call = false;
         for_each_sub_expr(e, &mut |part| match &part.kind {
-            ExprKind::Call { .. } => has_call = true,
-            ExprKind::SystemCall { name, .. }
-                if name == "$__xz_named_cast" || name == "$__xz_type_cast" =>
-            {
+            ExprKind::Call(_bx_call) => { has_call = true },
+            ExprKind::SystemCall(bx_system_call)
+                if bx_system_call.name == "$__xz_named_cast" || bx_system_call.name == "$__xz_type_cast" =>
+            {let _name = &bx_system_call.name; 
                 has_cast = true;
             }
             _ => {}
@@ -1772,7 +1786,7 @@ pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
         // formal or return variable (`f.mid.u`; a constant function names no
         // hierarchy, §13.4.3); they read and write through its flattened
         // layout, which has no per-segment selects.
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident14) => { let h = &**bx_ident14; 
             (h.path.len() <= 2
                 && h.path
                     .iter()
@@ -1782,9 +1796,7 @@ pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
         ExprKind::Index { expr, index } => {
             const_fn_expr_supported(expr) && const_fn_expr_supported(index)
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&bx_range_select1.expr, &bx_range_select1.left, &bx_range_select1.right); 
             const_fn_expr_supported(expr)
                 && const_fn_expr_supported(left)
                 && const_fn_expr_supported(right)
@@ -1796,20 +1808,20 @@ pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
         // arm slices the element and the member arm slices the field; without
         // admitting it, `fp_width` bailed and a generated instance kept the
         // localparam at 0 (`slice_result[-1:0]`).
-        ExprKind::MemberAccess {
-            expr: base,
-            member: _,
-        } => match &base.kind {
-            ExprKind::Ident(h)
-                if h.path.len() == 1 && h.path[0].selects.is_empty() =>
-            {
+        ExprKind::MemberAccess(bx_member_access2) => { let base = &bx_member_access2.expr; match &base.kind {
+            ExprKind::Ident(bx_ident15)
+                if (&**bx_ident15).path.len() == 1 && (&**bx_ident15).path[0].selects.is_empty() =>
+            { let _h = &**bx_ident15; 
                 true
             }
-            ExprKind::Index { .. } | ExprKind::MemberAccess { .. } => {
+            ExprKind::Index { .. } => {
                 const_fn_expr_supported(base)
-            }
+             },
+            ExprKind::MemberAccess(_bx_member_access3) => {
+                const_fn_expr_supported(base)
+             }
             _ => false,
-        },
+        } },
         ExprKind::Paren(i) => const_fn_expr_supported(i),
         ExprKind::Unary { op, operand } => {
             !matches!(
@@ -1832,10 +1844,10 @@ pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
                 && const_fn_expr_supported(else_expr)
         }
         ExprKind::Concatenation(items) => items.iter().all(const_fn_expr_supported),
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
             const_fn_expr_supported(count) && exprs.iter().all(const_fn_expr_supported)
         }
-        ExprKind::Call { args, .. } => args.iter().all(const_fn_expr_supported),
+        ExprKind::Call(bx_call1) => { let args = &bx_call1.args; args.iter().all(const_fn_expr_supported) },
         // §6.24.1: `signed'(e)` / `unsigned'(e)` reach here lowered onto
         // `$signed` / `$unsigned`. They only REINTERPRET signedness — no width
         // is resolved and no type table is consulted — so `eval_const_expr_val`
@@ -1852,15 +1864,15 @@ pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
         // already replaced by its declared type
         // (`resolve_const_fn_cast_targets`); one that could not be resolved
         // (`$__xz_named_cast`, a type reference) still bails.
-        ExprKind::SystemCall { name, args } if name == "$__xz_size_cast" => {
+        ExprKind::SystemCall(bx_system_call1) if bx_system_call1.name == "$__xz_size_cast" => {let (_name, args) = (&bx_system_call1.name, &bx_system_call1.args); 
             args.len() == 2 && args.iter().all(const_fn_expr_supported)
         }
-        ExprKind::SystemCall { name, args } if name == "$__xz_type_cast" => {
+        ExprKind::SystemCall(bx_system_call2) if bx_system_call2.name == "$__xz_type_cast" => {let (_name, args) = (&bx_system_call2.name, &bx_system_call2.args); 
             args.len() == 2
                 && matches!(&args[0].kind, ExprKind::TypeLiteral(dt) if const_fn_cast_type_static(dt))
                 && const_fn_expr_supported(&args[1])
         }
-        ExprKind::SystemCall { name, args } => {
+        ExprKind::SystemCall(bx_system_call3) => {let (name, args) = (&bx_system_call3.name, &bx_system_call3.args); 
             (matches!(name.as_str(), "$clog2" | "$bits" | "$signed" | "$unsigned")
                 || (name == crate::ast::expr::TOLERANCE_BOUND_FN && args.len() == 3)
                 || (matches!(
@@ -2062,21 +2074,21 @@ fn const_fn_unit_typedef(name: &str, elab: &ElaboratedModule) -> Option<DataType
 /// `CONST_FN_IN_INSTANCE`).
 fn const_fn_cast_typedef(target: &Expression, elab: &ElaboratedModule) -> Option<DataType> {
     let (leaf, scoped) = match &target.kind {
-        ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => match h.path.len() {
+        ExprKind::Ident(bx_ident16) if (&**bx_ident16).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident16; match h.path.len() {
             1 => (h.path[0].name.name.clone(), None),
             2 => (
                 h.path[1].name.name.clone(),
                 Some(format!("{}::{}", h.path[0].name.name, h.path[1].name.name)),
             ),
             _ => return None,
-        },
-        ExprKind::MemberAccess { expr: base, member } => match &base.kind {
-            ExprKind::Ident(bh) if bh.path.len() == 1 && bh.path[0].selects.is_empty() => (
+        } },
+        ExprKind::MemberAccess(bx_member_access4) => { let (base, member) = (&bx_member_access4.expr, &bx_member_access4.member); match &base.kind {
+            ExprKind::Ident(bx_ident17) if (&**bx_ident17).path.len() == 1 && (&**bx_ident17).path[0].selects.is_empty() => { let bh = &**bx_ident17; (
                 member.name.clone(),
                 Some(format!("{}::{}", bh.path[0].name.name, member.name)),
-            ),
+            ) },
             _ => return None,
-        },
+        } },
         ExprKind::TypeLiteral(dt) => match dt.as_ref() {
             DataType::TypeReference {
                 name, dimensions, ..
@@ -2217,17 +2229,17 @@ fn resolve_const_fn_cast_targets<P: ParamLookup>(
     let rec = |x: &Expression| resolve_const_fn_cast_targets(x, params, elab);
     let rebuild = |k: ExprKind| Expression::new(k, e.span);
     match &e.kind {
-        ExprKind::SystemCall { name, args }
-            if args.len() == 2 && (name == "$__xz_named_cast" || name == "$__xz_type_cast") =>
-        {
+        ExprKind::SystemCall(bx_system_call4)
+            if bx_system_call4.args.len() == 2 && (bx_system_call4.name == "$__xz_named_cast" || bx_system_call4.name == "$__xz_type_cast") =>
+        {let (name, args) = (&bx_system_call4.name, &bx_system_call4.args); 
             match const_fn_cast_typedef(&args[0], elab) {
-                Some(dt) => rebuild(ExprKind::SystemCall {
+                Some(dt) => rebuild(ExprKind::SystemCall(Box::new(SystemCallData {
                     name: "$__xz_type_cast".to_string(),
                     args: vec![
                         Expression::new(ExprKind::TypeLiteral(Box::new(dt)), args[0].span),
                         rec(&args[1]),
                     ],
-                }),
+                }))),
                 // `W'(x)` is parsed as a named cast too. The instance's
                 // value parameters are already in `params`; leaving this as
                 // a named cast made the support check reject the whole call.
@@ -2252,25 +2264,25 @@ fn resolve_const_fn_cast_targets<P: ParamLookup>(
                     !size.is_real && size.to_i64().is_some_and(|n| n > 0)
                 } =>
                 {
-                    rebuild(ExprKind::SystemCall {
+                    rebuild(ExprKind::SystemCall(Box::new(SystemCallData {
                         name: "$__xz_size_cast".to_string(),
                         args: vec![args[0].clone(), rec(&args[1])],
-                    })
+                    })))
                 }
-                None => rebuild(ExprKind::SystemCall {
+                None => rebuild(ExprKind::SystemCall(Box::new(SystemCallData {
                     name: name.clone(),
                     args: vec![args[0].clone(), rec(&args[1])],
-                }),
+                }))),
             }
         }
-        ExprKind::SystemCall { name, args } => rebuild(ExprKind::SystemCall {
+        ExprKind::SystemCall(bx_system_call5) => { let (name, args) = (&bx_system_call5.name, &bx_system_call5.args); rebuild(ExprKind::SystemCall(Box::new(SystemCallData {
             name: name.clone(),
             args: args.iter().map(rec).collect(),
-        }),
-        ExprKind::Call { func, args } => rebuild(ExprKind::Call {
+        }))) },
+        ExprKind::Call(bx_call2) => { let (func, args) = (&bx_call2.func, &bx_call2.args); rebuild(ExprKind::Call(Box::new(CallData {
             func: func.clone(),
             args: args.iter().map(rec).collect(),
-        }),
+        }))) },
         ExprKind::Binary { op, left, right } => rebuild(ExprKind::Binary {
             op: *op,
             left: Box::new(rec(left)),
@@ -2293,10 +2305,10 @@ fn resolve_const_fn_cast_targets<P: ParamLookup>(
         ExprKind::Concatenation(items) => {
             rebuild(ExprKind::Concatenation(items.iter().map(rec).collect()))
         }
-        ExprKind::Replication { count, exprs } => rebuild(ExprKind::Replication {
+        ExprKind::Replication(bx_replication1) => { let (count, exprs) = (&bx_replication1.count, &bx_replication1.exprs); rebuild(ExprKind::Replication(Box::new(ReplicationData {
             count: Box::new(rec(count)),
             exprs: exprs.iter().map(rec).collect(),
-        }),
+        }))) },
         _ => e.clone(),
     }
 }
@@ -2305,15 +2317,15 @@ fn resolve_const_fn_cast_targets<P: ParamLookup>(
 /// package-qualified key it prefers (`pkg::f`, see `substitute_const_fn_calls`).
 pub(super) fn const_fn_call_name(func: &Expression) -> Option<(String, Option<String>)> {
     match &func.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident18) => { let h = &**bx_ident18; 
             let leaf = h.path.last().map(|s| s.name.name.clone())?;
             let sk = (h.path.len() >= 2)
                 .then(|| format!("{}::{}", h.path[h.path.len() - 2].name.name, leaf));
             Some((leaf, sk))
         }
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess(bx_member_access5) => {let (base, member) = (&bx_member_access5.expr, &bx_member_access5.member); 
             let sk = match &base.kind {
-                ExprKind::Ident(bh) if bh.path.len() == 1 => {
+                ExprKind::Ident(bx_ident19) if (&**bx_ident19).path.len() == 1 => { let bh = &**bx_ident19; 
                     Some(format!("{}::{}", bh.path[0].name.name, member.name))
                 }
                 _ => None,
@@ -2338,21 +2350,18 @@ fn const_class_static_call<P: ParamLookup>(
     depth: u32,
 ) -> Option<Value> {
     let (base, method): (&Expression, &str) = match &func.kind {
-        ExprKind::MemberAccess { expr, member } => (expr, member.name.as_str()),
+        ExprKind::MemberAccess(bx_member_access6) => { let (expr, member) = (&bx_member_access6.expr, &bx_member_access6.member); (expr, member.name.as_str()) },
         _ => return None,
     };
     let (scope, spec_args) = match &base.kind {
-        ExprKind::Specialization {
-            base: inner,
-            type_args_text,
-        } => (&**inner, parse_spec_args(type_args_text)),
+        ExprKind::Specialization(bx_specialization) => { let (inner, type_args_text) = (&bx_specialization.base, &bx_specialization.type_args_text); (&**inner, parse_spec_args(type_args_text)) },
         _ => (base, Vec::new()),
     };
     let cls_name = match &scope.kind {
-        ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+        ExprKind::Ident(bx_ident20) if (&**bx_ident20).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident20; 
             h.path.last()?.name.name.as_str()
         }
-        ExprKind::MemberAccess { member, .. } => member.name.as_str(),
+        ExprKind::MemberAccess(bx_member_access7) => { let member = &bx_member_access7.member; member.name.as_str() },
         _ => return None,
     };
     let cls = elab.classes.get(cls_name)?;
@@ -2413,7 +2422,7 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
     let rebuild = |k: ExprKind| Expression::new(k, expr.span);
     let sub = |e: &Expression| substitute_const_fn_calls(e, params, elab, depth);
     Some(match &expr.kind {
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(bx_call3) => {let (func, args) = (&bx_call3.func, &bx_call3.args); 
             // §26.3: a scoped call `pkg::f(...)` reaches this pass as
             // MemberAccess{Ident(pkg), f} in inlined-submodule items (the
             // top-module path sees a flat 2-segment Ident) — both forms
@@ -2422,7 +2431,8 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                 return const_value_literal(&v, expr.span);
             }
             let (fname, scoped_key) = match &func.kind {
-                ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => const_fn_call_name(func)?,
+                ExprKind::Ident(_) => const_fn_call_name(func)?,
+            ExprKind::MemberAccess(_bx_member_access8) => const_fn_call_name(func)?,
                 other => {
                     param_trace(
                         "const-fn:unsupported-func-shape",
@@ -2552,41 +2562,39 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
         ExprKind::Concatenation(items) => rebuild(ExprKind::Concatenation(
             items.iter().map(&sub).collect::<Option<Vec<_>>>()?,
         )),
-        ExprKind::Replication { count, exprs } => rebuild(ExprKind::Replication {
+        ExprKind::Replication(bx_replication2) => { let (count, exprs) = (&bx_replication2.count, &bx_replication2.exprs); rebuild(ExprKind::Replication(Box::new(ReplicationData {
             count: Box::new(sub(count)?),
             exprs: exprs.iter().map(&sub).collect::<Option<Vec<_>>>()?,
-        }),
-        ExprKind::SystemCall { name, args } => rebuild(ExprKind::SystemCall {
+        }))) },
+        ExprKind::SystemCall(bx_system_call6) => { let (name, args) = (&bx_system_call6.name, &bx_system_call6.args); rebuild(ExprKind::SystemCall(Box::new(SystemCallData {
             name: name.clone(),
             args: args.iter().map(sub).collect::<Option<Vec<_>>>()?,
-        }),
+        }))) },
         // #341, §11.5.1 / §7.2.1: a select whose BASE is a constant-function
         // call (`f()[3:0]`, `f().field`, `f()[i]`) must have that call folded
         // too; leaving it untouched kept the whole initializer unresolved and
         // the parameter was stored as a deferred zero.
-        ExprKind::RangeSelect {
-            expr, left, right, kind,
-        } => rebuild(ExprKind::RangeSelect {
+        ExprKind::RangeSelect(bx_range_select2) => { let (expr, left, right, kind) = (&bx_range_select2.expr, &bx_range_select2.left, &bx_range_select2.right, &bx_range_select2.kind); rebuild(ExprKind::RangeSelect(Box::new(RangeSelectData {
             expr: Box::new(sub(expr)?),
             left: Box::new(sub(left)?),
             right: Box::new(sub(right)?),
             kind: *kind,
-        }),
+        }))) },
         ExprKind::Index { expr, index } => rebuild(ExprKind::Index {
             expr: Box::new(sub(expr)?),
             index: Box::new(sub(index)?),
         }),
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess(bx_member_access9) => {let (base, member) = (&bx_member_access9.expr, &bx_member_access9.member); 
             // §7.2.1: `f().a.b` selects the member by the layout of the
             // function's packed-struct return type; the folded call is a plain
             // literal that no longer carries that layout.
             if let Some((call, path)) = call_member_path(expr) {
                 return const_fn_call_member(call, &path, params, elab, depth, expr.span);
             }
-            rebuild(ExprKind::MemberAccess {
+            rebuild(ExprKind::MemberAccess(Box::new(MemberAccessData {
                 expr: Box::new(sub(base)?),
                 member: member.clone(),
-            })
+            })))
         }
         // Leaves (idents, numbers, strings, …): unchanged.
         _ => expr.clone(),
@@ -2600,12 +2608,12 @@ fn call_member_path(expr: &Expression) -> Option<(&Expression, String)> {
     let mut cur = expr;
     loop {
         match &cur.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access10) => {let (expr, member) = (&bx_member_access10.expr, &bx_member_access10.member); 
                 path.push(member.name.as_str());
                 cur = expr;
             }
             ExprKind::Paren(inner) if !path.is_empty() => cur = inner,
-            ExprKind::Call { .. } if !path.is_empty() => break,
+            ExprKind::Call(bx_call4) if !path.is_empty() => { break },
             _ => return None,
         }
     }
@@ -2625,9 +2633,9 @@ fn const_fn_call_member<P: ParamLookup>(
     depth: u32,
     span: crate::ast::Span,
 ) -> Option<Expression> {
-    let ExprKind::Call { func, .. } = &call.kind else {
+    let ExprKind::Call(bx_call5) = &call.kind else {
         return None;
-    };
+    };let func = &bx_call5.func; 
     let (fname, scoped_key) = const_fn_call_name(func)?;
     let fd = scoped_key
         .as_deref()
@@ -2648,20 +2656,20 @@ fn const_fn_call_member<P: ParamLookup>(
     let signed = struct_member_signs(ret, &fields, &elab.typedef_types)[idx];
     let folded = substitute_const_fn_calls(call, params, elab, depth)?;
     let sel = Expression::new(
-        ExprKind::RangeSelect {
+        ExprKind::RangeSelect(Box::new(RangeSelectData {
             expr: Box::new(folded),
             kind: crate::ast::expr::RangeKind::Constant,
             left: Box::new(make_i64_literal(i64::from(off + w - 1), span)),
             right: Box::new(make_i64_literal(i64::from(off), span)),
-        },
+        })),
         span,
     );
     Some(if signed {
         Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: "$signed".to_string(),
                 args: vec![sel],
-            },
+            })),
             span,
         )
     } else {
@@ -2677,13 +2685,13 @@ pub(super) fn make_i64_literal(v: i64, span: crate::ast::Span) -> Expression {
         (v.to_string(), false)
     };
     let num = Expression::new(
-        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
             size: None,
             signed: true,
             base: crate::ast::expr::NumberBase::Decimal,
             value: txt,
             cached_val: crate::ast::cache::LiteralCache::new(None),
-        }),
+        })),
         span,
     );
     if neg {

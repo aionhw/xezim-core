@@ -58,7 +58,7 @@ fn identity_cont_assign_expr(
         return false;
     }
     match &expr.kind {
-        ExprKind::Ident(name) => {
+        ExprKind::Ident(bx_ident) => { let name = &**bx_ident; 
             if name.root.is_some()
                 || name.bound.is_upward()
                 || name.cached_signal_id.get().is_some()
@@ -285,7 +285,7 @@ fn expr_rejection(expr: &Expression) -> Option<RootRejection> {
     }
     match &expr.kind {
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => None,
-        ExprKind::Ident(name) => {
+        ExprKind::Ident(bx_ident1) => { let name = &**bx_ident1; 
             let (phase, detail) = if name.root.is_some() {
                 ("identity.reject.ident.rooted", name.path.len())
             } else if name.bound.is_upward() {
@@ -323,18 +323,13 @@ fn expr_rejection(expr: &Expression) -> Option<RootRejection> {
             .or_else(|| expr_rejection(then_expr))
             .or_else(|| expr_rejection(else_expr)),
         ExprKind::Concatenation(parts) => parts.iter().find_map(expr_rejection),
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
             expr_rejection(count).or_else(|| exprs.iter().find_map(expr_rejection))
         }
         ExprKind::Index { expr: base, index } => {
             expr_rejection(base).or_else(|| expr_rejection(index))
         }
-        ExprKind::RangeSelect {
-            expr: base,
-            left,
-            right,
-            ..
-        } => {
+        ExprKind::RangeSelect(bx_range_select) => {let (base, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right); 
             if matches!(base.kind, ExprKind::RangeSelect { .. }) {
                 return Some(rejection("identity.reject.nested_range", expr.span, 0));
             }
@@ -342,10 +337,10 @@ fn expr_rejection(expr: &Expression) -> Option<RootRejection> {
                 .or_else(|| expr_rejection(left))
                 .or_else(|| expr_rejection(right))
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args); 
             expr_rejection(func).or_else(|| args.iter().find_map(expr_rejection))
         }
-        ExprKind::SystemCall { name, args } => {
+        ExprKind::SystemCall(bx_system_call) => {let (name, args) = (&bx_system_call.name, &bx_system_call.args); 
             if matches!(
                 name.as_str(),
                 "$bits" | "$left" | "$right" | "$high" | "$low" | "$size" | "$increment"
@@ -360,20 +355,20 @@ fn expr_rejection(expr: &Expression) -> Option<RootRejection> {
             let phase = match other {
                 ExprKind::TypeLiteral(_) => "identity.reject.expr.type_literal",
                 ExprKind::AssignmentPattern(_) => "identity.reject.expr.assignment_pattern",
-                ExprKind::NamedArg { .. } => "identity.reject.expr.named_arg",
-                ExprKind::Inside { .. } => "identity.reject.expr.inside",
+                ExprKind::NamedArg(_bx_named_arg) => { "identity.reject.expr.named_arg" },
+                ExprKind::Inside(_bx_inside) => { "identity.reject.expr.inside" },
                 ExprKind::Matches { .. } => "identity.reject.expr.matches",
-                ExprKind::MemberAccess { .. } => "identity.reject.expr.member_access",
-                ExprKind::Specialization { .. } => "identity.reject.expr.specialization",
+                ExprKind::MemberAccess(_bx_member_access) => { "identity.reject.expr.member_access" },
+                ExprKind::Specialization(_bx_specialization) => { "identity.reject.expr.specialization" },
                 ExprKind::Dollar => "identity.reject.expr.dollar",
                 ExprKind::Null => "identity.reject.expr.null",
                 ExprKind::This => "identity.reject.expr.this",
                 ExprKind::Empty => "identity.reject.expr.empty",
                 ExprKind::WithClause { .. } => "identity.reject.expr.with_clause",
-                ExprKind::RandomizeWith { .. } => "identity.reject.expr.randomize_with",
-                ExprKind::StreamOp { .. } => "identity.reject.expr.stream_op",
-                ExprKind::Tagged { .. } => "identity.reject.expr.tagged",
-                ExprKind::SvaClocked { .. } => "identity.reject.expr.sva_clocked",
+                ExprKind::RandomizeWith(_bx_randomize_with) => { "identity.reject.expr.randomize_with" },
+                ExprKind::StreamOp(_bx_stream_op) => { "identity.reject.expr.stream_op" },
+                ExprKind::Tagged(_bx_tagged) => { "identity.reject.expr.tagged" },
+                ExprKind::SvaClocked(_bx_sva_clocked) => { "identity.reject.expr.sva_clocked" },
                 ExprKind::ShallowCopy { .. } => "identity.reject.expr.shallow_copy",
                 ExprKind::TypedPattern { .. } => "identity.reject.expr.typed_pattern",
                 _ => "identity.reject.expr.other",
@@ -483,7 +478,7 @@ fn identity_expr(expr: &Expression) -> bool {
         // Literal memoization is context-free and is copied by the old
         // rewrite too; only contextual caches need the exclusion above.
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
-        ExprKind::Ident(name) => {
+        ExprKind::Ident(bx_ident2) => { let name = &**bx_ident2; 
             // A single unqualified segment cannot take the hierarchical
             // upward-reference path; its bare subroutine path is excluded
             // by `bound`. UPWARD_SCOPES_TLS may therefore stay installed.
@@ -508,7 +503,7 @@ fn identity_expr(expr: &Expression) -> bool {
             else_expr,
         } => identity_expr(condition) && identity_expr(then_expr) && identity_expr(else_expr),
         ExprKind::Concatenation(parts) => parts.iter().all(identity_expr),
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(bx_replication1) => {let (count, exprs) = (&bx_replication1.count, &bx_replication1.exprs); 
             identity_expr(count) && exprs.iter().all(identity_expr)
         }
         ExprKind::Index { expr: base, index } => {
@@ -517,12 +512,7 @@ fn identity_expr(expr: &Expression) -> bool {
             // the normal index arm only reconstructs these operands.
             identity_expr(base) && identity_expr(index)
         }
-        ExprKind::RangeSelect {
-            expr: base,
-            left,
-            right,
-            ..
-        } => {
+        ExprKind::RangeSelect(bx_range_select1) => {let (base, left, right) = (&bx_range_select1.expr, &bx_range_select1.left, &bx_range_select1.right); 
             // An identical range over another range can collapse. Keep
             // every direct nested range on the complete rewrite path.
             !matches!(base.kind, ExprKind::RangeSelect { .. })
@@ -530,12 +520,12 @@ fn identity_expr(expr: &Expression) -> bool {
                 && identity_expr(left)
                 && identity_expr(right)
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(bx_call1) => {let (func, args) = (&bx_call1.func, &bx_call1.args); 
             // In particular, a member/scoped/upward callee is excluded by
             // the operand predicate; no call is evaluated by this rewrite.
             identity_expr(func) && args.iter().all(identity_expr)
         }
-        ExprKind::SystemCall { name, args } => {
+        ExprKind::SystemCall(bx_system_call1) => {let (name, args) = (&bx_system_call1.name, &bx_system_call1.args); 
             // These queries can replace a call by a literal in a type
             // binding context. Other system calls only rewrite operands.
             !matches!(
@@ -767,9 +757,9 @@ mod tests {
         let StatementKind::BlockingAssign { rvalue, .. } = &source.kind else {
             panic!("assignment expected");
         };
-        let ExprKind::RangeSelect { right, .. } = &rvalue.kind else {
+        let ExprKind::RangeSelect(bx_range_select2) = &rvalue.kind else {
             panic!("range expected");
-        };
+        };let right = &bx_range_select2.right; 
         right.cached_width.set(Some(32));
         assert!(!can_preserve_root_stmt(&source));
 
@@ -836,9 +826,9 @@ mod tests {
         let StatementKind::Expr(expr) = &source.kind else {
             panic!("expression expected");
         };
-        let ExprKind::SystemCall { args, .. } = &expr.kind else {
+        let ExprKind::SystemCall(bx_system_call2) = &expr.kind else {
             panic!("system call expected");
-        };
+        };let args = &bx_system_call2.args; 
         args[0].cached_width.set(Some(1));
         assert!(!can_preserve_root_stmt(&source));
     }
@@ -870,9 +860,9 @@ mod tests {
         let StatementKind::BlockingAssign { rvalue, .. } = &source.kind else {
             panic!("assignment expected");
         };
-        let ExprKind::Call { args, .. } = &rvalue.kind else {
+        let ExprKind::Call(bx_call2) = &rvalue.kind else {
             panic!("call expected");
-        };
+        };let args = &bx_call2.args; 
         args[0].cached_width.set(Some(8));
         assert!(!can_preserve_root_stmt(&source));
 

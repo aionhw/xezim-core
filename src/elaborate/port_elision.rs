@@ -246,24 +246,22 @@ pub(super) fn port_actual_is_simple(
     let konst = |x: &Expression| is_const_expr(x, params) || is_const_expr(x, global);
     match &e.kind {
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
-        ExprKind::Ident(h) => h.path.iter().all(|seg| {
+        ExprKind::Ident(bx_ident) => { let h = &**bx_ident; h.path.iter().all(|seg| {
             seg.selects.iter().all(|sel| match &sel.kind {
                 ExprKind::Range(l, r) => konst(l) && konst(r),
                 _ => konst(sel),
             })
-        }),
+        }) },
         ExprKind::Paren(inner) => port_actual_is_simple(inner, params, global),
         ExprKind::Index { expr, index } => {
             port_actual_is_simple(expr, params, global) && konst(index)
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => port_actual_is_simple(expr, params, global) && konst(left) && konst(right),
-        ExprKind::MemberAccess { expr, .. } => port_actual_is_simple(expr, params, global),
+        ExprKind::RangeSelect(bx_range_select) => { let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right); port_actual_is_simple(expr, params, global) && konst(left) && konst(right) },
+        ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; port_actual_is_simple(expr, params, global) },
         ExprKind::Concatenation(parts) => parts
             .iter()
             .all(|p| port_actual_is_simple(p, params, global)),
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
             konst(count)
                 && exprs
                     .iter()
@@ -294,13 +292,13 @@ pub(super) fn simple_actual_signedness(
     };
     match &e.kind {
         ExprKind::Paren(inner) => simple_actual_signedness(inner, elab, params),
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(bx_number)
+            if matches!(&**bx_number, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer { 
             size, signed, base, ..
-        }) => Some(*signed || (size.is_none() && matches!(base, NumberBase::Decimal))),
-        ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) | ExprKind::StringLiteral(_) => {
-            Some(false)
-        }
-        ExprKind::Ident(h) => {
+         } = &**bx_number else { unreachable!() }; Some(*signed || (size.is_none() && matches!(base, NumberBase::Decimal))) },
+        ExprKind::Number(__nb) if matches!(&**__nb, NumberLiteral::UnbasedUnsized(_)) => Some(false),
+        ExprKind::StringLiteral(_) => Some(false),
+        ExprKind::Ident(bx_ident1) => { let h = &**bx_ident1; 
             if let Some(name) = whole_net_ident_name(e) {
                 return lookup(&name).or_else(|| match h.path.as_slice() {
                     [pkg, member] if elab.packages.contains(&pkg.name.name) => {
@@ -324,16 +322,27 @@ pub(super) fn simple_actual_signedness(
                 && elab.signals.contains_key(base.as_str()))
             .then_some(false)
         }
-        ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+        ExprKind::Index { expr, .. } => {
             // A bit- or part-select of a packed vector is unsigned however many
             // packed dimensions it goes through (§11.8.1): `a[1][3:1]` on
             // `logic [3:0][5:0][7:0] a` is a select of a select of `a`.
             let mut inner = expr.as_ref();
             let mut nested = false;
-            while let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } =
-                &inner.kind
-            {
-                inner = expr;
+            loop {
+                let hit = match &inner.kind {
+                    ExprKind::Index { expr, .. } => {
+                        inner = expr;
+                        true
+                    }
+                    ExprKind::RangeSelect(rsel) => {
+                        inner = &rsel.expr;
+                        true
+                    }
+                    _ => false,
+                };
+                if !hit {
+                    break;
+                }
                 nested = true;
             }
             // The width check after this one skips an actual it can't measure,
@@ -347,18 +356,54 @@ pub(super) fn simple_actual_signedness(
                 || elab.arrays_2d.contains_key(&base)
                 || elab.arrays_nd.contains_key(&base);
             (!unpacked && elab.signals.contains_key(base.as_str())).then_some(false)
-        }
-        ExprKind::MemberAccess { expr, member } => match &expr.kind {
-            ExprKind::Ident(bh)
-                if bh.path.len() == 1
-                    && bh.path[0].selects.is_empty()
-                    && elab.packages.contains(&bh.path[0].name.name) =>
-            {
+         },
+            ExprKind::RangeSelect(bx_range_select1) => {let expr = &bx_range_select1.expr; 
+            // A bit- or part-select of a packed vector is unsigned however many
+            // packed dimensions it goes through (§11.8.1): `a[1][3:1]` on
+            // `logic [3:0][5:0][7:0] a` is a select of a select of `a`.
+            let mut inner = expr.as_ref();
+            let mut nested = false;
+            loop {
+                let hit = match &inner.kind {
+                    ExprKind::Index { expr, .. } => {
+                        inner = expr;
+                        true
+                    }
+                    ExprKind::RangeSelect(rsel) => {
+                        inner = &rsel.expr;
+                        true
+                    }
+                    _ => false,
+                };
+                if !hit {
+                    break;
+                }
+                nested = true;
+            }
+            // The width check after this one skips an actual it can't measure,
+            // so a nested select is known here only when it can be measured:
+            // otherwise `p[1][2]` (8 bits) could rename `input logic [3:0]`.
+            if nested && port_conn_width(e, elab).is_none() {
+                return None;
+            }
+            let base = whole_net_ident_name(inner)?;
+            let unpacked = elab.arrays.contains_key(&base)
+                || elab.arrays_2d.contains_key(&base)
+                || elab.arrays_nd.contains_key(&base);
+            (!unpacked && elab.signals.contains_key(base.as_str())).then_some(false)
+         }
+        ExprKind::MemberAccess(bx_member_access1) => { let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member); match &expr.kind {
+            ExprKind::Ident(bx_ident2)
+                if (&**bx_ident2).path.len() == 1
+                    && (&**bx_ident2).path[0].selects.is_empty()
+                    && elab.packages.contains(&(&**bx_ident2).path[0].name.name) =>
+            { let bh = &**bx_ident2; 
                 lookup(&format!("{}::{}", bh.path[0].name.name, member.name))
             }
             _ => None,
-        },
-        ExprKind::Concatenation(_) | ExprKind::Replication { .. } => Some(false),
+        } },
+        ExprKind::Concatenation(_) => Some(false),
+            ExprKind::Replication(_bx_replication1) => Some(false),
         _ => None,
     }
 }
@@ -389,7 +434,7 @@ pub(super) fn declared_select_signedness(
     ) -> Option<String> {
         match &e.kind {
             ExprKind::Paren(inner) => flatten(inner, elab, steps),
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access2) => {let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member); 
                 let root = flatten(expr, elab, steps)?;
                 steps.push(Step::Member(member.name.as_str()));
                 Some(root)
@@ -399,7 +444,7 @@ pub(super) fn declared_select_signedness(
                 steps.push(Step::Index);
                 Some(root)
             }
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(bx_ident3) => { let h = &**bx_ident3; 
                 // The root is the longest leading run of segments that names a
                 // declared variable; only its last segment may carry selects,
                 // and the segments after it are members.
@@ -493,10 +538,10 @@ pub(super) fn declared_select_signedness(
 /// substituted as a rename without silently dropping the formal's sign.
 pub(super) fn port_actual_is_unsigned_concat(e: &Expression) -> bool {
     match &e.kind {
-        ExprKind::Concatenation(_)
-        | ExprKind::Replication { .. }
-        | ExprKind::RangeSelect { .. }
-        | ExprKind::Index { .. } => true,
+        ExprKind::Concatenation(_) => true,
+            ExprKind::Replication(_bx_replication2) => true,
+            ExprKind::RangeSelect(_bx_range_select2) => true,
+            ExprKind::Index { .. } => true,
         ExprKind::Paren(inner) => port_actual_is_unsigned_concat(inner),
         _ => false,
     }
@@ -530,12 +575,13 @@ pub(super) fn port_actual_may_carry_xz(
 ) -> bool {
     match &e.kind {
         ExprKind::Paren(inner) => port_actual_may_carry_xz(inner, elab, params),
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => {
+        ExprKind::Number(bx_number1)
+            if matches!(&**bx_number1, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer {  value, ..  } = &**bx_number1 else { unreachable!() }; 
             value.contains(['x', 'X', 'z', 'Z', '?'])
         }
-        ExprKind::Number(NumberLiteral::UnbasedUnsized(c)) => !matches!(c, '0' | '1'),
+        ExprKind::Number(bx_number2) if matches!(&**bx_number2, NumberLiteral::UnbasedUnsized(_c))  => { let NumberLiteral::UnbasedUnsized(c) = &**bx_number2 else { unreachable!() }; !matches!(c, '0' | '1') },
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => false,
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident4) => { let h = &**bx_ident4; 
             if h.path.is_empty() {
                 return true;
             }
@@ -550,12 +596,15 @@ pub(super) fn port_actual_may_carry_xz(
             }
             port_actual_param(h, params, elab).is_none_or(Value::has_xz)
         }
-        ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::MemberAccess { expr, .. } => port_actual_may_carry_xz(expr, elab, params),
-        ExprKind::Concatenation(parts) | ExprKind::Replication { exprs: parts, .. } => parts
+        ExprKind::Index { expr, .. } => { port_actual_may_carry_xz(expr, elab, params) },
+            ExprKind::RangeSelect(bx_range_select3) => { let expr = &bx_range_select3.expr; port_actual_may_carry_xz(expr, elab, params) },
+            ExprKind::MemberAccess(bx_member_access3) => { let expr = &bx_member_access3.expr; port_actual_may_carry_xz(expr, elab, params) },
+        ExprKind::Concatenation(parts) => { parts
             .iter()
-            .any(|p| port_actual_may_carry_xz(p, elab, params)),
+            .any(|p| port_actual_may_carry_xz(p, elab, params)) },
+            ExprKind::Replication(bx_replication3) => { let parts = &bx_replication3.exprs; parts
+            .iter()
+            .any(|p| port_actual_may_carry_xz(p, elab, params)) },
         _ => true,
     }
 }
@@ -599,7 +648,8 @@ pub(super) fn actual_is_risky_packed_select(
     let root_ident = loop {
         match &walk.kind {
             ExprKind::Ident(h) => break Some(h),
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => walk = expr,
+            ExprKind::Index { expr, .. } => walk = expr,
+            ExprKind::RangeSelect(bx_range_select4) => walk = &bx_range_select4.expr,
             _ => break None,
         }
     };
@@ -696,12 +746,9 @@ fn actual_raw_packed_dims(
             let dims = actual_raw_packed_dims(expr, elab, params)?;
             packed_dims_after_select(dims, index, params)
         }
-        ExprKind::RangeSelect {
-            expr,
-            kind,
-            left,
-            right,
-        } => {
+        ExprKind::RangeSelect(bx_range_select5) => {
+            let (expr, kind, left, right) =
+                (&bx_range_select5.expr, &bx_range_select5.kind, &bx_range_select5.left, &bx_range_select5.right);
             let base = actual_raw_packed_dims(expr, elab, params)?;
             let elem_w: i64 = base
                 .get(1..)
@@ -745,7 +792,8 @@ fn packed_dims_after_select(
             let w = ((lv - rv).abs() + 1) * elem_w;
             Some(vec![(w - 1, 0)])
         }
-        ExprKind::RangeSelect { kind, left, right, .. } => {
+        ExprKind::RangeSelect(bx_range_select6) => {
+            let (kind, left, right) = (&bx_range_select6.kind, &bx_range_select6.left, &bx_range_select6.right);
             let elem_w: i64 = dims[1..]
                 .iter()
                 .map(|(l, r)| (l - r).abs() + 1)

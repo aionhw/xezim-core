@@ -68,10 +68,10 @@ impl<'a> Parser<'a> {
                     args.push(self.parse_expression());
                 }
                 decls.push(Expression::new(
-                    ExprKind::SystemCall {
+                    ExprKind::SystemCall(Box::new(SystemCallData {
                         name: "$sva_local".to_string(),
                         args,
-                    },
+                    })),
                     span,
                 ));
                 if self.eat(TokenKind::Comma).is_none() {
@@ -109,13 +109,13 @@ impl<'a> Parser<'a> {
         };
         let int = |v: i64, span: crate::ast::Span| {
             Expression::new(
-                ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                     size: None,
                     signed: false,
                     base: crate::ast::expr::NumberBase::Decimal,
                     value: v.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                }),
+                })),
                 span,
             )
         };
@@ -221,14 +221,14 @@ impl<'a> Parser<'a> {
             decls.insert(
                 0,
                 Expression::new(
-                    ExprKind::SystemCall {
+                    ExprKind::SystemCall(Box::new(SystemCallData {
                         name: "$sva_local".to_string(),
                         args: vec![
                             Expression::new(ExprKind::TypeLiteral(Box::new(dt.clone())), span),
                             Self::sva_ident(Identifier { name: local, span }),
                             Self::sva_ident(formal.clone()),
                         ],
-                    },
+                    })),
                     span,
                 ),
             );
@@ -378,9 +378,17 @@ impl<'a> Parser<'a> {
                 Self::expr_idents(then_expr, out);
                 Self::expr_idents(else_expr, out);
             }
-            ExprKind::Call { args, .. }
-            | ExprKind::SystemCall { args, .. }
-            | ExprKind::Concatenation(args) => {
+            ExprKind::Call(__c) => {
+                for a in &__c.args {
+                    Self::expr_idents(a, out);
+                }
+            }
+            ExprKind::SystemCall(__s) => {
+                for a in &__s.args {
+                    Self::expr_idents(a, out);
+                }
+            }
+            ExprKind::Concatenation(args) => {
                 for a in args {
                     Self::expr_idents(a, out);
                 }
@@ -389,15 +397,13 @@ impl<'a> Parser<'a> {
                 Self::expr_idents(expr, out);
                 Self::expr_idents(index, out);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right); 
                 Self::expr_idents(expr, out);
                 Self::expr_idents(left, out);
                 Self::expr_idents(right, out);
             }
-            ExprKind::MemberAccess { expr, .. } => Self::expr_idents(expr, out),
-            ExprKind::SvaClocked { events, body } => {
+            ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; Self::expr_idents(expr, out) },
+            ExprKind::SvaClocked(bx_sva_clocked) => {let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body); 
                 for event in events {
                     Self::expr_idents(&event.expr, out);
                     if let Some(g) = &event.iff {
@@ -419,7 +425,7 @@ impl<'a> Parser<'a> {
         locals: &[String],
     ) {
         match &e.kind {
-            ExprKind::SystemCall { name, args } if name == "$sva_match" => {
+            ExprKind::SystemCall(bx_system_call) if bx_system_call.name.as_str() == "$sva_match" => {let (_name, args) = (&bx_system_call.name, &bx_system_call.args); 
                 for item in args.iter().skip(1) {
                     let target = match &item.kind {
                         ExprKind::AssignExpr { lvalue, .. }
@@ -466,12 +472,12 @@ impl<'a> Parser<'a> {
                 self.check_sva_match_assignments(left, locals);
                 self.check_sva_match_assignments(right, locals);
             }
-            ExprKind::SystemCall { args, .. } => {
+            ExprKind::SystemCall(bx_system_call1) => {let args = &bx_system_call1.args; 
                 for a in args {
                     self.check_sva_match_assignments(a, locals);
                 }
             }
-            ExprKind::SvaClocked { body, .. } => self.check_sva_match_assignments(body, locals),
+            ExprKind::SvaClocked(bx_sva_clocked1) => { let body = &bx_sva_clocked1.body; self.check_sva_match_assignments(body, locals) },
             _ => {}
         }
     }
@@ -482,8 +488,8 @@ impl<'a> Parser<'a> {
     pub(super) fn sva_assignable_names(decls: &[Expression], ports: &[Identifier]) -> Vec<String> {
         let mut out: Vec<String> = ports.iter().map(|p| p.name.clone()).collect();
         for d in decls {
-            if let ExprKind::SystemCall { args, .. } = &d.kind {
-                if let Some(ExprKind::Ident(h)) = args.get(1).map(|a| &a.kind) {
+            if let ExprKind::SystemCall(__d) = &d.kind {
+                if let Some(ExprKind::Ident(h)) = __d.args.get(1).map(|a| &a.kind) {
                     if let Some(seg) = h.path.first() {
                         out.push(seg.name.name.clone());
                     }
@@ -497,7 +503,7 @@ impl<'a> Parser<'a> {
     fn sva_ident(id: Identifier) -> Expression {
         let span = id.span;
         Expression::new(
-            ExprKind::Ident(HierarchicalIdentifier {
+            ExprKind::Ident(Box::new(HierarchicalIdentifier {
                 root: None,
                 module_scoped: false,
                 path: vec![HierPathSegment {
@@ -508,7 +514,7 @@ impl<'a> Parser<'a> {
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                 bound: crate::ast::binding::Bound::UNSET,
-            }),
+            })),
             span,
         )
     }
@@ -547,14 +553,22 @@ impl<'a> Parser<'a> {
                 Self::sva_rename_ident(then_expr, from, to);
                 Self::sva_rename_ident(else_expr, from, to);
             }
-            ExprKind::Call { args, .. }
-            | ExprKind::SystemCall { args, .. }
-            | ExprKind::Concatenation(args) => {
+            ExprKind::Call(__c) => {
+                for a in &mut __c.args {
+                    Self::sva_rename_ident(a, from, to);
+                }
+            }
+            ExprKind::SystemCall(__s) => {
+                for a in &mut __s.args {
+                    Self::sva_rename_ident(a, from, to);
+                }
+            }
+            ExprKind::Concatenation(args) => {
                 for a in args {
                     Self::sva_rename_ident(a, from, to);
                 }
             }
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication) => {let (count, exprs) = (&mut bx_replication.count, &mut bx_replication.exprs); 
                 Self::sva_rename_ident(count, from, to);
                 for a in exprs {
                     Self::sva_rename_ident(a, from, to);
@@ -564,21 +578,19 @@ impl<'a> Parser<'a> {
                 Self::sva_rename_ident(expr, from, to);
                 Self::sva_rename_ident(index, from, to);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&mut bx_range_select1.expr, &mut bx_range_select1.left, &mut bx_range_select1.right); 
                 Self::sva_rename_ident(expr, from, to);
                 Self::sva_rename_ident(left, from, to);
                 Self::sva_rename_ident(right, from, to);
             }
-            ExprKind::MemberAccess { expr, .. } => Self::sva_rename_ident(expr, from, to),
-            ExprKind::Inside { expr, ranges } => {
+            ExprKind::MemberAccess(bx_member_access1) => { let expr = &mut bx_member_access1.expr; Self::sva_rename_ident(expr, from, to) },
+            ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&mut bx_inside.expr, &mut bx_inside.ranges); 
                 Self::sva_rename_ident(expr, from, to);
                 for r in ranges {
                     Self::sva_rename_ident(r, from, to);
                 }
             }
-            ExprKind::SvaClocked { events, body } => {
+            ExprKind::SvaClocked(bx_sva_clocked2) => {let (events, body) = (&mut bx_sva_clocked2.events, &mut bx_sva_clocked2.body); 
                 for event in events {
                     Self::sva_rename_ident(&mut event.expr, from, to);
                     if let Some(g) = &mut event.iff {
@@ -601,10 +613,10 @@ impl<'a> Parser<'a> {
         let mut args = decls;
         args.push(body);
         Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: "$sva_locals".to_string(),
                 args,
-            },
+            })),
             span,
         )
     }
@@ -780,7 +792,6 @@ impl<'a> Parser<'a> {
     /// Operands that are sized by themselves, and sequence or property
     /// expressions, are left as written.
     fn sva_self_determined(e: Expression) -> Expression {
-        use crate::ast::expr::NumberLiteral;
         let context_sized = match &e.kind {
             ExprKind::Unary { op, .. } => {
                 matches!(op, UnaryOp::BitNot | UnaryOp::Minus | UnaryOp::Plus)
@@ -803,7 +814,7 @@ impl<'a> Parser<'a> {
                     | BinaryOp::ArithShiftRight
             ),
             ExprKind::Conditional { .. } => true,
-            ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => true,
+            ExprKind::Number(_) => true,
             _ => false,
         };
         if !context_sized {
@@ -811,17 +822,17 @@ impl<'a> Parser<'a> {
         }
         let span = e.span;
         let bits = Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: "$bits".to_string(),
                 args: vec![e.clone()],
-            },
+            })),
             span,
         );
         Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: "$__xz_size_cast".to_string(),
                 args: vec![bits, e],
-            },
+            })),
             span,
         )
     }

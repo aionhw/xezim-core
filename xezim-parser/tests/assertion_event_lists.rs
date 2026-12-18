@@ -34,12 +34,12 @@ fn assertion_property_and_sequence_keep_each_event_term() {
                 ModuleItem::SequenceDeclaration(s) => s.body.as_ref().unwrap(),
                 other => panic!("{other:?}"),
             };
-            let ExprKind::SvaClocked { events, .. } = &expression.kind else {
+            let ExprKind::SvaClocked(__d) = &expression.kind else {
                 panic!()
             };
-            assert_eq!(events.len(), 2, "{clock}: {events:?}");
-            assert_eq!(events[0].edge, Some(Edge::Posedge));
-            assert_eq!(events[1].edge, Some(Edge::Negedge));
+            assert_eq!(__d.events.len(), 2, "{clock}: {:?}", __d.events);
+            assert_eq!(__d.events[0].edge, Some(Edge::Posedge));
+            assert_eq!(__d.events[1].edge, Some(Edge::Negedge));
         }
     }
 }
@@ -56,13 +56,13 @@ fn guards_and_expression_clocks_keep_their_own_terms() {
     let ModuleItem::AssertionItem(a) = &module.items[1] else {
         panic!()
     };
-    let ExprKind::SvaClocked { events, .. } = &a.expr.kind else {
+    let ExprKind::SvaClocked(__d) = &a.expr.kind else {
         panic!()
     };
-    assert_eq!(events.len(), 3);
-    assert!(events[0].iff.is_some());
-    assert!(events[1].iff.is_some());
-    assert!(events[2].edge.is_none() && events[2].iff.is_none());
+    assert_eq!(__d.events.len(), 3);
+    assert!(__d.events[0].iff.is_some());
+    assert!(__d.events[1].iff.is_some());
+    assert!(__d.events[2].edge.is_none() && __d.events[2].iff.is_none());
 }
 
 #[test]
