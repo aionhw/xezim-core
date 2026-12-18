@@ -960,6 +960,9 @@ struct CorruptSignal {
     path: String,
     value: &'static str,
     indices: Vec<ArrayIndex>,
+    /// Associative arrays cannot be cleared with `force a = '{}` in SystemVerilog;
+    /// their HDL default (empty) requires the built-in `delete()` method.
+    delete: bool,
 }
 
 #[derive(Clone)]
@@ -971,6 +974,20 @@ struct ArrayIndex {
 
 impl CorruptSignal {
     fn statement(&self, operation: &str, guard: Option<&str>) -> String {
+        if self.delete {
+            // A released or held associative array needs no statement: there
+            // is no forced value to lift, and writes after power-up resume
+            // normally.
+            if !operation.starts_with("force ") {
+                return String::new();
+            }
+            let mut text = String::new();
+            if let Some(guard) = guard {
+                text.push_str(&format!("        if ({guard})\n"));
+            }
+            text.push_str(&format!("        {}.delete();\n", self.path));
+            return text;
+        }
         let mut text = String::new();
         if !self.indices.is_empty() {
             text.push_str("      begin\n");
@@ -1046,6 +1063,31 @@ fn corrupt_decl<'a>(
     if depth > 32 || skip.iter().any(|element| within_element(path, element)) {
         return;
     }
+    // IEEE 1800 §7.6/§7.8/§7.10: the default value of a dynamic array, a
+    // queue or an associative array is an empty array. These cannot be
+    // expanded into element names, and IEEE 1801 §4.4 requires the HDL
+    // default (not the old contents) after power-down.
+    if dims.iter().any(|dim| {
+        matches!(
+            dim,
+            UnpackedDimension::Queue { .. }
+                | UnpackedDimension::Unsized(..)
+                | UnpackedDimension::Associative { .. }
+        )
+    }) {
+        let delete = dims
+            .iter()
+            .any(|dim| matches!(dim, UnpackedDimension::Associative { .. }));
+        if !out.iter().any(|signal| signal.path == path) {
+            out.push(CorruptSignal {
+                path: path.to_string(),
+                value: if delete { "" } else { "'{}" },
+                indices: Vec::new(),
+                delete,
+            });
+        }
+        return;
+    }
     if !dims.is_empty() {
         if let Some(elements) = unpacked_elem_names(path, dims) {
             for element in elements {
@@ -1111,7 +1153,12 @@ fn corrupt_decl<'a>(
         _ => "'x",
     };
     if !out.iter().any(|signal| signal.path == path) {
-        out.push(CorruptSignal { path: path.to_string(), value, indices: indices.to_vec() });
+        out.push(CorruptSignal {
+            path: path.to_string(),
+            value,
+            indices: indices.to_vec(),
+            delete: false,
+        });
     }
 }
 
@@ -2493,7 +2540,10 @@ fn generate(
         // §6.49: freeze storage retained by this domain and corrupt
         // only storage outside the union of the retention strategies.
         targets.retain(|signal| {
-            if !signal.indices.is_empty() {
+            // An associative array is emptied with delete(), not force; holding
+            // its old value with `force a = a` would defeat the corruption and
+            // would also emit invalid glue.
+            if signal.delete || !signal.indices.is_empty() {
                 return true;
             }
             let mut kept = false;
@@ -2528,6 +2578,11 @@ fn generate(
         for target in &targets {
             let force = format!("force {} = {}", target.path, target.value);
             let release = format!("release {}", target.path);
+            if target.delete {
+                // Emptied by delete(); release/hold are no-ops.
+                forces.push_str(&target.statement(&force, None));
+                continue;
+            }
             if target.indices.is_empty() {
                 forces.push_str(&format!("      {force};\n"));
                 releases.push_str(&format!("      {release};\n"));
@@ -3626,6 +3681,42 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
             "force u_b.two_d[1][1] = 'x;",
             "force u_b.td[0] = 'x;",
             "force u_b.td[2] = 'x;",
+        ] {
+            assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
+        }
+    }
+
+    /// IEEE 1801 §4.4: the corrupt value is the HDL default for the type.
+    /// IEEE 1800 §7.6/§7.8/§7.10 give queues, dynamic arrays and associative
+    /// arrays an empty default, which cannot be expressed by expanding fixed
+    /// indices. A typedef of a queue must resolve the same way.
+    #[test]
+    fn dynamic_arrays_are_corrupted_to_empty() {
+        let design = "
+typedef int q_t[$];
+module dut;
+  logic [3:0] q[$];
+  logic [3:0] da[];
+  int aa[int];
+  q_t tq;
+endmodule
+module top;
+  dut u_dut();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_dut}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        for want in [
+            "force u_dut.q = '{};",
+            "force u_dut.da = '{};",
+            "force u_dut.tq = '{};",
+            "u_dut.aa.delete();",
         ] {
             assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
         }
