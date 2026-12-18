@@ -18,6 +18,202 @@ fn param_member_replacement<'a>(
     port_map.get(&key)
 }
 
+/// Key of the table `inout_concat_bits` builds for the port `name`.
+pub(super) fn port_bits_key(name: &str) -> String {
+    format!("{PARAM_MEMBER_KEY_PREFIX}bits{PARAM_MEMBER_KEY_PREFIX}{name}")
+}
+
+/// §23.3.3.3, §11.5.1: the single-bit nets behind an INOUT port connected to a
+/// concatenation, as `{msb, .., lsb}[left:right]` with the port's own bounds.
+/// The body drives bits of the port (`assign p[0] = v`), and a select of a
+/// concatenation is not an lvalue, so a select of the port must name the net
+/// itself. `None` where a part has no such form; the port keeps its actual.
+pub(super) fn inout_concat_bits(
+    actual: &Expression,
+    formal: &str,
+    elab: &ElaboratedModule,
+) -> Option<Expression> {
+    fn bounds(name: &str, elab: &ElaboratedModule) -> Option<(i64, i64)> {
+        let sig = elab
+            .signals
+            .get(name)
+            .filter(|s| !s.is_real && s.width > 0)?;
+        if elab.arrays.contains_key(name)
+            || elab.arrays_2d.contains_key(name)
+            || elab.arrays_nd.contains_key(name)
+            || elab
+                .packed_signal_elem_widths
+                .get(name)
+                .is_some_and(|&w| w > 1)
+        {
+            return None;
+        }
+        match elab.packed_full_dims.get(name) {
+            Some(d) if d.len() == 1 => Some(d[0]),
+            Some(_) => None,
+            None => Some((i64::from(sig.width) - 1, 0)),
+        }
+    }
+    fn bit(base: &Expression, label: i64) -> Expression {
+        Expression::new(
+            ExprKind::Index {
+                expr: Box::new(base.clone()),
+                index: Box::new(make_i64_literal(label, base.span)),
+            },
+            base.span,
+        )
+    }
+    fn labels(l: i64, r: i64) -> Box<dyn Iterator<Item = i64>> {
+        if l >= r {
+            Box::new((r..=l).rev())
+        } else {
+            Box::new(l..=r)
+        }
+    }
+    fn push(e: &Expression, elab: &ElaboratedModule, out: &mut Vec<Expression>) -> Option<()> {
+        match &e.kind {
+            ExprKind::Paren(inner) => push(inner, elab, out)?,
+            ExprKind::Concatenation(parts) => {
+                for p in parts {
+                    push(p, elab, out)?;
+                }
+            }
+            ExprKind::Ident(_) => {
+                let name = whole_net_ident_name(e)?;
+                let (l, r) = bounds(&name, elab)?;
+                if elab.signals.get(name.as_str())?.width == 1 {
+                    out.push(e.clone());
+                } else {
+                    out.extend(labels(l, r).map(|i| bit(e, i)));
+                }
+            }
+            ExprKind::Index { expr: base, index } => {
+                bounds(&whole_net_ident_name(base)?, elab)?;
+                const_eval_i64_with_params(index, Some(&elab.parameters))?;
+                out.push(e.clone());
+            }
+            ExprKind::RangeSelect {
+                expr: base,
+                kind: RangeKind::Constant,
+                left,
+                right,
+            } => {
+                bounds(&whole_net_ident_name(base)?, elab)?;
+                let l = const_eval_i64_with_params(left, Some(&elab.parameters))?;
+                let r = const_eval_i64_with_params(right, Some(&elab.parameters))?;
+                out.extend(labels(l, r).map(|i| bit(base, i)));
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let mut inner = actual;
+    while let ExprKind::Paren(e) = &inner.kind {
+        inner = e;
+    }
+    if !matches!(inner.kind, ExprKind::Concatenation(_)) {
+        return None;
+    }
+    let (l, r) = bounds(formal, elab)?;
+    let mut bits = Vec::new();
+    push(inner, elab, &mut bits)?;
+    if bits.len() as u64 != l.abs_diff(r) + 1 {
+        return None;
+    }
+    let span = actual.span;
+    Some(Expression::new(
+        ExprKind::RangeSelect {
+            expr: Box::new(Expression::new(ExprKind::Concatenation(bits), span)),
+            kind: RangeKind::Constant,
+            left: Box::new(make_i64_literal(l, span)),
+            right: Box::new(make_i64_literal(r, span)),
+        },
+        span,
+    ))
+}
+
+/// Key of the value of the instance's parameter `name` (`u1.P`), recorded
+/// beside the tables of `inout_concat_bits` for the selects that read it.
+pub(super) fn param_value_key(name: &str) -> String {
+    format!("{PARAM_MEMBER_KEY_PREFIX}param{PARAM_MEMBER_KEY_PREFIX}{name}")
+}
+
+/// `e`, already rewritten, with the parameters it reads replaced by values.
+fn with_param_values(e: &Expression, port_map: &HashMap<String, Expression>) -> Expression {
+    let sub = |e: &Expression| Box::new(with_param_values(e, port_map));
+    let kind = match &e.kind {
+        ExprKind::Ident(_) => {
+            return whole_net_ident_name(e)
+                .and_then(|n| port_map.get(&param_value_key(&n)))
+                .unwrap_or(e)
+                .clone();
+        }
+        ExprKind::Paren(inner) => ExprKind::Paren(sub(inner)),
+        ExprKind::Unary { op, operand } => ExprKind::Unary {
+            op: *op,
+            operand: sub(operand),
+        },
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op: *op,
+            left: sub(left),
+            right: sub(right),
+        },
+        _ => return e.clone(),
+    };
+    Expression::new(kind, e.span)
+}
+
+/// The nets a constant select `[left:right]` of the port `h` names, from the
+/// table of `inout_concat_bits`.
+fn select_inout_concat_bits(
+    h: &HierarchicalIdentifier,
+    left: &Expression,
+    right: &Expression,
+    port_map: &HashMap<String, Expression>,
+    span: Span,
+) -> Option<Expression> {
+    if h.root.is_some() || h.path.len() != 1 || genvar_hidden(h.bound) {
+        return None;
+    }
+    let name = h.path[0].name.name.as_str();
+    let mut actual = port_map.get(name)?;
+    while let ExprKind::Paren(e) = &actual.kind {
+        actual = e;
+    }
+    if !matches!(actual.kind, ExprKind::Concatenation(_))
+        || gen_renamed(h.bound, name, |_| true).is_some()
+    {
+        return None;
+    }
+    let ExprKind::RangeSelect {
+        expr,
+        left: pl,
+        right: pr,
+        ..
+    } = &port_map.get(&port_bits_key(name))?.kind
+    else {
+        return None;
+    };
+    let ExprKind::Concatenation(bits) = &expr.kind else {
+        return None;
+    };
+    let konst = |e: &Expression| const_eval_i64_with_params(&with_param_values(e, port_map), None);
+    let (pl, pr) = (konst(pl)?, konst(pr)?);
+    let pos = |label: i64| {
+        (pl.min(pr)..=pl.max(pr))
+            .contains(&label)
+            .then(|| label.abs_diff(pl) as usize)
+    };
+    let (first, last) = (pos(konst(left)?)?, pos(konst(right)?)?);
+    if first > last {
+        return None;
+    }
+    Some(match &bits[first..=last] {
+        [one] => one.clone(),
+        many => Expression::new(ExprKind::Concatenation(many.to_vec()), span),
+    })
+}
+
 pub(super) fn rewrite_expr_impl(
     expr: &Expression,
     prefix: &str,
@@ -308,6 +504,18 @@ pub(super) fn rewrite_expr_impl(
                 // `.p(arr[15:0])` connection into plain `arr[15:0]`, which
                 // reads ELEMENT 0 instead of element 11 (a one-hot arbiter
                 // granted bank 0 forever).
+                if let [sel] = hier.path[0].selects.as_slice()
+                    && hier.path.len() == 1
+                {
+                    let sel = rewrite_expr_impl(sel, prefix, port_map, local_names, interface_map);
+                    let (l, r) = match &sel.kind {
+                        ExprKind::Range(l, r) => (&**l, &**r),
+                        _ => (&sel, &sel),
+                    };
+                    if let Some(e) = select_inout_concat_bits(hier, l, r, port_map, expr.span) {
+                        return e;
+                    }
+                }
                 let mut acc = mapped.clone();
                 for sel in &hier.path[0].selects {
                     acc = Expression::new(
@@ -490,6 +698,13 @@ pub(super) fn rewrite_expr_impl(
             let nb = rewrite_expr_impl(base, prefix, port_map, local_names, interface_map);
             let from_modport = MODPORT_SUBST_FLAG.with(|f| f.replace(false));
             let ni = rewrite_expr_impl(index, prefix, port_map, local_names, interface_map);
+            if let ExprKind::Ident(h) = &base.kind
+                && h.path.len() == 1
+                && h.path[0].selects.is_empty()
+                && let Some(e) = select_inout_concat_bits(h, &ni, &ni, port_map, expr.span)
+            {
+                return e;
+            }
             // §11.5.1: a bit-select of a CONSTANT part-select (`word[7:0][k]`,
             // which is what a modport-expression member `.b(word[7:0])`
             // rewrites `p.b[k]` into) addresses bit `min(l,r) + k` of the
@@ -552,6 +767,14 @@ pub(super) fn rewrite_expr_impl(
             let nb = rewrite_expr_impl(base, prefix, port_map, local_names, interface_map);
             let nl = rewrite_expr_impl(left, prefix, port_map, local_names, interface_map);
             let nr = rewrite_expr_impl(right, prefix, port_map, local_names, interface_map);
+            if *kind == RangeKind::Constant
+                && let ExprKind::Ident(h) = &base.kind
+                && h.path.len() == 1
+                && h.path[0].selects.is_empty()
+                && let Some(e) = select_inout_concat_bits(h, &nl, &nr, port_map, expr.span)
+            {
+                return e;
+            }
             // §11.5.1: substituting a part-select actual THROUGH another
             // part-select connection stacks the two selects. When the inner
             // one denotes the SAME constant range the repeat is a no-op, and
