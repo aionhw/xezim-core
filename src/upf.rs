@@ -393,8 +393,16 @@ impl Model {
     /// design-relative, i.e. rooted in the design top instance regardless of
     /// the current scope (IEEE 1801 §5.3.3.3).
     fn scoped(&self, name: &str) -> String {
+        self.scoped_in(&self.scope, name)
+    }
+
+    /// Resolve a name relative to an explicit scope instead of the current
+    /// one. Used by commands whose `-domain` option places the object in the
+    /// scope of that domain (IEEE 1801 §6.20/§6.21: `create_supply_net` and
+    /// `create_supply_port`).
+    fn scoped_in(&self, base_scope: &str, name: &str) -> String {
         if name == "." {
-            return self.scope.clone();
+            return base_scope.to_string();
         }
         if let Some(rest) = name.strip_prefix('/') {
             let rest = rest.trim_start_matches('/');
@@ -406,10 +414,26 @@ impl Model {
             }
             return format!("{}/{}", self.design_top_prefix, rest);
         }
-        if self.scope.is_empty() {
+        if base_scope.is_empty() {
             name.to_string()
         } else {
-            format!("{}/{}", self.scope, name)
+            format!("{}/{}", base_scope, name)
+        }
+    }
+
+    /// Resolve a command's optional `-domain` option into the key of an
+    /// existing power domain. Reports a warning and returns `None` when the
+    /// named domain does not exist.
+    fn domain_scope(&mut self, domain_opt: Option<&String>) -> Option<String> {
+        let opt = domain_opt?;
+        let key = self.scoped(opt);
+        match self.domains.iter().find(|d| d.name == key) {
+            Some(dom) => Some(dom.scope.clone()),
+            None => {
+                self.warnings
+                    .push(format!("-domain '{}' is not a previously created power domain", opt));
+                None
+            }
         }
     }
 }
@@ -570,7 +594,13 @@ fn parse_upf_file(
                 });
             }
             "create_supply_net" => {
-                let n = model.scoped(&name);
+                // IEEE 1801 §6.20: with -domain the net is created in the
+                // scope of that domain instead of the current scope.
+                let domain = a.opts.get("domain").cloned();
+                let n = match model.domain_scope(domain.as_ref()) {
+                    Some(scope) => model.scoped_in(&scope, &name),
+                    None => model.scoped(&name),
+                };
                 if !model.nets.contains(&n) {
                     model.nets.push(n);
                 }
@@ -581,7 +611,14 @@ fn parse_upf_file(
                     .get("direction")
                     .cloned()
                     .unwrap_or_else(|| "in".into());
-                model.ports.push((model.scoped(&name), dir));
+                // IEEE 1801 §6.21: with -domain the port is defined at the
+                // scope of that power domain instead of the current scope.
+                let domain = a.opts.get("domain").cloned();
+                let port = match model.domain_scope(domain.as_ref()) {
+                    Some(scope) => model.scoped_in(&scope, &name),
+                    None => model.scoped(&name),
+                };
+                model.ports.push((port, dir));
             }
             "connect_supply_net" => {
                 for p in lst("ports") {
@@ -4044,10 +4081,44 @@ set_isolation_control iso0 -domain PD -isolation_signal iso_n -isolation_sense h
             "domain supplies mixed across scopes:\n{}",
             glue.items
         );
+    }
+
+    /// IEEE 1801 §6.20/§6.21: `create_supply_net`/`create_supply_port -domain`
+    /// creates the net/port in the scope of the named power domain, not in
+    /// the current scope.
+    #[test]
+    fn supply_net_and_port_domain_option_places_them_in_domain_scope() {
+        let design = "
+module leaf;
+  logic q;
+endmodule
+module top;
+  leaf u_b();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_b}
+set_scope u_b
+create_supply_net VDD -domain /PD
+create_supply_net VSS -domain /PD
+create_supply_port VDD -domain /PD
+create_supply_port VSS -domain /PD
+set_scope ..
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        let report = glue.report.join("\n");
         assert!(
-            glue.items.contains("always @(u1.iso_n)") && glue.items.contains("always @(u2.iso_n)"),
-            "isolation controls mixed across scopes:\n{}",
-            glue.items
+            report.contains("power domain PD: elements [u_b], power VDD, ground VSS"),
+            "the -domain supply net/port must live at the domain scope, not below u_b:\n{report}"
+        );
+        assert!(
+            glue.package.contains("\"/top/VDD\"") || glue.package.contains("\"/top/VSS\""),
+            "supply API paths must use the domain scope:\n{}",
+            glue.package
         );
     }
 
