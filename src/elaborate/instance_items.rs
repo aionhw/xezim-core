@@ -7734,7 +7734,18 @@ pub(super) fn inline_instantiation_items(
                         let mut new_cd = cd.as_ref().clone();
                         new_cd.name.name = cat2(&inst_prefix, &cd.name.name);
                         if let Some(clk) = &cd.clock_signal {
-                            let clock = rewrite(&make_ident_expr(&clk.name));
+                            // §14.3, §25.3: a clocking event on a member
+                            // of an interface port (`@(posedge tif.clk)`)
+                            // is a dotted name; rewrite it segment by
+                            // segment so the port maps to the connected
+                            // instance (`i0.clk`), not to the instance
+                            // itself.
+                            let clock_expr = if clk.name.contains('[') {
+                                make_ident_expr(&clk.name)
+                            } else {
+                                make_dotted_ident_expr(&clk.name)
+                            };
+                            let clock = rewrite(&clock_expr);
                             let name = match &clock.kind {
                                 ExprKind::Ident(h) => h.path
                                     .iter()

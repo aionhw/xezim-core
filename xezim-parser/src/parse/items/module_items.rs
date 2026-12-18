@@ -830,7 +830,20 @@ impl<'a> Parser<'a> {
                             clock_edge = Some(crate::ast::stmt::Edge::Edge);
                         }
                         if self.at(TokenKind::Identifier) {
-                            clock_signal_id = Some(self.parse_identifier());
+                            let mut id = self.parse_identifier();
+                            // §14.3, §25.3: the clocking event may name a
+                            // member of an interface or instance
+                            // (`@(posedge tif.clk)`); keep the dotted name,
+                            // not its first component alone.
+                            while self.at(TokenKind::Dot)
+                                && self.peek_kind() == TokenKind::Identifier
+                            {
+                                self.bump();
+                                let seg = self.parse_identifier();
+                                id.name.push('.');
+                                id.name.push_str(&seg.name);
+                            }
+                            clock_signal_id = Some(id);
                         }
                         // Skip to matching close-paren (handles
                         // `(posedge clk iff cond)` etc.).
