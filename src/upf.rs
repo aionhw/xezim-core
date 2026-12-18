@@ -482,10 +482,14 @@ fn parse_upf_file(
                 let saved_top = model.design_top.clone();
                 let saved_top_prefix = model.design_top_prefix.clone();
                 if let Some(sc) = a.opts.get("scope") {
-                    model.scope = if sc == "." || sc == "/" {
+                    let prefix = model.design_top_prefix.clone();
+                    model.scope = if sc == "." {
                         model.scope.clone()
-                    } else if let Some(rest) = sc.strip_prefix('/') {
-                        rest.to_string()
+                    } else if sc.starts_with('/') {
+                        // IEEE 1801 §6.52: a leading `/` is relative to the
+                        // design top instance, which for a -scope file is the
+                        // scoped instance itself.
+                        model.scoped_in(&prefix, sc)
                     } else {
                         model.scoped(sc)
                     };
@@ -509,11 +513,14 @@ fn parse_upf_file(
             "set_scope" => {
                 // IEEE 1801 §6.52: "." leaves the current scope unchanged,
                 // ".." moves to the parent, "/" returns to the design top,
-                // and a leading "/name" is design-relative.
+                // and a leading "/name" is design-relative. The current
+                // design top instance is `design_top_prefix` (the instance a
+                // `load_upf -scope` file is rooted at), not necessarily the
+                // outermost design root.
                 if name == "." {
                     // unchanged
                 } else if name == ".." {
-                    if model.scope.is_empty() {
+                    if model.scope == model.design_top_prefix {
                         model.warnings.push(
                             "set_scope ..: already at the design top scope".to_string(),
                         );
@@ -522,8 +529,9 @@ fn parse_upf_file(
                     } else {
                         model.scope.clear();
                     }
-                } else if let Some(rest) = name.strip_prefix('/') {
-                    model.scope = rest.trim_start_matches('/').to_string();
+                } else if name.starts_with('/') {
+                    let prefix = model.design_top_prefix.clone();
+                    model.scope = model.scoped_in(&prefix, &name);
                 } else if !name.is_empty() {
                     model.scope = model.scoped(&name);
                 }
@@ -4237,6 +4245,79 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
         assert_eq!(m.scoped("/iso"), "u_sub/iso");
         assert_eq!(m.scoped("iso"), "u_sub/iso");
         assert_eq!(m.scoped("leaf/iso"), "u_sub/leaf/iso");
+    }
+
+    /// IEEE 1801 §6.52: inside a `load_upf -scope` file, `/` returns to the
+    /// current design top instance (the scoped instance), `/name` is relative
+    /// to it, and `..` at that design top is an error rather than escaping to
+    /// the outermost design root.
+    #[test]
+    fn load_upf_scope_set_scope_root_is_the_scoped_design_top() {
+        let design_src = "
+module leaf;
+  logic q;
+endmodule
+module top;
+  leaf u_b();
+endmodule
+";
+        let parsed = crate::sv_parser::parse(design_src);
+        assert!(parsed.errors.is_empty(), "design failed to parse");
+        let design = Design::new(&parsed.source.descriptions);
+        let _ = design; // design is only needed to keep the API shape consistent.
+
+        let dir = std::env::temp_dir().join(format!(
+            "xezim_core_upf_scope_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("child.upf");
+        let parent = dir.join("parent.upf");
+        std::fs::write(
+            &child,
+            "set_scope /sub\ncreate_supply_net A_NET\nset_scope /\ncreate_supply_net B_NET\nset_scope ..\ncreate_supply_net C_NET\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &parent,
+            "set_design_top top\nload_upf child.upf -scope u_b\n",
+        )
+        .unwrap();
+
+        let mut model = Model::default();
+        parse_upf_file(
+            parent.to_str().unwrap(),
+            &mut model,
+            &mut HashMap::new(),
+            0,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for want in ["u_b/sub/A_NET", "u_b/B_NET", "u_b/C_NET"] {
+            assert!(
+                model.nets.iter().any(|n| n == want),
+                "expected net `{want}`; got {:?}",
+                model.nets
+            );
+        }
+        assert!(
+            !model.nets.iter().any(|n| n == "A_NET" || n == "B_NET" || n == "C_NET"),
+            "names must not escape to the outermost design root: {:?}",
+            model.nets
+        );
+        assert!(
+            model
+                .warnings
+                .iter()
+                .any(|w| w.contains("already at the design top scope")),
+            "set_scope .. at the scoped design top must be reported: {:?}",
+            model.warnings
+        );
     }
 
     /// IEEE 1801 §4.4: corruption uses the HDL default initial value; types
