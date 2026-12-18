@@ -428,7 +428,10 @@ pub use value::Value;
 ///         random value unless initialized (§17.7, §17.7.2).
 ///         v0x94: sampled value functions retain global clocking and edge kind.
 ///         v0x95: hierarchical identifiers retain design-scope let bindings.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x95";
+///         v0x96: dist default weights (§18.5.3).
+///         v0x97: resistive MOS pull strength and generated UPF targets.
+///         v0x98: stage strength-marked concatenation drivers once.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x98";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -506,6 +509,21 @@ fn compression_stats_enabled() -> bool {
 pub fn xez_bincode_config() -> impl bincode::config::Config + Copy {
     bincode::config::standard()
 }
+
+/// Maximum decoded artifact/checkpoint size, independent of compressed size.
+pub const XEZIM_DECODE_LIMIT: usize = if usize::BITS >= 64 {
+    (8_u64 << 30) as usize
+} else {
+    1_usize << 30
+};
+
+/// Bound decoders while retaining the encoding used by `xez_bincode_config`.
+pub fn xez_bincode_decode_config() -> impl bincode::config::Config + Copy {
+    bincode::config::standard().with_limit::<XEZIM_DECODE_LIMIT>()
+}
+
+/// Above the largest window written by the supported compression levels.
+pub const XEZIM_ZSTD_WINDOW_LOG_MAX: u32 = 28;
 
 fn artifact_version_error(file_magic: &[u8; 8]) -> Option<String> {
     if file_magic[..7] == XEZIM_BYTECODE_MAGIC[..7] && file_magic[7] != XEZIM_BYTECODE_MAGIC[7] {
@@ -658,16 +676,22 @@ pub fn read_compiled(path: &str) -> Result<Option<elaborate::ElaboratedModule>, 
     // bincode pulls every field through `read_exact`; buffer the decoder's
     // output so those are memory copies, not one decompression call each.
     let elab = if got == 4 && head == [0x28, 0xB5, 0x2F, 0xFD] {
-        let dec = zstd::stream::Decoder::new(chained).map_err(|e| format!("zstd init: {}", e))?;
+        let mut dec =
+            zstd::stream::Decoder::new(chained).map_err(|e| format!("zstd init: {}", e))?;
+        dec.window_log_max(XEZIM_ZSTD_WINDOW_LOG_MAX)
+            .map_err(|e| format!("zstd window: {e}"))?;
         bincode::serde::decode_from_std_read(
-            &mut std::io::BufReader::with_capacity(1 << 20, dec),
-            xez_bincode_config(),
+            &mut std::io::BufReader::with_capacity(1 << 20, dec.take(XEZIM_DECODE_LIMIT as u64)),
+            xez_bincode_decode_config(),
         )
         .map_err(|e| format!("deserialize: {}", e))?
     } else {
         bincode::serde::decode_from_std_read(
-            &mut std::io::BufReader::with_capacity(1 << 16, chained),
-            xez_bincode_config(),
+            &mut std::io::BufReader::with_capacity(
+                1 << 16,
+                chained.take(XEZIM_DECODE_LIMIT as u64),
+            ),
+            xez_bincode_decode_config(),
         )
         .map_err(|e| format!("deserialize: {}", e))?
     };
@@ -692,14 +716,17 @@ pub fn read_compiled_bytes(bytes: &[u8]) -> Result<elaborate::ElaboratedModule, 
     }
     // Same compressed/uncompressed sniff as `read_compiled`.
     if body.len() >= 4 && body[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        let dec = zstd::stream::Decoder::new(body).map_err(|e| format!("zstd init: {}", e))?;
+        use std::io::Read as _;
+        let mut dec = zstd::stream::Decoder::new(body).map_err(|e| format!("zstd init: {}", e))?;
+        dec.window_log_max(XEZIM_ZSTD_WINDOW_LOG_MAX)
+            .map_err(|e| format!("zstd window: {e}"))?;
         bincode::serde::decode_from_std_read(
-            &mut std::io::BufReader::with_capacity(1 << 20, dec),
-            xez_bincode_config(),
+            &mut std::io::BufReader::with_capacity(1 << 20, dec.take(XEZIM_DECODE_LIMIT as u64)),
+            xez_bincode_decode_config(),
         )
         .map_err(|e| format!("deserialize: {}", e))
     } else {
-        bincode::serde::decode_from_slice(body, xez_bincode_config())
+        bincode::serde::decode_from_slice(body, xez_bincode_decode_config())
             .map(|(elab, _)| elab)
             .map_err(|e| format!("deserialize: {}", e))
     }

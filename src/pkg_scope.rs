@@ -2794,7 +2794,9 @@ impl Rw<'_> {
                     .for_each(|r| r.for_each_expr_mut(&mut |x| self.expr(x)));
                 for w in dist_weights.iter_mut().flatten() {
                     match w {
-                        DistWeight::Each(x) | DistWeight::Total(x) => self.expr(x),
+                        DistWeight::Each(x) | DistWeight::Total(x) | DistWeight::Default(x) => {
+                            self.expr(x)
+                        }
                     }
                 }
             }

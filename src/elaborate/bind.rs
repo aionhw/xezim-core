@@ -2016,7 +2016,9 @@ impl<'a> Binder<'a> {
                 self.constraint_ranges(range);
                 for w in dist_weights.iter_mut().flatten() {
                     match w {
-                        DistWeight::Each(e) | DistWeight::Total(e) => self.expr(e),
+                        DistWeight::Each(e) | DistWeight::Total(e) | DistWeight::Default(e) => {
+                            self.expr(e)
+                        }
                     }
                 }
             }

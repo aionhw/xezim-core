@@ -328,6 +328,7 @@ fn resolve_typedef_alias<'a>(
     elab: &'a ElaboratedModule,
     sub_cls: &ElaboratedClass,
     anc_cls: &ElaboratedClass,
+    unpacked: &mut Vec<&'a UnpackedDimension>,
 ) -> Option<&'a DataType> {
     for _ in 0..=8 {
         let DataType::TypeReference { name, dimensions, .. } = dt else {
@@ -348,6 +349,9 @@ fn resolve_typedef_alias<'a>(
                 // with a void placeholder. Keep the class reference.
                 && !matches!(target, DataType::Void(_))
             {
+                if let Some(dims) = elab.typedef_unpacked_dims.get(&name.qualified()) {
+                    unpacked.extend(dims);
+                }
                 dt = target;
                 continue;
             }
@@ -363,6 +367,9 @@ fn resolve_typedef_alias<'a>(
             return Some(dt);
         }
         dt = elab.typedef_types.get(tname)?;
+        if let Some(dims) = elab.typedef_unpacked_dims.get(tname) {
+            unpacked.extend(dims);
+        }
     }
     None
 }
@@ -409,18 +416,45 @@ fn const_packed_dim_width(dim: &crate::ast::types::PackedDimension) -> Option<i6
 
 fn types_compatible_for_override(
     elab: &ElaboratedModule,
-    sub_dt: &DataType,
-    anc_dt: &DataType,
+    sub: (&DataType, &[UnpackedDimension]),
+    anc: (&DataType, &[UnpackedDimension]),
     sub_cls: &ElaboratedClass,
     anc_cls: &ElaboratedClass,
     allow_covariant_class: bool,
 ) -> bool {
-    let Some(s_dt) = resolve_typedef_alias(sub_dt, elab, sub_cls, anc_cls) else {
+    let mut sub_dims: Vec<_> = sub.1.iter().collect();
+    let mut anc_dims: Vec<_> = anc.1.iter().collect();
+    let Some(s_dt) = resolve_typedef_alias(sub.0, elab, sub_cls, anc_cls, &mut sub_dims) else {
         return true;
     };
-    let Some(a_dt) = resolve_typedef_alias(anc_dt, elab, sub_cls, anc_cls) else {
+    let Some(a_dt) = resolve_typedef_alias(anc.0, elab, sub_cls, anc_cls, &mut anc_dims) else {
         return true;
     };
+    // §6.22.1: retain each array layer, including dimensions on the
+    // typedef's declarator. Fixed-size arrays must match both bounds.
+    if sub_dims.len() != anc_dims.len() {
+        return false;
+    }
+    for (&s, &a) in sub_dims.iter().zip(&anc_dims) {
+        let bounds = |dim| const_unpacked_decl_bounds(
+            std::slice::from_ref(dim),
+            Some(&elab.parameters),
+        );
+        let matches = match (bounds(s), bounds(a)) {
+            (Some(s), Some(a)) => s == a,
+            (Some(_), None) => matches!(a, UnpackedDimension::Range { .. } | UnpackedDimension::Expression { .. }),
+            (None, Some(_)) => matches!(s, UnpackedDimension::Range { .. } | UnpackedDimension::Expression { .. }),
+            (None, None) => match (s, a) {
+                (UnpackedDimension::Range { .. } | UnpackedDimension::Expression { .. },
+                 UnpackedDimension::Range { .. } | UnpackedDimension::Expression { .. }) => true,
+                _ => std::mem::discriminant(s) == std::mem::discriminant(a),
+            },
+        };
+        if !matches {
+            return false;
+        }
+    }
+    let allow_covariant_class = allow_covariant_class && sub_dims.is_empty();
     use crate::ast::types::Signing;
     match (s_dt, a_dt) {
         (DataType::Implicit { .. }, _) | (_, DataType::Implicit { .. }) => true,
@@ -828,8 +862,8 @@ pub(super) fn validate_class_usage(
                     }
                     if !types_compatible_for_override(
                         elab,
-                        &sf.return_type,
-                        &af.return_type,
+                        (&sf.return_type, &[]),
+                        (&af.return_type, &[]),
                         cls,
                         anc_cls,
                         true,
@@ -859,8 +893,8 @@ pub(super) fn validate_class_usage(
                         }
                         if !types_compatible_for_override(
                             elab,
-                            &sp.data_type,
-                            &ap.data_type,
+                            (&sp.data_type, &sp.dimensions),
+                            (&ap.data_type, &ap.dimensions),
                             cls,
                             anc_cls,
                             false,
@@ -904,8 +938,8 @@ pub(super) fn validate_class_usage(
                         }
                         if !types_compatible_for_override(
                             elab,
-                            &sp.data_type,
-                            &ap.data_type,
+                            (&sp.data_type, &sp.dimensions),
+                            (&ap.data_type, &ap.dimensions),
                             cls,
                             anc_cls,
                             false,

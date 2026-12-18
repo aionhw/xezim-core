@@ -289,6 +289,17 @@ pub(super) fn gate_inst_to_assign_pairs(gi: &GateInstantiation) -> Vec<(Expressi
             _ => {}
         }
     }
+    // §28.14, Table 28-8: a resistive MOS switch (`rnmos`, `rpmos`, `rcmos`) reduces the
+    // strength of the value it passes; a strong data value leaves it as a
+    // pull. Data strength is not carried through a MOS switch here, so every
+    // conducting value is the strong case.
+    if matches!(gi.gate_type, GateType::Rnmos | GateType::Rpmos | GateType::Rcmos) {
+        for (_, rhs) in &mut pairs {
+            let span = rhs.span;
+            let value = std::mem::replace(rhs, make_z_expr(span));
+            *rhs = make_syscall("$__pull", vec![value, strength_code_literal(5 * 8 + 5, span)], span);
+        }
+    }
     if let Some(strength) = gi.strength
         && !matches!(gi.gate_type, GateType::Pullup | GateType::Pulldown)
     {

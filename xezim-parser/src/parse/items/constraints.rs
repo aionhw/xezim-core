@@ -474,7 +474,45 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LBrace);
         let mut range = Vec::new();
         let mut dist_weights: Vec<Option<crate::ast::decl::DistWeight>> = Vec::new();
+        let mut has_default = false;
         loop {
+            // §18.5.3: `default :/ expression`, at most once; the `:/`
+            // operator is required.
+            if self.at(TokenKind::KwDefault) {
+                let span = self.current_span();
+                self.bump();
+                if has_default {
+                    self.error(
+                        "a distribution has at most one default specification \
+                         (IEEE 1800-2023 §18.5.3)",
+                    );
+                }
+                has_default = true;
+                if !self.at(TokenKind::ColonSlash) {
+                    self.error(
+                        "a dist default specification uses the :/ operator \
+                         (IEEE 1800-2023 §18.5.3)",
+                    );
+                }
+                if self.at(TokenKind::ColonSlash) || self.at(TokenKind::ColonAssign) {
+                    self.bump();
+                }
+                let w = self.parse_expression();
+                let dollar = || crate::ast::expr::Expression::new(
+                    crate::ast::expr::ExprKind::Dollar,
+                    span,
+                );
+                range.push(ConstraintRange::Range {
+                    lo: dollar(),
+                    hi: dollar(),
+                });
+                dist_weights.push(Some(crate::ast::decl::DistWeight::Default(w)));
+                if !self.at(TokenKind::Comma) {
+                    break;
+                }
+                self.bump();
+                continue;
+            }
             range.push(self.parse_constraint_range());
             if self.at(TokenKind::ColonAssign) {
                 self.bump();

@@ -651,10 +651,13 @@ pub(super) fn validate_child_port_init_conflicts(sub: Definition) -> Result<(), 
     let mut init_vars: HashSet<&str> = HashSet::default();
     for p in ports {
         if p.default.is_some()
+            // An input default applies only when the port is unconnected (§23.2.2.4).
+            && p.direction == Some(crate::ast::types::PortDirection::Output)
             && p.net_type.is_none()
-            && p.data_type
-                .as_ref()
-                .is_some_and(|dt| !matches!(dt, DataType::Implicit { .. }))
+            && (p.var_kw
+                || p.data_type
+                    .as_ref()
+                    .is_some_and(|dt| !matches!(dt, DataType::Implicit { .. })))
         {
             init_vars.insert(p.name.name.as_str());
         }

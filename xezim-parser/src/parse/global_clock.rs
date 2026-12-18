@@ -35,22 +35,35 @@ pub(crate) struct GlobalClockScan {
 }
 
 impl<'a> Parser<'a> {
-    /// Scan ahead from the current token to the first `end` keyword for a
-    /// `global clocking` declaration. A nested design element ends the scan
-    /// early at its own end keyword, which can miss a declaration that comes
-    /// after it: the cost of not tracking nesting.
+    /// Scan for a global clocking declaration belonging to this element.
     pub(super) fn scan_global_clocking(&self, end: TokenKind) -> GlobalClockScan {
         let mut found: Option<GlobalClock> = None;
         let mut duplicate = false;
+        let mut nested_ends = Vec::new();
         let mut i = 0usize;
         loop {
             let Some(tok) = self.tokens.get(self.pos + i) else {
                 break;
             };
-            if tok.kind == TokenKind::Eof || tok.kind == end {
+            if tok.kind == TokenKind::Eof
+                || (tok.kind == end && nested_ends.is_empty())
+            {
                 break;
             }
-            if tok.kind == TokenKind::KwGlobal && self.kind_ahead(i + 1) == TokenKind::KwClocking {
+            match tok.kind {
+                TokenKind::KwModule | TokenKind::KwMacromodule => {
+                    nested_ends.push(TokenKind::KwEndmodule);
+                }
+                TokenKind::KwProgram => nested_ends.push(TokenKind::KwEndprogram),
+                kind if nested_ends.last() == Some(&kind) => {
+                    nested_ends.pop();
+                }
+                _ => {}
+            }
+            if nested_ends.is_empty()
+                && tok.kind == TokenKind::KwGlobal
+                && self.kind_ahead(i + 1) == TokenKind::KwClocking
+            {
                 let clock = self.read_clocking_event(i + 2);
                 if found.is_some() {
                     duplicate = true;

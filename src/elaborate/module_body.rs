@@ -3217,6 +3217,19 @@ pub fn elaborate_module_with_defs(
                                 elab.array_elem_class
                                     .insert(name.clone(), tn.name.name.clone());
                             }
+                            // §6.8: initialize the whole collection before time-zero processes.
+                            if let Some(init) = &decl.init {
+                                elab.static_init_blocks.push(InitialBlock {
+                                    stmt: Statement::new(
+                                        StatementKind::BlockingAssign {
+                                            lvalue: make_ident_expr(&name),
+                                            rvalue: init.as_ref().clone(),
+                                        },
+                                        Span::dummy(),
+                                    ),
+                                    scope: String::new(),
+                                });
+                            }
                             register_packed_for_array(&mut elab);
                             continue;
                         }
@@ -4743,32 +4756,17 @@ pub fn elaborate_module_with_defs(
                     fork_checks::check_no_return_in_fork(it, false)?;
                 }
 
-                // §9.3.2: a `ref` formal of the enclosing task may not be used
-                // inside a fork..join_any / fork..join_none block (the fork can
-                // outlive the call frame, leaving the reference dangling). The
-                // reference simulator rejects this with vlog-13219.
-                let ref_formals: std::collections::HashSet<String> = td
-                    .ports
-                    .iter()
-                    .filter(|p| matches!(p.direction, crate::ast::types::PortDirection::Ref))
-                    .map(|p| p.name.name.clone())
-                    .collect();
-                // A `ref` formal requires an automatic subroutine: a static
-                // task/function's `ref` formals share storage that can be
-                // captured, so the reference rejects it with vlog-13300.
-                if !ref_formals.is_empty()
-                    && sub_default_static
+                // §13.5.2: diagnose the first ref formal in declaration order.
+                if sub_default_static
                     && td.lifetime != Some(Lifetime::Automatic)
                     && td.name.scopes.is_empty()
+                    && let Some(first) = td.ports.iter().find(|p| {
+                        matches!(p.direction, crate::ast::types::PortDirection::Ref)
+                    })
                 {
-                    let first = ref_formals
-                        .iter()
-                        .next()
-                        .cloned()
-                        .unwrap_or_default();
                     return Err(format!(
                         "subroutine '{}' with ref argument '{}' must be automatic (IEEE 1800-2023 §13.5.2)",
-                        td.name.name.name, first
+                        td.name.name.name, first.name.name
                     ));
                 }
                 fork_checks::check_ref_in_fork(&td.ports, &td.items)?;

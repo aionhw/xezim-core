@@ -13,7 +13,7 @@ pub fn generate_for_start<P: ParamLookup>(gf: &GenerateFor, params: &P) -> i64 {
 
 /// §27.4: the genvar's next value after iteration `i`, with the genvar
 /// set to `i` in `params`: `i++`, `i--`, or the folded `i = <expr>`.
-pub(super) fn generate_for_next(gf: &GenerateFor, i: i64, params: &HashMap<String, Value>) -> i64 {
+pub(crate) fn generate_for_next(gf: &GenerateFor, i: i64, params: &HashMap<String, Value>) -> i64 {
     match &gf.incr.kind {
         ExprKind::Unary {
             op: UnaryOp::PostIncr | UnaryOp::PreIncr,
