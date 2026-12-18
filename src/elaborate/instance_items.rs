@@ -723,7 +723,7 @@ pub(super) fn inline_instantiation_items(
                 // connection list) that declares a default value is driven by
                 // that default. Its sub-scope constant is substituted for the
                 // port name throughout the inlined body.
-                let mut port_defaults: Vec<(String, Expression, bool)> = Vec::new();
+                let mut port_defaults: Vec<(String, Expression, bool, Vec<UnpackedDimension>)> = Vec::new();
                 if let PortList::Ansi(ports) = sub_mod.ports() {
                     // §22.9: if this module was declared inside an active
                     // `unconnected_drive region, its unconnected INPUT ports
@@ -749,7 +749,12 @@ pub(super) fn inline_instantiation_items(
                                 .data_type
                                 .as_ref()
                                 .is_some_and(|dt| is_type_string_resolved(dt, &elab.typedef_types));
-                            port_defaults.push((name.clone(), def.as_ref().clone(), is_string));
+                            port_defaults.push((
+                                name.clone(),
+                                def.as_ref().clone(),
+                                is_string,
+                                port.dimensions.clone(),
+                            ));
                         } else if let Some(pull1) = pulled {
                             let lit = Expression::new(
                                 ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized(if pull1 {
@@ -1294,6 +1299,17 @@ pub(super) fn inline_instantiation_items(
                 // §6.20.3: capture every actual in the instantiating scope before
                 // installing the first child binding. In .A(byte), .B(A), B
                 // takes the parent's A, including its original unpacked shape.
+                // The child's type parameter names: inside the child they
+                // name the child's own bindings, not the parent's types.
+                let child_type_params: std::collections::HashSet<String> = sub_mod
+                    .params_and_body_types()
+                    .filter_map(|p| match &p.kind {
+                        ParameterKind::Type { assignments } => Some(assignments),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|a| a.name.name.clone())
+                    .collect();
                 let actuals: Vec<_> = type_overrides
                     .into_iter()
                     .map(|(name, dt)| {
@@ -1303,7 +1319,28 @@ pub(super) fn inline_instantiation_items(
                             prefix,
                             &elab.typedef_types,
                         );
-                        let resolved = resolve_typedef_chain(&scoped, &elab.typedef_types).clone();
+                        let resolved = resolve_typedef_chain_packed(&scoped, &elab.typedef_types);
+                        // §6.20.3: a member type of the actual names a type of
+                        // the instantiating scope; resolve it there before a
+                        // same-named type parameter of the child shadows it.
+                        let resolved = inline_shadowed_member_types(
+                            &resolved,
+                            &child_type_params,
+                            &elab.typedef_types,
+                        );
+                        // §6.20.3, §23.9: a struct member or enum base named
+                        // by a typedef or type parameter of the instantiating
+                        // scope means that scope's type. The child does not
+                        // see those names (they are hidden below), so put
+                        // their declarations in place now.
+                        let resolved =
+                            inline_scope_typedefs(
+                                &resolved,
+                                &parent_scope_types,
+                                &elab.typedef_types,
+                                &|n| elab.typedefs.get(n).copied(),
+                            )
+                            .unwrap_or(resolved);
                         let (shape, dims) = type_param_shape(&dt, resolved, scoped_eval_params);
                         let width = resolve_type_width(
                             &shape,
@@ -2655,7 +2692,16 @@ pub(super) fn inline_instantiation_items(
                 // parameter `F`, per instance). The port map holds PARENT-scope
                 // actuals, so a default that names anything is folded to its
                 // value here; a literal default is kept as written.
-                for (name, def, is_string) in port_defaults {
+                for (name, def, is_string, dims) in port_defaults {
+                    // §23.2.2.4, §10.9.1: an UNPACKED default (an assignment
+                    // pattern, or an unpacked-array parameter) is folded in
+                    // the child's scope to a pattern of literal elements.
+                    if let Some(pattern) =
+                        unpacked_port_default(&def, &dims, &sub_local_params, elab, &inst_prefix)
+                    {
+                        port_map.insert(name, pattern);
+                        continue;
+                    }
                     let child_const = is_const_expr(&def, &sub_local_params);
                     if !child_const && !is_const_expr(&def, &elab.parameters) {
                         return Err(format!(
@@ -6165,8 +6211,24 @@ pub(super) fn inline_instantiation_items(
                             elab,
                             &sub_merged_params,
                         );
-                        let actual_elems =
+                        let mut actual_elems =
                             unpacked_connection_elements(parent_expr, elab, local_params);
+                        // §10.9.1: a replicated or `default:` pattern actual
+                        // takes the formal's element count and bounds.
+                        if let Some(f) = &formal_elems
+                            && actual_elems.as_ref().is_none_or(|a| a.len() != f.len())
+                            && let Some(a) = pattern_actual_elements(
+                                parent_expr,
+                                elab.unpacked_decl_dims
+                                    .get(&sub_sig_name)
+                                    .map(|d| d.as_slice())
+                                    .unwrap_or(&[]),
+                                f.len(),
+                                local_params,
+                            )
+                        {
+                            actual_elems = Some(a);
+                        }
                         let pairs = match (formal_elems, actual_elems) {
                             (Some(f), Some(a)) if f.len() == a.len() => {
                                 f.into_iter().zip(a).collect::<Vec<_>>()
@@ -6536,6 +6598,46 @@ pub(super) fn inline_instantiation_items(
                     if is_input && !formal_is_net && actual_is_net {
                         no_subst_ports.insert(pname.clone());
                     }
+                    // §23.3.3.2, §38.34: a select of a net (`.p(tv[1])`)
+                    // feeds an input net through a continuous assignment;
+                    // it is no whole-net merge. With foreign (VPI) code
+                    // loaded the formal net keeps its own storage: a deposit
+                    // on `l1.p` must reach every name of that net below it
+                    // (`l1.i.q`) until `tv[1]` changes. Substituting the
+                    // select renamed the body's reads onto the parent bit,
+                    // so the deposit reached only the unused port signal.
+                    if is_input
+                        && formal_is_net
+                        && vpi_net_drivers()
+                        && whole_net_ident_name_scoped(actual, elab).is_none()
+                        && match &actual.kind {
+                            ExprKind::Ident(h) => {
+                                h.path.last().is_some_and(|s| !s.selects.is_empty())
+                            }
+                            ExprKind::Index { .. } | ExprKind::RangeSelect { .. } => true,
+                            _ => false,
+                        }
+                    {
+                        no_subst_ports.insert(pname.clone());
+                    }
+                    // §23.3.3.2, §6.5: an input whose net the body also
+                    // drives (through a child's inout or output port, say)
+                    // stays a net of its own when its actual is a VARIABLE.
+                    // The connection is a continuous assignment from the
+                    // variable; substituting the variable made it the child's
+                    // net, so a `z` driver below overwrote the parent's `reg`.
+                    let driven_input = matches!(
+                        prepared_sub.port_directions.get(pname.as_str()),
+                        Some(PortDirection::Input)
+                    ) && prepared_sub.body_driven_ports.contains(pname.as_str());
+                    if driven_input
+                        && formal_is_net
+                        && whole_net_ident_name_scoped(actual, elab).is_some_and(|n| {
+                            elab.signals.contains_key(&n) && !is_net_name(elab, &n)
+                        })
+                    {
+                        no_subst_ports.insert(pname.clone());
+                    }
                     // §6.7.1: an input port whose net keeps a net delay (see
                     // the port-collapsing note above) is read THROUGH that
                     // delay; substituting the actual would read around it.
@@ -6676,6 +6778,35 @@ pub(super) fn inline_instantiation_items(
                             .is_some_and(|n| elab.packed_full_dims.contains_key(&n))
                     {
                         no_subst_ports.insert(pname.clone());
+                    }
+                    // §7.4.1, §23.3.3: more generally, a select inside the
+                    // body follows the FORMAL's packed dimensions. A formal
+                    // `[1:0][0:0]` bound to a `[0:0][1:0]` net, a `[27:0]`
+                    // formal bound to `a[k]` of `logic [1:0][31:4] a`, or a
+                    // flat `[247:0]` formal bound to `v[1]` of
+                    // `logic [1:0][3:0][61:0] v` has the actual's bits but
+                    // not its dimensions: substituted, `p[1]`, `din[3:0]`, or
+                    // `p_i[i*62 +: 62]` re-indexed against the actual's
+                    // remaining dimensions. Keep the formal whenever the two
+                    // normalized packed shapes differ, or when a packed select
+                    // actual's resulting shape cannot be determined statically.
+                    if is_input {
+                        let formal_dims = normalized_packed_shape(
+                            elab.packed_full_dims
+                                .get(&cat2(&inst_prefix, &pname))
+                                .map(|d| d.as_slice()),
+                        );
+                        match actual_packed_shape(actual, elab, local_params) {
+                            Some(actual_dims) => {
+                                if actual_dims != formal_dims {
+                                    no_subst_ports.insert(pname.clone());
+                                }
+                            }
+                            None if actual_is_risky_packed_select(actual, elab) => {
+                                no_subst_ports.insert(pname.clone());
+                            }
+                            None => {}
+                        }
                     }
                     // §5.7.1/§23.3.3: a fill literal (`'0`, `'1`, `'x`, `'z`)
                     // has no width of its own; it takes the FORMAL's width
@@ -7094,6 +7225,36 @@ pub(super) fn inline_instantiation_items(
                 // §23.3.3 (#721): the table is complete. The deferred bodies
                 // of this instance and its input-port actuals read this one
                 // copy; each used to retain a deep copy of every actual.
+                // §23.3.3.3: selects of an inout port connected to a
+                // concatenation name the nets behind it.
+                let concat_bits: Vec<_> = rewrite_port_map
+                    .iter()
+                    .filter(|(name, _)| {
+                        prepared_sub.port_directions.get(name.as_str())
+                            == Some(&PortDirection::Inout)
+                    })
+                    .filter_map(|(name, actual)| {
+                        let bits = expr_rewrite::inout_concat_bits(
+                            actual,
+                            &cat2(&inst_prefix, name),
+                            elab,
+                        )?;
+                        Some((expr_rewrite::port_bits_key(name), bits))
+                    })
+                    .collect();
+                if !concat_bits.is_empty() {
+                    for (name, value) in &sub_merged_params {
+                        if !value.is_real
+                            && let Some(v) = value.to_i64()
+                        {
+                            rewrite_port_map.insert(
+                                expr_rewrite::param_value_key(&cat2(&inst_prefix, name)),
+                                make_i64_literal(v, Span::dummy()),
+                            );
+                        }
+                    }
+                    rewrite_port_map.extend(concat_bits);
+                }
                 let rewrite_port_map = Rc::new(rewrite_port_map);
                 for (formal, name_start, two_state) in input_actuals {
                     let actual = match displaced_actuals.remove(&formal[name_start..]) {
@@ -7668,7 +7829,18 @@ pub(super) fn inline_instantiation_items(
                         let mut new_cd = cd.as_ref().clone();
                         new_cd.name.name = cat2(&inst_prefix, &cd.name.name);
                         if let Some(clk) = &cd.clock_signal {
-                            let clock = rewrite(&make_ident_expr(&clk.name));
+                            // §14.3, §25.3: a clocking event on a member
+                            // of an interface port (`@(posedge tif.clk)`)
+                            // is a dotted name; rewrite it segment by
+                            // segment so the port maps to the connected
+                            // instance (`i0.clk`), not to the instance
+                            // itself.
+                            let clock_expr = if clk.name.contains('[') {
+                                make_ident_expr(&clk.name)
+                            } else {
+                                make_dotted_ident_expr(&clk.name)
+                            };
+                            let clock = rewrite(&clock_expr);
                             let name = match &clock.kind {
                                 ExprKind::Ident(__b2) => { let h = &**__b2; h.path
                                     .iter()
@@ -8292,4 +8464,115 @@ fn own_class_decl_type(
     let scoped = module_class_scope::class(cd, inst_prefix, &HashMap::default());
     let cls = elaborate_class_with_params(&scoped, Some(&elab.parameters));
     specialized_decl_type_of_class(dt, &link.name.name, &cls, elab, scope)
+}
+
+/// §23.2.2.4, §10.9.1, §6.20.2: an unconnected unpacked input port's default
+/// as a pattern of literal elements, evaluated in the CHILD's scope: an
+/// assignment pattern whose items (and replication counts) are constant
+/// expressions, or the name of the child's one-dimensional unpacked-array
+/// parameter. The port map holds parent-scope actuals, so the child's
+/// parameters are folded here; a `'{N{v}}` replication is expanded to its N
+/// items. `None` for any other default (scalar defaults keep their path).
+fn unpacked_port_default(
+    def: &Expression,
+    dims: &[UnpackedDimension],
+    params: &HashMap<String, Value>,
+    elab: &ElaboratedModule,
+    inst_prefix: &str,
+) -> Option<Expression> {
+    let mut d = def;
+    while let ExprKind::Paren(inner) = &d.kind {
+        d = inner;
+    }
+    let fold = |e: &Expression| -> Option<Expression> {
+        if matches!(e.kind, ExprKind::StringLiteral(_)) {
+            return Some(e.clone());
+        }
+        if !is_const_expr(e, params) {
+            return None;
+        }
+        const_value_literal(&eval_const_expr_val(e, params), e.span)
+    };
+    match &d.kind {
+        ExprKind::AssignmentPattern(items) => {
+            let mut out = Vec::new();
+            for it in items {
+                match it {
+                    AssignmentPatternItem::Ordered(e) => match &e.kind {
+                        // A bare replication item is the §10.9.1 multiplier.
+                        ExprKind::Replication(__b7) => {
+                            let (count, exprs) = (&__b7.count, &__b7.exprs);
+                            if !is_const_expr(count, params) {
+                                return None;
+                            }
+                            let n = eval_const_expr_val(count, params).to_u64()?;
+                            if n > 1 << 20 {
+                                return None;
+                            }
+                            let folded: Vec<Expression> =
+                                exprs.iter().map(&fold).collect::<Option<_>>()?;
+                            for _ in 0..n {
+                                for f in &folded {
+                                    out.push(AssignmentPatternItem::Ordered(f.clone()));
+                                }
+                            }
+                        }
+                        ExprKind::AssignmentPattern(_) => return None,
+                        _ => out.push(AssignmentPatternItem::Ordered(fold(e)?)),
+                    },
+                    // `'{default: v}` alone fills every element of a
+                    // one-dimensional port (§10.9.1).
+                    AssignmentPatternItem::Default(e) if items.len() == 1 => {
+                        let v = fold(e)?;
+                        let n = match dims {
+                            [UnpackedDimension::Expression { expr, .. }] => {
+                                if !is_const_expr(expr, params) {
+                                    return None;
+                                }
+                                eval_const_expr_val(expr, params).to_u64()?
+                            }
+                            [UnpackedDimension::Range { left, right, .. }] => {
+                                if !is_const_expr(left, params) || !is_const_expr(right, params) {
+                                    return None;
+                                }
+                                let l = eval_const_expr_val(left, params).to_i64()?;
+                                let r = eval_const_expr_val(right, params).to_i64()?;
+                                l.abs_diff(r) + 1
+                            }
+                            _ => return None,
+                        };
+                        if n > 1 << 20 {
+                            return None;
+                        }
+                        for _ in 0..n {
+                            out.push(AssignmentPatternItem::Ordered(v.clone()));
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(Expression::new(ExprKind::AssignmentPattern(out), d.span))
+        }
+        ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() => {
+            let full = cat2(inst_prefix, &h.path[0].name.name);
+            let shape = elab.unpacked_decl_dims.get(&full)?;
+            let [(left, right)] = shape.as_slice() else {
+                return None;
+            };
+            let (left, right) = (*left, *right);
+            let step: i64 = if left <= right { 1 } else { -1 };
+            let mut out = Vec::new();
+            let mut i = left;
+            loop {
+                let v = elab.parameters.get(&format!("{full}[{i}]"))?;
+                out.push(AssignmentPatternItem::Ordered(const_value_literal(v, d.span)?));
+                if i == right {
+                    break;
+                }
+                i += step;
+            }
+            Some(Expression::new(ExprKind::AssignmentPattern(out), d.span))
+        }
+        _ => None,
+    }
 }

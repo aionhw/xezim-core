@@ -452,6 +452,74 @@ pub(super) fn shape_index_tuples(shape: &[(i64, i64)]) -> Vec<Vec<i64>> {
     out
 }
 
+/// §10.9.1, §23.3.3: the elements of an assignment-pattern port actual that
+/// `unpacked_connection_elements` cannot list on its own, left to right over
+/// the formal's `count` leaves: a replication (`'{3{8'd12}}`), and index keys
+/// with a `default:` (`'{0: a, default: b}`) over a one-dimensional formal
+/// declared `dims`. A sole `default:` fills every leaf of a deeper formal.
+/// `None` for anything else (typed or member keys, a count that does not
+/// match), which keeps the element-wise fallback.
+pub(super) fn pattern_actual_elements(
+    expr: &Expression,
+    dims: &[(i64, i64)],
+    count: usize,
+    params: &HashMap<String, Value>,
+) -> Option<Vec<Expression>> {
+    let ExprKind::AssignmentPattern(items) = &peel_unpacked_typed_pattern(expr).kind else {
+        return None;
+    };
+    if let [AssignmentPatternItem::Ordered(e)] = items.as_slice() {
+        let ExprKind::Replication(__b6) = &e.kind else {
+            return None;
+        };
+        let (n, exprs) = (&__b6.count, &__b6.exprs);
+        let n = usize::try_from(const_eval_i64_with_params(n, Some(params))?).ok()?;
+        return (n.checked_mul(exprs.len()) == Some(count))
+            .then(|| (0..n).flat_map(|_| exprs.iter().cloned()).collect());
+    }
+    let mut default = None;
+    let mut keyed: Vec<(i64, &Expression)> = Vec::new();
+    for it in items {
+        match it {
+            AssignmentPatternItem::Default(e) => default = Some(e),
+            AssignmentPatternItem::Keyed(k, e) => {
+                keyed.push((const_eval_i64_with_params(k, Some(params))?, e));
+            }
+            _ => return None,
+        }
+    }
+    match dims {
+        [(l, r)] => {
+            if l.abs_diff(*r).checked_add(1)? != count as u64 {
+                return None;
+            }
+            (0..count as i64)
+                .map(|k| {
+                    let i = if l <= r { l + k } else { l - k };
+                    keyed
+                        .iter()
+                        .find(|(ki, _)| *ki == i)
+                        .map(|(_, e)| *e)
+                        .or(default)
+                        .cloned()
+                })
+                .collect()
+        }
+        _ => match default {
+            Some(d)
+                if keyed.is_empty()
+                    && !matches!(
+                        peel_unpacked_typed_pattern(d).kind,
+                        ExprKind::AssignmentPattern(_) | ExprKind::Concatenation(_)
+                    ) =>
+            {
+                Some(vec![d.clone(); count])
+            }
+            _ => None,
+        },
+    }
+}
+
 /// §7.6 / §23.3.3: enumerate an unpacked actual left to right, stripping
 /// a slice into its element expressions before binding formal positions.
 /// An indexed slice (`pw[10 +: 6]`, `pw[k -: 6]`, §7.4.6) is read in the
@@ -683,7 +751,14 @@ fn ai_slice_expr(expr: &Expression, offset: u32, width: u32, cx: AiCtx<'_>) -> E
             let start = offset.max(cursor);
             let end = (offset + width).min(cursor + part_width);
             if start < end {
-                selected.push(ai_slice_expr(part, start - cursor, end - start, cx));
+                // §23.3.3.5: an element that takes a whole part connects to
+                // that part. `a[0]` on a scalar net `a` names no whole net, so
+                // the port would not be merged with `a` (§23.3.3.7).
+                selected.push(if end - start == part_width {
+                    part.clone()
+                } else {
+                    ai_slice_expr(part, start - cursor, end - start, cx)
+                });
             }
             cursor += part_width;
         }

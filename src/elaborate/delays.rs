@@ -782,6 +782,15 @@ fn rewrite_module_item_delays(items: &mut [ModuleItem], unit_s: f64, prec_s: f64
                     rewrite_stmt_delays(s, unit_s, prec_s, tick_s);
                 }
             }
+            // A function body may hold `fork ... join_none` (§13.4.4), and a
+            // delay inside it counts the module's time unit like a task's.
+            // Unscaled, `#3` in a 1us/1us module's function fork ran as
+            // 3 ticks (3 ns).
+            ModuleItem::FunctionDeclaration(fd) => {
+                for s in fd.items.iter_mut() {
+                    rewrite_stmt_delays(s, unit_s, prec_s, tick_s);
+                }
+            }
             // `assign #5 y = a;` — the cont-assign delay counts module
             // timeunits like any other delay; unscaled it ran as raw ticks
             // (5 ps in a 1ns/1ps module instead of 5 ns).

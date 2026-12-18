@@ -5782,6 +5782,14 @@ fn preseed_param_fixpoint(
     for _ in 0..8 {
         let mut changed = false;
         for (name, data_type, init) in decls {
+            // §6.20.2, §23.10: a range sized by a name not yet known here
+            // (`localparam logic [SW-1:0] V` with `SW = p::W`, a package
+            // parameter the walk binds later) cannot be sized yet; seeding V
+            // at the 1-bit fallback width kept only bit 0, and an override
+            // `.S(V)` handed that to the child. The walk sizes it.
+            if !packed_dims_known(data_type, &elab.parameters) {
+                continue;
+            }
             let base_width =
                 resolve_type_width(data_type, Some(&elab.parameters), Some(&elab.typedefs));
             let base_is_real = is_type_real_resolved(data_type, &elab.typedef_types);
@@ -5873,4 +5881,22 @@ fn names_any(e: &Expression) -> bool {
         ExprKind::SystemCall(__b0) => { let args = &__b0.args; args.iter().any(names_any) },
         _ => true,
     }
+}
+
+/// Whether every name in the packed ranges `dt` itself carries already has a
+/// value.
+fn packed_dims_known(dt: &DataType, params: &HashMap<String, Value>) -> bool {
+    let dims = match dt {
+        DataType::IntegerVector { dimensions, .. }
+        | DataType::Implicit { dimensions, .. }
+        | DataType::TypeReference { dimensions, .. } => dimensions,
+        _ => return true,
+    };
+    dims.iter().all(|d| match d {
+        crate::ast::types::PackedDimension::Range { left, right, .. } => {
+            super::implicit_nets::expr_idents_all_known(left, params)
+                && super::implicit_nets::expr_idents_all_known(right, params)
+        }
+        crate::ast::types::PackedDimension::Unsized(_) => true,
+    })
 }

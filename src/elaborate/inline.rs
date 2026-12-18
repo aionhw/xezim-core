@@ -1203,6 +1203,7 @@ fn inline_instantiations_inner(
         }
         bind_driver
     };
+    warn_unresolvable_defparams(&module_name, definitions, elab);
     let mut root_defparams = absolute_defparams(&module_name, definitions, &top_params);
     root_defparams.extend(upward_defparams(&module_name, definitions));
     // §23.10/§26.3: the snapshot is held once; each scope takes from it only

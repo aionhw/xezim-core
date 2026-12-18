@@ -80,12 +80,8 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    pub(super) fn parse_generate_branch_items(&mut self) -> Vec<ModuleItem> {
-        self.parse_generate_branch_items_named().0
-    }
-
-    /// Like `parse_generate_branch_items` but also returns the optional
-    /// `begin : <label>` block name (needed to namespace generate-for renames).
+    /// Parse a generate branch's items, with the optional `begin : <label>`
+    /// block name (needed to namespace generate-for renames).
     pub(super) fn parse_generate_branch_items_named(
         &mut self,
     ) -> (Vec<ModuleItem>, Option<String>, bool) {

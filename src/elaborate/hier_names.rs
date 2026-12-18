@@ -306,6 +306,27 @@ fn packed_net_base(elab: &ElaboratedModule, base: &Expression) -> Option<(String
     Some((flat, sig.width as i64))
 }
 
+/// `make_ident_expr` for a dotted name (`tif.clk`): one path segment per
+/// component, so a rewrite maps the leading port or instance name alone.
+pub(super) fn make_dotted_ident_expr(name: &str) -> Expression {
+    let mut e = make_ident_expr(name);
+    if name.contains('.')
+        && let ExprKind::Ident(h) = &mut e.kind
+    {
+        h.path = name
+            .split('.')
+            .map(|seg| HierPathSegment {
+                name: Identifier {
+                    name: seg.to_string(),
+                    span: Span::dummy(),
+                },
+                selects: Vec::new(),
+            })
+            .collect();
+    }
+    e
+}
+
 pub(super) fn make_ident_expr(name: &str) -> Expression {
     Expression::new(
         ExprKind::Ident(Box::new(HierarchicalIdentifier {

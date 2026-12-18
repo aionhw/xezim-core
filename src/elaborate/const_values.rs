@@ -224,12 +224,27 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
     // 8'h41 || 8'h00 = 16'h4100, not the 8-bit string "A". `string` targets
     // never reach this function (`eval_param_init` returns `string_param_value`
     // up front), so a Some width here means the concat is integral.
-    if let ExprKind::Concatenation(parts) = &expr.kind
+    let mut operand = expr;
+    while let ExprKind::Paren(inner) = &operand.kind {
+        operand = inner;
+    }
+    if let ExprKind::Concatenation(parts) = &operand.kind
         && ctx_w.is_some()
     {
         let mut r = Value::zero(0);
         for p in parts.iter().rev() {
-            r = eval_const_expr_val_inner(p, params, types).concat_with(&r);
+            let mut part = p;
+            while let ExprKind::Paren(inner) = &part.kind {
+                part = inner;
+            }
+            // §11.10.3: nested braces stay a bit concatenation. Other
+            // operands keep their self-determined widths.
+            let value = if matches!(part.kind, ExprKind::Concatenation(_)) {
+                eval_const_expr_val_with_ctx(part, params, ctx_w, types)
+            } else {
+                eval_const_expr_val_inner(p, params, types)
+            };
+            r = value.concat_with(&r);
         }
         return r;
     }

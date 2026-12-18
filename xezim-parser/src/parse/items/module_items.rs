@@ -830,7 +830,20 @@ impl<'a> Parser<'a> {
                             clock_edge = Some(crate::ast::stmt::Edge::Edge);
                         }
                         if self.at(TokenKind::Identifier) {
-                            clock_signal_id = Some(self.parse_identifier());
+                            let mut id = self.parse_identifier();
+                            // §14.3, §25.3: the clocking event may name a
+                            // member of an interface or instance
+                            // (`@(posedge tif.clk)`); keep the dotted name,
+                            // not its first component alone.
+                            while self.at(TokenKind::Dot)
+                                && self.peek_kind() == TokenKind::Identifier
+                            {
+                                self.bump();
+                                let seg = self.parse_identifier();
+                                id.name.push('.');
+                                id.name.push_str(&seg.name);
+                            }
+                            clock_signal_id = Some(id);
                         }
                         // Skip to matching close-paren (handles
                         // `(posedge clk iff cond)` etc.).
@@ -1614,7 +1627,36 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwBegin => {
                 let s = self.current_span().start;
-                let items = self.parse_generate_branch_items();
+                let (items, label, _) = self.parse_generate_branch_items_named();
+                // IEEE 1364-2001 §12.1.3: a named block written directly in a
+                // generate region (`generate begin : g ... end endgenerate`)
+                // is a generate scope named `g`: `g.u` names its instance
+                // `u`. Kept as an always-true conditional generate with that
+                // label; dropping the label renamed `g.u` to `u`, and a
+                // `defparam g.u.P` then matched nothing.
+                if let Some(label) = label {
+                    let span = self.span_from(s);
+                    let always = crate::ast::expr::Expression::new(
+                        crate::ast::expr::ExprKind::Number(
+                            Box::new(crate::ast::expr::NumberLiteral::Integer {
+                                size: None,
+                                signed: false,
+                                base: crate::ast::expr::NumberBase::Decimal,
+                                value: "1".to_string(),
+                                cached_val: crate::ast::cache::LiteralCache::new(None),
+                            }),
+                        ),
+                        span,
+                    );
+                    return Some(ModuleItem::GenerateIf(Box::new(GenerateIf {
+                        branches: vec![(Some(always), items)],
+                        branch_labels: vec![Some(label)],
+                        branch_label_decls: Vec::new(),
+                        branch_direct: vec![false],
+                        implicit_name: String::new(),
+                        span,
+                    })));
+                }
                 Some(ModuleItem::GenerateRegion(GenerateRegion {
                     items,
                     span: self.span_from(s),
@@ -1693,10 +1735,13 @@ impl<'a> Parser<'a> {
     /// without assume statements (an empty assume set) never draws again.
     fn randomize_free_variables(d: &mut crate::ast::decl::DataDeclaration) {
         use crate::ast::types::DataType;
-        if !matches!(
-            d.data_type,
-            DataType::IntegerVector { .. } | DataType::IntegerAtom { .. }
-        ) {
+        let integral_or_named = matches!(
+            &d.data_type,
+            DataType::IntegerVector { .. }
+                | DataType::IntegerAtom { .. }
+                | DataType::TypeReference { .. }
+        ) || matches!(&d.data_type, DataType::Struct(su) if su.packed);
+        if !integral_or_named {
             return;
         }
         for v in d.declarators.iter_mut() {
