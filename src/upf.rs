@@ -1147,6 +1147,25 @@ fn signed_value(raw: i64, width: u32) -> crate::Value {
     value
 }
 
+/// IEEE 1800 §6.20.2: a parameter declared with a type has that type's width
+/// and signedness, not the initializer's. `parameter bit P = 2` is 0 after
+/// conversion, so a generate condition `if (P)` takes the `else` branch.
+/// Untyped parameters keep the 64-bit signed representation used throughout
+/// this module (their width comes from the initializer and does not change
+/// the value the branch folds see).
+fn typed_param_value(dt: &DataType, raw: i64, params: &UpfParams) -> crate::Value {
+    if matches!(dt, DataType::Implicit { dimensions, .. } if dimensions.is_empty()) {
+        return signed_value(raw, 64);
+    }
+    let width = crate::elaborate::resolve_type_width(dt, Some(params), None);
+    if width == 0 {
+        return signed_value(raw, 64);
+    }
+    let mut value = crate::Value::from_u64(raw as u64, width);
+    value.is_signed = crate::elaborate::is_type_signed(dt);
+    value
+}
+
 struct UpfInstance<'a> {
     owner: &'a ModuleDeclaration,
     module: &'a ModuleDeclaration,
@@ -1289,15 +1308,17 @@ impl<'a> Design<'a> {
             let params = locals.as_ref().unwrap_or(inherited);
             match item {
                 ModuleItem::ParameterDeclaration(decl) | ModuleItem::LocalparamDeclaration(decl) => {
-                    if let ParameterKind::Data { assignments, .. } = &decl.kind {
+                    if let ParameterKind::Data { assignments, data_type, .. } = &decl.kind {
                         let params = locals.get_or_insert_with(|| inherited.clone());
                         for assignment in assignments {
                             if !params.contains_key(&assignment.name.name)
                                 && let Some(init) = &assignment.init
                                 && let Some(value) = fold(init, Some(params))
                             {
-                                params
-                                    .insert(assignment.name.name.clone(), signed_value(value, 64));
+                                params.insert(
+                                    assignment.name.name.clone(),
+                                    typed_param_value(data_type, value, params),
+                                );
                             }
                         }
                     }
@@ -1322,7 +1343,10 @@ impl<'a> Design<'a> {
                         } else {
                             Self::child_path(scope, name)
                         };
-                        Self::scoped_items(body, &nested, params, visit);
+                        // A named generate block opens a scope (§27.5): its
+                        // parameter/localparam declarations shadow inherited
+                        // ones rather than being skipped.
+                        Self::scoped_items(body, &nested, &Self::generate_scope(params, body), visit);
                         break;
                     }
                 }
@@ -1342,7 +1366,9 @@ impl<'a> Design<'a> {
                             break;
                         }
                         let nested = Self::child_path(scope, &format!("{name}[{index}]"));
-                        Self::scoped_items(&gf.items, &nested, &iteration, visit);
+                        let mut branch = Self::generate_scope(&iteration, &gf.items);
+                        branch.insert(gf.var.clone(), signed_value(index, 32));
+                        Self::scoped_items(&gf.items, &nested, &branch, visit);
                         index = generate_for_next(gf, index, &iteration);
                     }
                 }
@@ -1379,12 +1405,43 @@ impl<'a> Design<'a> {
                         } else {
                             Self::child_path(scope, name)
                         };
-                        Self::scoped_items(&arm.items, &nested, params, visit);
+                        Self::scoped_items(&arm.items, &nested, &Self::generate_scope(params, &arm.items), visit);
                     }
                 }
                 _ => visit(item, scope, params),
             }
         }
+    }
+
+    /// Start a generate construct's parameter scope from `inherited`, then
+    /// re-fold its own parameter/localparam declarations. IEEE 1800 §23.9:
+    /// a declaration in a generate block shadows the enclosing module's
+    /// binding, so bounds and content below must see the inner value.
+    fn generate_scope(inherited: &UpfParams, items: &'a [ModuleItem]) -> UpfParams {
+        use crate::elaborate::const_eval_i64_with_params as fold;
+        let mut scope = inherited.clone();
+        for item in items {
+            let decl = match item {
+                ModuleItem::ParameterDeclaration(d) | ModuleItem::LocalparamDeclaration(d) => d,
+                _ => continue,
+            };
+            if let ParameterKind::Data { assignments, data_type } = &decl.kind {
+                for assignment in assignments {
+                    // Remove the inherited binding before folding so an
+                    // initializer that references the same name stays local.
+                    scope.remove(&assignment.name.name);
+                    if let Some(init) = &assignment.init
+                        && let Some(value) = fold(init, Some(&scope))
+                    {
+                        scope.insert(
+                            assignment.name.name.clone(),
+                            typed_param_value(data_type, value, &scope),
+                        );
+                    }
+                }
+            }
+        }
+        scope
     }
 
     fn module_params(
@@ -1402,7 +1459,7 @@ impl<'a> Design<'a> {
             }
         });
         for decl in m.params.iter().chain(body) {
-            if let ParameterKind::Data { assignments, .. } = &decl.kind {
+            if let ParameterKind::Data { assignments, data_type } = &decl.kind {
                 for assignment in assignments {
                     let name = &assignment.name.name;
                     let actual = if decl.local {
@@ -1434,7 +1491,10 @@ impl<'a> Design<'a> {
                             .and_then(|init| fold(init, Some(&params))),
                     };
                     if let Some(value) = resolved {
-                        params.insert(name.clone(), signed_value(value, 64));
+                        // IEEE 1800 §6.20.2: the declared type gives a typed
+                        // parameter its width/signedness. `bit P = 2` is 0, so
+                        // a generate `if (P)` takes the else branch.
+                        params.insert(name.clone(), typed_param_value(data_type, value, &params));
                     }
                 }
             } else if let ParameterKind::Type { assignments } = &decl.kind
@@ -3110,6 +3170,84 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
         }
         assert!(
             !glue.items.contains("u_dut.bank[0].chosen"),
+            "{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1800 §6.20.2: `parameter bit P = 2` is 0 after conversion to its
+    /// declared type, so elaboration takes the `else` branch. The UPF
+    /// corruption walk must select that same branch (aionhw/xezim-core#510).
+    #[test]
+    fn typed_parameter_selects_the_converted_generate_branch() {
+        let design = "
+module dut;
+  parameter bit P = 2;
+  if (P) begin : g1
+    logic a;
+  end else begin : g0
+    logic b;
+  end
+endmodule
+module top;
+  dut u_dut();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_dut}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("force u_dut.g0.b = 'x;"),
+            "{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("u_dut.g1.a"),
+            "{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1800 §23.9: a `localparam` declared inside a named generate block
+    /// shadows the module's same-named parameter. The loop bound below must
+    /// use the inner value so both iterations are corrupted
+    /// (aionhw/xezim-core#511).
+    #[test]
+    fn generate_block_localparam_shadows_the_module_binding() {
+        let design = "
+module dut;
+  localparam int N = 1;
+  if (1) begin : blk
+    localparam int N = 2;
+    for (genvar i = 0; i < N; i++) begin : g
+      logic s;
+    end
+  end
+endmodule
+module top;
+  dut u_dut();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_dut}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("force u_dut.blk.g[0].s = 'x;"),
+            "{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force u_dut.blk.g[1].s = 'x;"),
             "{}",
             glue.items
         );
