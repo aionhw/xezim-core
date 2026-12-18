@@ -342,6 +342,7 @@ struct Isolation {
     domain: String,
     applies_to: Option<String>,
     elements: Vec<String>,
+    exclude_elements: Vec<String>,
     clamp: String,
     signal: Option<String>,
     sense: String,
@@ -589,6 +590,16 @@ fn parse_upf_file(
                         .insert(model.scoped(&p), model.scoped(&name));
                 }
             }
+            "connect_logic_net" => {
+                // IEEE 1801 §6.13: connects a logic net to logic ports. For
+                // power-switch control ports this supplies the control signal
+                // that an omitted `-control_port {port}` requires.
+                for p in lst("ports") {
+                    model
+                        .net_of_port
+                        .insert(model.scoped(&p), model.scoped(&name));
+                }
+            }
             "set_domain_supply_net" => {
                 let pw = a.opts.get("primary_power_net").map(|s| model.scoped(s));
                 let gd = a.opts.get("primary_ground_net").map(|s| model.scoped(s));
@@ -657,7 +668,6 @@ fn parse_upf_file(
             | "upf_version"
             | "create_logic_net"
             | "create_logic_port"
-            | "connect_logic_net"
             | "set_partial_on_translation"
             | "set_simstate_behavior" => {
                 model
@@ -682,9 +692,15 @@ fn parse_upf_file(
                 while i + 1 < words.len() {
                     match words[i].as_str() {
                         "-control_port" => {
+                            // IEEE 1801 §6.22: net_name is optional; when
+                            // omitted the port is connected separately via
+                            // connect_logic_net (resolved in generate).
                             let l = list(&words[i + 1]);
-                            if let (Some(p), Some(s)) = (l.first(), l.get(1)) {
-                                controls.push((p.clone(), model.scoped(s)));
+                            if let Some(p) = l.first() {
+                                controls.push((
+                                    p.clone(),
+                                    l.get(1).map(|s| model.scoped(s)).unwrap_or_default(),
+                                ));
                             }
                             i += 2;
                         }
@@ -723,6 +739,10 @@ fn parse_upf_file(
                 let domain = a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default();
                 let elements: Vec<String> =
                     lst("elements").iter().map(|e| model.scoped(e)).collect();
+                let exclude_elements: Vec<String> = lst("exclude_elements")
+                    .iter()
+                    .map(|e| model.scoped(e))
+                    .collect();
                 if a.flags.iter().any(|f| f == "no_isolation") {
                     model
                         .warnings
@@ -745,6 +765,11 @@ fn parse_upf_file(
                         for element in elements {
                             if !st.elements.contains(&element) {
                                 st.elements.push(element);
+                            }
+                        }
+                        for element in exclude_elements {
+                            if !st.exclude_elements.contains(&element) {
+                                st.exclude_elements.push(element);
                             }
                         }
                         if let Some(v) = a.opts.get("clamp_value") {
@@ -770,6 +795,7 @@ fn parse_upf_file(
                     domain,
                     applies_to: a.opts.get("applies_to").cloned(),
                     elements,
+                    exclude_elements,
                     clamp: a
                         .opts
                         .get("clamp_value")
@@ -2007,6 +2033,20 @@ fn generate(
         p
     };
     let sup = |net: &str| format!("upf__{}", mangle(net));
+    // IEEE 1801 §6.22: a switch supply/control port may omit its net name.
+    // The port then lives in the switch's scope and is connected separately
+    // with connect_supply_net/connect_logic_net; resolve it from that map.
+    let switch_port_net = |sw: &Switch, port: &str, net: &str| -> String {
+        if !net.is_empty() {
+            net.to_string()
+        } else {
+            model
+                .net_of_port
+                .get(&format!("{}/{}", sw.name, port))
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
 
     let mut nets: Vec<String> = model.nets.clone();
     for (p, _) in &model.ports {
@@ -2019,11 +2059,13 @@ fn generate(
             nets.push(n);
         }
     }
-    // Switch output ports are supply objects too (add_port_state names them).
+    // Switch input/output ports are supply objects too (add_port_state names
+    // them), whether their net was named inline or connected later.
     for sw in &model.switches {
-        for n in [&sw.input.1, &sw.output.1] {
-            if !n.is_empty() && !nets.contains(n) {
-                nets.push(n.clone());
+        for (port, net) in [(&sw.input.0, &sw.input.1), (&sw.output.0, &sw.output.1)] {
+            let n = switch_port_net(sw, port, net);
+            if !n.is_empty() && !nets.contains(&n) {
+                nets.push(n);
             }
         }
     }
@@ -2031,15 +2073,16 @@ fn generate(
     let mut items = String::new();
     let mut report = Vec::new();
     items.push_str("  // ---- IEEE 1801 power intent (generated by xezim from UPF) ----\n");
-    let switched: std::collections::HashSet<&str> = model
+    let switched: std::collections::HashSet<String> = model
         .switches
         .iter()
-        .map(|switch| switch.output.1.as_str())
+        .map(|switch| switch_port_net(switch, &switch.output.0, &switch.output.1))
+        .filter(|n| !n.is_empty())
         .collect();
     for n in &nets {
         // A switch output is driven by its continuous assignment. A
         // declaration initializer would add a procedural driver (§6.5).
-        let initial = if switched.contains(n.as_str()) {
+        let initial = if switched.contains(n) {
             ""
         } else {
             " = 1'b0"
@@ -2057,9 +2100,31 @@ fn generate(
 
     // Power switches.
     for sw in &model.switches {
+        let in_net = switch_port_net(sw, &sw.input.0, &sw.input.1);
+        let out_net = switch_port_net(sw, &sw.output.0, &sw.output.1);
+        if in_net.is_empty() || out_net.is_empty() {
+            warnings.push(format!(
+                "power switch '{}': supply port '{}' is not connected",
+                sw.name,
+                if in_net.is_empty() { &sw.input.0 } else { &sw.output.0 }
+            ));
+            continue;
+        }
         let mut ctrl: HashMap<String, String> = HashMap::new();
+        let mut ctrl_refs: Vec<(String, String)> = Vec::new();
         for (port, sig) in &sw.controls {
-            ctrl.insert(port.clone(), hier(sig));
+            let resolved = switch_port_net(sw, port, sig);
+            if resolved.is_empty() {
+                warnings.push(format!(
+                    "power switch '{}': control port '{}' is not connected",
+                    sw.name, port
+                ));
+                ctrl.insert(port.clone(), "1'bx".to_string());
+            } else {
+                let h = hier(&resolved);
+                ctrl.insert(port.clone(), h.clone());
+                ctrl_refs.push((port.clone(), h));
+            }
         }
         let mut conds: Vec<String> = Vec::new();
         for (_, in_port, b) in &sw.on_states {
@@ -2094,15 +2159,14 @@ fn generate(
                 on = cond, off = off, n = sw.name
             ));
         }
-        let (i, o) = (sup(&sw.input.1), sup(&sw.output.1));
+        let (i, o) = (sup(&in_net), sup(&out_net));
         items.push_str(&format!(
             "  assign {o} = ({c}) ? {i} : (({c}) === 1'b0 ? 1'b0 : 1'bx);\n  always @* {o}_v = ({c}) ? {i}_v : 0.0;\n",
             o = o, i = i, c = cond
         ));
         let st = format!("upf_swst__{}", mangle(&sw.name));
         items.push_str(&format!("  logic [1:0] {st} = 2'd3;\n"));
-        for (port, sig) in &sw.controls {
-            let h = hier(sig);
+        for (port, h) in &ctrl_refs {
             items.push_str(&format!(
                 "  always @({h}) begin\n    if (({c}) === 1'b1) begin if ({st} != 2'd1) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state FULL_ON\", $time, {h}); {st} = 2'd1; end\n    else if (({c}) === 1'b0) begin if ({st} != 2'd0) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state OFF\", $time, {h}); {st} = 2'd0; end\n    else begin if ({st} != 2'd2) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state UNDETERMINED\", $time, {h}); {st} = 2'd2; end\n  end\n",
                 h = h, c = cond, n = sw.name, p = port, st = st
@@ -2111,19 +2175,39 @@ fn generate(
         report.push(format!(
             "power switch {}: {} -> {} controlled by {}",
             sw.name,
-            sw.input.1,
-            sw.output.1,
+            in_net,
+            out_net,
             sw.controls
                 .iter()
-                .map(|(p, s)| format!("{}={}", p, s))
+                .map(|(p, s)| format!(
+                    "{}={}",
+                    p,
+                    if s.is_empty() {
+                        ctrl.get(p).map(String::as_str).unwrap_or("")
+                    } else {
+                        s
+                    }
+                ))
                 .collect::<Vec<_>>()
                 .join(",")
         ));
     }
 
     // Each strategy subtracts its own exclusions from its selected storage.
+    // IEEE 1801 §6.49/§6.50: when -elements is omitted the strategy targets
+    // the elements list that defines the referenced power domain.
     let retention: Vec<_> = model.retentions.iter().map(|r| {
-        let includes: Vec<_> = r.elements.iter().map(|e| hier(e)).collect();
+        let selected: Vec<String> = if r.elements.is_empty() {
+            model
+                .domains
+                .iter()
+                .find(|d| d.name == r.domain)
+                .map(|d| d.elements.clone())
+                .unwrap_or_default()
+        } else {
+            r.elements.clone()
+        };
+        let includes: Vec<_> = selected.iter().map(|e| hier(e)).collect();
         let excludes: Vec<_> = r.exclude_elements.iter().map(|e| hier(e)).collect();
         (&r.domain, includes, excludes)
     }).collect();
@@ -2211,6 +2295,24 @@ fn generate(
                 }
             }
         }
+        // IEEE 1801 §6.41/§6.45: -exclude_elements removes the listed
+        // instances (all of their ports) or individual ports from the
+        // strategy. An excluded item is skipped before `covered` records it
+        // so another applicable strategy may still select it.
+        targets.retain(|(inst_rel, port, _)| {
+            let key = if inst_rel.is_empty() {
+                port.clone()
+            } else {
+                format!("{}/{}", inst_rel, port)
+            };
+            !iso.exclude_elements.iter().any(|ex| {
+                let ex = ex.trim_matches('/');
+                key == ex
+                    || key
+                        .strip_prefix(ex)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
+        });
         for (inst_rel, port, input) in targets {
             let key = if inst_rel.is_empty() {
                 port.clone()
@@ -2780,6 +2882,47 @@ create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout V
         );
     }
 
+    /// IEEE 1801 §6.22 (Example 1): a switch port may omit its net name; the
+    /// port is then connected with connect_supply_net/connect_logic_net.
+    #[test]
+    fn power_switch_ports_without_inline_nets_use_connections() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch SW1 -input_supply_port {vin} -output_supply_port {vout} -control_port {ss_ctrl} -on_state {on vin {ss_ctrl}}
+connect_supply_net VDD -ports {SW1/vin}
+connect_supply_net VDD_SW -ports {SW1/vout}
+connect_logic_net clk -ports {SW1/ss_ctrl}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.items.contains("assign upf__VDD_SW = ((clk)) ? upf__VDD"),
+            "switch must drive VDD_SW from VDD under clk:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("logic upf__VDD_SW = 1'b0;"),
+            "switch-driven net must not get an initializer:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.report.iter().any(|r| r.contains("is not connected")),
+            "all switch ports are connected: {:#?}",
+            glue.report
+        );
+        let sw_report = glue
+            .report
+            .iter()
+            .find(|r| r.starts_with("power switch SW1:"))
+            .expect("power switch report");
+        assert!(
+            sw_report.contains("VDD -> VDD_SW") && sw_report.contains("ss_ctrl=clk"),
+            "{sw_report}"
+        );
+    }
+
     /// IEEE 1801 §6.11: `-elements {.}` names the scope instance. When the
     /// scope is the root module the glue sits in that module, so its signals
     /// are plain names and a child's are `u_b.q`; the empty scope prefix used
@@ -3294,6 +3437,82 @@ set_retention ret0 -domain PD_SW -elements {u_ret/r}
             sw_report.contains("2 corruptible signals, retention exempt: u.u_ret.r"),
             "{sw_report}"
         );
+    }
+
+    /// IEEE 1801 §6.49 / §6.50: `set_retention` without `-elements` targets
+    /// the elements list that defines the power domain — every storage
+    /// element of the domain, not the empty set.
+    #[test]
+    fn retention_defaults_to_the_domain_elements() {
+        let design = "
+module leaf(input logic clk, input logic we, input logic d);
+  logic r, n;
+  always_ff @(posedge clk) if (we) begin r <= d; n <= d; end
+endmodule
+module tb;
+  logic clk = 0, we = 0, d = 0;
+  leaf u(.clk(clk), .we(we), .d(d));
+endmodule
+";
+        let upf = "
+set_design_top tb
+create_power_domain PD -elements {u}
+create_supply_net VDD
+create_supply_net VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention ret0 -domain PD
+";
+        let glue = glue_for(design, "tb", upf, None);
+        assert!(
+            !glue.items.contains("force u.r = 'x;") && !glue.items.contains("force u.n = 'x;"),
+            "all domain storage must be retained by default:\n{}",
+            glue.items
+        );
+        assert!(glue.items.contains("force u.r = u.r;"), "{}", glue.items);
+        assert!(glue.items.contains("release u.r;"), "{}", glue.items);
+        assert!(glue.items.contains("force u.n = u.n;"), "{}", glue.items);
+        let report = glue
+            .report
+            .iter()
+            .find(|r| r.starts_with("power domain PD:"))
+            .expect("PD report");
+        assert!(
+            report.contains("0 corruptible signals, retention exempt:"),
+            "{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.41 / §6.45: `set_isolation -exclude_elements` removes the
+    /// listed ports (and all ports of a listed instance) from the strategy.
+    #[test]
+    fn isolation_excludes_listed_elements() {
+        let design = "
+module leaf(input logic a, input logic b, output logic q);
+  assign q = a & b;
+endmodule
+module tb;
+  logic a = 1'b1, b = 1'b1, iso = 1'b1, q1, q2;
+  leaf u_dut(.a(a), .b(b), .q(q1));
+  leaf u_other(.a(a), .b(b), .q(q2));
+endmodule
+";
+        let upf = "
+set_design_top tb
+create_power_domain PD -elements {u_dut u_other}
+create_supply_net VDD
+create_supply_net VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to inputs -elements {u_dut u_other} -exclude_elements {u_dut/b u_other} -clamp_value 0 -isolation_signal iso
+";
+        let glue = glue_for(design, "tb", upf, None);
+        assert!(glue.items.contains("force u_dut.a = '0;"), "{}", glue.items);
+        assert!(!glue.items.contains("force u_dut.b = '0;"), "{}", glue.items);
+        assert!(!glue.items.contains("force u_other.a = '0;"), "{}", glue.items);
+        assert!(!glue.items.contains("force u_other.b = '0;"), "{}", glue.items);
     }
 
     /// IEEE 1801 §6.49 (core#337): a retained module instance freezes its
