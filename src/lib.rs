@@ -434,7 +434,10 @@ pub use value::Value;
 ///         v0x98: stage strength-marked concatenation drivers once.
 ///         v0x99: preserve elaborated port shapes, driver stages, type scopes, and delays.
 ///         v0x9a: retain nested bit-concatenation widths and randomize typed checker variables.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9a";
+///         v0x9b: nested interfaces inside modules (§23.4, §25.3), resistive bidirectional
+///         switches (§28.8), exported/`extern forkjoin` interface tasks (§25.7, §25.7.4),
+///         and UPF array power-down updates.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9b";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -4724,6 +4727,8 @@ fn parse_and_elaborate(
     elab_phase("class/typedef re-registration", &mut phase_t);
     elaborate::expand_whole_struct_continuous_assigns(&mut elab);
     elab_phase("whole-struct assign expansion", &mut phase_t);
+    // §25.7.4: every connected module's task definitions are in hand.
+    elaborate::resolve_exported_tasks(&mut elab)?;
     // §28.8: bidirectional switches need every terminal's drivers in hand.
     elaborate::validate_uwire_drivers(&elab)?;
     elaborate::resolve_bidirectional_switches(&mut elab);
