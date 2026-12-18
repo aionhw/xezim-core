@@ -52,7 +52,12 @@ impl<'a> Parser<'a> {
                         port.net_type = prev.net_type;
                         port.var_kw = prev.var_kw;
                         port.data_type = prev.data_type.clone();
-                    } else if port.direction.is_none() {
+                    } else if port.direction.is_none()
+                        // §23.2.2.3, §25.5: an interface port has no
+                        // direction to inherit (`output logic d, ifc.mp x`):
+                        // its modport gives each member's.
+                        && !matches!(&port.data_type, Some(DataType::Interface { .. }))
+                    {
                         port.direction = prev.direction;
                     }
                 }

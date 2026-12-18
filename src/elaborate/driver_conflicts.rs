@@ -372,7 +372,7 @@ pub(super) fn validate_driver_conflicts(
                 return;
             }
             for hi in &mi.instances {
-                for actual in output_port_actuals(sub, &hi.connections) {
+                for actual in output_port_actuals(sub, &hi.connections, defs) {
                     let mut spans = Vec::new();
                     lvalue_write_spans(&actual, elab, &mut spans);
                     for (n, sp) in spans {
@@ -839,13 +839,30 @@ fn generated_body(
 
 /// The actual expressions an instance connects to the OUTPUT ports of `sub`:
 /// named (`.o(v)`), implicit (`.o`), positional and `.*` connections.
-fn output_port_actuals(sub: &Definition, conns: &[PortConnection]) -> Vec<Expression> {
+fn output_port_actuals(
+    sub: &Definition,
+    conns: &[PortConnection],
+    defs: &HashMap<String, Definition>,
+) -> Vec<Expression> {
+    // §25.5: an interface port is no output, whatever ANSI port before it
+    // gave a direction (`output logic d, ifc x`): each of its modport's
+    // members carries its own direction, checked on the interface itself.
+    let is_interface_port = |dt: &Option<DataType>| match dt {
+        Some(DataType::Interface { .. }) => true,
+        Some(DataType::TypeReference { name, .. }) => {
+            matches!(defs.get(&name.name.name), Some(Definition::Interface(_)))
+        }
+        _ => false,
+    };
     let is_output = |name: &str| -> bool {
         match sub.ports() {
             PortList::Ansi(ports) => ports
                 .iter()
                 .find(|p| p.name.name == name)
-                .is_some_and(|p| matches!(p.direction, Some(PortDirection::Output))),
+                .is_some_and(|p| {
+                    matches!(p.direction, Some(PortDirection::Output))
+                        && !is_interface_port(&p.data_type)
+                }),
             _ => sub.items().iter().any(|it| {
                 matches!(it, ModuleItem::PortDeclaration(pd)
                     if matches!(pd.direction, PortDirection::Output)
