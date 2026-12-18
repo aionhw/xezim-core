@@ -119,11 +119,11 @@ pub fn expression_signedness<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E
             )
         }
         ExprKind::Concatenation(_) => Some(false),
-            ExprKind::Replication(__b0) => Some(false),
-            ExprKind::RangeSelect(__b1) => Some(false),
+            ExprKind::Replication(_bx_replication) => Some(false),
+            ExprKind::RangeSelect(_bx_range_select) => Some(false),
             ExprKind::StringLiteral(_) => Some(false),
-        ExprKind::SystemCall(__b2) if __b2.name == "$signed" => { let _name = &__b2.name; Some(true) },
-        ExprKind::SystemCall(__b3) if __b3.name == "$unsigned" => { let _name = &__b3.name; Some(false) },
+        ExprKind::SystemCall(bx_system_call) if bx_system_call.name == "$signed" => { let _name = &bx_system_call.name; Some(true) },
+        ExprKind::SystemCall(bx_system_call1) if bx_system_call1.name == "$unsigned" => { let _name = &bx_system_call1.name; Some(false) },
         _ => env.leaf_signedness(expr),
     }
 }
@@ -150,12 +150,12 @@ pub fn expression_signedness<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E
 pub fn expression_self_width<E: TypeEnv + ?Sized>(expr: &Expression, env: &mut E) -> u32 {
     match &expr.kind {
         ExprKind::Paren(inner) => expression_self_width(inner, env),
-        ExprKind::Number(__b4)
-            if matches!(&**__b4, NumberLiteral::Integer { size: Some(_), .. }) => { let NumberLiteral::Integer {  size: Some(sz), ..  } = &**__b4 else { unreachable!() }; *sz },
-        ExprKind::Number(__b0) if matches!(&**__b0, NumberLiteral::Integer { size: None, .. })  => { let n = &**__b0; let NumberLiteral::Integer { size: None, .. } = &**__b0 else { unreachable!() }; 
+        ExprKind::Number(bx_number)
+            if matches!(&**bx_number, NumberLiteral::Integer { size: Some(_), .. }) => { let NumberLiteral::Integer {  size: Some(sz), ..  } = &**bx_number else { unreachable!() }; *sz },
+        ExprKind::Number(bx_number1) if matches!(&**bx_number1, NumberLiteral::Integer { size: None, .. })  => { let n = &**bx_number1; let NumberLiteral::Integer { size: None, .. } = &**bx_number1 else { unreachable!() }; 
             crate::elaborate::number_literal_width(n)
         }
-        ExprKind::Number(__b1) if matches!(&**__b1, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**__b1 else { unreachable!() }; 1 },
+        ExprKind::Number(bx_number2) if matches!(&**bx_number2, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**bx_number2 else { unreachable!() }; 1 },
         ExprKind::Unary { op, operand } => match op {
             UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot => expression_self_width(operand, env),
             _ => 1,
@@ -207,11 +207,11 @@ impl TypeEnv for HashMap<String, Value> {
     fn leaf_signedness(&mut self, expr: &Expression) -> Option<bool> {
         let lookup = |name: &str| self.get(name).filter(|v| !v.is_real).map(|v| v.is_signed);
         Some(match &expr.kind {
-            ExprKind::Number(__b5)
-                if matches!(&**__b5, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  signed, ..  } = &**__b5 else { unreachable!() }; *signed },
+            ExprKind::Number(bx_number3)
+                if matches!(&**bx_number3, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  signed, ..  } = &**bx_number3 else { unreachable!() }; *signed },
             ExprKind::Number(__nzu) if matches!(&**__nzu, NumberLiteral::UnbasedUnsized(_)) => true,
             ExprKind::Index { .. } => true,
-            ExprKind::Ident(__b2) if (&**__b2).root.is_none() && (&**__b2).path.len() == 1 => { let h = &**__b2; 
+            ExprKind::Ident(bx_ident) if (&**bx_ident).root.is_none() && (&**bx_ident).path.len() == 1 => { let h = &**bx_ident; 
                 if !h.path[0].selects.is_empty() {
                     true
                 } else {
@@ -223,16 +223,16 @@ impl TypeEnv for HashMap<String, Value> {
                         .unwrap_or(true)
                 }
             }
-            ExprKind::MemberAccess(__b6) => { let (expr, member) = (&__b6.expr, &__b6.member); match &expr.kind {
-                ExprKind::Ident(__b3) if (&**__b3).root.is_none() && (&**__b3).path.len() == 1 => { let h = &**__b3; lookup(&format!(
+            ExprKind::MemberAccess(bx_member_access) => { let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); match &expr.kind {
+                ExprKind::Ident(bx_ident1) if (&**bx_ident1).root.is_none() && (&**bx_ident1).path.len() == 1 => { let h = &**bx_ident1; lookup(&format!(
                     "{}::{}",
                     h.path[0].name.name, member.name
                 ))
                 .unwrap_or(true) },
                 _ => true,
             } },
-            ExprKind::Inside(__b7) => { false },
-            ExprKind::Call(__b8) => {let func = &__b8.func; 
+            ExprKind::Inside(_bx_inside) => { false },
+            ExprKind::Call(bx_call) => {let func = &bx_call.func; 
                 const_context::function_type_resolved(func, &*self)
                     .filter(|t| t.integral)
                     .is_none_or(|t| t.signed)

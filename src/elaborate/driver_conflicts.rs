@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn simple_lhs_name(expr: &Expression) -> Option<String> {
     match &expr.kind {
-        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() => { let hier = &**__b0; 
+        ExprKind::Ident(bx_ident) if (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() => { let hier = &**bx_ident; 
             Some(hier.path[0].name.name.clone())
         }
         ExprKind::Paren(inner) => simple_lhs_name(inner),
@@ -161,7 +161,7 @@ fn lvalue_write_spans(
                 }
             }
         }
-        ExprKind::RangeSelect(__b0) => {let (expr, kind, left, right) = (&__b0.expr, &__b0.kind, &__b0.left, &__b0.right); 
+        ExprKind::RangeSelect(bx_range_select) => {let (expr, kind, left, right) = (&bx_range_select.expr, &bx_range_select.kind, &bx_range_select.left, &bx_range_select.right); 
             if let Some(n) = ident_flat_name(expr).filter(|n| plain_vector(n)) {
                 let a = const_eval_i64_with_params(left, Some(&elab.parameters));
                 let b = const_eval_i64_with_params(right, Some(&elab.parameters));
@@ -192,7 +192,7 @@ fn lvalue_write_spans(
         // enclosing `s`/`p` signal (the member and element are packed into
         // the parent's storage), so overlapping writes of the same member or
         // element conflict while disjoint members do not.
-        ExprKind::MemberAccess(__b1) => {let (expr, member) = (&__b1.expr, &__b1.member); 
+        ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
             if let Some(name) = ident_flat_name(lv)
                 && elab.signals.contains_key(&name)
             {

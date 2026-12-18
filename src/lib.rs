@@ -3986,12 +3986,12 @@ fn parse_and_elaborate(
                 use ast::expr::ExprKind;
                 let mut bound = true;
                 elaborate::for_each_sub_expr(expr, &mut |node| match &node.kind {
-                    ExprKind::Ident(__b0) => { let h = &**__b0; 
+                    ExprKind::Ident(bx_ident) => { let h = &**bx_ident; 
                         bound &= h.root.is_none()
                             && matches!(h.path.as_slice(), [seg]
                                 if seg.selects.is_empty() && table.contains_key(&seg.name.name));
                     }
-                    ExprKind::MemberAccess(__b0) => { bound = false },
+                    ExprKind::MemberAccess(_bx_member_access) => { bound = false },
                     _ => {}
                 });
                 if bound {

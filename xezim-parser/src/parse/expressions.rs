@@ -1179,8 +1179,8 @@ impl<'a> Parser<'a> {
     fn scoped_name_expr(e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Ident(h) => h.path.len() == 1 && h.path[0].selects.is_empty(),
-            ExprKind::MemberAccess(__b0) => { let expr = &__b0.expr; Self::scoped_name_expr(expr) },
-            ExprKind::Specialization(__b1) => { let base = &__b1.base; Self::scoped_name_expr(base) },
+            ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; Self::scoped_name_expr(expr) },
+            ExprKind::Specialization(bx_specialization) => { let base = &bx_specialization.base; Self::scoped_name_expr(base) },
             _ => false,
         }
     }
@@ -1233,7 +1233,7 @@ impl<'a> Parser<'a> {
         let mut cur = ty_expr;
         loop {
             match &cur.kind {
-                ExprKind::MemberAccess(__b2) => {let (expr, member) = (&__b2.expr, &__b2.member); 
+                ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member); 
                     links.push(member.clone());
                     cur = expr;
                 }
@@ -3647,7 +3647,7 @@ impl<'a> Parser<'a> {
                     || (matches!(op, UnaryOp::LogNot) && Self::sva_temporal_ast(operand))
                     || Self::sva_property_ast(operand)
             }
-            ExprKind::SystemCall(__b3) => { let name = &__b3.name; matches!(
+            ExprKind::SystemCall(bx_system_call) => { let name = &bx_system_call.name; matches!(
                 name.as_str(),
                 "$sva_follow_overlap"
                     | "$sva_follow_nonoverlap"
@@ -3725,7 +3725,7 @@ impl<'a> Parser<'a> {
                 ) || Self::sva_temporal_ast(operand)
             }
             ExprKind::Paren(x) => Self::sva_temporal_ast(x),
-            ExprKind::SystemCall(__b4) => { let name = &__b4.name; name.starts_with("$sva_") },
+            ExprKind::SystemCall(bx_system_call1) => { let name = &bx_system_call1.name; name.starts_with("$sva_") },
             _ => false,
         }
     }
@@ -4262,7 +4262,7 @@ fn decode_string_escapes_inner(raw: &str, diags: &mut Vec<(bool, String)>) -> St
 /// already wrapped in a call when the arguments were given.
 fn is_randomize_receiver(expr: &Expression) -> bool {
     let target = match &expr.kind {
-        ExprKind::Call(__b5) => { let func = &__b5.func; func.as_ref() },
+        ExprKind::Call(bx_call) => { let func = &bx_call.func; func.as_ref() },
         _ => expr,
     };
     match &target.kind {
@@ -4270,7 +4270,7 @@ fn is_randomize_receiver(expr: &Expression) -> bool {
             .path
             .last()
             .is_some_and(|segment| segment.name.name == "randomize"),
-        ExprKind::MemberAccess(__b6) => { let member = &__b6.member; member.name == "randomize" },
+        ExprKind::MemberAccess(bx_member_access2) => { let member = &bx_member_access2.member; member.name == "randomize" },
         _ => false,
     }
 }

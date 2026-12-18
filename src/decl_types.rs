@@ -486,15 +486,15 @@ impl<'a> FastTy<'a> {
                 [PackedDimension::Unsized(s)] => Some(FastRange::Unsized(*s)),
                 [PackedDimension::Range { left, right, span }] => match (&left.kind, &right.kind) {
                     (
-                        ExprKind::Number(__b0),
-                        ExprKind::Number(__b1),
-                    ) if matches!(&**__b0, NumberLiteral::Integer {
+                        ExprKind::Number(bx_number),
+                        ExprKind::Number(bx_number1),
+                    ) if matches!(&**bx_number, NumberLiteral::Integer {
                             size: _l_size,
                             signed: _l_signed,
                             base: _l_base,
                             value: _l_val,
                             ..
-                        }) && matches!(&**__b1, NumberLiteral::Integer {
+                        }) && matches!(&**bx_number1, NumberLiteral::Integer {
                             size: _r_size,
                             signed: _r_signed,
                             base: _r_base,
@@ -506,13 +506,13 @@ impl<'a> FastTy<'a> {
                             base: l_base,
                             value: l_val,
                             ..
-                        } = &**__b0 else { unreachable!() }; let NumberLiteral::Integer {
+                        } = &**bx_number else { unreachable!() }; let NumberLiteral::Integer {
                             size: r_size,
                             signed: r_signed,
                             base: r_base,
                             value: r_val,
                             ..
-                        } = &**__b1 else { unreachable!() }; Some(FastRange::ConstInt {
+                        } = &**bx_number1 else { unreachable!() }; Some(FastRange::ConstInt {
                         dim_span: *span,
                         l_span: left.span,
                         l_size: *l_size,
@@ -867,14 +867,14 @@ fn canonicalize_simple_decl_type(ty: &DataType) -> Option<DataType> {
     };
     fn canon_const_expr(e: &Expression) -> Option<Expression> {
         match &e.kind {
-            ExprKind::Number(__b0)
-                if matches!(&**__b0, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer { 
+            ExprKind::Number(bx_number2)
+                if matches!(&**bx_number2, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer { 
                 size,
                 signed,
                 base,
                 value,
                 cached_val,
-             } = &**__b0 else { unreachable!() }; Some(Expression::new(
+             } = &**bx_number2 else { unreachable!() }; Some(Expression::new(
                 ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: *size,
                     signed: *signed,
@@ -1120,8 +1120,8 @@ mod tests {
                 panic!("range expected");
             };
             match &left.kind {
-                ExprKind::Number(__b1)
-                    if matches!(&**__b1, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  value, ..  } = &**__b1 else { unreachable!() }; value.clone() },
+                ExprKind::Number(bx_number3)
+                    if matches!(&**bx_number3, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  value, ..  } = &**bx_number3 else { unreachable!() }; value.clone() },
                 other => panic!("literal expected, got {other:?}"),
             }
         };

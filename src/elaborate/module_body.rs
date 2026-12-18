@@ -563,7 +563,7 @@ pub fn elaborate_module_with_defs(
                     && param_overrides.get(&assign.name.name).is_none()
                 {
                     if let Some(init) = &assign.init {
-                        if let ExprKind::Number(__b0) = &init.kind && matches!(&**__b0, NumberLiteral::UnbasedUnsized(_c)) { let NumberLiteral::UnbasedUnsized(c) = &**__b0 else { unreachable!() }; 
+                        if let ExprKind::Number(bx_number) = &init.kind && matches!(&**bx_number, NumberLiteral::UnbasedUnsized(_c)) { let NumberLiteral::UnbasedUnsized(c) = &**bx_number else { unreachable!() }; 
                             // §6.20.2 self-determined: 1-bit, unsigned, plain.
                             val = Value::fill_of(*c);
                             val.is_fill = false;
@@ -4515,9 +4515,9 @@ pub fn elaborate_module_with_defs(
                             && !elab.parameters.contains_key(&assign.name.name)
                         {
                             if let Some(init) = &assign.init {
-                                if let ExprKind::Number(__b1) =
-                                    &init.kind && matches!(&**__b1, NumberLiteral::UnbasedUnsized(_c))
-                                { let NumberLiteral::UnbasedUnsized(c) = &**__b1 else { unreachable!() }; 
+                                if let ExprKind::Number(bx_number1) =
+                                    &init.kind && matches!(&**bx_number1, NumberLiteral::UnbasedUnsized(_c))
+                                { let NumberLiteral::UnbasedUnsized(c) = &**bx_number1 else { unreachable!() }; 
                                     val = Value::fill_of(*c);
                                     val.is_fill = false; // materialize at 1 bit
                                     // The registered signal must match, or a
@@ -4897,7 +4897,7 @@ pub fn elaborate_module_with_defs(
                     // §10.3.1 / §21.2.1.5: record the drive strength pair on
                     // the target net so `%v` can report it (e.g. "Pu0").
                     if let Some(s) = &ca.strength {
-                        if let ExprKind::Ident(__b2) = &lhs.kind { let h = &**__b2; 
+                        if let ExprKind::Ident(bx_ident) = &lhs.kind { let h = &**bx_ident; 
                             if h.path.len() == 1 {
                                 let mut s1 = String::new();
                                 let mut s0 = String::new();
@@ -5742,7 +5742,7 @@ fn init_refers_to_deferred_pkg_let(
             return;
         }
         match &e.kind {
-            ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() => { let h = &**__b0; 
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 && (&**bx_ident1).path[0].selects.is_empty() => { let h = &**bx_ident1; 
                 let bare = h.path[0].name.name.as_str();
                 if !params.contains_key(bare)
                     && lets.keys().any(|k| {
@@ -5878,7 +5878,7 @@ fn names_any(e: &Expression) -> bool {
             then_expr,
             else_expr,
         } => names_any(condition) || names_any(then_expr) || names_any(else_expr),
-        ExprKind::SystemCall(__b0) => { let args = &__b0.args; args.iter().any(names_any) },
+        ExprKind::SystemCall(bx_system_call) => { let args = &bx_system_call.args; args.iter().any(names_any) },
         _ => true,
     }
 }

@@ -1337,8 +1337,8 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Assign);
                 let init_expr = self.parse_expression();
                 let init_val = match &init_expr.kind {
-                    ExprKind::Number(__b) => {
-                        match &**__b {
+                    ExprKind::Number(bx_number) => {
+                        match &**bx_number {
                             crate::ast::expr::NumberLiteral::Integer { value, base, .. } => {
                                 let r = match base {
                                     NumberBase::Binary => 2,

@@ -122,7 +122,7 @@ fn check_local_defparams(items: &[ModuleItem], own: &ModuleParams, out: &mut Vec
                         ));
                     }
                 }
-                ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
+                ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
                     let scope = match &expr.kind {
                         ExprKind::Index { expr, .. } => bare(expr),
                         _ => bare(expr),

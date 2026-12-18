@@ -483,10 +483,10 @@ impl<'a> Parser<'a> {
                             None
                         };
                         let idx =
-                            if let ExprKind::Number(__b) = &index.kind
+                            if let ExprKind::Number(bx_number) = &index.kind
                             {
                                 if let crate::ast::expr::NumberLiteral::Integer { value, .. } =
-                                    &**__b
+                                    &**bx_number
                                 {
                                     Some(value.clone())
                                 } else {
@@ -520,11 +520,11 @@ impl<'a> Parser<'a> {
                                 // fired, not the base name.
                                 let mut nm = seg.name.name.clone();
                                 for sel in &seg.selects {
-                                    if let ExprKind::Number(__b) = &sel.kind {
+                                    if let ExprKind::Number(bx_number1) = &sel.kind {
                                         if let crate::ast::expr::NumberLiteral::Integer {
                                             value,
                                             ..
-                                        } = &**__b
+                                        } = &**bx_number1
                                         {
                                             nm = format!("{}[{}]", nm, value);
                                         }
@@ -550,7 +550,7 @@ impl<'a> Parser<'a> {
                     ExprKind::MemberAccess { .. } => {
                         fn flatten(e: &Expression, out: &mut Vec<String>) -> bool {
                             match &e.kind {
-                                ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
+                                ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
                                     if !flatten(expr, out) {
                                         return false;
                                     }
@@ -581,8 +581,8 @@ impl<'a> Parser<'a> {
                                         {
                                             h.path[0].name.name.clone()
                                         }
-                                        ExprKind::Number(__b) => {
-                                            match &**__b {
+                                        ExprKind::Number(bx_number2) => {
+                                            match &**bx_number2 {
                                                 crate::ast::expr::NumberLiteral::Integer {
                                                     value,
                                                     ..
@@ -721,8 +721,8 @@ impl<'a> Parser<'a> {
                 // (and thus waits a cycle) — a known simplification.
                 let is_lit_zero = matches!(
                     &count.kind,
-                    ExprKind::Number(__b) if matches!(
-                        &**__b,
+                    ExprKind::Number(bx_number3) if matches!(
+                        &**bx_number3,
                         crate::ast::expr::NumberLiteral::Integer { value, .. }
                             if value.trim_start_matches('0').is_empty()
                     )
@@ -2298,10 +2298,10 @@ impl<'a> Parser<'a> {
     /// explicit clock, `disable iff`, ranges, repetition, sampled-value
     /// functions, implication) returns `None` and keeps the assertion form.
     fn lower_expect(a: &AssertionStatement, span: crate::ast::Span) -> Option<Statement> {
-        let ExprKind::SvaClocked(__b) = &a.expr.kind else {
+        let ExprKind::SvaClocked(bx_sva_clocked) = &a.expr.kind else {
             return None;
         };
-        let (events, body) = (&__b.events, &__b.body);
+        let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body);
         let mut steps: Vec<(u64, Expression)> = Vec::new();
         let mut pending = 0u64;
         if !Self::expect_steps(body, &mut steps, &mut pending) || pending != 0 || steps.is_empty() {
@@ -2380,10 +2380,10 @@ impl<'a> Parser<'a> {
                 left,
                 right,
             } => {
-                let ExprKind::Number(__b) = &left.kind else {
+                let ExprKind::Number(bx_number4) = &left.kind else {
                     return false;
                 };
-                let crate::ast::expr::NumberLiteral::Integer { value, .. } = &**__b else {
+                let crate::ast::expr::NumberLiteral::Integer { value, .. } = &**bx_number4 else {
                     return false;
                 };
                 let Ok(n) = value.replace('_', "").parse::<u64>() else {
@@ -2446,10 +2446,10 @@ impl<'a> Parser<'a> {
                     && Self::expect_bool(else_expr)
             }
             ExprKind::Index { expr, index } => Self::expect_bool(expr) && Self::expect_bool(index),
-            ExprKind::RangeSelect(__b1) => { let (expr, left, right) = (&__b1.expr, &__b1.left, &__b1.right); Self::expect_bool(expr) && Self::expect_bool(left) && Self::expect_bool(right) },
-            ExprKind::MemberAccess(__b2) => { let expr = &__b2.expr; Self::expect_bool(expr) },
+            ExprKind::RangeSelect(bx_range_select) => { let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right); Self::expect_bool(expr) && Self::expect_bool(left) && Self::expect_bool(right) },
+            ExprKind::MemberAccess(bx_member_access1) => { let expr = &bx_member_access1.expr; Self::expect_bool(expr) },
             ExprKind::Concatenation(xs) => xs.iter().all(Self::expect_bool),
-            ExprKind::SystemCall(__b3) => {let (name, args) = (&__b3.name, &__b3.args); 
+            ExprKind::SystemCall(bx_system_call) => {let (name, args) = (&bx_system_call.name, &bx_system_call.args); 
                 !matches!(
                     name.as_str(),
                     "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled"

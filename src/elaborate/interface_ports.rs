@@ -95,8 +95,8 @@ fn eval_iface_type_arg_dt(
     elab: &ElaboratedModule,
 ) -> Option<DataType> {
     let inner = match &arg.kind {
-        ExprKind::NamedArg(__b0) if __b0.expr.is_some() => { let Some(e) = __b0.expr.as_ref() else { unreachable!() }; e.as_ref() },
-        ExprKind::NamedArg(__b1) if __b1.expr.is_none() => { return None },
+        ExprKind::NamedArg(bx_named_arg) if bx_named_arg.expr.is_some() => { let Some(e) = bx_named_arg.expr.as_ref() else { unreachable!() }; e.as_ref() },
+        ExprKind::NamedArg(bx_named_arg1) if bx_named_arg1.expr.is_none() => { return None },
         _ => arg,
     };
     match &inner.kind {
@@ -111,7 +111,7 @@ fn eval_iface_type_arg_dt(
                     .unwrap_or_else(|| (**dt).clone()),
             )
         }
-        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() => { let h = &**__b0; 
+        ExprKind::Ident(bx_ident) if (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() => { let h = &**bx_ident; 
             let n = h.path[0].name.name.as_str();
             if let Some(dt) = builtin_keyword_to_data_type(n, inner.span) {
                 Some(dt)
@@ -213,7 +213,7 @@ fn collect_iface_param_env(
     }
     for (idx, arg) in port_type_args.iter().enumerate() {
         match &arg.kind {
-            ExprKind::NamedArg(__b2) if __b2.expr.is_some() => {let Some(e) = __b2.expr.as_ref() else { unreachable!() }; let pn = &__b2.name; 
+            ExprKind::NamedArg(bx_named_arg2) if bx_named_arg2.expr.is_some() => {let Some(e) = bx_named_arg2.expr.as_ref() else { unreachable!() }; let pn = &bx_named_arg2.name; 
                 if is_type_param.contains(&pn.name) {
                     if let Some(dt) = eval_iface_type_arg_dt(e, caller_params, elab) {
                         let w = resolve_type_width(&dt, Some(&iface_params), Some(&iface_typedefs));

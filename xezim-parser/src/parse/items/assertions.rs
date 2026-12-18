@@ -397,13 +397,13 @@ impl<'a> Parser<'a> {
                 Self::expr_idents(expr, out);
                 Self::expr_idents(index, out);
             }
-            ExprKind::RangeSelect(__b0) => {let (expr, left, right) = (&__b0.expr, &__b0.left, &__b0.right); 
+            ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right); 
                 Self::expr_idents(expr, out);
                 Self::expr_idents(left, out);
                 Self::expr_idents(right, out);
             }
-            ExprKind::MemberAccess(__b1) => { let expr = &__b1.expr; Self::expr_idents(expr, out) },
-            ExprKind::SvaClocked(__b2) => {let (events, body) = (&__b2.events, &__b2.body); 
+            ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; Self::expr_idents(expr, out) },
+            ExprKind::SvaClocked(bx_sva_clocked) => {let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body); 
                 for event in events {
                     Self::expr_idents(&event.expr, out);
                     if let Some(g) = &event.iff {
@@ -425,7 +425,7 @@ impl<'a> Parser<'a> {
         locals: &[String],
     ) {
         match &e.kind {
-            ExprKind::SystemCall(__b3) if __b3.name.as_str() == "$sva_match" => {let (_name, args) = (&__b3.name, &__b3.args); 
+            ExprKind::SystemCall(bx_system_call) if bx_system_call.name.as_str() == "$sva_match" => {let (_name, args) = (&bx_system_call.name, &bx_system_call.args); 
                 for item in args.iter().skip(1) {
                     let target = match &item.kind {
                         ExprKind::AssignExpr { lvalue, .. }
@@ -472,12 +472,12 @@ impl<'a> Parser<'a> {
                 self.check_sva_match_assignments(left, locals);
                 self.check_sva_match_assignments(right, locals);
             }
-            ExprKind::SystemCall(__b4) => {let args = &__b4.args; 
+            ExprKind::SystemCall(bx_system_call1) => {let args = &bx_system_call1.args; 
                 for a in args {
                     self.check_sva_match_assignments(a, locals);
                 }
             }
-            ExprKind::SvaClocked(__b5) => { let body = &__b5.body; self.check_sva_match_assignments(body, locals) },
+            ExprKind::SvaClocked(bx_sva_clocked1) => { let body = &bx_sva_clocked1.body; self.check_sva_match_assignments(body, locals) },
             _ => {}
         }
     }
@@ -568,7 +568,7 @@ impl<'a> Parser<'a> {
                     Self::sva_rename_ident(a, from, to);
                 }
             }
-            ExprKind::Replication(__b6) => {let (count, exprs) = (&mut __b6.count, &mut __b6.exprs); 
+            ExprKind::Replication(bx_replication) => {let (count, exprs) = (&mut bx_replication.count, &mut bx_replication.exprs); 
                 Self::sva_rename_ident(count, from, to);
                 for a in exprs {
                     Self::sva_rename_ident(a, from, to);
@@ -578,19 +578,19 @@ impl<'a> Parser<'a> {
                 Self::sva_rename_ident(expr, from, to);
                 Self::sva_rename_ident(index, from, to);
             }
-            ExprKind::RangeSelect(__b7) => {let (expr, left, right) = (&mut __b7.expr, &mut __b7.left, &mut __b7.right); 
+            ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&mut bx_range_select1.expr, &mut bx_range_select1.left, &mut bx_range_select1.right); 
                 Self::sva_rename_ident(expr, from, to);
                 Self::sva_rename_ident(left, from, to);
                 Self::sva_rename_ident(right, from, to);
             }
-            ExprKind::MemberAccess(__b8) => { let expr = &mut __b8.expr; Self::sva_rename_ident(expr, from, to) },
-            ExprKind::Inside(__b9) => {let (expr, ranges) = (&mut __b9.expr, &mut __b9.ranges); 
+            ExprKind::MemberAccess(bx_member_access1) => { let expr = &mut bx_member_access1.expr; Self::sva_rename_ident(expr, from, to) },
+            ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&mut bx_inside.expr, &mut bx_inside.ranges); 
                 Self::sva_rename_ident(expr, from, to);
                 for r in ranges {
                     Self::sva_rename_ident(r, from, to);
                 }
             }
-            ExprKind::SvaClocked(__b10) => {let (events, body) = (&mut __b10.events, &mut __b10.body); 
+            ExprKind::SvaClocked(bx_sva_clocked2) => {let (events, body) = (&mut bx_sva_clocked2.events, &mut bx_sva_clocked2.body); 
                 for event in events {
                     Self::sva_rename_ident(&mut event.expr, from, to);
                     if let Some(g) = &mut event.iff {

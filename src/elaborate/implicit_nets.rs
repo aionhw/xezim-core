@@ -134,7 +134,7 @@ pub(super) fn expr_idents_all_known(e: &Expression, params: &HashMap<String, Val
             return;
         }
         match &e.kind {
-            ExprKind::Ident(__b0) => { let h = &**__b0; 
+            ExprKind::Ident(bx_ident) => { let h = &**bx_ident; 
                 if let Some(seg) = h.path.last() {
                     if !params.contains_key(&seg.name.name) {
                         *ok = false;
@@ -158,7 +158,7 @@ pub(super) fn expr_idents_all_known(e: &Expression, params: &HashMap<String, Val
                 walk(then_expr, params, ok);
                 walk(else_expr, params, ok);
             }
-            ExprKind::SystemCall(__b0) => {let args = &__b0.args; 
+            ExprKind::SystemCall(bx_system_call) => {let args = &bx_system_call.args; 
                 for a in args {
                     walk(a, params, ok);
                 }
@@ -180,12 +180,12 @@ pub(super) fn expr_refs_are_all_local(e: &Expression) -> bool {
             return;
         }
         match &e.kind {
-            ExprKind::Ident(__b1) => { let h = &**__b1; 
+            ExprKind::Ident(bx_ident1) => { let h = &**bx_ident1; 
                 if h.path.len() != 1 || !h.path[0].selects.is_empty() {
                     *ok = false;
                 }
             }
-            ExprKind::MemberAccess(__b1) => { *ok = false },
+            ExprKind::MemberAccess(_bx_member_access) => { *ok = false },
             ExprKind::Paren(i) => walk(i, ok),
             ExprKind::Unary { operand, .. } => walk(operand, ok),
             ExprKind::Binary { left, right, .. } => {
@@ -201,7 +201,7 @@ pub(super) fn expr_refs_are_all_local(e: &Expression) -> bool {
                 walk(then_expr, ok);
                 walk(else_expr, ok);
             }
-            ExprKind::SystemCall(__b2) => {let args = &__b2.args; 
+            ExprKind::SystemCall(bx_system_call1) => {let args = &bx_system_call1.args; 
                 for a in args {
                     walk(a, ok);
                 }
@@ -209,10 +209,10 @@ pub(super) fn expr_refs_are_all_local(e: &Expression) -> bool {
             // §6.20.2: an unbased-unsized init (`'1`) is self-determined and
             // gets dedicated handling in the walk (1-bit, fill semantics).
             // Pre-seeding it would store a sized value and defeat that.
-            ExprKind::Number(__b2) if matches!(&**__b2, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**__b2 else { unreachable!() }; *ok = false },
+            ExprKind::Number(bx_number) if matches!(&**bx_number, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**bx_number else { unreachable!() }; *ok = false },
             // A real-valued parameter has its own width/real handling in the
             // walk; pre-seeding would store an integer and lose it.
-            ExprKind::Number(__b3) if matches!(&**__b3, NumberLiteral::Real(_))  => { let NumberLiteral::Real(_) = &**__b3 else { unreachable!() }; *ok = false },
+            ExprKind::Number(bx_number1) if matches!(&**bx_number1, NumberLiteral::Real(_))  => { let NumberLiteral::Real(_) = &**bx_number1 else { unreachable!() }; *ok = false },
             ExprKind::Number(_) => {}
             // Anything else (calls, concatenations, casts, …) is not worth
             // pre-seeding; the walk handles it in declaration order as before.
@@ -457,9 +457,9 @@ pub(super) fn declare_block_port_implicit_nets(
     elab: &mut ElaboratedModule,
 ) -> Result<(), String> {
     match &e.kind {
-        ExprKind::Ident(__b4)
-            if (&**__b4).root.is_none() && (&**__b4).path.len() == 1 && (&**__b4).bound.is_block_implicit_net() =>
-        { let h = &**__b4; 
+        ExprKind::Ident(bx_ident2)
+            if (&**bx_ident2).root.is_none() && (&**bx_ident2).path.len() == 1 && (&**bx_ident2).bound.is_block_implicit_net() =>
+        { let h = &**bx_ident2; 
             declare_block_port_implicit_net_name(&h.path[0].name.name, elab)
         }
         ExprKind::Concatenation(parts) => {
@@ -677,10 +677,10 @@ pub(super) fn collect_implicit_net_ident(name: &str, bound: Bound, out: &mut Vec
 
 pub(super) fn collect_implicit_net_candidates(expr: &Expression, out: &mut Vec<String>) {
     match &expr.kind {
-        ExprKind::Ident(__b5) if (&**__b5).path.len() == 1 && (&**__b5).path[0].selects.is_empty() => { let hier = &**__b5; 
+        ExprKind::Ident(bx_ident3) if (&**bx_ident3).path.len() == 1 && (&**bx_ident3).path[0].selects.is_empty() => { let hier = &**bx_ident3; 
             collect_implicit_net_ident(&hier.path[0].name.name, hier.bound, out);
         }
-        ExprKind::MemberAccess(__b3) => {}
+        ExprKind::MemberAccess(_bx_member_access1) => {}
         ExprKind::Unary { operand, .. } => collect_implicit_net_candidates(operand, out),
         ExprKind::Binary { left, right, .. } => {
             collect_implicit_net_candidates(left, out);
@@ -721,23 +721,23 @@ fn strip_own_definition_head(e: &mut Expression, own: &str) {
                 && h.path[0].name.name == own)
         };
         let member = match &e.kind {
-            ExprKind::MemberAccess(__b4) if names_own(&__b4.expr) => { let (_expr, member) = (&__b4.expr, &__b4.member); Some(member.clone()) },
+            ExprKind::MemberAccess(bx_member_access2) if names_own(&bx_member_access2.expr) => { let (_expr, member) = (&bx_member_access2.expr, &bx_member_access2.member); Some(member.clone()) },
             _ => None,
         };
         if let Some(member) = member {
             let mut bare = make_ident_expr(&member.name);
-            if let ExprKind::Ident(__b0) = &mut bare.kind { let h = &mut **__b0; 
+            if let ExprKind::Ident(bx_ident4) = &mut bare.kind { let h = &mut **bx_ident4; 
                 h.path[0].name.span = member.span;
                 h.span = e.span;
             }
             bare.span = e.span;
             *e = bare;
-        } else if let ExprKind::Ident(__b1) = &mut e.kind
-            && (&mut **__b1).root.is_none()
-            && (&mut **__b1).path.len() >= 2
-            && (&mut **__b1).path[0].selects.is_empty()
-            && (&mut **__b1).path[0].name.name == own
-        { let h = &mut **__b1; 
+        } else if let ExprKind::Ident(bx_ident5) = &mut e.kind
+            && (&mut **bx_ident5).root.is_none()
+            && (&mut **bx_ident5).path.len() >= 2
+            && (&mut **bx_ident5).path[0].selects.is_empty()
+            && (&mut **bx_ident5).path[0].name.name == own
+        { let h = &mut **bx_ident5; 
             h.path.remove(0);
         }
     });
@@ -787,7 +787,7 @@ fn collect_assign_net_names(expr: &Expression, out: &mut Vec<String>) {
 fn collect_ident_names_in(expr: &Expression, out: &mut Vec<String>, member_roots: bool) {
     let rec = |e: &Expression, out: &mut Vec<String>| collect_ident_names_in(e, out, member_roots);
     match &expr.kind {
-        ExprKind::Ident(__b6) if (&**__b6).path.len() == 1 && (&**__b6).path[0].selects.is_empty() => { let hier = &**__b6; 
+        ExprKind::Ident(bx_ident6) if (&**bx_ident6).path.len() == 1 && (&**bx_ident6).path[0].selects.is_empty() => { let hier = &**bx_ident6; 
             out.push(hier.path[0].name.name.clone());
         }
         ExprKind::Unary { operand, .. } => rec(operand, out),
@@ -809,7 +809,7 @@ fn collect_ident_names_in(expr: &Expression, out: &mut Vec<String>, member_roots
                 rec(p, out);
             }
         }
-        ExprKind::Replication(__b5) => {let (count, exprs) = (&__b5.count, &__b5.exprs); 
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
             rec(count, out);
             for e in exprs {
                 rec(e, out);
@@ -819,7 +819,7 @@ fn collect_ident_names_in(expr: &Expression, out: &mut Vec<String>, member_roots
             rec(expr, out);
             rec(index, out);
         }
-        ExprKind::RangeSelect(__b6) => {let (expr, left, right) = (&__b6.expr, &__b6.left, &__b6.right); 
+        ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right); 
             rec(expr, out);
             rec(left, out);
             rec(right, out);
@@ -830,12 +830,12 @@ fn collect_ident_names_in(expr: &Expression, out: &mut Vec<String>, member_roots
         // phantom 1-bit net for const functions like a user `clog2(N)`, which
         // then re-dirtied on every combinational settle pass so settle never
         // converged (black-parrot HardFloat / BSG width helpers).
-        ExprKind::Call(__b7) => {let args = &__b7.args; 
+        ExprKind::Call(bx_call) => {let args = &bx_call.args; 
             for a in args {
                 rec(a, out);
             }
         }
-        ExprKind::MemberAccess(__b8) => {let expr = &__b8.expr; 
+        ExprKind::MemberAccess(bx_member_access3) => {let expr = &bx_member_access3.expr; 
             if member_roots {
                 rec(expr, out);
                 return;
@@ -853,7 +853,7 @@ fn collect_ident_names_in(expr: &Expression, out: &mut Vec<String>, member_roots
                         selects.push(index);
                         base = expr;
                     }
-                    ExprKind::RangeSelect(__b9) => {let (expr, left, right) = (&__b9.expr, &__b9.left, &__b9.right); 
+                    ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&bx_range_select1.expr, &bx_range_select1.left, &bx_range_select1.right); 
                         selects.push(left);
                         selects.push(right);
                         base = expr;

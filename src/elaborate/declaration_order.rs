@@ -139,7 +139,7 @@ pub(super) fn check_module_use_before_decl(
 
         fn expr(&mut self, e: &Expression, scope: &Scope) {
             match &e.kind {
-                ExprKind::Ident(__b0) => { let h = &**__b0; 
+                ExprKind::Ident(bx_ident) => { let h = &**bx_ident; 
                     // A dotted root can be either an instance or a data
                     // receiver (§23.6). Only a known module data root counts.
                     // $unit::x/pkg::x and this/super have their own scopes.
@@ -161,11 +161,11 @@ pub(super) fn check_module_use_before_decl(
                 }
                 ExprKind::Unary { operand: x, .. } => { self.expr(x, scope) },
             ExprKind::Paren(x) => { self.expr(x, scope) },
-            ExprKind::MemberAccess(__b0) => { let x = &__b0.expr; self.expr(x, scope) },
-            ExprKind::Specialization(__b1) => { let x = &__b1.base; self.expr(x, scope) },
+            ExprKind::MemberAccess(bx_member_access) => { let x = &bx_member_access.expr; self.expr(x, scope) },
+            ExprKind::Specialization(bx_specialization) => { let x = &bx_specialization.base; self.expr(x, scope) },
             ExprKind::ShallowCopy { source: x } => { self.expr(x, scope) },
-            ExprKind::NamedArg(__b2) if __b2.expr.is_some() => { let Some(x) = __b2.expr.as_ref() else { unreachable!() }; self.expr(x, scope) },
-            ExprKind::Tagged(__b3) if __b3.inner.is_some() => { let Some(x) = __b3.inner.as_ref() else { unreachable!() }; self.expr(x, scope) },
+            ExprKind::NamedArg(bx_named_arg) if bx_named_arg.expr.is_some() => { let Some(x) = bx_named_arg.expr.as_ref() else { unreachable!() }; self.expr(x, scope) },
+            ExprKind::Tagged(bx_tagged) if bx_tagged.inner.is_some() => { let Some(x) = bx_tagged.inner.as_ref() else { unreachable!() }; self.expr(x, scope) },
                 ExprKind::Matches { expr, pattern } => {
                     self.expr(expr, scope);
                     self.pattern(pattern, scope);
@@ -204,18 +204,18 @@ pub(super) fn check_module_use_before_decl(
                     self.expr(then_expr, &inner);
                     self.expr(else_expr, scope);
                 }
-                ExprKind::RangeSelect(__b4) => {let (expr, left, right) = (&__b4.expr, &__b4.left, &__b4.right); 
+                ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right); 
                     self.expr(expr, scope);
                     self.expr(left, scope);
                     self.expr(right, scope);
                 }
-                ExprKind::Replication(__b5) => {let (count, exprs) = (&__b5.count, &__b5.exprs); 
+                ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
                     self.expr(count, scope);
                     for x in exprs {
                         self.expr(x, scope);
                     }
                 }
-                ExprKind::Inside(__b6) => {let (expr, ranges) = (&__b6.expr, &__b6.ranges); 
+                ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&bx_inside.expr, &bx_inside.ranges); 
                     self.expr(expr, scope);
                     for x in ranges {
                         self.expr(x, scope);
@@ -226,7 +226,7 @@ pub(super) fn check_module_use_before_decl(
                         self.expr(x, scope);
                     }
                 }
-                ExprKind::StreamOp(__b7) => {let (slice_size, exprs) = (&__b7.slice_size, &__b7.exprs); 
+                ExprKind::StreamOp(bx_stream_op) => {let (slice_size, exprs) = (&bx_stream_op.slice_size, &bx_stream_op.exprs); 
                     if let Some(x) = slice_size {
                         self.expr(x, scope);
                     }
@@ -251,11 +251,11 @@ pub(super) fn check_module_use_before_decl(
                         }
                     }
                 }
-                ExprKind::Call(__b8) => {let (func, args) = (&__b8.func, &__b8.args); 
+                ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args); 
                     // A bare callee names a subroutine/constructor, not data.
                     // Member receivers and hierarchy selects still read data.
                     match &func.kind {
-                        ExprKind::Ident(__b1) if (&**__b1).path.len() == 1 => { let h = &**__b1; 
+                        ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 => { let h = &**bx_ident1; 
                             // §23.11.1: a bare callee that is a `let` (not a
                             // forward-referenceable function/task) is still a
                             // declaration-order check target.
@@ -280,27 +280,27 @@ pub(super) fn check_module_use_before_decl(
                         }
                     }
                 }
-                ExprKind::SystemCall(__b9) if __b9.name == "$sva_locals" => {let (_name, args) = (&__b9.name, &__b9.args); 
+                ExprKind::SystemCall(bx_system_call) if bx_system_call.name == "$sva_locals" => {let (_name, args) = (&bx_system_call.name, &bx_system_call.args); 
                     // §16.10: parser markers retain property/sequence local
                     // declarations. Their identifier operands bind names.
                     let mut inner = scope.clone();
                     if let Some((body, decls)) = args.split_last() {
                         for d in decls {
-                            if let ExprKind::SystemCall(__b13) = &d.kind
-                                && __b13.name == "$sva_local"
+                            if let ExprKind::SystemCall(bx_system_call1) = &d.kind
+                                && bx_system_call1.name == "$sva_local"
                                 && let Some(Expression {
-                                    kind: ExprKind::Ident(__b0),
+                                    kind: ExprKind::Ident(bx_ident2),
                                     ..
-                                }) = __b13.args.get(1)
-                                && let Some(first) = (&**__b0).path.first()
-                            { let _h = &**__b0; let (_name, _args) = (&__b13.name, &__b13.args); 
+                                }) = bx_system_call1.args.get(1)
+                                && let Some(first) = (&**bx_ident2).path.first()
+                            { let _h = &**bx_ident2; let (_name, _args) = (&bx_system_call1.name, &bx_system_call1.args); 
                                 inner.locals.insert(first.name.name.clone());
                             }
                         }
                         for d in decls {
-                            if let ExprKind::SystemCall(__b14) = &d.kind
-                                && __b14.name == "$sva_local"
-                            {let (_name, args) = (&__b14.name, &__b14.args); 
+                            if let ExprKind::SystemCall(bx_system_call2) = &d.kind
+                                && bx_system_call2.name == "$sva_local"
+                            {let (_name, args) = (&bx_system_call2.name, &bx_system_call2.args); 
                                 for (i, e) in args.iter().enumerate() {
                                     if i != 1 {
                                         self.expr(e, &inner);
@@ -313,7 +313,7 @@ pub(super) fn check_module_use_before_decl(
                         self.expr(body, &inner);
                     }
                 }
-                ExprKind::SystemCall(__b10) => {let args = &__b10.args; 
+                ExprKind::SystemCall(bx_system_call3) => {let args = &bx_system_call3.args; 
                     // Casts also lower to system-call nodes; their operands
                     // follow the same §6.5 declaration rule as other reads.
                     for x in args {
@@ -324,14 +324,14 @@ pub(super) fn check_module_use_before_decl(
                     let mut inner = scope.clone();
                     // §7.12.1: a simple method argument before `with` names
                     // the iterator, rather than evaluating a data argument.
-                    if let ExprKind::Call(__b15) = &expr.kind
-                        && array_with_method(&__b15.func)
-                        && let [arg] = __b15.args.as_slice()
-                        && let ExprKind::Ident(__b1) = &arg.kind
-                        && (&**__b1).root.is_none()
-                        && (&**__b1).path.len() == 1
-                        && (&**__b1).path[0].selects.is_empty()
-                    { let h = &**__b1; let (func, _args) = (&__b15.func, &__b15.args); 
+                    if let ExprKind::Call(bx_call1) = &expr.kind
+                        && array_with_method(&bx_call1.func)
+                        && let [arg] = bx_call1.args.as_slice()
+                        && let ExprKind::Ident(bx_ident3) = &arg.kind
+                        && (&**bx_ident3).root.is_none()
+                        && (&**bx_ident3).path.len() == 1
+                        && (&**bx_ident3).path[0].selects.is_empty()
+                    { let h = &**bx_ident3; let (func, _args) = (&bx_call1.func, &bx_call1.args); 
                         inner.locals.insert(h.path[0].name.name.clone());
                         self.expr(func, scope);
                     } else {
@@ -340,13 +340,13 @@ pub(super) fn check_module_use_before_decl(
                     }
                     self.expr(filter, &inner);
                 }
-                ExprKind::RandomizeWith(__b11) => {let (call, constraints) = (&__b11.call, &__b11.constraints); 
+                ExprKind::RandomizeWith(bx_randomize_with) => {let (call, constraints) = (&bx_randomize_with.call, &bx_randomize_with.constraints); 
                     self.expr(call, scope);
                     let mut inner = scope.clone();
                     inner.constraint_caller = Some(scope.locals.clone());
-                    if let ExprKind::Call(__b16) = &call.kind
-                        && let Some(object_scope) = self.randomize_scope(&__b16.func, scope)
-                    {let _func = &__b16.func; 
+                    if let ExprKind::Call(bx_call2) = &call.kind
+                        && let Some(object_scope) = self.randomize_scope(&bx_call2.func, scope)
+                    {let _func = &bx_call2.func; 
                         inner.locals = object_scope.locals;
                         inner.unknown_constraint_scope = object_scope.unknown_constraint_scope;
                     }
@@ -354,7 +354,7 @@ pub(super) fn check_module_use_before_decl(
                         self.constraint(c, &inner);
                     }
                 }
-                ExprKind::SvaClocked(__b12) => {let (events, body) = (&__b12.events, &__b12.body); 
+                ExprKind::SvaClocked(bx_sva_clocked) => {let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body); 
                     for ev in events {
                         self.event_expr(ev, scope);
                     }
@@ -1442,9 +1442,9 @@ pub(super) fn check_module_use_before_decl(
             }
         }
         fn randomize_scope(&self, func: &Expression, scope: &Scope) -> Option<Scope> {
-            let ExprKind::MemberAccess(__b17) = &func.kind else {
+            let ExprKind::MemberAccess(bx_member_access1) = &func.kind else {
                 return None;
-            };let (expr, member) = (&__b17.expr, &__b17.member); 
+            };let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member); 
             if member.name != "randomize" {
                 return None;
             }
@@ -1462,7 +1462,7 @@ pub(super) fn check_module_use_before_decl(
                 return Some(inner);
             }
             let class = match &expr.kind {
-                ExprKind::Ident(__b2) if (&**__b2).root.is_none() && (&**__b2).path.len() == 1 => { let h = &**__b2; 
+                ExprKind::Ident(bx_ident4) if (&**bx_ident4).root.is_none() && (&**bx_ident4).path.len() == 1 => { let h = &**bx_ident4; 
                     scope.objects.get(&h.path[0].name.name)
                 }
                 _ => None,
@@ -1653,8 +1653,8 @@ pub(super) fn check_module_use_before_decl(
     }
     fn array_with_method(func: &Expression) -> bool {
         let name = match &func.kind {
-            ExprKind::MemberAccess(__b18) => { let member = &__b18.member; member.name.as_str() },
-            ExprKind::Ident(__b3) if (&**__b3).path.len() > 1 => { let h = &**__b3; h.path.last().unwrap().name.name.as_str() },
+            ExprKind::MemberAccess(bx_member_access2) => { let member = &bx_member_access2.member; member.name.as_str() },
+            ExprKind::Ident(bx_ident5) if (&**bx_ident5).path.len() > 1 => { let h = &**bx_ident5; h.path.last().unwrap().name.name.as_str() },
             _ => return false,
         };
         matches!(

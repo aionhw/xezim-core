@@ -675,7 +675,7 @@ pub(super) fn pack_packed_dt_pattern(
         }
         match it {
             AssignmentPatternItem::Ordered(v) => {
-                if let ExprKind::Replication(__b0) = &v.kind {let (count, exprs) = (&__b0.count, &__b0.exprs); 
+                if let ExprKind::Replication(bx_replication) = &v.kind {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
                     let reps = const_eval_i64_with_params_env(count, Some(&params))?;
                     if reps < 0 {
                         return None;
@@ -778,9 +778,9 @@ fn pack_param_pattern(
             pack_typed_pattern(dt, init, params, typedefs, typedef_types)
         }
         ExprKind::Paren(inner) => pack_param_pattern(dt, inner, params, typedefs, typedef_types),
-        ExprKind::SystemCall(__b1)
-            if __b1.args.len() == 2 && (__b1.name == "$__xz_type_cast" || __b1.name == "$__xz_named_cast") =>
-        {let (_name, args) = (&__b1.name, &__b1.args); 
+        ExprKind::SystemCall(bx_system_call)
+            if bx_system_call.args.len() == 2 && (bx_system_call.name == "$__xz_type_cast" || bx_system_call.name == "$__xz_named_cast") =>
+        {let (_name, args) = (&bx_system_call.name, &bx_system_call.args); 
             let cast_dt = match &args[0].kind {
                 ExprKind::TypeLiteral(ty) => ty.as_ref(),
                 _ => {

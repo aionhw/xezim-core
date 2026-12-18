@@ -233,7 +233,7 @@ fn step_expr(e: &Expression, elab: &ElaboratedModule, names: &mut Vec<String>) -
 /// A whole variable written by name; anything else is not listed.
 fn target(e: &Expression, names: &mut Vec<String>) -> Option<()> {
     match &e.kind {
-        ExprKind::Ident(__b0) if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() => { let h = &**__b0; 
+        ExprKind::Ident(bx_ident) if (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() => { let h = &**bx_ident; 
             names.push(h.path[0].name.name.clone());
             Some(())
         }
@@ -244,7 +244,7 @@ fn target(e: &Expression, names: &mut Vec<String>) -> Option<()> {
 fn expr(e: &Expression, elab: &ElaboratedModule, names: &mut Vec<String>) -> Option<()> {
     match &e.kind {
         ExprKind::Number(_) => {}
-        ExprKind::Ident(__b1) if (&**__b1).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b1; 
+        ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident1; 
             match h.path.as_slice() {
                 [n] => names.push(n.name.name.clone()),
                 [a, b] => {
@@ -274,15 +274,15 @@ fn expr(e: &Expression, elab: &ElaboratedModule, names: &mut Vec<String>) -> Opt
             expr(then_expr, elab, names)?;
             expr(else_expr, elab, names)?;
         }
-        ExprKind::SystemCall(__b0)
-            if matches!(__b0.name.as_str(), "$clog2" | "$signed" | "$unsigned") =>
-        {let (_name, args) = (&__b0.name, &__b0.args); 
+        ExprKind::SystemCall(bx_system_call)
+            if matches!(bx_system_call.name.as_str(), "$clog2" | "$signed" | "$unsigned") =>
+        {let (_name, args) = (&bx_system_call.name, &bx_system_call.args); 
             for a in args {
                 expr(a, elab, names)?;
             }
         }
         // The callee as `substitute_const_fn_calls` resolves it.
-        ExprKind::Call(__b1) => {let (func, args) = (&__b1.func, &__b1.args); 
+        ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args); 
             let (fname, scoped) = const_fn_call_name(func)?;
             let callee = scoped
                 .as_deref()

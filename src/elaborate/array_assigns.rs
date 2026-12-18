@@ -223,17 +223,17 @@ pub fn concat_array_assign_parts(
     let mut rhs_elems: Vec<Expression> = Vec::with_capacity(lhs_elems.len());
     for item in items {
         match &item.kind {
-            ExprKind::Ident(__b0) => { let h = &**__b0; match whole_name(h) {
+            ExprKind::Ident(bx_ident) => { let h = &**bx_ident; match whole_name(h) {
                 Some(n) if names_array(&n) => rhs_elems.extend(side(item, false)?),
                 Some(_) => rhs_elems.push(item.clone()),
                 None => return None,
             } },
-            ExprKind::RangeSelect(__b0) => { let base = &__b0.expr; match &base.kind {
-                ExprKind::Ident(__b1) if whole_name(&**__b1).is_some_and(|n| names_array(&n)) => { let _h = &**__b1; 
+            ExprKind::RangeSelect(bx_range_select) => { let base = &bx_range_select.expr; match &base.kind {
+                ExprKind::Ident(bx_ident1) if whole_name(&**bx_ident1).is_some_and(|n| names_array(&n)) => { let _h = &**bx_ident1; 
                     rhs_elems.extend(side(item, false)?)
                 }
                 // A part-select of a packed vector is one element.
-                ExprKind::Ident(__b2) if whole_name(&**__b2).is_some() => { let _h = &**__b2; rhs_elems.push(item.clone()) },
+                ExprKind::Ident(bx_ident2) if whole_name(&**bx_ident2).is_some() => { let _h = &**bx_ident2; rhs_elems.push(item.clone()) },
                 _ => return None,
             } },
             ExprKind::Index { .. } => {
@@ -325,7 +325,7 @@ pub fn concat_array_assign_parts(
                 }
             }
             ExprKind::AssignmentPattern(_) => return None,
-            ExprKind::MemberAccess(__b1) => return None,
+            ExprKind::MemberAccess(_bx_member_access) => return None,
             // §10.10.3: nested braces are a self-determined concatenation
             // evaluated as one element, just like other scalar expressions.
             _ => rhs_elems.push(item.clone()),
@@ -418,7 +418,7 @@ fn slice_side_elems(
         const_eval_i64_with_params(x, Some(params))
     };
     match &e.kind {
-        ExprKind::Ident(__b3) => { let h = &**__b3; 
+        ExprKind::Ident(bx_ident3) => { let h = &**bx_ident3; 
             let name = name_of(h)?;
             let (left, right) = bounds(&name)?;
             let idx: Vec<i64> = if left >= right {
@@ -428,7 +428,7 @@ fn slice_side_elems(
             };
             Some(idx.into_iter().map(|i| index_expr(e.clone(), i)).collect())
         }
-        ExprKind::RangeSelect(__b2) => {let (base, kind, sl, sr) = (&__b2.expr, &__b2.kind, &__b2.left, &__b2.right); 
+        ExprKind::RangeSelect(bx_range_select1) => {let (base, kind, sl, sr) = (&bx_range_select1.expr, &bx_range_select1.kind, &bx_range_select1.left, &bx_range_select1.right); 
             let ExprKind::Ident(h) = &base.kind else {
                 return None;
             };
@@ -644,10 +644,10 @@ impl ElaboratedModule {
             None
         };
         // Case 1: whole-array `assign dst = src;` (1-D, 2-D, or N-D).
-        if let (ExprKind::Ident(__b0), ExprKind::Ident(__b1)) = (&lhs.kind, &rhs.kind)
-            && dotted(&**__b0)
-            && dotted(&**__b1)
-        { let lh = &**__b0; let rh = &**__b1; 
+        if let (ExprKind::Ident(bx_ident4), ExprKind::Ident(bx_ident5)) = (&lhs.kind, &rhs.kind)
+            && dotted(&**bx_ident4)
+            && dotted(&**bx_ident5)
+        { let lh = &**bx_ident4; let rh = &**bx_ident5; 
             let ln = dotted_name(lh);
             let rn = dotted_name(rh);
             if is_plain_fixed(&ln)
@@ -665,7 +665,7 @@ impl ElaboratedModule {
         {
             let side_const_len = |e: &Expression| -> Option<(String, usize)> {
                 match &e.kind {
-                    ExprKind::Ident(__b4) if dotted(&**__b4) => { let h = &**__b4; 
+                    ExprKind::Ident(bx_ident6) if dotted(&**bx_ident6) => { let h = &**bx_ident6; 
                         let n = dotted_name(h);
                         if !is_plain_fixed(&n) {
                             return None;
@@ -676,7 +676,7 @@ impl ElaboratedModule {
                         }
                         Some((n, (hi - lo + 1) as usize))
                     }
-                    ExprKind::RangeSelect(__b3) => {let (base, kind, left, right) = (&__b3.expr, &__b3.kind, &__b3.left, &__b3.right); 
+                    ExprKind::RangeSelect(bx_range_select2) => {let (base, kind, left, right) = (&bx_range_select2.expr, &bx_range_select2.kind, &bx_range_select2.left, &bx_range_select2.right); 
                         let ExprKind::Ident(h) = &base.kind else {
                             return None;
                         };
@@ -732,12 +732,12 @@ impl ElaboratedModule {
             }
         }
         // Case 3: constant row `assign dst = src[row];`.
-        if let (ExprKind::Ident(__b2), ExprKind::Index { expr, index }) = (&lhs.kind, &rhs.kind)
-            && let ExprKind::Ident(__b3) = &expr.kind
-            && let ([l], [r]) = ((&**__b2).path.as_slice(), (&**__b3).path.as_slice())
+        if let (ExprKind::Ident(bx_ident7), ExprKind::Index { expr, index }) = (&lhs.kind, &rhs.kind)
+            && let ExprKind::Ident(bx_ident8) = &expr.kind
+            && let ([l], [r]) = ((&**bx_ident7).path.as_slice(), (&**bx_ident8).path.as_slice())
             && l.selects.is_empty()
             && r.selects.is_empty()
-        { let _lh = &**__b2; let _rh = &**__b3; 
+        { let _lh = &**bx_ident7; let _rh = &**bx_ident8; 
             let (ln, rn) = (&l.name.name, &r.name.name);
             if is_plain_fixed(ln)
                 && is_plain_fixed(rn)
@@ -1064,8 +1064,8 @@ fn pattern_leaves(
         .all(|it| matches!(it, AssignmentPatternItem::Ordered(_)));
     if ordered {
         if let [AssignmentPatternItem::Ordered(only)] = items.as_slice()
-            && let ExprKind::Replication(__b4) = &only.kind
-        {let (count, exprs) = (&__b4.count, &__b4.exprs); 
+            && let ExprKind::Replication(bx_replication) = &only.kind
+        {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
             let c = const_eval_i64_with_params(count, params)?;
             for _ in 0..c.max(0) {
                 flat.extend(exprs.iter());

@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn expr_has_call(expr: &Expression) -> bool {
     use crate::ast::expr::ExprKind;
     match &expr.kind {
-        ExprKind::Call(__b0) => { true },
+        ExprKind::Call(_bx_call) => { true },
         // LRM §20.7 array-introspection system funcs over an array
         // identifier need the runtime path: elaboration's const-eval may
         // not yet have the array registered when the parameter init is
@@ -16,9 +16,9 @@ pub(super) fn expr_has_call(expr: &Expression) -> bool {
         // to come out as `[-1:0]`, i.e. two bits.
         // A DECLARED fixed-size variable of the scope being elaborated is
         // answered from its declared type (§20.7), so it need not wait either.
-        ExprKind::SystemCall(__b1)
+        ExprKind::SystemCall(bx_system_call)
             if matches!(
-                __b1.name.as_str(),
+                bx_system_call.name.as_str(),
                 "$size"
                     | "$left"
                     | "$right"
@@ -28,7 +28,7 @@ pub(super) fn expr_has_call(expr: &Expression) -> bool {
                     | "$unpacked_dimensions"
                     | "$increment"
             ) =>
-        {let (_name, args) = (&__b1.name, &__b1.args); 
+        {let (_name, args) = (&bx_system_call.name, &bx_system_call.args); 
             !args
                 .first()
                 .is_some_and(|a| array_query_operand_is_type(a) || is_decl_shape_operand(a))
@@ -45,13 +45,13 @@ pub(super) fn expr_has_call(expr: &Expression) -> bool {
         // still a call. Missing these arms made `f()[3:0]` / `f().field`
         // look call-free, so the constant-function substitution never ran
         // and the parameter was stored as a deferred zero.
-        ExprKind::RangeSelect(__b2) => {let (expr, left, right) = (&__b2.expr, &__b2.left, &__b2.right); 
+        ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right); 
             expr_has_call(expr) || expr_has_call(left) || expr_has_call(right)
         }
         ExprKind::Index { expr, index } => expr_has_call(expr) || expr_has_call(index),
-        ExprKind::MemberAccess(__b3) => { let expr = &__b3.expr; expr_has_call(expr) },
+        ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; expr_has_call(expr) },
         ExprKind::Concatenation(items) => items.iter().any(expr_has_call),
-        ExprKind::Replication(__b4) => {let (count, exprs) = (&__b4.count, &__b4.exprs); 
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
             expr_has_call(count) || exprs.iter().any(expr_has_call)
         }
         _ => false,
@@ -66,15 +66,15 @@ pub(super) fn expr_has_call(expr: &Expression) -> bool {
 fn array_query_operand_is_type(arg: &Expression) -> bool {
     use crate::ast::expr::ExprKind;
     let mut arg = arg;
-    while let ExprKind::SystemCall(__b5) = &arg.kind
-        && __b5.name == "$__xz_type_op"
-        && let Some(inner) = __b5.args.first()
-    {let (_name, _args) = (&__b5.name, &__b5.args); 
+    while let ExprKind::SystemCall(bx_system_call1) = &arg.kind
+        && bx_system_call1.name == "$__xz_type_op"
+        && let Some(inner) = bx_system_call1.args.first()
+    {let (_name, _args) = (&bx_system_call1.name, &bx_system_call1.args); 
         arg = inner;
     }
     let name = match &arg.kind {
         ExprKind::TypeLiteral(_) => return true,
-        ExprKind::Ident(__b0) => { let h = &**__b0; match h.path.last() {
+        ExprKind::Ident(bx_ident) => { let h = &**bx_ident; match h.path.last() {
             Some(seg) if seg.selects.is_empty() => seg.name.name.as_str(),
             _ => return false,
         } },
@@ -116,7 +116,7 @@ pub(super) fn const_value_literal(v: &Value, span: Span) -> Option<Expression> {
 pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bool {
     match &expr.kind {
         ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
-        ExprKind::Ident(__b1) => { let hier = &**__b1; 
+        ExprKind::Ident(bx_ident1) => { let hier = &**bx_ident1; 
             // §11.2.1: a select on a constant is constant only when its index
             // is too. Rewritten generate conditions store indices directly on
             // path segments instead of passing through the Index arm below.
@@ -158,7 +158,7 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
         ExprKind::Concatenation(parts) => parts.iter().all(|p| is_const_expr(p, params)),
         ExprKind::Paren(inner) => is_const_expr(inner, params),
         // §11.2.1, §11.4.13: `inside` over constant operands.
-        ExprKind::Inside(__b6) => {let (expr, ranges) = (&__b6.expr, &__b6.ranges); 
+        ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&bx_inside.expr, &bx_inside.ranges); 
             is_const_expr(expr, params) && ranges.iter().all(|r| is_const_expr(r, params))
         }
         ExprKind::Range(lo, hi) => is_const_expr(lo, params) && is_const_expr(hi, params),
@@ -166,7 +166,7 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
         // a generate-if on a config-struct parameter field `CVA6Cfg.RVF` (ariane)
         // or `all_cfgs_gp[idx]`. eval_const_expr_val resolves these via the
         // struct-layout / elem-width TLS context (see the Index/MemberAccess arms).
-        ExprKind::MemberAccess(__b7) => {let (expr, member) = (&__b7.expr, &__b7.member); 
+        ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member); 
             // `s.field` (const struct base) OR `pkg::CONST` (the scoped member is
             // an imported package constant / enum value, resolved by bare name).
             is_const_expr(expr, params)
@@ -187,7 +187,7 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
             is_const_expr(expr, params) && is_const_expr(index, params)
         }
         // §11.2.1: a constant part-select can itself be an index.
-        ExprKind::RangeSelect(__b8) => {let (expr, left, right) = (&__b8.expr, &__b8.left, &__b8.right); 
+        ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&bx_range_select1.expr, &bx_range_select1.left, &bx_range_select1.right); 
             is_const_expr(expr, params) && is_const_expr(left, params) && is_const_expr(right, params)
         }
         // §20.6.2 / §20.7: `$bits` and the array queries are constant over a
@@ -195,9 +195,9 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
         // itself need not be constant, only its declared type
         // (`if ($size(fx) - 5 < 0)`, §27.5). Any further argument (the
         // dimension number) must be.
-        ExprKind::SystemCall(__b9)
+        ExprKind::SystemCall(bx_system_call2)
             if matches!(
-                __b9.name.as_str(),
+                bx_system_call2.name.as_str(),
                 "$bits"
                     | "$size"
                     | "$left"
@@ -207,25 +207,25 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
                     | "$dimensions"
                     | "$unpacked_dimensions"
                     | "$increment"
-            ) && __b9.args
+            ) && bx_system_call2.args
                 .first()
                 .is_some_and(|a| array_query_operand_is_type(a) || is_decl_shape_operand(a)) =>
-        {let (_name, args) = (&__b9.name, &__b9.args); 
+        {let (_name, args) = (&bx_system_call2.name, &bx_system_call2.args); 
             args[1..].iter().all(|a| is_const_expr(a, params))
         }
         // §6.23: `type(expr_or_type)` is always a constant expression.
-        ExprKind::SystemCall(__b10) if __b10.name == "$__xz_type_op" => { let _name = &__b10.name; true },
+        ExprKind::SystemCall(bx_system_call3) if bx_system_call3.name == "$__xz_type_op" => { let _name = &bx_system_call3.name; true },
         // §6.24.1: a cast to a type (`int'(e)`, `T'(e)`, `pkg::T'(e)`) is
         // constant when its operand is; the target is a type, not a value.
-        ExprKind::SystemCall(__b11)
-            if (__b11.name == "$__xz_type_cast" || __b11.name == "$__xz_named_cast")
-                && __b11.args.len() == 2
-                && cast_target_is_type(&__b11.args[0]) =>
-        {let (_name, args) = (&__b11.name, &__b11.args); 
+        ExprKind::SystemCall(bx_system_call4)
+            if (bx_system_call4.name == "$__xz_type_cast" || bx_system_call4.name == "$__xz_named_cast")
+                && bx_system_call4.args.len() == 2
+                && cast_target_is_type(&bx_system_call4.args[0]) =>
+        {let (_name, args) = (&bx_system_call4.name, &bx_system_call4.args); 
             is_const_expr(&args[1], params)
         }
         // System constant functions used in generate conditions ($bits, $clog2…).
-        ExprKind::SystemCall(__b12) => { let args = &__b12.args; args.iter().all(|a| is_const_expr(a, params)) },
+        ExprKind::SystemCall(bx_system_call5) => { let args = &bx_system_call5.args; args.iter().all(|a| is_const_expr(a, params)) },
         _ => false, // Calls (new()) etc. are not constant
     }
 }
@@ -235,11 +235,11 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
 fn cast_target_is_type(target: &Expression) -> bool {
     let name = match &target.kind {
         ExprKind::TypeLiteral(_) => return true,
-        ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 && (&**__b2).path[0].selects.is_empty() => { let h = &**__b2; 
+        ExprKind::Ident(bx_ident2) if (&**bx_ident2).path.len() == 1 && (&**bx_ident2).path[0].selects.is_empty() => { let h = &**bx_ident2; 
             h.path[0].name.name.clone()
         }
-        ExprKind::MemberAccess(__b13) => { let (expr, member) = (&__b13.expr, &__b13.member); match &expr.kind {
-            ExprKind::Ident(__b3) if (&**__b3).path.len() == 1 && (&**__b3).path[0].selects.is_empty() => { let h = &**__b3; 
+        ExprKind::MemberAccess(bx_member_access2) => { let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member); match &expr.kind {
+            ExprKind::Ident(bx_ident3) if (&**bx_ident3).path.len() == 1 && (&**bx_ident3).path[0].selects.is_empty() => { let h = &**bx_ident3; 
                 format!("{}::{}", h.path[0].name.name, member.name)
             }
             _ => return false,

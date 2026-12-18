@@ -355,14 +355,14 @@ pub(super) fn rewrite_module_item_subst(
 /// (`top.inst.net`), so fold both shapes.
 pub(super) fn ident_flat_name(e: &Expression) -> Option<String> {
     match &e.kind {
-        ExprKind::Ident(__b0) if (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b0; Some(
+        ExprKind::Ident(bx_ident) if (&**bx_ident).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident; Some(
             h.path
                 .iter()
                 .map(|s| s.name.name.as_str())
                 .collect::<Vec<_>>()
                 .join("."),
         ) },
-        ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
+        ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
             Some(format!("{}.{}", ident_flat_name(expr)?, member.name))
         }
         _ => None,
@@ -554,7 +554,7 @@ pub(super) fn lower_udp_instances(
                         left,
                         right,
                     } => match &right.kind {
-                        ExprKind::Number(__b1) if matches!(&**__b1, crate::ast::expr::NumberLiteral::Real(_s))  => { let crate::ast::expr::NumberLiteral::Real(s) = &**__b1 else { unreachable!() }; 
+                        ExprKind::Number(bx_number) if matches!(&**bx_number, crate::ast::expr::NumberLiteral::Real(_s))  => { let crate::ast::expr::NumberLiteral::Real(s) = &**bx_number else { unreachable!() }; 
                             (left.as_ref(), *s)
                         }
                         _ => (e, 1.0),
@@ -632,7 +632,7 @@ pub(super) fn lower_udp_instances(
             // (instance arrays excluded: their terminals are vectors that get
             // bit-selected per element — a 1-bit implicit net would be wrong)
             for t in &terms {
-                if let ExprKind::Ident(__b0) = &t.kind { let h = &**__b0; 
+                if let ExprKind::Ident(bx_ident1) = &t.kind { let h = &**bx_ident1; 
                     if h.path.iter().all(|seg| seg.selects.is_empty()) {
                         let name = h
                             .path

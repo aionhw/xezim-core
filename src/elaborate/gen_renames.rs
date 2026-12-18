@@ -251,9 +251,9 @@ fn visit_process_labels(
 /// concatenation (§6.10).
 fn visit_block_implicit_nets(e: &Expression, visit: &mut dyn FnMut(&str, Bound, DeclKind)) {
     match &e.kind {
-        ExprKind::Ident(__b0)
-            if (&**__b0).root.is_none() && (&**__b0).path.len() == 1 && (&**__b0).bound.is_block_implicit_net() =>
-        { let h = &**__b0; 
+        ExprKind::Ident(bx_ident)
+            if (&**bx_ident).root.is_none() && (&**bx_ident).path.len() == 1 && (&**bx_ident).bound.is_block_implicit_net() =>
+        { let h = &**bx_ident; 
             visit(&h.path[0].name.name, h.bound, DeclKind::ImplicitNet)
         }
         ExprKind::Concatenation(parts) => parts
@@ -1068,7 +1068,7 @@ pub(super) fn rewrite_unpacked_dims_scoped(
                         || gen_renamed(name.bound, &name.name.name, |_| true).is_some()) =>
                 {
                     let mut n = make_ident_expr(&name.name.name);
-                    if let ExprKind::Ident(__b0) = &mut n.kind { let h = &mut **__b0; 
+                    if let ExprKind::Ident(bx_ident1) = &mut n.kind { let h = &mut **bx_ident1; 
                         h.bound = name.bound;
                     }
                     UnpackedDimension::Expression {
@@ -1339,13 +1339,13 @@ pub(super) fn prefix_gen_scope(items: &mut [ModuleItem], scope: &str, index: Opt
 /// scope of an inner block's instance, `inner.u`).
 fn prefix_defparam_target(target: &mut Expression, scope: &str, instances: &[String]) {
     match &mut target.kind {
-        ExprKind::MemberAccess(__b0) => {let expr = &mut __b0.expr; 
+        ExprKind::MemberAccess(bx_member_access) => {let expr = &mut bx_member_access.expr; 
             prefix_defparam_target(expr, scope, instances)
          },
             ExprKind::Index { expr, .. } => {
             prefix_defparam_target(expr, scope, instances)
          }
-        ExprKind::Ident(__b1) if (&**__b1).root.is_none() => { let h = &mut **__b1; 
+        ExprKind::Ident(bx_ident2) if (&**bx_ident2).root.is_none() => { let h = &mut **bx_ident2; 
             let Some(head) = h.path.first() else {
                 return;
             };
@@ -1444,7 +1444,7 @@ pub(super) fn fold_class_param_arg(
     }
     let mut reads_param = false;
     for_each_sub_expr(arg, &mut |e| {
-        if let ExprKind::Ident(__b1) = &e.kind { let h = &**__b1; 
+        if let ExprKind::Ident(bx_ident3) = &e.kind { let h = &**bx_ident3; 
             if h.path.len() == 1 && params.contains_key(&h.path[0].name.name) {
                 reads_param = true;
             }

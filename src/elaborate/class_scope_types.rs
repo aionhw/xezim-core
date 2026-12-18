@@ -252,7 +252,7 @@ fn bind_type_param(
     }
     let position = class.param_order.iter().position(|p| p == param)?;
     let named = args.iter().find_map(|a| match &a.kind {
-        ExprKind::NamedArg(__b0) if __b0.name.name == param => { let (_name, expr) = (&__b0.name, &__b0.expr); Some(expr.as_deref()) },
+        ExprKind::NamedArg(bx_named_arg) if bx_named_arg.name.name == param => { let (_name, expr) = (&bx_named_arg.name, &bx_named_arg.expr); Some(expr.as_deref()) },
         _ => None,
     });
     let explicit = match named {
@@ -345,12 +345,12 @@ fn arg_type_name(e: &Expression) -> Option<(TypeName, Vec<Expression>)> {
             _ => None,
         },
         // A built-in type keyword argument (`#(byte)`) is no type name.
-        ExprKind::Ident(__b0)
-            if (&**__b0).root.is_none()
-                && (&**__b0).path.len() == 1
-                && (&**__b0).path[0].selects.is_empty()
-                && !BUILTIN_TYPE_KEYWORDS.contains(&(&**__b0).path[0].name.name.as_str()) =>
-        { let h = &**__b0; 
+        ExprKind::Ident(bx_ident)
+            if (&**bx_ident).root.is_none()
+                && (&**bx_ident).path.len() == 1
+                && (&**bx_ident).path[0].selects.is_empty()
+                && !BUILTIN_TYPE_KEYWORDS.contains(&(&**bx_ident).path[0].name.name.as_str()) =>
+        { let h = &**bx_ident; 
             Some((
                 TypeName {
                     scopes: Vec::new(),
@@ -366,7 +366,7 @@ fn arg_type_name(e: &Expression) -> Option<(TypeName, Vec<Expression>)> {
         }
         // A specialization of a class written as the argument
         // (`E#(cfgw#(8))::hw_t`): the class with its own arguments.
-        ExprKind::Specialization(__b1) => {let (base, type_args_text) = (&__b1.base, &__b1.type_args_text); 
+        ExprKind::Specialization(bx_specialization) => {let (base, type_args_text) = (&bx_specialization.base, &bx_specialization.type_args_text); 
             let (name, args) = arg_type_name(base)?;
             if !args.is_empty() {
                 return None;
@@ -389,7 +389,7 @@ fn arg_type_name(e: &Expression) -> Option<(TypeName, Vec<Expression>)> {
                 .collect::<Option<Vec<_>>>()?;
             Some((name, args))
         }
-        ExprKind::MemberAccess(__b2) => {
+        ExprKind::MemberAccess(_bx_member_access) => {
             let (scopes, leaf) = member_access_chain_as_scopes(e)?;
             Some((
                 TypeName {

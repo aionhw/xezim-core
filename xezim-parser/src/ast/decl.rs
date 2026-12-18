@@ -222,7 +222,7 @@ impl LetDeclaration {
         let mut pos = 0usize;
         for a in args {
             match &a.kind {
-                ExprKind::NamedArg(__b0) => {let (name, expr) = (&__b0.name, &__b0.expr); 
+                ExprKind::NamedArg(bx_named_arg) => {let (name, expr) = (&bx_named_arg.name, &bx_named_arg.expr); 
                     let Some(i) = formals.iter().position(|f| f.0.name == name.name) else {
                         return Err(format!(
                             "let '{}' has no formal argument '{}'",
@@ -360,7 +360,7 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
             let_subst(else_expr, map);
         }
         ExprKind::Concatenation(parts) => parts.iter_mut().for_each(|p| let_subst(p, map)),
-        ExprKind::Replication(__b1) => {let (count, exprs) = (&mut __b1.count, &mut __b1.exprs); 
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&mut bx_replication.count, &mut bx_replication.exprs); 
             let_subst(count, map);
             exprs.iter_mut().for_each(|p| let_subst(p, map));
         }
@@ -378,31 +378,31 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
                 }
             }
         }
-        ExprKind::Call(__b2) => {let (func, args) = (&mut __b2.func, &mut __b2.args); 
+        ExprKind::Call(bx_call) => {let (func, args) = (&mut bx_call.func, &mut bx_call.args); 
             // A plain callee name is a subroutine, not a formal.
             if !matches!(&func.kind, ExprKind::Ident(h) if h.path.len() == 1) {
                 let_subst(func, map);
             }
             args.iter_mut().for_each(|a| let_subst(a, map));
         }
-        ExprKind::SystemCall(__b3) => { let args = &mut __b3.args; args.iter_mut().for_each(|a| let_subst(a, map)) },
-        ExprKind::NamedArg(__b4) => {let expr = &mut __b4.expr; 
+        ExprKind::SystemCall(bx_system_call) => { let args = &mut bx_system_call.args; args.iter_mut().for_each(|a| let_subst(a, map)) },
+        ExprKind::NamedArg(bx_named_arg1) => {let expr = &mut bx_named_arg1.expr; 
             if let Some(x) = expr {
                 let_subst(x, map);
             }
         }
-        ExprKind::Inside(__b5) => {let (expr, ranges) = (&mut __b5.expr, &mut __b5.ranges); 
+        ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&mut bx_inside.expr, &mut bx_inside.ranges); 
             let_subst(expr, map);
             ranges.iter_mut().for_each(|r| let_subst(r, map));
         }
         ExprKind::Matches { expr, .. } => let_subst(expr, map),
-        ExprKind::MemberAccess(__b6) => { let expr = &mut __b6.expr; let_subst(expr, map) },
-        ExprKind::Specialization(__b7) => { let base = &mut __b7.base; let_subst(base, map) },
+        ExprKind::MemberAccess(bx_member_access) => { let expr = &mut bx_member_access.expr; let_subst(expr, map) },
+        ExprKind::Specialization(bx_specialization) => { let base = &mut bx_specialization.base; let_subst(base, map) },
         ExprKind::Index { expr, index } => {
             let_subst(expr, map);
             let_subst(index, map);
         }
-        ExprKind::RangeSelect(__b8) => {let (expr, left, right) = (&mut __b8.expr, &mut __b8.left, &mut __b8.right); 
+        ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&mut bx_range_select.expr, &mut bx_range_select.left, &mut bx_range_select.right); 
             let_subst(expr, map);
             let_subst(left, map);
             let_subst(right, map);
@@ -416,23 +416,23 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
             let_subst(expr, map);
             let_subst(filter, map);
         }
-        ExprKind::RandomizeWith(__b9) => { let call = &mut __b9.call; let_subst(call, map) },
+        ExprKind::RandomizeWith(bx_randomize_with) => { let call = &mut bx_randomize_with.call; let_subst(call, map) },
         ExprKind::AssignExpr { lvalue, rvalue } => {
             let_subst(lvalue, map);
             let_subst(rvalue, map);
         }
-        ExprKind::StreamOp(__b10) => {let (slice_size, exprs) = (&mut __b10.slice_size, &mut __b10.exprs); 
+        ExprKind::StreamOp(bx_stream_op) => {let (slice_size, exprs) = (&mut bx_stream_op.slice_size, &mut bx_stream_op.exprs); 
             if let Some(s) = slice_size {
                 let_subst(s, map);
             }
             exprs.iter_mut().for_each(|x| let_subst(x, map));
         }
-        ExprKind::Tagged(__b11) => {let inner = &mut __b11.inner; 
+        ExprKind::Tagged(bx_tagged) => {let inner = &mut bx_tagged.inner; 
             if let Some(x) = inner {
                 let_subst(x, map);
             }
         }
-        ExprKind::SvaClocked(__b12) => {let (events, body) = (&mut __b12.events, &mut __b12.body); 
+        ExprKind::SvaClocked(bx_sva_clocked) => {let (events, body) = (&mut bx_sva_clocked.events, &mut bx_sva_clocked.body); 
             for event in events {
                 let_subst(&mut event.expr, map);
                 if let Some(guard) = &mut event.iff {

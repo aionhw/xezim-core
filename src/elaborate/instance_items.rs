@@ -857,7 +857,7 @@ pub(super) fn inline_instantiation_items(
                     );
                 }
                 let expr_as_type_ref = |v: &Expression| -> Option<DataType> {
-                    if let ExprKind::Ident(__b0) = &v.kind { let hier = &**__b0; 
+                    if let ExprKind::Ident(bx_ident) = &v.kind { let hier = &**bx_ident; 
                         // §26.3 / §8.23: `T`, `pkg::T`, `pkg::cls::T` — the
                         // parser never fills `hier.root` for `::`, and every
                         // `::`/`.` segment lands in `path`. A chain of ANY
@@ -6520,10 +6520,10 @@ pub(super) fn inline_instantiation_items(
                         && string_ports.contains(pname.as_str())
                     {
                         let actual_is_string_var = match &actual.kind {
-                            ExprKind::Ident(__b0)
-                                if (&**__b0).root.is_none()
-                                    && (&**__b0).path.iter().all(|s| s.selects.is_empty()) =>
-                            { let h = &**__b0; 
+                            ExprKind::Ident(bx_ident1)
+                                if (&**bx_ident1).root.is_none()
+                                    && (&**bx_ident1).path.iter().all(|s| s.selects.is_empty()) =>
+                            { let h = &**bx_ident1; 
                                 let flat = h
                                     .path
                                     .iter()
@@ -6683,11 +6683,11 @@ pub(super) fn inline_instantiation_items(
                     // formal, converts through the connection assign. A
                     // literal is converted in place (`port_literal_for_formal`).
                     if is_input
-                        && let ExprKind::Ident(__b1) = &literal_actual.kind
+                        && let ExprKind::Ident(bx_ident2) = &literal_actual.kind
                         && let Some(n) = whole_net_ident_name(literal_actual)
                         && let Some(actual_real) = match elab.signals.get(&n) {
                             Some(s) => Some(s.is_real),
-                            None => port_actual_param(&**__b1, local_params, elab).map(|v| v.is_real),
+                            None => port_actual_param(&**bx_ident2, local_params, elab).map(|v| v.is_real),
                         }
                         && elab.signals.get(&array_formal).is_some_and(|f| {
                             f.is_real != actual_real
@@ -6698,7 +6698,7 @@ pub(super) fn inline_instantiation_items(
                                     && signal_is_shortreal(elab, &array_formal)
                                         != signal_is_shortreal(elab, &n))
                         })
-                    { let _h = &**__b1; 
+                    { let _h = &**bx_ident2; 
                         no_subst_ports.insert(pname.clone());
                     }
                     // §23.3.3.8: "The sign attribute shall not cross hierarchy".
@@ -6869,7 +6869,7 @@ pub(super) fn inline_instantiation_items(
                         loop {
                             match &root.kind {
                                 ExprKind::Index { expr, .. } => { root = expr },
-            ExprKind::RangeSelect(__b0) => { let expr = &__b0.expr; root = expr },
+            ExprKind::RangeSelect(bx_range_select) => { let expr = &bx_range_select.expr; root = expr },
                                 ExprKind::Paren(inner) => root = inner,
                                 _ => break,
                             }
@@ -7108,7 +7108,7 @@ pub(super) fn inline_instantiation_items(
                                     let bare_same_name = rewrite_port_map
                                         .get(pname.as_str())
                                         .is_some_and(|m| match &m.kind {
-                                            ExprKind::Ident(__b1) => { let h = &**__b1; 
+                                            ExprKind::Ident(bx_ident3) => { let h = &**bx_ident3; 
                                                 h.root.is_none()
                                                     && h.path.len() == 1
                                                     && h.path[0].selects.is_empty()
@@ -7842,7 +7842,7 @@ pub(super) fn inline_instantiation_items(
                             };
                             let clock = rewrite(&clock_expr);
                             let name = match &clock.kind {
-                                ExprKind::Ident(__b2) => { let h = &**__b2; h.path
+                                ExprKind::Ident(bx_ident4) => { let h = &**bx_ident4; h.path
                                     .iter()
                                     .map(|s| s.name.name.as_str())
                                     .collect::<Vec<_>>()
@@ -7861,7 +7861,7 @@ pub(super) fn inline_instantiation_items(
                             }
                             let mut reference = make_ident_expr(&s.name.name);
                             reference.span = s.name.span;
-                            if let ExprKind::Ident(__b2) = &mut reference.kind { let h = &mut **__b2; 
+                            if let ExprKind::Ident(bx_ident5) = &mut reference.kind { let h = &mut **bx_ident5; 
                                 h.bound = s.bound;
                             }
                             let signal = rewrite(&reference);
@@ -8500,8 +8500,8 @@ fn unpacked_port_default(
                 match it {
                     AssignmentPatternItem::Ordered(e) => match &e.kind {
                         // A bare replication item is the §10.9.1 multiplier.
-                        ExprKind::Replication(__b7) => {
-                            let (count, exprs) = (&__b7.count, &__b7.exprs);
+                        ExprKind::Replication(bx_replication) => {
+                            let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                             if !is_const_expr(count, params) {
                                 return None;
                             }

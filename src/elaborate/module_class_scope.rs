@@ -12,7 +12,7 @@ pub(super) fn specialized_receiver(
     local_names: &std::collections::HashSet<String>,
     interfaces: &HashMap<String, String>,
 ) -> Expression {
-    if let ExprKind::MemberAccess(__b0) = &e.kind {let (expr, member) = (&__b0.expr, &__b0.member); 
+    if let ExprKind::MemberAccess(bx_member_access) = &e.kind {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
         Expression::new(
             ExprKind::MemberAccess(Box::new(MemberAccessData {
                 expr: Box::new(specialized_receiver(
@@ -97,7 +97,7 @@ pub(super) fn spec_args_text(
 
 fn receiver_text(e: &Expression) -> Option<String> {
     match &e.kind {
-        ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.iter().all(|p| p.selects.is_empty()) => { let h = &**__b0; 
+        ExprKind::Ident(bx_ident) if (&**bx_ident).root.is_none() && (&**bx_ident).path.iter().all(|p| p.selects.is_empty()) => { let h = &**bx_ident; 
             Some(
                 h.path
                     .iter()
@@ -106,10 +106,10 @@ fn receiver_text(e: &Expression) -> Option<String> {
                     .join("::"),
             )
         }
-        ExprKind::MemberAccess(__b1) => {let (expr, member) = (&__b1.expr, &__b1.member); 
+        ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member); 
             Some(format!("{}::{}", receiver_text(expr)?, member.name))
         }
-        ExprKind::Specialization(__b2) => { let (base, type_args_text) = (&__b2.base, &__b2.type_args_text); Some(format!("{}#({})", receiver_text(base)?, type_args_text)) },
+        ExprKind::Specialization(bx_specialization) => { let (base, type_args_text) = (&bx_specialization.base, &bx_specialization.type_args_text); Some(format!("{}#({})", receiver_text(base)?, type_args_text)) },
         _ => None,
     }
 }

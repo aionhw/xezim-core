@@ -1355,7 +1355,7 @@ fn expr_has_xz_literal(e: &crate::ast::expr::Expression) -> bool {
         }
         ExprKind::Paren(inner) => expr_has_xz_literal(inner),
         ExprKind::Concatenation(items) => items.iter().any(expr_has_xz_literal),
-        ExprKind::Replication(__b0) => {let (count, exprs) = (&__b0.count, &__b0.exprs); 
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
             expr_has_xz_literal(count) || exprs.iter().any(expr_has_xz_literal)
         }
         _ => false,

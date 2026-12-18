@@ -180,13 +180,13 @@ pub fn member_access_chain_as_scopes(
     let mut cur = e;
     for _ in 0..16 {
         match &cur.kind {
-            crate::ast::expr::ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
+            crate::ast::expr::ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
                 links.push(member.clone());
                 cur = expr;
             }
-            crate::ast::expr::ExprKind::Ident(__b0)
-                if (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() =>
-            { let h = &**__b0; 
+            crate::ast::expr::ExprKind::Ident(bx_ident)
+                if (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() =>
+            { let h = &**bx_ident; 
                 links.push(h.path[0].name.clone());
                 links.reverse();
                 let leaf = links.pop()?;
@@ -1225,10 +1225,10 @@ fn fold_scope_type_bits(
     let mut changed = false;
     let mut fold = |e: &mut Expression| {
         for_each_sub_expr_mut(e, &mut |x| {
-            let ExprKind::SystemCall(__b11) = &x.kind else {
+            let ExprKind::SystemCall(bx_system_call) = &x.kind else {
                 return;
             };
-            let (name, args) = (&__b11.name, &__b11.args);
+            let (name, args) = (&bx_system_call.name, &bx_system_call.args);
             if name.as_str() != "$bits" || args.len() != 1 {
                 return;
             }

@@ -174,16 +174,16 @@ fn add_construct_bound_names(s: &Statement, locals: &mut HashSet<String>) {
         for_each_sub_expr(e, &mut |x| {
             let args = match &x.kind {
                 ExprKind::WithClause { expr, .. } => match &expr.kind {
-                    ExprKind::Call(__b1) => { let args = &__b1.args; args },
+                    ExprKind::Call(bx_call) => { let args = &bx_call.args; args },
                     _ => return,
                 },
                 // §18.11: `obj.randomize(v, w)` names members of `obj`.
-                ExprKind::Call(__b0) => { let (func, args) = (&__b0.func, &__b0.args); match &func.kind {
-                    ExprKind::MemberAccess(__b2) if __b2.member.name == "randomize" => { let _member = &__b2.member; args },
-                    ExprKind::Ident(__b0)
-                        if (&**__b0).path.len() > 1
-                            && (&**__b0).path.last().is_some_and(|s| s.name.name == "randomize") =>
-                    { let _h = &**__b0; 
+                ExprKind::Call(bx_call1) => { let (func, args) = (&bx_call1.func, &bx_call1.args); match &func.kind {
+                    ExprKind::MemberAccess(bx_member_access) if bx_member_access.member.name == "randomize" => { let _member = &bx_member_access.member; args },
+                    ExprKind::Ident(bx_ident)
+                        if (&**bx_ident).path.len() > 1
+                            && (&**bx_ident).path.last().is_some_and(|s| s.name.name == "randomize") =>
+                    { let _h = &**bx_ident; 
                         args
                     }
                     _ => return,
@@ -191,7 +191,7 @@ fn add_construct_bound_names(s: &Statement, locals: &mut HashSet<String>) {
                 _ => return,
             };
             for a in args {
-                if let ExprKind::Ident(__b0) = &a.kind { let h = &**__b0; 
+                if let ExprKind::Ident(bx_ident1) = &a.kind { let h = &**bx_ident1; 
                     if h.path.len() == 1 {
                         locals.insert(h.path[0].name.name.clone());
                     }

@@ -239,7 +239,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
         return Some(width);
     }
     match &e.kind {
-        EK::Ident(__b0) => { let h = &**__b0; 
+        EK::Ident(bx_ident) => { let h = &**bx_ident; 
             if h.path.iter().any(|s| !s.selects.is_empty()) {
                 return None;
             }
@@ -283,7 +283,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
             }
             Some(1)
         }
-        EK::MemberAccess(__b0) => {
+        EK::MemberAccess(_bx_member_access) => {
             if let Some(flat) = scope_indexed_flat_name_params(&e, params) {
                 if let Some(w) = widths.get(&flat) {
                     return Some(*w);
@@ -291,8 +291,8 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
             }
             None
         }
-        EK::Number(__b1)
-            if matches!(&**__b1, crate::ast::expr::NumberLiteral::Integer { size: Some(_), .. })  => { let crate::ast::expr::NumberLiteral::Integer {  size: Some(s), ..  } = &**__b1 else { unreachable!() }; Some(*s) },
+        EK::Number(bx_number)
+            if matches!(&**bx_number, crate::ast::expr::NumberLiteral::Integer { size: Some(_), .. })  => { let crate::ast::expr::NumberLiteral::Integer {  size: Some(s), ..  } = &**bx_number else { unreachable!() }; Some(*s) },
         EK::Concatenation(parts) => {
             let mut sum = 0u32;
             for p in parts {
@@ -300,7 +300,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
             }
             Some(sum)
         }
-        EK::Number(__b1) if matches!(&**__b1, crate::ast::expr::NumberLiteral::Integer { size: None, .. })  => { let n = &**__b1; let crate::ast::expr::NumberLiteral::Integer { size: None, .. } = &**__b1 else { unreachable!() }; 
+        EK::Number(bx_number1) if matches!(&**bx_number1, crate::ast::expr::NumberLiteral::Integer { size: None, .. })  => { let n = &**bx_number1; let crate::ast::expr::NumberLiteral::Integer { size: None, .. } = &**bx_number1 else { unreachable!() }; 
             Some(number_literal_width(n))
         }
         EK::Unary { op, operand } => {
@@ -361,7 +361,7 @@ fn ai_conn_expr_width(e: &Expression, cx: AiCtx<'_>) -> Option<u32> {
             ai_conn_expr_width(then_expr, cx)?
                 .max(ai_conn_expr_width(else_expr, cx)?),
         ),
-        EK::Replication(__b2) => {let (count, exprs) = (&__b2.count, &__b2.exprs); 
+        EK::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
             let count = u32::try_from(const_eval_i64_with_params(count, Some(params))?).ok()?;
             let width = exprs.iter().try_fold(0u32, |sum, e| {
                 sum.checked_add(ai_conn_expr_width(e, cx)?)
@@ -469,10 +469,10 @@ pub(super) fn pattern_actual_elements(
         return None;
     };
     if let [AssignmentPatternItem::Ordered(e)] = items.as_slice() {
-        let ExprKind::Replication(__b6) = &e.kind else {
+        let ExprKind::Replication(bx_replication1) = &e.kind else {
             return None;
         };
-        let (n, exprs) = (&__b6.count, &__b6.exprs);
+        let (n, exprs) = (&bx_replication1.count, &bx_replication1.exprs);
         let n = usize::try_from(const_eval_i64_with_params(n, Some(params))?).ok()?;
         return (n.checked_mul(exprs.len()) == Some(count))
             .then(|| (0..n).flat_map(|_| exprs.iter().cloned()).collect());
@@ -538,7 +538,7 @@ pub(super) fn unpacked_connection_elements(
     fn split(e: &Expression) -> Option<(String, Vec<Sel>)> {
         match &e.kind {
             ExprKind::Paren(inner) => split(inner),
-            ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 => { let h = &**__b2; Some((
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 => { let h = &**bx_ident1; Some((
                 h.path[0].name.name.clone(),
                 h.path[0].selects.iter().cloned().map(Sel::One).collect(),
             )) },
@@ -547,7 +547,7 @@ pub(super) fn unpacked_connection_elements(
                 sels.push(Sel::One((**index).clone()));
                 Some((name, sels))
             }
-            ExprKind::RangeSelect(__b3) => {let (expr, kind, left, right) = (&__b3.expr, &__b3.kind, &__b3.left, &__b3.right); 
+            ExprKind::RangeSelect(bx_range_select) => {let (expr, kind, left, right) = (&bx_range_select.expr, &bx_range_select.kind, &bx_range_select.left, &bx_range_select.right); 
                 let (name, mut sels) = split(expr)?;
                 sels.push(Sel::Range(*kind, (**left).clone(), (**right).clone()));
                 Some((name, sels))
@@ -933,7 +933,7 @@ fn ai_slice_conn(
     // dimension than the formal, consume that leading dimension across the
     // instances. Example: a formal `A[0:2]`, actual `bus[0:3][0:2]`, and four
     // instances bind instance k to `bus[k]`.
-    if let (Some(formal), ExprKind::Ident(__b0)) = (port_shape, &expr.kind) { let h = &**__b0; 
+    if let (Some(formal), ExprKind::Ident(bx_ident2)) = (port_shape, &expr.kind) { let h = &**bx_ident2; 
         if h.path.len() == 1 && h.path[0].selects.is_empty() {
             let actual_name = &h.path[0].name.name;
             if let Some(actual) = unpacked_shapes.get(actual_name) {
@@ -1412,7 +1412,7 @@ pub(super) fn iface_conn_path(
 ) -> Option<String> {
     fn walk(e: &Expression, params: &HashMap<String, Value>) -> Option<String> {
         match &e.kind {
-            ExprKind::Ident(__b3) => { let hier = &**__b3; 
+            ExprKind::Ident(bx_ident3) => { let hier = &**bx_ident3; 
                 let mut out = String::new();
                 for (i, seg) in hier.path.iter().enumerate() {
                     if i > 0 {
@@ -1442,7 +1442,7 @@ pub(super) fn iface_conn_path(
             }
             // `r[0].snk` can also arrive as a MemberAccess over the index
             // rather than as one Ident whose segment carries the select.
-            ExprKind::MemberAccess(__b4) => {let (base, member) = (&__b4.expr, &__b4.member); 
+            ExprKind::MemberAccess(bx_member_access1) => {let (base, member) = (&bx_member_access1.expr, &bx_member_access1.member); 
                 let b = walk(base, params)?;
                 Some(format!("{}.{}", b, member.name))
             }

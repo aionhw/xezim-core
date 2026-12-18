@@ -96,9 +96,9 @@ pub(super) fn view(bindings: &HashMap<String, String>, name: &str) -> Option<Vie
 
 pub(super) fn bare_view(bindings: &HashMap<String, String>, e: &Expression) -> Option<View> {
     match &e.kind {
-        ExprKind::Ident(__b0)
-            if (&**__b0).root.is_none() && (&**__b0).bound != crate::ast::binding::Bound::NO_TARGET && (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() =>
-        { let h = &**__b0; 
+        ExprKind::Ident(bx_ident)
+            if (&**bx_ident).root.is_none() && (&**bx_ident).bound != crate::ast::binding::Bound::NO_TARGET && (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() =>
+        { let h = &**bx_ident; 
             view(bindings, &h.path[0].name.name)
         }
         ExprKind::Paren(inner) => bare_view(bindings, inner),

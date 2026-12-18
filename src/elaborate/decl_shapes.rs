@@ -573,7 +573,7 @@ fn collect_block_shapes(
 fn decl_shape_operand_name(e: &Expression) -> Option<String> {
     fn block_path(e: &Expression, out: &mut String) -> Option<()> {
         match &e.kind {
-            ExprKind::Ident(__b0) if (&**__b0).root.is_none() => { let h = &**__b0; 
+            ExprKind::Ident(bx_ident) if (&**bx_ident).root.is_none() => { let h = &**bx_ident; 
                 for (i, seg) in h.path.iter().enumerate() {
                     if i > 0 {
                         out.push('.');
@@ -592,7 +592,7 @@ fn decl_shape_operand_name(e: &Expression) -> Option<String> {
                 out.push_str(&format!("[{i}]"));
                 Some(())
             }
-            ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
+            ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
                 block_path(expr, out)?;
                 out.push('.');
                 out.push_str(&member.name);
@@ -603,10 +603,10 @@ fn decl_shape_operand_name(e: &Expression) -> Option<String> {
     }
     let mut name = String::new();
     match &e.kind {
-        ExprKind::Ident(__b1) if (&**__b1).path.last().is_some_and(|s| s.selects.is_empty()) => { let _h = &**__b1; 
+        ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.last().is_some_and(|s| s.selects.is_empty()) => { let _h = &**bx_ident1; 
             block_path(e, &mut name)?
         }
-        ExprKind::MemberAccess(__b1) => { block_path(e, &mut name)? },
+        ExprKind::MemberAccess(_bx_member_access1) => { block_path(e, &mut name)? },
         _ => return None,
     }
     Some(name)
@@ -993,7 +993,7 @@ pub(super) fn decl_select_bits<P: ParamLookup>(e: &Expression, params: Option<&P
     // A final part-select (`pk[3:2]`, `pk[i +: 2]`) keeps that many elements
     // of the next dimension.
     let (mut cur, slice) = match &e.kind {
-        ExprKind::RangeSelect(__b2) => {let (expr, kind, left, right) = (&__b2.expr, &__b2.kind, &__b2.left, &__b2.right); 
+        ExprKind::RangeSelect(bx_range_select) => {let (expr, kind, left, right) = (&bx_range_select.expr, &bx_range_select.kind, &bx_range_select.left, &bx_range_select.right); 
             let n = match kind {
                 crate::ast::expr::RangeKind::Constant => {
                     let l = const_eval_i64_with_params_env(left, params)?;
@@ -1044,9 +1044,9 @@ pub(super) fn unwrap_type_op_expr(mut e: &Expression) -> &Expression {
     loop {
         match &e.kind {
             ExprKind::Paren(inner) => e = inner,
-            ExprKind::SystemCall(__b3)
-                if __b3.name == "$__xz_type_op" && __b3.args.len() == 1 =>
-            {let (_name, args) = (&__b3.name, &__b3.args); 
+            ExprKind::SystemCall(bx_system_call)
+                if bx_system_call.name == "$__xz_type_op" && bx_system_call.args.len() == 1 =>
+            {let (_name, args) = (&bx_system_call.name, &bx_system_call.args); 
                 e = &args[0];
             }
             _ => return e,
@@ -1206,7 +1206,7 @@ pub(super) fn is_decl_shape_operand(arg: &Expression) -> bool {
                 _ => true,
             }
          },
-            ExprKind::MemberAccess(__b4) => {
+            ExprKind::MemberAccess(_bx_member_access2) => {
             let Some(shape) = decl_shape_operand_name(arg).and_then(|n| decl_shape_of(&n)) else {
                 return false;
             };

@@ -498,8 +498,8 @@ fn pattern_items(
             .all(|it| matches!(it, AssignmentPatternItem::Ordered(_)))
     {
         if let [AssignmentPatternItem::Ordered(only)] = items.as_slice()
-            && let ExprKind::Replication(__b0) = &only.kind
-        {let (count, exprs) = (&__b0.count, &__b0.exprs); 
+            && let ExprKind::Replication(bx_replication) = &only.kind
+        {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
             let reps = usize::try_from(const_eval_i64_with_params_env(count, Some(&params))?).ok()?;
             if reps.checked_mul(exprs.len())? > outer.len() {
                 return None;

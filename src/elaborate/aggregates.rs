@@ -273,7 +273,7 @@ pub(super) fn expand_struct_driver(
                 leaf_name(expr, elab)?,
                 const_eval_i64_with_params(index, Some(&elab.parameters))?
             )),
-            ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
+            ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
                 Some(format!("{}.{}", leaf_name(expr, elab)?, member.name))
             }
             _ => ident_flat_name(e),
@@ -1352,12 +1352,12 @@ pub(super) fn pack_struct_const_value_with_outer(
             continue;
         }
         if let AssignmentPatternItem::Keyed(k, v) = it
-            && let ExprKind::Ident(__b0) = &k.kind
-            && (&**__b0).root.is_none()
-            && (&**__b0).path.len() == 1
-            && (&**__b0).path[0].selects.is_empty()
-            && is_member(&(&**__b0).path[0].name.name)
-        { let h = &**__b0; 
+            && let ExprKind::Ident(bx_ident) = &k.kind
+            && (&**bx_ident).root.is_none()
+            && (&**bx_ident).path.len() == 1
+            && (&**bx_ident).path[0].selects.is_empty()
+            && is_member(&(&**bx_ident).path[0].name.name)
+        { let h = &**bx_ident; 
             named.insert(h.path[0].name.name.clone(), v);
             continue;
         }
@@ -1369,9 +1369,9 @@ pub(super) fn pack_struct_const_value_with_outer(
             AssignmentPatternItem::Ordered(v) => ordered.push(v),
             AssignmentPatternItem::Default(v) => default_expr = Some(v),
             AssignmentPatternItem::Keyed(k, v) => {
-                if let ExprKind::Ident(__b1) = &k.kind
-                    && let Some(last) = (&**__b1).path.last()
-                { let _h = &**__b1; 
+                if let ExprKind::Ident(bx_ident1) = &k.kind
+                    && let Some(last) = (&**bx_ident1).path.last()
+                { let _h = &**bx_ident1; 
                     named.insert(last.name.name.clone(), v);
                 }
             }

@@ -231,7 +231,7 @@ pub(super) fn expr_to_arg_string(ex: &Expression) -> String {
 fn expr_to_arg_string_inner(ex: &Expression) -> String {
     use crate::ast::expr::{BinaryOp, ExprKind, NumberBase, NumberLiteral, UnaryOp};
     match &ex.kind {
-        ExprKind::Ident(__b0) => { let h = &**__b0; 
+        ExprKind::Ident(bx_ident) => { let h = &**bx_ident; 
             if h.path.len() == 1 && h.root.is_none() {
                 h.path[0].name.name.clone()
             } else {
@@ -248,14 +248,14 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
             }
             _ => "<unknown>".to_string(),
         },
-        ExprKind::Number(__b0)
-            if matches!(&**__b0, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer { 
+        ExprKind::Number(bx_number)
+            if matches!(&**bx_number, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer { 
             size,
             signed,
             base,
             value,
             ..
-         } = &**__b0 else { unreachable!() }; 
+         } = &**bx_number else { unreachable!() }; 
             if size.is_none() && *signed && matches!(base, NumberBase::Decimal) {
                 return value.clone();
             }
@@ -276,7 +276,7 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
                 value
             )
         }
-        ExprKind::Number(__b1) if matches!(&**__b1, NumberLiteral::UnbasedUnsized(_bit))  => { let NumberLiteral::UnbasedUnsized(bit) = &**__b1 else { unreachable!() }; format!("'{}'", bit) },
+        ExprKind::Number(bx_number1) if matches!(&**bx_number1, NumberLiteral::UnbasedUnsized(_bit))  => { let NumberLiteral::UnbasedUnsized(bit) = &**bx_number1 else { unreachable!() }; format!("'{}'", bit) },
         // §8.25: a value parameter bound by an arithmetic expression in an
         // `extends` clause (`extends Stack#(W*2)`, `extends B#(W-1)`). Render
         // with parentheses for precedence safety; the simulator substitutes
@@ -341,7 +341,7 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
             expr_to_arg_string_inner(else_expr)
         ),
         // `pkg::P`-style constant, or `C::member`: keep the qualified spelling.
-        ExprKind::MemberAccess(__b1) => {let (expr, member) = (&__b1.expr, &__b1.member); 
+        ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
             let base = expr_to_arg_string_inner(expr);
             if base == "<unknown>" {
                 return "<unknown>".to_string();
@@ -350,7 +350,7 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
         }
         // §8.25 named argument `.NAME(value)`: keep the name, so the
         // simulator can move the value to NAME's slot in the base's list.
-        ExprKind::NamedArg(__b2) if __b2.expr.is_some() => {let Some(x) = __b2.expr.as_ref() else { unreachable!() }; let name = &__b2.name; 
+        ExprKind::NamedArg(bx_named_arg) if bx_named_arg.expr.is_some() => {let Some(x) = bx_named_arg.expr.as_ref() else { unreachable!() }; let name = &bx_named_arg.name; 
             let v = match &x.kind {
                 ExprKind::TypeLiteral(dt) => {
                     data_type_to_spec_fragment(dt).unwrap_or_else(|| "<unknown>".to_string())
@@ -362,8 +362,8 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
         // Nested parameterized type arg in an `extends` clause, e.g.
         // `class X extends Y#(Z#(T))`. Per-specialization keying relies on
         // the rendered arg matching the specialization text used elsewhere.
-        ExprKind::Specialization(__b3) => {let (base, type_args_text) = (&__b3.base, &__b3.type_args_text); 
-            if let ExprKind::Ident(__b0) = &base.kind { let h = &**__b0; 
+        ExprKind::Specialization(bx_specialization) => {let (base, type_args_text) = (&bx_specialization.base, &bx_specialization.type_args_text); 
+            if let ExprKind::Ident(bx_ident1) = &base.kind { let h = &**bx_ident1; 
                 if let Some(last) = h.path.last() {
                     return format!("{}#({})", last.name.name, type_args_text);
                 }

@@ -382,7 +382,7 @@ pub(super) fn member_ref_expr(base: &Expression, member: &Identifier) -> Express
     while let ExprKind::Paren(inner) = &base.kind {
         base = inner;
     }
-    if let ExprKind::Ident(__b0) = &base.kind { let h = &**__b0; 
+    if let ExprKind::Ident(bx_ident) = &base.kind { let h = &**bx_ident; 
         if h.root.is_none() && !h.path.is_empty() && h.path.iter().all(|sg| sg.selects.is_empty()) {
             let mut segs = h.path.clone();
             segs.push(HierPathSegment {
@@ -487,9 +487,9 @@ pub fn struct_pattern_replication_with<'a>(
     let [AssignmentPatternItem::Ordered(e)] = items else {
         return None;
     };
-    let ExprKind::Replication(__b0) = &e.kind else {
+    let ExprKind::Replication(bx_replication) = &e.kind else {
         return None;
-    };let (count, exprs) = (&__b0.count, &__b0.exprs); 
+    };let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); 
     let count = match struct_pattern_count(count) {
         Some(n) => n,
         None => count_of(count)?,
@@ -1281,14 +1281,14 @@ fn member_access_chain_as_scopes_or_spec(
     let mut cur = e;
     for _ in 0..16 {
         match &cur.kind {
-            ExprKind::MemberAccess(__b1) => {let (expr, member) = (&__b1.expr, &__b1.member); 
+            ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
                 links.push(member.clone());
                 cur = expr;
             }
-            ExprKind::Specialization(__b2) => {let base = &__b2.base; 
+            ExprKind::Specialization(bx_specialization) => {let base = &bx_specialization.base; 
                 cur = base;
             }
-            ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b0; 
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).root.is_none() && (&**bx_ident1).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident1; 
                 for seg in h.path.iter().rev() {
                     links.push(seg.name.clone());
                 }
@@ -1317,7 +1317,7 @@ fn scoped_type_key_of_expr(
     params: &dyn ParamLookup,
 ) -> Option<DataType> {
     let tn = match &expr.kind {
-        ExprKind::Ident(__b1) if (&**__b1).root.is_none() && (&**__b1).path.iter().all(|s| s.selects.is_empty()) => { let h = &**__b1; 
+        ExprKind::Ident(bx_ident2) if (&**bx_ident2).root.is_none() && (&**bx_ident2).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident2; 
             if h.path.len() >= 2 {
                 let mut scopes = Vec::with_capacity(h.path.len() - 1);
                 for seg in &h.path[..h.path.len() - 1] {
@@ -1365,7 +1365,7 @@ fn scoped_type_key_of_expr(
                 return None;
             }
         }
-        ExprKind::MemberAccess(__b3) => {
+        ExprKind::MemberAccess(_bx_member_access1) => {
             let (scopes, leaf) = member_access_chain_as_scopes_or_spec(expr)?;
             if scopes.is_empty() {
                 return None;
@@ -1808,17 +1808,17 @@ fn continuous_default_match_in(
     }
     let (rhs_type, rhs_dims) = match &rhs.kind {
         ExprKind::TypedPattern { ty, .. } => (ty.as_ref(), no_dims),
-        ExprKind::SystemCall(__b4)
-            if matches!(__b4.name.as_str(), "$__xz_named_cast" | "$__xz_type_cast")
-                && let [target, _] = __b4.args.as_slice() =>
-        {let (_name, _args) = (&__b4.name, &__b4.args); 
+        ExprKind::SystemCall(bx_system_call)
+            if matches!(bx_system_call.name.as_str(), "$__xz_named_cast" | "$__xz_type_cast")
+                && let [target, _] = bx_system_call.args.as_slice() =>
+        {let (_name, _args) = (&bx_system_call.name, &bx_system_call.args); 
             let cast_type = match &target.kind {
                 ExprKind::TypeLiteral(ty) => ty.as_ref(),
-                ExprKind::Ident(__b3) if (&**__b3).bound.has_late_type_declaration() => { let _h = &**__b3; return None },
-                ExprKind::Ident(__b4)
+                ExprKind::Ident(bx_ident3) if (&**bx_ident3).bound.has_late_type_declaration() => { let _h = &**bx_ident3; return None },
+                ExprKind::Ident(bx_ident4)
                     if let Some(name) = simple_lhs_name(target)
                         && !is_param_in_scope(&name, scope, params) =>
-                { let h = &**__b4; 
+                { let h = &**bx_ident4; 
                     let key = crate::pkg_scope::external_type_key(h.bound).or_else(|| {
                         (h.bound.as_decl().is_some() || name.contains(['.', ':']))
                             .then(|| lookup_typedef_key_in_scope(&name, scope, types))?
@@ -1836,7 +1836,7 @@ fn continuous_default_match_in(
             };
             (cast_type, no_dims)
         }
-        ExprKind::Ident(__b2) if (&**__b2).root.is_none() => { let _h = &**__b2; 
+        ExprKind::Ident(bx_ident5) if (&**bx_ident5).root.is_none() => { let _h = &**bx_ident5; 
             let name = ident_flat_name(rhs)?;
             let ty = elab
                 .var_decl_types
@@ -1975,8 +1975,8 @@ pub(super) fn ordered_pattern_items(
         return None;
     }
     if let [AssignmentPatternItem::Ordered(only)] = items
-        && let ExprKind::Replication(__b5) = &only.kind
-    {let (count, exprs) = (&__b5.count, &__b5.exprs); 
+        && let ExprKind::Replication(bx_replication1) = &only.kind
+    {let (count, exprs) = (&bx_replication1.count, &bx_replication1.exprs); 
         let c = const_eval_i64_with_params(count, Some(params))?;
         return Some((0..c.max(0)).flat_map(|_| exprs.iter().cloned()).collect());
     }

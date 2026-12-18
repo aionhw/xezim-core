@@ -520,8 +520,8 @@ fn resolve_type_arg_expr_at(
     depth: u32,
 ) -> Option<(DataType, Vec<UnpackedDimension>)> {
     let inner = match &arg.kind {
-        ExprKind::NamedArg(__b0) if __b0.expr.is_some() => { let Some(e) = __b0.expr.as_ref() else { unreachable!() }; e.as_ref() },
-        ExprKind::NamedArg(__b1) if __b1.expr.is_none() => { return None },
+        ExprKind::NamedArg(bx_named_arg) if bx_named_arg.expr.is_some() => { let Some(e) = bx_named_arg.expr.as_ref() else { unreachable!() }; e.as_ref() },
+        ExprKind::NamedArg(bx_named_arg1) if bx_named_arg1.expr.is_none() => { return None },
         _ => arg,
     };
     match &inner.kind {
@@ -556,7 +556,7 @@ fn resolve_type_arg_expr_at(
                 .unwrap_or_else(|| (**dt).clone());
             Some((folded, Vec::new()))
         }
-        ExprKind::Ident(__b0) => { let h = &**__b0; 
+        ExprKind::Ident(bx_ident) => { let h = &**bx_ident; 
             if h.path.len() == 1 && h.path[0].selects.is_empty() {
                 let n = h.path[0].name.name.as_str();
                 if let Some(dt) = builtin_keyword_to_data_type(n, inner.span) {
@@ -828,7 +828,7 @@ fn subst_type_args_in_tr(
     let rewrite_args = |args: &[Expression]| -> Vec<Expression> {
         args.iter()
             .map(|a| match &a.kind {
-                ExprKind::Ident(__b1) if (&**__b1).path.len() == 1 && (&**__b1).path[0].selects.is_empty() => { let h = &**__b1; 
+                ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 && (&**bx_ident1).path[0].selects.is_empty() => { let h = &**bx_ident1; 
                     let s = &h.path[0].name.name;
                     if let Some(bound_dt) = type_binds.get(s) {
                         Expression::new(ExprKind::TypeLiteral(Box::new(bound_dt.clone())), a.span)
@@ -1045,7 +1045,7 @@ fn bind_extends_expr(
 ) {
     if base_cls.type_param_names.iter().any(|t| t == pn) {
         match &expr.kind {
-            ExprKind::Ident(__b2) if (&**__b2).path.len() == 1 && (&**__b2).path[0].selects.is_empty() => { let h = &**__b2; 
+            ExprKind::Ident(bx_ident2) if (&**bx_ident2).path.len() == 1 && (&**bx_ident2).path[0].selects.is_empty() => { let h = &**bx_ident2; 
                 let sym = &h.path[0].name.name;
                 if let Some(dt) = cur_tbinds.get(sym) {
                     next_tbinds.insert(pn.to_string(), dt.clone());
@@ -1118,7 +1118,7 @@ fn eval_extends_bindings(
         for (idx, pv) in cur_cls.extends_param_values.iter().enumerate() {
             match pv {
                 ParamValue::Expr(e) => match &e.kind {
-                    ExprKind::NamedArg(__b2) if __b2.expr.is_some() => { let Some(inner) = __b2.expr.as_ref() else { unreachable!() }; let pn = &__b2.name; bind_extends_expr(
+                    ExprKind::NamedArg(bx_named_arg2) if bx_named_arg2.expr.is_some() => { let Some(inner) = bx_named_arg2.expr.as_ref() else { unreachable!() }; let pn = &bx_named_arg2.name; bind_extends_expr(
                         &pn.name,
                         inner,
                         base_cls,
@@ -1135,7 +1135,7 @@ fn eval_extends_bindings(
                         &mut next_tbinds,
                         &mut next_tudims,
                     ) },
-                    ExprKind::NamedArg(__b3) if __b3.expr.is_none() => {}
+                    ExprKind::NamedArg(bx_named_arg3) if bx_named_arg3.expr.is_none() => {}
                     _ => {
                         if let Some(pn) = base_cls.param_order.get(idx) {
                             bind_extends_expr(
@@ -1479,7 +1479,7 @@ fn specialized_class_scope_width_at(
             ExprKind::TypeLiteral(dt) => {
                 Some(resolve_type_width_env(dt, Some(&env), Some(&elab.typedefs)))
             }
-            ExprKind::Ident(__b3) if (&**__b3).path.len() == 1 && (&**__b3).path[0].selects.is_empty() => { let h = &**__b3; 
+            ExprKind::Ident(bx_ident3) if (&**bx_ident3).path.len() == 1 && (&**bx_ident3).path[0].selects.is_empty() => { let h = &**bx_ident3; 
                 let n = h.path[0].name.name.as_str();
                 atom_keyword_width(n).or_else(|| elab.typedefs.get(n).copied())
             }
@@ -1571,7 +1571,7 @@ fn bind_spec_args(
     let mut overrides: HashMap<String, Value> = HashMap::default();
     for (i, arg) in type_args.iter().enumerate() {
         match &arg.kind {
-            ExprKind::NamedArg(__b4) => {let (pn, expr) = (&__b4.name, &__b4.expr); 
+            ExprKind::NamedArg(bx_named_arg4) => {let (pn, expr) = (&bx_named_arg4.name, &bx_named_arg4.expr); 
                 if let Some(e) = expr
                     && !cls.type_param_names.iter().any(|t| t == &pn.name)
                 {
@@ -1818,7 +1818,7 @@ fn specialized_class_scope_resolve_at(
     let mut type_udims: HashMap<String, Vec<UnpackedDimension>> = HashMap::default();
     for (i, arg) in type_args.iter().enumerate() {
         match &arg.kind {
-            ExprKind::NamedArg(__b5) => {let (pn, expr) = (&__b5.name, &__b5.expr); 
+            ExprKind::NamedArg(bx_named_arg5) => {let (pn, expr) = (&bx_named_arg5.name, &bx_named_arg5.expr); 
                 if let Some(e) = expr {
                     if cls.type_param_names.iter().any(|t| t == &pn.name) {
                         if let Some((dt, ud)) =

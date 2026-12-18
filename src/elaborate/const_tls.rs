@@ -398,7 +398,7 @@ fn const_struct_select_root(expr: &Expression) -> Option<(String, String)> {
     match &expr.kind {
         ExprKind::Paren(inner) => const_struct_select_root(inner),
         ExprKind::Index { expr, .. } => const_struct_select_root(expr),
-        ExprKind::Ident(__b0) => { let h = &**__b0; 
+        ExprKind::Ident(bx_ident) => { let h = &**bx_ident; 
             let root = h.path.first()?.name.name.clone();
             let prefix = h.path[1..]
                 .iter()
@@ -407,7 +407,7 @@ fn const_struct_select_root(expr: &Expression) -> Option<(String, String)> {
                 .join(".");
             Some((root, prefix))
         }
-        ExprKind::MemberAccess(__b0) => {let (expr, member) = (&__b0.expr, &__b0.member); 
+        ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
             let (root, prefix) = const_struct_select_root(expr)?;
             let path = if prefix.is_empty() {
                 member.name.clone()
@@ -424,10 +424,10 @@ fn const_struct_select_root(expr: &Expression) -> Option<(String, String)> {
 /// Nested paths are stored on the root (`rsp.accept`); the offset is relative
 /// to the prefix already sliced into the base value.
 pub(super) fn const_struct_field_in_base(base: &Expression, member: &str) -> Option<(u32, u32)> {
-    if let ExprKind::Ident(__b0) = &base.kind
-        && (&**__b0).path.len() == 1
-        && (&**__b0).path[0].selects.is_empty()
-    { let h = &**__b0; 
+    if let ExprKind::Ident(bx_ident1) = &base.kind
+        && (&**bx_ident1).path.len() == 1
+        && (&**bx_ident1).path[0].selects.is_empty()
+    { let h = &**bx_ident1; 
         return STRUCT_FIELDS_TLS.with(|c| {
             c.borrow().get(&h.path[0].name.name).and_then(|fields| {
                 fields
@@ -992,7 +992,7 @@ fn bits_from_declared_types(
     typedefs: &HashMap<String, u32>,
     typedef_types: &HashMap<String, DataType>,
 ) -> Option<u32> {
-    if let ExprKind::SystemCall(__b1) = &arg.kind {let (name, args) = (&__b1.name, &__b1.args); 
+    if let ExprKind::SystemCall(bx_system_call) = &arg.kind {let (name, args) = (&bx_system_call.name, &bx_system_call.args); 
         if (name == "$unsigned" || name == "$signed") && args.len() == 1 {
             return bits_from_declared_types(
                 &args[0],
@@ -1010,7 +1010,7 @@ fn bits_from_declared_types(
     // many times over.
     let operands = match &arg.kind {
         ExprKind::Concatenation(parts) => Some((parts, 1)),
-        ExprKind::Replication(__b2) => { let (count, exprs) = (&__b2.count, &__b2.exprs); Some((
+        ExprKind::Replication(bx_replication) => { let (count, exprs) = (&bx_replication.count, &bx_replication.exprs); Some((
             exprs,
             u32::try_from(const_eval_i64_with_params(count, Some(params))?).ok()?,
         )) },
@@ -1091,9 +1091,9 @@ fn decl_select_chain(
     params: &HashMap<String, Value>,
 ) -> Option<(String, Vec<DeclSelect>)> {
     let (inner, step) = match &e.kind {
-        ExprKind::MemberAccess(__b3) => { let (expr, member) = (&__b3.expr, &__b3.member); (expr, DeclSelect::Member(member.name.clone())) },
+        ExprKind::MemberAccess(bx_member_access1) => { let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member); (expr, DeclSelect::Member(member.name.clone())) },
         ExprKind::Index { expr, .. } => (expr, DeclSelect::Element),
-        ExprKind::RangeSelect(__b4) => {let (expr, kind, left, right) = (&__b4.expr, &__b4.kind, &__b4.left, &__b4.right); 
+        ExprKind::RangeSelect(bx_range_select) => {let (expr, kind, left, right) = (&bx_range_select.expr, &bx_range_select.kind, &bx_range_select.left, &bx_range_select.right); 
             let n = match kind {
                 RangeKind::Constant => {
                     let l = const_eval_i64_with_params(left, Some(params))?;
@@ -1153,7 +1153,7 @@ pub(super) fn prebind_bits_from_declared_types(
     typedef_types: &HashMap<String, DataType>,
 ) -> Expression {
     let mut out = e.clone();
-    if let ExprKind::SystemCall(__b5) = &e.kind {let (name, args) = (&__b5.name, &__b5.args); 
+    if let ExprKind::SystemCall(bx_system_call1) = &e.kind {let (name, args) = (&bx_system_call1.name, &bx_system_call1.args); 
         if name == "$bits" && args.len() == 1 {
             // §20.6.2: the installed declared shapes know a type parameter's
             // instance binding and every unpacked dimension.
@@ -1201,7 +1201,7 @@ pub(super) fn prebind_bits_from_declared_types(
         ExprKind::Paren(inner) => {
             **inner = rb!(inner);
         }
-        ExprKind::SystemCall(__b6) => {let args = &mut __b6.args; 
+        ExprKind::SystemCall(bx_system_call2) => {let args = &mut bx_system_call2.args; 
             for a in args.iter_mut() {
                 *a = rb!(a);
             }
@@ -1215,7 +1215,7 @@ pub(super) fn prebind_bits_from_declared_types(
 /// walk (which clones) only runs for the expressions that need it.
 pub(super) fn expr_mentions_bits(e: &Expression) -> bool {
     match &e.kind {
-        ExprKind::SystemCall(__b7) => {let (name, args) = (&__b7.name, &__b7.args); 
+        ExprKind::SystemCall(bx_system_call3) => {let (name, args) = (&bx_system_call3.name, &bx_system_call3.args); 
             name == "$bits" || args.iter().any(expr_mentions_bits)
         }
         ExprKind::Binary { left, right, .. } => {
@@ -1293,8 +1293,8 @@ fn member_path_type(
 /// must confirm the base actually names a signal before trusting the result.
 fn flatten_member_chain(e: &Expression) -> Option<(String, Vec<String>)> {
     match &e.kind {
-        ExprKind::Ident(__b1) => { let h = &**__b1; Some((h.path.last()?.name.name.clone(), Vec::new())) },
-        ExprKind::MemberAccess(__b8) => {let (expr, member) = (&__b8.expr, &__b8.member); 
+        ExprKind::Ident(bx_ident2) => { let h = &**bx_ident2; Some((h.path.last()?.name.name.clone(), Vec::new())) },
+        ExprKind::MemberAccess(bx_member_access2) => {let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member); 
             let (base, mut path) = flatten_member_chain(expr)?;
             path.push(member.name.clone());
             Some((base, path))
@@ -1325,7 +1325,7 @@ pub(super) fn prebind_bits_of_signals(
     arrays: &HashMap<String, (i64, i64, u32)>,
 ) -> Expression {
     let mut out = e.clone();
-    if let ExprKind::SystemCall(__b9) = &e.kind {let (name, args) = (&__b9.name, &__b9.args); 
+    if let ExprKind::SystemCall(bx_system_call4) = &e.kind {let (name, args) = (&bx_system_call4.name, &bx_system_call4.args); 
         if name == "$bits" && args.len() == 1 {
             // A typedef may be visible only in this generate scope. Freeze its
             // width before the elaborator's type context is discarded (§20.6.2).
@@ -1402,7 +1402,7 @@ pub(super) fn prebind_bits_of_signals(
         ExprKind::Paren(inner) => {
             **inner = rb!(inner);
         }
-        ExprKind::SystemCall(__b10) => {let args = &mut __b10.args; 
+        ExprKind::SystemCall(bx_system_call5) => {let args = &mut bx_system_call5.args; 
             for a in args.iter_mut() {
                 *a = rb!(a);
             }
@@ -1442,7 +1442,7 @@ fn bits_of_signal_expr(
         });
     }
     // `$signed`/`$unsigned` are width-preserving wrappers.
-    if let ExprKind::SystemCall(__b11) = &arg.kind {let (name, args) = (&__b11.name, &__b11.args); 
+    if let ExprKind::SystemCall(bx_system_call6) = &arg.kind {let (name, args) = (&bx_system_call6.name, &bx_system_call6.args); 
         if (name == "$unsigned" || name == "$signed") && args.len() == 1 {
             return bits_of_signal_expr(
                 &args[0],
@@ -1470,8 +1470,8 @@ fn bits_of_signal_expr(
     {
         let mut dims: Vec<(i64, i64)> = Vec::new();
         let mut cur: &Expression = arg;
-        while let ExprKind::RangeSelect(__b12) = &cur.kind
-        {let (kind, left, right, expr) = (&__b12.kind, &__b12.left, &__b12.right, &__b12.expr); 
+        while let ExprKind::RangeSelect(bx_range_select1) = &cur.kind
+        {let (kind, left, right, expr) = (&bx_range_select1.kind, &bx_range_select1.left, &bx_range_select1.right, &bx_range_select1.expr); 
             if !matches!(kind, RangeKind::Constant) {
                 break;
             }
@@ -1488,8 +1488,8 @@ fn bits_of_signal_expr(
             let tname = match &cur.kind {
                 // `pkg::t` lowers to the same MemberAccess node as a struct
                 // member select.
-                ExprKind::MemberAccess(__b13) => { let member = &__b13.member; Some(member.name.clone()) },
-                ExprKind::Ident(__b2) => { let h = &**__b2; h.path.last().map(|sg| sg.name.name.clone()) },
+                ExprKind::MemberAccess(bx_member_access3) => { let member = &bx_member_access3.member; Some(member.name.clone()) },
+                ExprKind::Ident(bx_ident3) => { let h = &**bx_ident3; h.path.last().map(|sg| sg.name.name.clone()) },
                 _ => None,
             };
             if let Some(tname) = tname {
@@ -1506,8 +1506,8 @@ fn bits_of_signal_expr(
         }
     }
     // A part-select is sized by its own bounds, whatever the base is.
-    if let ExprKind::RangeSelect(__b14) = &arg.kind
-    {let (kind, left, right) = (&__b14.kind, &__b14.left, &__b14.right); 
+    if let ExprKind::RangeSelect(bx_range_select2) = &arg.kind
+    {let (kind, left, right) = (&bx_range_select2.kind, &bx_range_select2.left, &bx_range_select2.right); 
         let l = const_eval_i64_with_params(left, Some(params))?;
         let r = const_eval_i64_with_params(right, Some(params))?;
         let w = match kind {

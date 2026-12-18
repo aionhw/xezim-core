@@ -353,7 +353,7 @@ fn lsdd_names_value(expr: &Expression) -> bool {
 fn lsdd_all_names(expr: &Expression, names: &mut Vec<String>) {
     collect_ident_names(expr, names);
     for_each_sub_expr(expr, &mut |e| {
-        if let ExprKind::SystemCall(__b0) = &e.kind {let args = &__b0.args; 
+        if let ExprKind::SystemCall(bx_system_call) = &e.kind {let args = &bx_system_call.args; 
             for a in args {
                 collect_ident_names(a, names);
             }
@@ -368,9 +368,9 @@ fn lsdd_all_names(expr: &Expression, names: &mut Vec<String>) {
 fn lsdd_queries_a_declaration(expr: &Expression, env: &HashMap<String, Value>) -> bool {
     let mut found = false;
     for_each_sub_expr(expr, &mut |e| {
-        if let ExprKind::SystemCall(__b1) = &e.kind
-            && lsdd_is_decl_query(&__b1.name)
-        {let (_name, args) = (&__b1.name, &__b1.args); 
+        if let ExprKind::SystemCall(bx_system_call1) = &e.kind
+            && lsdd_is_decl_query(&bx_system_call1.name)
+        {let (_name, args) = (&bx_system_call1.name, &bx_system_call1.args); 
             let mut names = Vec::new();
             for a in args {
                 lsdd_all_names(a, &mut names);
@@ -386,7 +386,7 @@ fn lsdd_queries_a_declaration(expr: &Expression, env: &HashMap<String, Value>) -
 /// parameter's original width and sign for enclosing casts and operations.
 fn lsdd_bind_query_operands(e: &mut Expression, env: &HashMap<String, Value>) {
     match &mut e.kind {
-        ExprKind::Ident(__b0) if (&**__b0).root.is_none() && (&**__b0).path.len() == 1 && (&**__b0).path[0].selects.is_empty() => { let h = &mut **__b0; 
+        ExprKind::Ident(bx_ident) if (&**bx_ident).root.is_none() && (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() => { let h = &mut **bx_ident; 
             if let Some(bound) = env.get(&h.path[0].name.name).and_then(|v| const_value_literal(v, e.span)) {
                 *e = bound;
             }
@@ -401,7 +401,7 @@ fn lsdd_bind_query_operands(e: &mut Expression, env: &HashMap<String, Value>) {
                 lsdd_bind_query_operands(part, env);
             }
         }
-        ExprKind::SystemCall(__b2) if !lsdd_is_decl_query(&__b2.name) => {let (_name, args) = (&mut __b2.name, &mut __b2.args); 
+        ExprKind::SystemCall(bx_system_call2) if !lsdd_is_decl_query(&bx_system_call2.name) => {let (_name, args) = (&mut bx_system_call2.name, &mut bx_system_call2.args); 
             for arg in args {
                 lsdd_bind_query_operands(arg, env);
             }
@@ -894,7 +894,7 @@ mod prepared_callable_ownership_tests {
             assert_eq!(folded(8), None);
             let mut remaining = Vec::new();
             for_each_sub_expr(&left(8), &mut |x| {
-                if let ExprKind::Ident(__b0) = &x.kind { let h = &**__b0; 
+                if let ExprKind::Ident(bx_ident1) = &x.kind { let h = &**bx_ident1; 
                     remaining.push(h.path[0].name.name.clone());
                 }
             });
