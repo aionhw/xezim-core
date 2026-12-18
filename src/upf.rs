@@ -2377,21 +2377,27 @@ fn generate(
     // explicitly named element outside the extent of that domain is excluded
     // (§6.49: only elements in the list that are part of the domain are
     // included; names outside the extent of the domain are excluded).
+    let within_element_path = |child: &str, parent: &str| -> bool {
+        if parent.is_empty() {
+            return !child.is_empty();
+        }
+        child == parent
+            || child
+                .strip_prefix(parent)
+                .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('.'))
+    };
     let within_domain_extent = |d: &Domain, e: &str| -> bool {
-        let inside = d
-            .elements
-            .iter()
-            .any(|own| e == own || hierarchical_descendant(e, own));
+        let inside = d.elements.iter().any(|own| within_element_path(e, own));
         let excluded = d
             .exclude_elements
             .iter()
-            .any(|ex| e == ex || hierarchical_descendant(e, ex));
+            .any(|ex| within_element_path(e, ex));
         let nested_other = model.domains.iter().any(|other| {
             other.name != d.name
                 && other
                     .elements
                     .iter()
-                    .any(|oe| e == oe || hierarchical_descendant(e, oe))
+                    .any(|oe| within_element_path(e, oe))
         });
         inside && !excluded && !nested_other
     };
@@ -3730,6 +3736,43 @@ set_retention RET -domain PD1 -elements {u2}
         assert!(
             !glue.items.contains("force u2.r = u2.r;"),
             "u2.r must not be held by PD1's out-of-domain retention:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.48/§6.49: dot-separated element paths (e.g. `u2.r`) name
+    /// the same node as the slash form and must still be recognized as
+    /// inside/outside a domain extent.
+    #[test]
+    fn retention_dot_separated_leaf_path_stays_within_extent() {
+        let design = "
+module leaf;
+  logic r;
+endmodule
+module top;
+  leaf u2();
+endmodule
+";
+        let upf = "
+upf_version 2.1
+set_design_top top
+create_supply_net VDD2
+create_supply_net VSS
+connect_supply_net VDD2 -ports {VDD2}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD2 -elements {u2}
+set_domain_supply_net PD2 -primary_power_net VDD2 -primary_ground_net VSS
+set_retention RET -domain PD2 -elements {u2.r}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            !glue.items.contains("force u2.r = 'x;"),
+            "dot-separated retained leaf must not be corrupted:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force u2.r = u2.r;"),
+            "dot-separated retained leaf must be held:\n{}",
             glue.items
         );
     }
