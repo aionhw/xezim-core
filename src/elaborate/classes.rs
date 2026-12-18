@@ -1631,8 +1631,22 @@ fn elaborate_class_in_scope(
                                     _ => false,
                                 })
                         };
+                        // A range bound always folds to SOME value (`[N-1:0]`
+                        // reads a missing or same-named enclosing `N`), so the
+                        // fold alone does not tell a header-parameter-sized
+                        // dimension apart: also go by the names it uses.
+                        let names_header_param = binds_values
+                            && effective_dims.iter().any(|d| match d {
+                                UnpackedDimension::Range { left, right, .. } => {
+                                    range_refs_class_header_param(c, left, right)
+                                }
+                                UnpackedDimension::Expression { expr, .. } => {
+                                    range_refs_class_header_param(c, expr, expr)
+                                }
+                                _ => false,
+                            });
                         let unpacked_params = if binds_values
-                            && !dims_fixed(unpacked_params)
+                            && (names_header_param || !dims_fixed(unpacked_params))
                             && dims_fixed(class_params)
                         {
                             param_sized_props
@@ -1746,20 +1760,29 @@ fn elaborate_class_in_scope(
                             }
                             _ => None,
                         };
+                        // §8.25: outer dimensions over a header value
+                        // parameter (`int q[N-1:0][$]`) take the default
+                        // here and each object's own size at construction.
+                        let outer_split = coll_split.unwrap_or(0);
+                        let outer_params = if names_header_param {
+                            class_params
+                        } else {
+                            unpacked_params
+                        };
                         let outer_shape: Option<Vec<(i64, i64)>> =
                             coll_elem_kind.as_ref().and_then(|_| {
-                                effective_dims[..coll_split.unwrap_or(0)]
+                                effective_dims[..outer_split]
                                     .iter()
                                     .map(|dm| match dm {
                                         UnpackedDimension::Range { left, right, .. } => match (
-                                            const_eval_i64_with_params(left, unpacked_params),
-                                            const_eval_i64_with_params(right, unpacked_params),
+                                            const_eval_i64_with_params(left, outer_params),
+                                            const_eval_i64_with_params(right, outer_params),
                                         ) {
                                             (Some(l), Some(r)) => Some((l, r)),
                                             _ => None,
                                         },
                                         UnpackedDimension::Expression { expr, .. } => {
-                                            match const_eval_i64_with_params(expr, unpacked_params)
+                                            match const_eval_i64_with_params(expr, outer_params)
                                             {
                                                 Some(n) if n > 0 => Some((0, n - 1)),
                                                 _ => None,
@@ -1770,6 +1793,12 @@ fn elaborate_class_in_scope(
                                     .collect()
                             });
                         if let (Some(kind), Some(shape)) = (coll_elem_kind, outer_shape) {
+                            if names_header_param {
+                                param_sized_props.insert(
+                                    decl.name.name.clone(),
+                                    effective_dims[..outer_split].to_vec(),
+                                );
+                            }
                             if shape.iter().any(|&(l, r)| l > r) {
                                 array_prop_decl_dims.insert(decl.name.name.clone(), shape.clone());
                             }
