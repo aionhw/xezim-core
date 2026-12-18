@@ -2950,14 +2950,12 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
             continue;
         }
         let span = sw.span;
-        let own_a = take_drivers(&mut drivers_by_lhs, &sw.na, span);
-        let own_b = take_drivers(&mut drivers_by_lhs, &sw.nb, span);
         if sw.resistive {
-            // §28.8, §28.14 (Table 28-8): each terminal keeps its own drivers
-            // and receives what the other side drives, reduced in strength.
-            // Data strength is not carried through a switch here, so every
-            // passed value is the strong case and arrives as a pull; the
-            // net's strength resolution then lets a stronger own driver win.
+            // §28.8, §28.14 (Table 28-8): each terminal keeps its own raw
+            // drivers (never collapsing distinct strengths via `$__wres`) and
+            // receives each driver from the other side reduced in strength.
+            let raw_a = drivers_by_lhs.remove(&sw.na).unwrap_or_default();
+            let raw_b = drivers_by_lhs.remove(&sw.nb).unwrap_or_default();
             let gated = |v: Expression| match &sw.ctl {
                 None => v,
                 Some(c) => {
@@ -2975,23 +2973,52 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
                     make_tristate(cond, v, span)
                 }
             };
+            let reduce_level = |lvl: u8| -> u8 {
+                match lvl {
+                    7 | 6 => 5, // supply/strong -> pull
+                    5 => 3,     // pull -> weak
+                    4 | 3 => 2, // large/weak -> medium
+                    2 | 1 => 1, // medium/small -> small
+                    _ => 0,     // highz -> highz
+                }
+            };
             let passed = |v: &Expression| {
+                let (inner, code) = match &v.kind {
+                    ExprKind::SystemCall { name, args }
+                        if matches!(
+                            name.as_str(),
+                            "$__supply" | "$__drive" | "$__pull" | "$__weak"
+                        ) && args.len() >= 2 =>
+                    {
+                        let raw_code = const_eval_i64_with_params(&args[1], None)
+                            .map(|c| c as u8)
+                            .unwrap_or(6 * 8 + 6);
+                        (args[0].clone(), raw_code)
+                    }
+                    _ => (v.clone(), 6 * 8 + 6),
+                };
+                let s0 = reduce_level(code / 8);
+                let s1 = reduce_level(code % 8);
+                let new_code = s0 * 8 + s1;
+                let marker = if s0.max(s1) <= 3 { "$__weak" } else { "$__pull" };
                 make_syscall(
-                    "$__pull",
-                    vec![gated(v.clone()), strength_code_literal(5 * 8 + 5, span)],
+                    marker,
+                    vec![gated(inner), strength_code_literal(new_code, span)],
                     span,
                 )
             };
-            for (me, own_me, other) in [(&sw.na, &own_a, &own_b), (&sw.nb, &own_b, &own_a)] {
+            for (me, own_me, other) in [(&sw.na, &raw_a, &raw_b), (&sw.nb, &raw_b, &raw_a)] {
                 if emitted_seen.insert(me.clone()) {
                     emitted_order.push(me.clone());
                 }
                 let slot = drivers_by_lhs.entry(me.clone()).or_default();
                 slot.extend(own_me.iter().cloned());
-                slot.extend(other.as_ref().map(passed));
+                slot.extend(other.iter().map(passed));
             }
             continue;
         }
+        let own_a = take_drivers(&mut drivers_by_lhs, &sw.na, span);
+        let own_b = take_drivers(&mut drivers_by_lhs, &sw.nb, span);
         let own_a = own_a.unwrap_or_else(|| make_z_expr(span));
         let own_b = own_b.unwrap_or_else(|| make_z_expr(span));
 
