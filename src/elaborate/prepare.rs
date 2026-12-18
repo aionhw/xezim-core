@@ -1219,13 +1219,39 @@ pub(super) fn prepare_module_items(
                 // or interface) travels like the top-level hoist — one synthetic
                 // initial statement the runtime registers as a clocked site. It
                 // used to fall to `Other` and vanish: no site, no failure, ever.
-                ModuleItem::AssertionItem(a) => BodySource::Initial(
-                    std::rc::Rc::new(crate::ast::stmt::Statement::new(
+                // §16.4.3 (#1997): a static deferred assertion instead
+                // re-evaluates whenever its expression changes, so it travels
+                // as an `always_comb`-kinded body source — the comb machinery
+                // gives it implicit sensitivity to the expression (reads
+                // inside called functions included) and one t=0 execution.
+                ModuleItem::AssertionItem(a) => {
+                    let mut stmt = crate::ast::stmt::Statement::new(
                         crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
                         a.span,
-                    )),
-                    String::new(),
-                ),
+                    );
+                    if a.deferred.is_some() && !a.is_property {
+                        // §21.2.1.7 (#1997): wrap a LABELLED one in a named
+                        // block so the label is the %m leaf (the reference
+                        // simulator's hierarchical assertion name) — mirrors
+                        // the fix in elaborate_module_with_defs.
+                        if let Some(label) = &a.label {
+                            stmt = crate::ast::stmt::Statement::new(
+                                crate::ast::stmt::StatementKind::SeqBlock {
+                                    name: Some(label.clone()),
+                                    stmts: vec![stmt].into(),
+                                },
+                                a.span,
+                            );
+                        }
+                        BodySource::Always(
+                            crate::ast::decl::AlwaysKind::AlwaysComb,
+                            cache.process_bodies.intern(std::rc::Rc::new(stmt)),
+                            String::new(),
+                        )
+                    } else {
+                        BodySource::Initial(std::rc::Rc::new(stmt), String::new())
+                    }
+                }
                 _ => BodySource::Other,
             }
         })

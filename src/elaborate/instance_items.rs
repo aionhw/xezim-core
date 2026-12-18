@@ -7953,7 +7953,14 @@ pub(super) fn inline_instantiation_items(
                         }).collect();
                         record_alias_slices(elab, &operands)?;
                     }
-                    if matches!(sub_item, ModuleItem::AlwaysConstruct(_)) {
+                    // §16.4.3 (#1997): a static deferred assertion of the
+                    // inlined instance travels as an `always_comb`-kinded
+                    // body source (see prepare), so the AssertionItem
+                    // dispatch reaches this arm too.
+                    if matches!(
+                        sub_item,
+                        ModuleItem::AlwaysConstruct(_) | ModuleItem::AssertionItem(_)
+                    ) {
                         if let BodySource::Always(kind, stmt_rc, gen_scope) = body_src {
                             elab.pending_always.push(PendingAlways {
                                 kind: *kind,

@@ -1317,14 +1317,40 @@ pub(super) fn elaborate_items(
             // Mirror the AssertionItem hoist in elaborate_module_with_defs
             // so module-level `assert/assume/cover property (…)` inside
             // generate blocks or checker bodies fires too.
+            // §16.4.3 (#1997): a static deferred assertion re-evaluates on
+            // its expression's changes — lower it to an always_comb-kinded
+            // block (implicit sensitivity, one t=0 execution) instead of
+            // the one-shot initial hoist.
             ModuleItem::AssertionItem(a) => {
-                elab.initial_blocks.push(InitialBlock {
-                    stmt: crate::ast::stmt::Statement::new(
-                        crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
-                        a.span,
-                    ),
-                    scope: String::new(),
-                });
+                let mut stmt = crate::ast::stmt::Statement::new(
+                    crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
+                    a.span,
+                );
+                if a.deferred.is_some() && !a.is_property {
+                    // §21.2.1.7 (#1997): wrap a LABELLED one in a named block
+                    // so the label is the %m leaf (the reference simulator's
+                    // hierarchical assertion name) — mirrors the fix in
+                    // elaborate_module_with_defs; see there for details.
+                    if let Some(label) = &a.label {
+                        stmt = crate::ast::stmt::Statement::new(
+                            crate::ast::stmt::StatementKind::SeqBlock {
+                                name: Some(label.clone()),
+                                stmts: vec![stmt].into(),
+                            },
+                            a.span,
+                        );
+                    }
+                    elab.always_blocks.push(AlwaysBlock {
+                        kind: crate::ast::decl::AlwaysKind::AlwaysComb,
+                        stmt,
+                        scope: String::new(),
+                    });
+                } else {
+                    elab.initial_blocks.push(InitialBlock {
+                        stmt,
+                        scope: String::new(),
+                    });
+                }
             }
             ModuleItem::FinalConstruct(fc) => {
                 validate_final_procedure(&fc.stmt)?;

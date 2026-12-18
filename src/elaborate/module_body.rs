@@ -4992,14 +4992,48 @@ pub fn elaborate_module_with_defs(
             // AssertionStatement handler then registers it (for
             // is_property: true → SvaClocked, the executor adds a
             // clocked-site that fires every clock cycle).
+            // §16.4.3 (#1997): a static deferred assertion instead
+            // re-evaluates whenever its expression changes — lower it to
+            // an always_comb-kinded block, whose implicit sensitivity
+            // (expression reads, function bodies included) is the
+            // "implicit always-like process" the clause requires.
             ModuleItem::AssertionItem(a) => {
-                elab.initial_blocks.push(InitialBlock {
-                    stmt: crate::ast::stmt::Statement::new(
-                        crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
-                        a.span,
-                    ),
-                    scope: String::new(),
-                });
+                let mut stmt = crate::ast::stmt::Statement::new(
+                    crate::ast::stmt::StatementKind::Assertion(a.as_ref().clone()),
+                    a.span,
+                );
+                if a.deferred.is_some() && !a.is_property {
+                    // §21.2.1.7 (#1997): a LABELLED module-scope deferred
+                    // assertion is wrapped in a named block, so the label
+                    // becomes the leaf of the %m hierarchy — the reference
+                    // simulator's hierarchical assertion name (tb.p5,
+                    // tb.u_l8.g0.l8). A labelled PROCEDURAL assertion gets
+                    // this from the parser's §9.3.1 named-block wrap; a
+                    // module item has none, so lower it here. The default
+                    // $error a failure with no else clause reports (§16.3)
+                    // then prints the label as its scope leaf, and the
+                    // SeqBlock arm's assert_wrap_label lends the same site
+                    // label the item's own would give.
+                    if let Some(label) = &a.label {
+                        stmt = crate::ast::stmt::Statement::new(
+                            crate::ast::stmt::StatementKind::SeqBlock {
+                                name: Some(label.clone()),
+                                stmts: vec![stmt].into(),
+                            },
+                            a.span,
+                        );
+                    }
+                    elab.always_blocks.push(AlwaysBlock {
+                        kind: crate::ast::decl::AlwaysKind::AlwaysComb,
+                        stmt,
+                        scope: String::new(),
+                    });
+                } else {
+                    elab.initial_blocks.push(InitialBlock {
+                        stmt,
+                        scope: String::new(),
+                    });
+                }
             }
             ModuleItem::FinalConstruct(fc) => {
                 // LRM §9.2.3 — `final` executes once after the event loop
