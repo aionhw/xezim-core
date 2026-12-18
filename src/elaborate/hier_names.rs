@@ -743,7 +743,7 @@ pub fn rewrite_expr(
     local_names: &std::collections::HashSet<String>,
     interface_map: &HashMap<String, String>,
 ) -> Expression {
-    rewrite_expr_impl(expr, prefix, port_map, local_names, interface_map)
+    rewrite_expr_impl(expr, prefix, port_map, local_names, interface_map).into_owned()
 }
 
 /// §23.8 (upward name referencing) for a hierarchical name in an inlined body

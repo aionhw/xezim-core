@@ -27,7 +27,7 @@ pub(super) fn specialized_receiver(
             e.span,
         )
     } else {
-        rewrite_expr_impl(e, prefix, bindings, local_names, interfaces)
+        rewrite_expr_impl(e, prefix, bindings, local_names, interfaces).into_owned()
     }
 }
 
