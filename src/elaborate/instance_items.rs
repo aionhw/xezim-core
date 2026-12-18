@@ -6679,6 +6679,35 @@ pub(super) fn inline_instantiation_items(
                     {
                         no_subst_ports.insert(pname.clone());
                     }
+                    // §7.4.1, §23.3.3: more generally, a select inside the
+                    // body follows the FORMAL's packed dimensions. A formal
+                    // `[1:0][0:0]` bound to a `[0:0][1:0]` net, a `[27:0]`
+                    // formal bound to `a[k]` of `logic [1:0][31:4] a`, or a
+                    // flat `[247:0]` formal bound to `v[1]` of
+                    // `logic [1:0][3:0][61:0] v` has the actual's bits but
+                    // not its dimensions: substituted, `p[1]`, `din[3:0]`, or
+                    // `p_i[i*62 +: 62]` re-indexed against the actual's
+                    // remaining dimensions. Keep the formal whenever the two
+                    // normalized packed shapes differ, or when a packed select
+                    // actual's resulting shape cannot be determined statically.
+                    if is_input {
+                        let formal_dims = normalized_packed_shape(
+                            elab.packed_full_dims
+                                .get(&cat2(&inst_prefix, &pname))
+                                .map(|d| d.as_slice()),
+                        );
+                        match actual_packed_shape(actual, elab, local_params) {
+                            Some(actual_dims) => {
+                                if actual_dims != formal_dims {
+                                    no_subst_ports.insert(pname.clone());
+                                }
+                            }
+                            None if actual_is_risky_packed_select(actual, elab) => {
+                                no_subst_ports.insert(pname.clone());
+                            }
+                            None => {}
+                        }
+                    }
                     // §5.7.1/§23.3.3: a fill literal (`'0`, `'1`, `'x`, `'z`)
                     // has no width of its own; it takes the FORMAL's width
                     // through the connection assign. Substituting it hands
