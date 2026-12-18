@@ -974,20 +974,17 @@ struct ArrayIndex {
 
 impl CorruptSignal {
     fn statement(&self, operation: &str, guard: Option<&str>) -> String {
-        if self.delete {
+        if self.delete && !operation.starts_with("force ") {
             // A released or held associative array needs no statement: there
             // is no forced value to lift, and writes after power-up resume
             // normally.
-            if !operation.starts_with("force ") {
-                return String::new();
-            }
-            let mut text = String::new();
-            if let Some(guard) = guard {
-                text.push_str(&format!("        if ({guard})\n"));
-            }
-            text.push_str(&format!("        {}.delete();\n", self.path));
-            return text;
+            return String::new();
         }
+        let body = if self.delete {
+            format!("{}.delete()", self.path)
+        } else {
+            operation.to_owned()
+        };
         let mut text = String::new();
         if !self.indices.is_empty() {
             text.push_str("      begin\n");
@@ -1003,7 +1000,7 @@ impl CorruptSignal {
         if let Some(guard) = guard {
             text.push_str(&format!("        if ({guard})\n"));
         }
-        text.push_str(&format!("        {operation};\n"));
+        text.push_str(&format!("        {body};\n"));
         if !self.indices.is_empty() {
             text.push_str("      end\n");
         }
@@ -1064,46 +1061,73 @@ fn corrupt_decl<'a>(
         return;
     }
     // IEEE 1800 §7.6/§7.8/§7.10: the default value of a dynamic array, a
-    // queue or an associative array is an empty array. These cannot be
-    // expanded into element names, and IEEE 1801 §4.4 requires the HDL
-    // default (not the old contents) after power-down.
-    if dims.iter().any(|dim| {
-        matches!(
-            dim,
+    // queue or an associative array is an empty array. Only stop expanding
+    // when the outermost remaining dimension is dynamic/queue/associative so
+    // leading fixed dimensions (e.g. `logic [3:0] q[2][$]`, `int aa[2][int]`)
+    // expand element-wise first.
+    if let Some(first) = dims.first()
+        && matches!(
+            first,
             UnpackedDimension::Queue { .. }
                 | UnpackedDimension::Unsized(..)
                 | UnpackedDimension::Associative { .. }
         )
-    }) {
-        let delete = dims
-            .iter()
-            .any(|dim| matches!(dim, UnpackedDimension::Associative { .. }));
+    {
+        let delete = matches!(first, UnpackedDimension::Associative { .. });
         if !out.iter().any(|signal| signal.path == path) {
             out.push(CorruptSignal {
                 path: path.to_string(),
                 value: if delete { "" } else { "'{}" },
-                indices: Vec::new(),
+                indices: indices.to_vec(),
                 delete,
             });
         }
         return;
     }
     if !dims.is_empty() {
-        if let Some(elements) = unpacked_elem_names(path, dims) {
+        let fixed_len = dims
+            .iter()
+            .take_while(|dim| {
+                matches!(
+                    dim,
+                    UnpackedDimension::Range { .. } | UnpackedDimension::Expression { .. }
+                )
+            })
+            .count();
+        let (fixed_dims, rest_dims) = dims.split_at(fixed_len);
+        if let Some(elements) = unpacked_elem_names(path, fixed_dims) {
             for element in elements {
-                corrupt_decl(design, scope, &element, &[], dt, skip, indices, out, depth + 1);
+                corrupt_decl(
+                    design,
+                    scope,
+                    &element,
+                    rest_dims,
+                    dt,
+                    skip,
+                    indices,
+                    out,
+                    depth + 1,
+                );
             }
-        } else if dims.iter().all(|dim| matches!(dim,
-            UnpackedDimension::Range { .. } | UnpackedDimension::Expression { .. }
-        )) {
+        } else if !fixed_dims.is_empty() {
             let mut resolved_path = path.to_owned();
             let mut indices = indices.to_vec();
-            for dimension in 1..=dims.len() {
+            for dimension in 1..=fixed_dims.len() {
                 let name = format!("__upf_index_{}", indices.len());
                 resolved_path.push_str(&format!("[{name}]"));
                 indices.push(ArrayIndex { name, array: path.to_owned(), dimension });
             }
-            corrupt_decl(design, scope, &resolved_path, &[], dt, skip, &indices, out, depth + 1);
+            corrupt_decl(
+                design,
+                scope,
+                &resolved_path,
+                rest_dims,
+                dt,
+                skip,
+                &indices,
+                out,
+                depth + 1,
+            );
         }
         return;
     }
@@ -2570,10 +2594,7 @@ fn generate(
         // §6.49: freeze storage retained by this domain and corrupt
         // only storage outside the union of the retention strategies.
         targets.retain(|signal| {
-            // An associative array is emptied with delete(), not force; holding
-            // its old value with `force a = a` would defeat the corruption and
-            // would also emit invalid glue.
-            if signal.delete || !signal.indices.is_empty() {
+            if !signal.indices.is_empty() {
                 return true;
             }
             let mut kept = false;
@@ -2586,7 +2607,9 @@ fn generate(
                     owned |= *domain == &dom.name;
                 }
             }
-            if owned {
+            // An associative array cannot be held with `force a = a`; omitting
+            // its `delete()` preserves its contents when retained.
+            if owned && !signal.delete {
                 ret_targets.push(signal.path.clone());
             }
             !kept
@@ -2608,14 +2631,14 @@ fn generate(
         for target in &targets {
             let force = format!("force {} = {}", target.path, target.value);
             let release = format!("release {}", target.path);
-            if target.delete {
-                // Emptied by delete(); release/hold are no-ops.
-                forces.push_str(&target.statement(&force, None));
-                continue;
-            }
             if target.indices.is_empty() {
-                forces.push_str(&format!("      {force};\n"));
-                releases.push_str(&format!("      {release};\n"));
+                if target.delete {
+                    // Emptied by delete(); release/hold are no-ops.
+                    forces.push_str(&target.statement(&force, None));
+                } else {
+                    forces.push_str(&format!("      {force};\n"));
+                    releases.push_str(&format!("      {release};\n"));
+                }
                 continue;
             }
             let excluded = target.matches_any(&domain_exclusions).unwrap_or("1'b0".into());
@@ -2635,6 +2658,9 @@ fn generate(
             let owned = owned.join(" || ");
             let corrupt = format!("!({excluded}) && !({retained})");
             forces.push_str(&target.statement(&force, Some(&corrupt)));
+            if target.delete {
+                continue;
+            }
             let unfreeze = format!("!({excluded}) && (!({retained}) || ({owned}))");
             releases.push_str(&target.statement(&release, Some(&unfreeze)));
             if owned != "1'b0" {
@@ -4084,5 +4110,54 @@ set_domain_supply_net PD_CHILD -primary_power_net VDD_C -primary_ground_net VSS
             report.contains("power domain PD_CHILD: elements [u_mid/u_leaf], power VDD_C, ground VSS, 1 corruptible signals"),
             "child domain keeps its own corruptible signal:\n{report}"
         );
+    }
+
+    /// IEEE 1801 §6.49 & §4.4: retained associative arrays must not be deleted
+    /// on power-down, and fixed outer arrays of queues/associative arrays must
+    /// expand their fixed dimensions before emitting per-element corruption.
+    #[test]
+    fn retained_assoc_and_fixed_outer_dynamic_arrays_are_handled_correctly() {
+        let design = "
+module dut #(parameter int N = 2);
+  int kept_aa[string];
+  int drop_aa[string];
+  logic [3:0] fixed_q[2][$];
+  int fixed_aa[2][int];
+  int param_aa[0:N-1][int];
+endmodule
+module top;
+  dut u_dut();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_dut}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention RET -domain PD -elements {u_dut/kept_aa}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            !glue.items.contains("u_dut.kept_aa.delete()"),
+            "retained associative array must not be deleted:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("force u_dut.kept_aa ="),
+            "retained associative array must not be forced:\n{}",
+            glue.items
+        );
+        for want in [
+            "u_dut.drop_aa.delete();",
+            "force u_dut.fixed_q[0] = '{};",
+            "force u_dut.fixed_q[1] = '{};",
+            "u_dut.fixed_aa[0].delete();",
+            "u_dut.fixed_aa[1].delete();",
+            "longint __upf_index_0;",
+            "u_dut.param_aa[__upf_index_0].delete();",
+        ] {
+            assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
+        }
     }
 }
