@@ -65,3 +65,30 @@ fn a_hierarchical_task_name_needs_an_interface_port() {
     .expect_err("`i` is not an interface port");
     assert!(err.contains("§25.7"), "{err}");
 }
+
+#[test]
+fn exported_interface_tasks_do_not_collide_with_sibling_ports_or_module_locals() {
+    // §25.7: `task i1.t` and `task i2.t` belong to their interfaces, not the
+    // module's own namespace, so two interface ports exporting the same task
+    // name and a module-local variable of that name must all coexist.
+    let m = elaborate(
+        "interface ifc;
+           int r;
+           extern task t(input int a);
+         endinterface
+         module m1(ifc i1, ifc i2);
+           int t;
+           task i1.t(input int a); i1.r = a + t; endtask
+           task i2.t(input int a); i2.r = a * 2 + t; endtask
+         endmodule
+         module top;
+           ifc a(), b();
+           m1 u(a, b);
+           initial begin a.t(3); b.t(4); end
+         endmodule",
+    )
+    .expect("elaborates without scope collision");
+    assert!(m.tasks.contains_key("a.t"), "missing a.t");
+    assert!(m.tasks.contains_key("b.t"), "missing b.t");
+    assert!(!m.tasks.contains_key("u.t"), "exported task leaked into u.t");
+}
