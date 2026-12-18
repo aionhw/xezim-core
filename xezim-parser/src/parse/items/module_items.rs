@@ -39,6 +39,7 @@ impl<'a> Parser<'a> {
     pub(in crate::parse) fn parse_module_item(&mut self) -> Option<ModuleItem> {
         let start = self.current_span().start;
         let mut is_extern = false;
+        let mut is_forkjoin = false;
         let mut is_virtual = false;
         let mut _is_static = false;
         loop {
@@ -46,6 +47,11 @@ impl<'a> Parser<'a> {
                 TokenKind::KwExtern => {
                     self.bump();
                     is_extern = true;
+                    // §25.7.4: `extern forkjoin task_prototype ;`
+                    if self.at(TokenKind::KwForkjoin) && self.peek_kind() == TokenKind::KwTask {
+                        self.bump();
+                        is_forkjoin = true;
+                    }
                 }
                 TokenKind::KwVirtual
                     if self.peek_kind() == TokenKind::KwFunction
@@ -537,9 +543,9 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwTask => {
                 if is_extern {
-                    Some(ModuleItem::TaskDeclaration(Box::new(
-                        self.parse_task_prototype(),
-                    )))
+                    let mut proto = self.parse_task_prototype();
+                    proto.forkjoin = is_forkjoin;
+                    Some(ModuleItem::TaskDeclaration(Box::new(proto)))
                 } else {
                     Some(ModuleItem::TaskDeclaration(Box::new(
                         self.parse_task_declaration(),
