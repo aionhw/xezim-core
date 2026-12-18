@@ -2256,35 +2256,49 @@ fn generate(
         } else {
             conds.join(" || ")
         };
-        // IEEE 1801-2018 §6.22: when an off_state is explicitly declared it
-        // shall be an error for it to evaluate True while any on_state is
-        // also True. Evaluate the off_state expressions with the same control
-        // map as the on_states, and emit a run-time $error on the conflict.
-        // (Without an explicit off_state the output is OFF whenever no
-        // on_state holds, which the assignment below already models.)
+        // IEEE 1801 §6.22 / §4.4: when an off_state is explicitly declared it
+        // shall be an error for it to evaluate True while any on_state is also
+        // True, and the output is {UNDETERMINED, unspecified}. When neither an
+        // on_state nor the explicit off_state holds, the control combination
+        // is an anonymous error state and the output is likewise UNDETERMINED
+        // (the explicit off_state no longer covers the complement of on_state).
+        // Without an explicit off_state the output is OFF whenever no on_state
+        // holds — the default off_state is the complement of all on_states.
         let off_conds: Vec<String> = sw
             .off_states
             .iter()
             .map(|(_, b)| format!("({})", bool_expr(b, &ctrl, &mut warnings)))
             .collect();
-        if !off_conds.is_empty() {
-            let off = off_conds.join(" || ");
+        let has_off = !off_conds.is_empty();
+        let off = off_conds.join(" || ");
+        if has_off {
             items.push_str(&format!(
                 "  always @* begin\n    if (({on}) === 1'b1 && ({off}) === 1'b1) $error(\"[UPF] Time: %0t, power switch '{n}': off_state is True while an on_state is also True (IEEE 1801-2018 6.22)\", $time);\n  end\n",
                 on = cond, off = off, n = sw.name
             ));
         }
+        // `det` is True whenever the output supply is UNDETERMINED:
+        //  - on/off conflict, or neither holds (explicit off_state case), or
+        //  - an unknown control value makes the on_state condition unknown.
+        let det = if has_off {
+            format!(
+                "(({on}) === 1'b1 && ({off}) === 1'b1) || (({on}) === 1'b0 && ({off}) === 1'b0) || (({on}) !== 1'b1 && ({on}) !== 1'b0)",
+                on = cond, off = off
+            )
+        } else {
+            format!("(({on}) !== 1'b1 && ({on}) !== 1'b0)", on = cond)
+        };
         let (i, o) = (sup(&in_net), sup(&out_net));
         items.push_str(&format!(
-            "  assign {o} = ({c}) ? {i} : (({c}) === 1'b0 ? 1'b0 : 1'bx);\n  always @* {o}_v = ({c}) ? {i}_v : 0.0;\n",
-            o = o, i = i, c = cond
+            "  assign {o} = ({det}) ? 1'bx : (({c}) ? {i} : 1'b0);\n  always @* {o}_v = ({det}) ? 0.0 : (({c}) ? {i}_v : 0.0);\n",
+            o = o, i = i, det = det, c = cond
         ));
         let st = format!("upf_swst__{}", mangle(&sw.name));
         items.push_str(&format!("  logic [1:0] {st} = 2'd3;\n"));
         for (port, h) in &ctrl_refs {
             items.push_str(&format!(
-                "  always @({h}) begin\n    if (({c}) === 1'b1) begin if ({st} != 2'd1) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state FULL_ON\", $time, {h}); {st} = 2'd1; end\n    else if (({c}) === 1'b0) begin if ({st} != 2'd0) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state OFF\", $time, {h}); {st} = 2'd0; end\n    else begin if ({st} != 2'd2) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state UNDETERMINED\", $time, {h}); {st} = 2'd2; end\n  end\n",
-                h = h, c = cond, n = sw.name, p = port, st = st
+                "  always @({h}) begin\n    if (({det}) === 1'b1) begin if ({st} != 2'd2) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state UNDETERMINED\", $time, {h}); {st} = 2'd2; end\n    else if (({c}) === 1'b1) begin if ({st} != 2'd1) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state FULL_ON\", $time, {h}); {st} = 2'd1; end\n    else begin if ({st} != 2'd0) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state OFF\", $time, {h}); {st} = 2'd0; end\n  end\n",
+                h = h, det = det, c = cond, n = sw.name, p = port, st = st
             ));
         }
         report.push(format!(
@@ -3020,7 +3034,8 @@ connect_logic_net clk -ports {SW1/ss_ctrl}
 ";
         let glue = glue_for(DESIGN, "top", upf, None);
         assert!(
-            glue.items.contains("assign upf__VDD_SW = ((clk)) ? upf__VDD"),
+            glue.items.contains("assign upf__VDD_SW = ")
+                && glue.items.contains("((clk)) ? upf__VDD : 1'b0"),
             "switch must drive VDD_SW from VDD under clk:\n{}",
             glue.items
         );
@@ -3710,6 +3725,39 @@ create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout V
         assert!(
             glue.items.contains("=== 1'b1 &&") && glue.items.contains("&& ((clk)) === 1'b1"),
             "conflict guard must AND the on/off conditions:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §4.4/§6.22: when an explicit off_state and an on_state are
+    /// both True, or when neither holds (an anonymous error state), the switch
+    /// output is {UNDETERMINED, unspecified}. The generated assignment must
+    /// drive x in those cases rather than leaving the output FULL_ON/OFF.
+    #[test]
+    fn explicit_off_state_output_is_undetermined_on_conflict_and_gap() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {a clk} -control_port {b d} -on_state {s1 vin {a}} -off_state {s0 {b}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        // The output assignment must be guarded by a `det` expression that
+        // covers on&&off conflict and the !on&&!off gap.
+        assert!(
+            glue.items.contains("=== 1'b1 &&") && glue.items.contains("=== 1'b0 &&"),
+            "output must detect both on/off conflict and anonymous gap:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("? 1'bx :"),
+            "output must be driven to x on the error conditions:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("state UNDETERMINED"),
+            "switch state reporting must include UNDETERMINED:\n{}",
             glue.items
         );
     }
