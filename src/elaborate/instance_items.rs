@@ -7739,7 +7739,23 @@ pub(super) fn inline_instantiation_items(
                     }
                     if let ModuleItem::TaskDeclaration(td) = sub_item {
                         let mut new_td = td.as_ref().clone();
-                        new_td.name.name.name = cat2(&inst_prefix, &td.name.name.name);
+                        new_td.name.name.name = match &td.interface_port {
+                            // §25.7: `task port.name` is the task of the interface
+                            // instance bound to `port`; a call through that
+                            // interface (`ifc_inst.name(...)`) runs this body,
+                            // which still reads the module's own scope.
+                            Some(port) => {
+                                let Some(ifc) = sub_interface_map.get(&port.name) else {
+                                    return Err(format!(
+                                        "task '{}.{}': '{}' is not an interface port of \
+                                         module '{}' (IEEE 1800 §25.7)",
+                                        port.name, td.name.name.name, port.name, sub_mod_name
+                                    ));
+                                };
+                                format!("{ifc}.{}", td.name.name.name)
+                            }
+                            None => cat2(&inst_prefix, &td.name.name.name),
+                        };
                         for p in &mut new_td.ports {
                             bake_formal_type(p);
                         }
@@ -7765,6 +7781,15 @@ pub(super) fn inline_instantiation_items(
                             }
                         }
                         let key = new_td.name.name.name.clone();
+                        // §25.7: an interface's `extern` prototype only declares
+                        // the task; it never replaces the body a connected module
+                        // defines for it, whichever is inlined first.
+                        if td.prototype && elab.tasks.contains_key(&key) {
+                            continue;
+                        }
+                        if td.interface_port.is_some() {
+                            elab.deferred_task_bodies.remove(&key);
+                        }
                         match &callable_ctx {
                             Some(cctx) if callable_body_names_scopes(&td.items) => {
                                 new_td.items = cache.callable_bodies.intern(
