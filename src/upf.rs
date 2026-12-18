@@ -2887,6 +2887,7 @@ create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout V
     #[test]
     fn power_switch_ports_without_inline_nets_use_connections() {
         let upf = "
+upf_version 2.1
 set_design_top top
 create_supply_net VDD
 create_supply_net VSS
@@ -3455,6 +3456,7 @@ module tb;
 endmodule
 ";
         let upf = "
+upf_version 2.1
 set_design_top tb
 create_power_domain PD -elements {u}
 create_supply_net VDD
@@ -3499,6 +3501,7 @@ module tb;
 endmodule
 ";
         let upf = "
+upf_version 2.1
 set_design_top tb
 create_power_domain PD -elements {u_dut u_other}
 create_supply_net VDD
