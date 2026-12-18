@@ -515,7 +515,7 @@ pub fn xez_bincode_config() -> impl bincode::config::Config + Copy {
 
 /// Maximum decoded artifact/checkpoint size, independent of compressed size.
 pub const XEZIM_DECODE_LIMIT: usize = if usize::BITS >= 64 {
-    (8_u64 << 30) as usize
+    (64_u64 << 30) as usize
 } else {
     1_usize << 30
 };
