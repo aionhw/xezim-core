@@ -83,3 +83,32 @@ fn resistive_switch_beside_a_tran_keeps_its_reduction() {
     assert!(!d.is_empty(), "z has no driver");
     assert!(d.iter().all(|d| at_pull(d)), "z is not driven at pull strength: {d:?}");
 }
+
+#[test]
+fn chained_resistive_switches_preserve_strong_vs_pull_priority() {
+    // §28.8, §28.14 (Table 28-8): a second `rtran` on `b` must not collapse
+    // `b`'s strong driver and passed pull driver into `$__wres`; `b` keeps
+    // its strong driver and attenuates the pull from `a` to weak when passing
+    // across `rtran(b, c)`.
+    let m = elaborate(
+        "module top;
+           wire a, b, c;
+           assign a = 1'b1;
+           assign b = 1'b0;
+           rtran (a, b);
+           rtran (b, c);
+         endmodule",
+    );
+    let db = drivers_of(&m, "b");
+    assert!(!db.is_empty(), "b has no driver");
+    assert!(
+        db.iter().all(|d| !d.contains("$__wres")),
+        "b's distinct-strength drivers were collapsed into $__wres: {db:?}"
+    );
+    let dc = drivers_of(&m, "c");
+    assert!(!dc.is_empty(), "c has no driver");
+    assert!(
+        dc.iter().any(|d| d.contains("name: \"$__sres\"") && d.contains("value: \"00101101\"")),
+        "c should receive pull strength from b (and weak from a): {dc:?}"
+    );
+}
