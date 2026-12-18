@@ -769,7 +769,16 @@ impl<'a> Parser<'a> {
         let specifier = self.parse_optional_method_specifier();
         let lifetime = self.parse_optional_lifetime();
         // Name can be 'new', a regular identifier, or class::method
-        let name = self.parse_method_name();
+        let mut name = self.parse_method_name();
+        // §25.7: `task port.name` defines a task for the interface connected
+        // to the module's interface port `port`.
+        let interface_port = if name.scopes.is_empty() && self.at(TokenKind::Dot) {
+            self.bump();
+            let method = self.parse_identifier();
+            Some(std::mem::replace(&mut name.name, method))
+        } else {
+            None
+        };
         let mut ports = self.parse_function_ports();
         let ansi_ports = ports.len();
         self.expect(TokenKind::Semicolon);
@@ -813,6 +822,8 @@ impl<'a> Parser<'a> {
             items: items.into(),
             endlabel,
             strict_body_ports,
+            interface_port,
+            prototype: false,
             decl: Default::default(),
             span: self.span_from(start),
         }
@@ -1150,6 +1161,8 @@ impl<'a> Parser<'a> {
             items: Default::default(),
             endlabel: None,
             strict_body_ports: Vec::new(),
+            interface_port: None,
+            prototype: true,
             decl: Default::default(),
             span: self.span_from(start),
         }
