@@ -824,6 +824,7 @@ impl<'a> Parser<'a> {
             strict_body_ports,
             interface_port,
             prototype: false,
+            forkjoin: false,
             decl: Default::default(),
             span: self.span_from(start),
         }
@@ -1163,6 +1164,7 @@ impl<'a> Parser<'a> {
             strict_body_ports: Vec::new(),
             interface_port: None,
             prototype: true,
+            forkjoin: false,
             decl: Default::default(),
             span: self.span_from(start),
         }

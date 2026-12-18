@@ -7585,26 +7585,50 @@ pub(super) fn inline_instantiation_items(
                         // §25.7: an interface's `extern` prototype only declares
                         // the task; it never replaces the body a connected module
                         // defines for it, whichever is inlined first.
-                        if td.prototype && elab.tasks.contains_key(&key) {
-                            continue;
+                        if td.prototype {
+                            if td.forkjoin {
+                                elab.forkjoin_tasks.insert(key.clone());
+                            }
+                            if elab.tasks.contains_key(&key) {
+                                continue;
+                            }
                         }
-                        if td.interface_port.is_some() {
+                        // §25.7.4: each module's definition is also kept under
+                        // its own module-instance name (`u1.port.t`), which
+                        // `resolve_exported_tasks` forks over for `extern
+                        // forkjoin` or uses to report a second exporter.
+                        let own_key = td.interface_port.as_ref().map(|port| {
+                            format!("{inst_prefix}{}.{}", port.name, td.name.name.name)
+                        });
+                        if let Some(own) = &own_key {
                             elab.deferred_task_bodies.remove(&key);
+                            elab.exported_tasks
+                                .entry(key.clone())
+                                .or_default()
+                                .push(own.clone());
                         }
                         match &callable_ctx {
                             Some(cctx) if callable_body_names_scopes(&td.items) => {
                                 new_td.items = cache.callable_bodies.intern(
                                     cctx.rewrite_body_now(&td.ports, &td.items).into(),
                                 );
-                                elab.tasks.insert(key, new_td);
+                                elab.tasks.insert(key.clone(), new_td);
                             }
                             _ => {
                                 new_td.items = cache.share_callable_source(&td.items);
                                 elab.tasks.insert(key.clone(), new_td);
                                 if let Some(cctx) = &callable_ctx {
-                                    elab.deferred_task_bodies.insert(key, Rc::clone(cctx));
+                                    elab.deferred_task_bodies.insert(key.clone(), Rc::clone(cctx));
                                 }
                             }
+                        }
+                        if let Some(own) = own_key {
+                            let mut own_td = elab.tasks[&key].clone();
+                            own_td.name.name.name = own.clone();
+                            if let Some(cctx) = elab.deferred_task_bodies.get(&key).cloned() {
+                                elab.deferred_task_bodies.insert(own.clone(), cctx);
+                            }
+                            elab.tasks.insert(own, own_td);
                         }
                     }
                     if let ModuleItem::ClassDeclaration(cd) = sub_item {
