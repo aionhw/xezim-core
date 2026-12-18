@@ -2052,47 +2052,127 @@ pub fn vpi_net_drivers() -> bool {
     VPI_NET_DRIVERS.get()
 }
 
+/// The declared nets a continuous-assign target drives whole, each of which
+/// takes a VPI stage of its own: `w` gives [w], `{w, {v[1], x}}` gives [w, x].
+fn vpi_stage_nets(lhs: &Expression, elab: &ElaboratedModule, out: &mut Vec<String>) {
+    match &lhs.kind {
+        ExprKind::Concatenation(parts) => {
+            for p in parts {
+                vpi_stage_nets(p, elab, out);
+            }
+        }
+        ExprKind::Paren(inner) => vpi_stage_nets(inner, elab, out),
+        _ => out
+            .extend(whole_net_ident_name_scoped(lhs, elab).filter(|name| {
+                is_net_name(elab, name) && elab.signals.contains_key(name.as_str())
+            })),
+    }
+}
+
+/// Retarget the nets `vpi_stage_nets` lists, in the same order, to `stages`.
+fn retarget_to_vpi_stages(
+    lhs: &mut Expression,
+    elab: &ElaboratedModule,
+    stages: &mut std::slice::Iter<'_, String>,
+) {
+    match &mut lhs.kind {
+        ExprKind::Concatenation(parts) => {
+            for p in parts {
+                retarget_to_vpi_stages(p, elab, stages);
+            }
+        }
+        ExprKind::Paren(inner) => retarget_to_vpi_stages(inner, elab, stages),
+        _ => {
+            let mut net = Vec::new();
+            vpi_stage_nets(lhs, elab, &mut net);
+            if !net.is_empty()
+                && let Some(stage) = stages.next()
+            {
+                *lhs = make_ident_expr(stage);
+            }
+        }
+    }
+}
+
+fn is_concat_lvalue(lhs: &Expression) -> bool {
+    match &lhs.kind {
+        ExprKind::Concatenation(_) => true,
+        ExprKind::Paren(inner) => is_concat_lvalue(inner),
+        _ => false,
+    }
+}
+
+/// The value of a driver without its drive-strength marker.
+fn unmarked_driver(rhs: &Expression) -> Option<&Expression> {
+    match &rhs.kind {
+        ExprKind::SystemCall { name, args } if is_strength_marker(name) => args.first(),
+        _ => Some(rhs),
+    }
+}
+
+fn is_strength_marker(name: &str) -> bool {
+    matches!(name, "$__drive" | "$__weak" | "$__pull" | "$__supply")
+}
+
 /// A deposit holds until a driver's value changes. Put the driver's value in
 /// its own signal before resolution folds several contributions together. An
 /// input transition that recomputes the same contribution then has no event
 /// to propagate, even though the visible net differs from that contribution.
+/// Each net of a concatenated target is driven separately (§10.3.2), so each
+/// takes its own stage: a change of one net's value is no event on the others.
 pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
     if !vpi_net_drivers() || (elab.nets.is_empty() && elab.nettype_resolvers.is_empty()) {
         return;
     }
-    fn rhs_needs_vpi_stage(rhs: &Expression) -> bool {
-        let inner = match rhs {
-            Expression {
-                kind: ExprKind::SystemCall { name, args },
-                ..
-            } if matches!(
-                name.as_str(),
-                "$__drive" | "$__weak" | "$__pull" | "$__supply"
-            ) =>
-            {
-                args.first()
-            }
-            rhs => Some(rhs),
-        };
-        let Some(inner) = inner else {
+    // A copy of a whole signal runs only when the copied value changes. That
+    // tells a single net nothing new, but a concatenated target splits the
+    // value, and a net of it can keep its part.
+    fn rhs_needs_vpi_stage(rhs: &Expression, concat_lhs: bool) -> bool {
+        let Some(inner) = unmarked_driver(rhs) else {
             return false;
         };
-        !matches!(&inner.kind, ExprKind::Ident(h) if h.path.iter().all(|seg| seg.selects.is_empty()))
-            && !matches!(
-                &inner.kind,
-                ExprKind::Number(_) | ExprKind::AssignmentPattern(_)
-            )
-    }
-    fn ca_needs_vpi_stage(ca: &ContinuousAssignment, elab: &ElaboratedModule) -> bool {
-        let Some(f) = ca.as_full() else {
-            return false;
-        };
-        if ca.origin().is_none() || cont_assign_has_own_delay(ca) || !rhs_needs_vpi_stage(&f.rhs) {
-            return false;
+        match &inner.kind {
+            ExprKind::Ident(h) => concat_lhs || h.path.iter().any(|seg| !seg.selects.is_empty()),
+            ExprKind::Number(_) | ExprKind::AssignmentPattern(_) => false,
+            _ => true,
         }
-        whole_net_ident_name_scoped(&f.lhs, elab).is_some_and(|name| {
-            is_net_name(elab, &name) && elab.signals.contains_key(name.as_str())
-        })
+    }
+    /// The nets of `ca` that take a stage; empty when it needs none.
+    fn ca_vpi_stage_nets(ca: &ContinuousAssignment, elab: &ElaboratedModule) -> Vec<String> {
+        let mut nets = Vec::new();
+        let Some(f) = ca.as_full() else {
+            return nets;
+        };
+        let concat = is_concat_lvalue(&f.lhs);
+        // An output port connected to a concatenation is an implied
+        // continuous assignment (§23.3.3.2) without a source statement.
+        if (ca.origin().is_none() && !concat)
+            || cont_assign_has_own_delay(ca)
+            || !rhs_needs_vpi_stage(&f.rhs, concat)
+        {
+            return nets;
+        }
+        vpi_stage_nets(&f.lhs, elab, &mut nets);
+        // A stage takes the bare value, and a strength stays on the assignment
+        // from the stage to the net. A select left in the target would lose
+        // its strength, so leave such a target whole.
+        if let ExprKind::SystemCall { name, .. } = &f.rhs.kind
+            && is_strength_marker(name)
+        {
+            let mut all = 0;
+            count_concat_leaves(&f.lhs, &mut all);
+            if all != nets.len() {
+                nets.clear();
+            }
+        }
+        nets
+    }
+    fn count_concat_leaves(lhs: &Expression, n: &mut usize) {
+        match &lhs.kind {
+            ExprKind::Concatenation(parts) => parts.iter().for_each(|p| count_concat_leaves(p, n)),
+            ExprKind::Paren(inner) => count_concat_leaves(inner, n),
+            _ => *n += 1,
+        }
     }
     // Materialize only pending assignments that actually target a declared net
     // with a source origin and a RHS that needs VPI staging. Check first
@@ -2106,19 +2186,24 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
         {
             return false;
         }
-        let rhs_may_stage = rhs_needs_vpi_stage(&p.rhs_source)
-            || match &p.rhs_source.kind {
-                ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => p
-                    .ctx
-                    .port_map
-                    .get(&h.path[0].name.name)
-                    .is_some_and(rhs_needs_vpi_stage),
-                _ => false,
-            };
-        rhs_may_stage
-            && whole_net_ident_name_scoped(&p.materialize_lhs(), elab).is_some_and(|name| {
-                is_net_name(elab, &name) && elab.signals.contains_key(name.as_str())
-            })
+        let port_actual = |e: &Expression| match &e.kind {
+            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                p.ctx.port_map.get(&h.path[0].name.name)
+            }
+            _ => None,
+        };
+        // The target is a concatenation as written, or through a port
+        // connected to one.
+        let concat = is_concat_lvalue(&p.lhs_source)
+            || port_actual(&p.lhs_source).is_some_and(is_concat_lvalue);
+        let rhs_may_stage = rhs_needs_vpi_stage(&p.rhs_source, concat)
+            || port_actual(&p.rhs_source).is_some_and(|a| rhs_needs_vpi_stage(a, concat));
+        if !rhs_may_stage {
+            return false;
+        }
+        let mut nets = Vec::new();
+        vpi_stage_nets(&p.materialize_lhs(), elab, &mut nets);
+        !nets.is_empty()
     }
     if elab
         .pending_cont_assign
@@ -2137,64 +2222,67 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
             }
         }
     }
-    let staged_count = elab
+    let staged_count: usize = elab
         .continuous_assigns
         .iter()
-        .filter(|ca| ca_needs_vpi_stage(ca, elab))
-        .count();
+        .map(|ca| ca_vpi_stage_nets(ca, elab).len())
+        .sum();
     if staged_count == 0 {
         return;
     }
     let mut seq = 0usize;
     let old = std::mem::take(&mut elab.continuous_assigns);
     elab.continuous_assigns = Vec::with_capacity(old.len() + staged_count);
-    for mut ca in old {
-        let signal = ca_needs_vpi_stage(&ca, elab)
-            .then(|| whole_net_ident_name_scoped(&ca.lhs_expr(), elab))
-            .flatten()
-            .and_then(|name| elab.signals.get(name.as_str()))
-            .cloned();
-        if let Some(mut signal) = signal {
-            // Keep strength on the contribution consumed by the resolver.
-            let f = ca.make_full_mut();
-            let rhs = match &mut f.rhs {
-                Expression {
-                    kind: ExprKind::SystemCall { name, args },
-                    ..
-                } if matches!(
-                    name.as_str(),
-                    "$__drive" | "$__weak" | "$__pull" | "$__supply"
-                ) =>
-                {
-                    args.first_mut()
-                }
-                rhs => Some(rhs),
-            };
-            if let Some(rhs) = rhs {
-                let stage = loop {
-                    let candidate = format!("{}$vpidrv{seq}", signal.name);
-                    seq += 1;
-                    if !elab.signals.contains_key(candidate.as_str()) {
-                        break candidate;
-                    }
-                };
-                let value = std::mem::replace(rhs, make_ident_expr(&stage));
-                signal.name = stage.clone().into();
-                signal.direction = None;
-                // A stage carries the underlying value. Giving it the nettype
-                // again would call that type's resolution function twice.
-                signal.type_name = None;
-                elab.signals.insert(stage.clone(), signal);
-                let producer = ContinuousAssignment::with_same_metadata(
-                    make_ident_expr(&stage),
-                    value,
-                    &ca,
-                );
-                ca.set_origin(None);
-                elab.continuous_assigns.push(producer);
-            }
+    for ca in old {
+        let nets = ca_vpi_stage_nets(&ca, elab);
+        if nets.is_empty() {
+            elab.continuous_assigns.push(ca);
+            continue;
         }
-        elab.continuous_assigns.push(ca);
+        let mut stages = Vec::with_capacity(nets.len());
+        for net in &nets {
+            let mut signal = elab.signals[net.as_str()].clone();
+            let stage = loop {
+                let candidate = format!("{}$vpidrv{seq}", signal.name);
+                seq += 1;
+                if !elab.signals.contains_key(candidate.as_str()) {
+                    break candidate;
+                }
+            };
+            signal.name = stage.clone().into();
+            signal.direction = None;
+            // A stage carries the underlying value. Giving it the nettype
+            // again would call that type's resolution function twice.
+            signal.type_name = None;
+            elab.signals.insert(stage.clone(), signal);
+            stages.push(stage);
+        }
+        let mut target = ca.lhs_expr().into_owned();
+        retarget_to_vpi_stages(&mut target, elab, &mut stages.iter());
+        let rhs = ca.rhs_expr().into_owned();
+        let value = unmarked_driver(&rhs)
+            .expect("a staged driver has a value")
+            .clone();
+        elab.continuous_assigns
+            .push(ContinuousAssignment::with_same_metadata(target, value, &ca));
+        for (net, stage) in nets.iter().zip(&stages) {
+            // Keep strength on the contribution consumed by the resolver.
+            let mut contribution = rhs.clone();
+            match &mut contribution.kind {
+                ExprKind::SystemCall { name, args } if is_strength_marker(name) => {
+                    args[0] = make_ident_expr(stage);
+                }
+                _ => contribution = make_ident_expr(stage),
+            }
+            let lhs = if nets.len() == 1 && !is_concat_lvalue(&ca.lhs_expr()) {
+                ca.lhs_expr().into_owned()
+            } else {
+                make_ident_expr(net)
+            };
+            let mut driver = ContinuousAssignment::with_same_metadata(lhs, contribution, &ca);
+            driver.set_origin(None);
+            elab.continuous_assigns.push(driver);
+        }
     }
 }
 
