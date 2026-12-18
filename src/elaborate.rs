@@ -3663,6 +3663,9 @@ pub struct TranSwitch {
     pub b: Expression,
     pub ctl: Option<Expression>,
     pub active_high: bool,
+    /// §28.8, §28.14 (Table 28-8): `rtran`, `rtranif0` and `rtranif1` reduce
+    /// the strength of the value they pass.
+    pub resistive: bool,
 }
 
 impl ElaboratedModule {
