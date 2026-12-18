@@ -2365,17 +2365,38 @@ fn generate(
 
     // Each strategy subtracts its own exclusions from its selected storage.
     // IEEE 1801 §6.49/§6.50: when -elements is omitted the strategy targets
-    // the elements list that defines the referenced power domain.
+    // the elements list that defines the referenced power domain. Any
+    // explicitly named element outside the extent of that domain is excluded
+    // (§6.49: only elements in the list that are part of the domain are
+    // included; names outside the extent of the domain are excluded).
+    let within_domain_extent = |d: &Domain, e: &str| -> bool {
+        let inside = d
+            .elements
+            .iter()
+            .any(|own| e == own || hierarchical_descendant(e, own));
+        let excluded = d
+            .exclude_elements
+            .iter()
+            .any(|ex| e == ex || hierarchical_descendant(e, ex));
+        let nested_other = model.domains.iter().any(|other| {
+            other.name != d.name
+                && other
+                    .elements
+                    .iter()
+                    .any(|oe| e == oe || hierarchical_descendant(e, oe))
+        });
+        inside && !excluded && !nested_other
+    };
     let retention: Vec<_> = model.retentions.iter().map(|r| {
+        let dom = model.domains.iter().find(|d| d.name == r.domain);
         let selected: Vec<String> = if r.elements.is_empty() {
-            model
-                .domains
-                .iter()
-                .find(|d| d.name == r.domain)
-                .map(|d| d.elements.clone())
-                .unwrap_or_default()
+            dom.map(|d| d.elements.clone()).unwrap_or_default()
         } else {
-            r.elements.clone()
+            r.elements
+                .iter()
+                .filter(|e| dom.is_some_and(|d| within_domain_extent(d, e)))
+                .cloned()
+                .collect()
         };
         let includes: Vec<_> = selected.iter().map(|e| hier(e)).collect();
         let excludes: Vec<_> = r.exclude_elements.iter().map(|e| hier(e)).collect();
@@ -3660,6 +3681,48 @@ set_retention ret0 -domain PD
         assert!(
             report.contains("0 corruptible signals, retention exempt:"),
             "{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.49: a set_retention -elements entry outside the extent
+    /// of the named domain is excluded, so storage belonging to another
+    /// domain is not exempted from corruption.
+    #[test]
+    fn retention_ignores_elements_outside_the_domain_extent() {
+        let design = "
+module leaf;
+  logic r;
+endmodule
+module top;
+  leaf u1();
+  leaf u2();
+endmodule
+";
+        let upf = "
+upf_version 2.1
+set_design_top top
+create_supply_net VDD1
+create_supply_net VDD2
+create_supply_net VSS
+connect_supply_net VDD1 -ports {VDD1}
+connect_supply_net VDD2 -ports {VDD2}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD1 -elements {u1}
+create_power_domain PD2 -elements {u2}
+set_domain_supply_net PD1 -primary_power_net VDD1 -primary_ground_net VSS
+set_domain_supply_net PD2 -primary_power_net VDD2 -primary_ground_net VSS
+set_retention RET -domain PD1 -elements {u2}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("force u2.r = 'x;"),
+            "u2.r must still be corrupted by PD2, not exempt by PD1's retention:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("force u2.r = u2.r;"),
+            "u2.r must not be held by PD1's out-of-domain retention:\n{}",
+            glue.items
         );
     }
 
