@@ -834,6 +834,14 @@ pub(super) fn register_unpacked_aggregate(elab: &mut ElaboratedModule, base: &st
                         }
                     }
                     if let Some(declared) = declared_unpacked_dims(&dims, &elab.parameters) {
+                        // §7.4.2, §10.9.1: a member declared with a
+                        // descending range (`bit [7:0] dn[3:0]`) is read and
+                        // copied left bound first, as a variable is; only its
+                        // declared dims were kept, so a whole-member copy
+                        // went by ascending index and reversed it.
+                        if declared.first().is_some_and(|&(l, r)| l > r) {
+                            elab.descending_arrays.insert(mbase.clone());
+                        }
                         elab.unpacked_decl_dims.insert(mbase.clone(), declared);
                     }
                     elab.var_decl_types
