@@ -653,7 +653,7 @@ pub(super) fn prepare_root_module_items<'a>(
             ModuleItem::FunctionDeclaration(fd) => {
                 local_names.insert(fd.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(td) => {
+            ModuleItem::TaskDeclaration(td) if td.interface_port.is_none() => {
                 local_names.insert(td.name.name.name.clone());
             }
             ModuleItem::AlwaysConstruct(ac) => {
@@ -957,7 +957,7 @@ pub(super) fn prepare_module_items(
             ModuleItem::FunctionDeclaration(fd) => {
                 local_names.insert(fd.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(td) => {
+            ModuleItem::TaskDeclaration(td) if td.interface_port.is_none() => {
                 local_names.insert(td.name.name.name.clone());
             }
             // §23.6: a named block of a process is a scope of this module:

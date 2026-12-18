@@ -150,7 +150,7 @@ pub(super) fn collect_design_declared_names(
                 ModuleItem::FunctionDeclaration(fd) => {
                     out.insert(fd.name.name.name.clone());
                 }
-                ModuleItem::TaskDeclaration(td) => {
+                ModuleItem::TaskDeclaration(td) if td.interface_port.is_none() => {
                     out.insert(td.name.name.name.clone());
                 }
                 ModuleItem::DPIImport(di) => {
