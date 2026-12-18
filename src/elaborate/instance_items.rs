@@ -1303,7 +1303,7 @@ pub(super) fn inline_instantiation_items(
                             prefix,
                             &elab.typedef_types,
                         );
-                        let resolved = resolve_typedef_chain(&scoped, &elab.typedef_types).clone();
+                        let resolved = resolve_typedef_chain_packed(&scoped, &elab.typedef_types);
                         let (shape, dims) = type_param_shape(&dt, resolved, scoped_eval_params);
                         let width = resolve_type_width(
                             &shape,
