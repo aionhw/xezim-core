@@ -811,12 +811,16 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 {
                     let w = (w.max(1)) as u32;
                     let v = eval_const_expr_val_with_ctx(&args[1], params, Some(w), types);
-                    let mut out = if v.is_real {
+                    let out = if v.is_real {
                         Value::from_real_wrapped(v.to_f64(), w)
                     } else {
                         v.resize_for_assign(w)
                     };
-                    out.is_signed = false;
+                    // §6.24.1 / §11.7: a constant-sized cast `N'(v)` keeps the
+                    // OPERAND's signedness (a sized constant like `-4'sd1` stays
+                    // signed, so `N'(-4'sd1) < 0` is true), unlike a typed cast
+                    // whose signing comes from the target type. `resize_for_assign`
+                    // already preserves it on widen; do not clear it here.
                     return out;
                 }
                 // §6.24.1 TYPE cast to an integral typedef: the value takes the

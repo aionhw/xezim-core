@@ -3052,19 +3052,31 @@ impl Value {
                     false,
                 );
             }
-            // Widen: sign-extend only for a signed source whose MSB is
-            // a KNOWN 1 (an X/Z MSB does not replicate here — that is
-            // `resize_for_assign`'s job).
+            // Widen. §11.8.2/§11.8.4: a signed operand extended to a wider
+            // context sign-extends its MOST SIGNIFICANT BIT, and when that
+            // bit is X or Z the extension fills with the same X/Z rather than
+            // a known zero. A KNOWN 1 MSB sign-fills with 1s; an X MSB with X
+            // (xz ext set), a Z MSB with Z (both val and xz ext bits set).
             let mut v = val_bits;
-            if self.is_signed
-                && self.width > 0
-                && self.width <= 64
-                && (xz_bits >> (self.width - 1)) & 1 == 0
-                && (val_bits >> (self.width - 1)) & 1 == 1
-            {
-                v |= mask & !Self::mask(self.width);
+            let mut xz = xz_bits;
+            if self.is_signed && self.width > 0 && self.width <= 64 {
+                let msb = self.width as usize - 1;
+                let msb_val = (val_bits >> msb) & 1;
+                let msb_xz = (xz_bits >> msb) & 1;
+                let ext = mask & !Self::mask(self.width);
+                if msb_xz == 0 && msb_val == 1 {
+                    // Known 1: sign-fill with 1s.
+                    v |= ext;
+                } else if msb_xz == 1 {
+                    // X or Z sign bit: replicate the four-state MSB.
+                    if msb_val == 1 {
+                        // Z: both bits set in the extension.
+                        v |= ext;
+                    }
+                    xz |= ext;
+                }
             }
-            return Self::inline_with_flags(v, xz_bits, target, self.is_signed, false, false);
+            return Self::inline_with_flags(v, xz, target, self.is_signed, false, false);
         }
         self.resize_slow(target)
     }
@@ -3109,32 +3121,38 @@ impl Value {
                 );
             }
             let mut v = val_bits;
-            if self.is_signed
-                && self.width > 0
-                && self.width <= 64
-                && (xz_bits >> (self.width - 1)) & 1 == 0
-                && (val_bits >> (self.width - 1)) & 1 == 1
-            {
-                v |= mask & !Self::mask(self.width);
+            let mut xz = xz_bits;
+            if self.is_signed && self.width > 0 && self.width <= 64 {
+                let msb = self.width as usize - 1;
+                let msb_val = (val_bits >> msb) & 1;
+                let msb_xz = (xz_bits >> msb) & 1;
+                let ext = mask & !Self::mask(self.width);
+                if msb_xz == 0 && msb_val == 1 {
+                    v |= ext;
+                } else if msb_xz == 1 {
+                    if msb_val == 1 {
+                        v |= ext;
+                    }
+                    xz |= ext;
+                }
             }
-            return Self::inline_with_flags(v, xz_bits, target, self.is_signed, false, false);
+            return Self::inline_with_flags(v, xz, target, self.is_signed, false, false);
         }
         let mut result = if self.is_signed {
             let sign = self.get_bit(self.width.saturating_sub(1) as usize);
-            let fill = if sign == LogicBit::One {
-                LogicBit::One
-            } else {
-                LogicBit::Zero
-            };
             if target <= 64 {
-                let fill_val = if fill == LogicBit::One {
-                    Self::mask(target)
-                } else {
-                    0
+                let mask = Self::mask(target);
+                let ext = mask & !Self::mask(self.width);
+                let (fill_val, fill_xz) = match sign {
+                    LogicBit::One => (mask, 0),
+                    LogicBit::Zero => (0, 0),
+                    // §11.8.2/§11.8.4: an X or Z sign bit extends as X/Z.
+                    LogicBit::X => (0, ext),
+                    LogicBit::Z => (ext, ext),
                 };
-                Self::inline_with_flags(fill_val, 0, target, self.is_signed, false, false)
+                Self::inline_with_flags(fill_val, fill_xz, target, self.is_signed, false, false)
             } else {
-                Self::new_wide_filled(target, fill, self.is_signed)
+                Self::new_wide_filled(target, sign, self.is_signed)
             }
         } else {
             Value::zero(target)
@@ -3554,7 +3572,14 @@ impl Value {
             return Value::from_f64(self.to_f64() + other.to_f64());
         }
         if self.has_xz() || other.has_xz() {
-            return Value::new(self.width.max(other.width));
+            // §11.8.1 (§11.8.4): an X/Z operand makes the arithmetic result
+            // X; it keeps the both-signed signedness (like the clean-value
+            // path below and unlike a bare `Value::new`, which is unsigned),
+            // so a later width extension X-extends instead of zero-extending.
+            let result_signed = self.is_signed && other.is_signed;
+            let mut v = Value::new(self.width.max(other.width));
+            v.is_signed = result_signed;
+            return v;
         }
         let w = self.width.max(other.width);
         let result_signed = self.is_signed && other.is_signed;
@@ -3584,7 +3609,10 @@ impl Value {
             return Value::from_f64(self.to_f64() - other.to_f64());
         }
         if self.has_xz() || other.has_xz() {
-            return Value::new(self.width.max(other.width));
+            let result_signed = self.is_signed && other.is_signed;
+            let mut v = Value::new(self.width.max(other.width));
+            v.is_signed = result_signed;
+            return v;
         }
         let w = self.width.max(other.width);
         let result_signed = self.is_signed && other.is_signed;
@@ -3614,7 +3642,10 @@ impl Value {
             return Value::from_f64(self.to_f64() * other.to_f64());
         }
         if self.has_xz() || other.has_xz() {
-            return Value::new(self.width.max(other.width));
+            let result_signed = self.is_signed && other.is_signed;
+            let mut v = Value::new(self.width.max(other.width));
+            v.is_signed = result_signed;
+            return v;
         }
         let w = self.width.max(other.width);
         let result_signed = self.is_signed && other.is_signed;
