@@ -5017,6 +5017,49 @@ fn bind_directive_matches(
             .eq(b.instantiation.instances.iter().map(|i| &i.name.name))
 }
 
+/// Deduplicate only after lexical instance lookup falls through to a type.
+/// This uses the same directive identity as the per-target deduplication,
+/// with the target type added to keep different host lists separate.
+struct TypeBind<'a>(&'a ast::decl::BindDirective);
+
+impl PartialEq for TypeBind<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.target_module.name == other.0.target_module.name
+            && bind_directive_matches(self.0, other.0)
+    }
+}
+
+impl Eq for TypeBind<'_> {}
+
+impl std::hash::Hash for TypeBind<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let b = self.0;
+        b.target_module.name.hash(state);
+        b.span.start.hash(state);
+        b.span.end.hash(state);
+        b.gen_scope.hash(state);
+        b.instantiation.module_name.name.hash(state);
+        for inst in &b.instantiation.instances {
+            inst.name.name.hash(state);
+        }
+    }
+}
+
+fn unvisited_bind_hosts<'a, 'h, T>(
+    seen: &mut crate::hasher::HashMap<TypeBind<'a>, usize>,
+    bind: &'a ast::decl::BindDirective,
+    hosts: &'h [T],
+    start: usize,
+) -> &'h [T] {
+    // Each visit requests a suffix of this round's host list. An old site
+    // can visit the new hosts before a new site requests the whole list.
+    // Keep the first directive seen at each target and visit only the gap.
+    let visited_from = seen.entry(TypeBind(bind)).or_insert(hosts.len());
+    let end = *visited_from;
+    *visited_from = end.min(start);
+    &hosts[*visited_from..end]
+}
+
 fn collect_bind_ancestors<'a>(scope: &'a str) -> Vec<&'a str> {
     let mut ancestors = vec![scope];
     let mut ancestor = scope;
@@ -5166,8 +5209,12 @@ impl<'a> IncrementalBindResolver<'a> {
             return Ok(Vec::new());
         }
 
-        let mut additions: Vec<(String, bool, usize)> = Vec::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut by_target: crate::hasher::HashMap<String, Vec<ast::decl::BindDirective>> =
+            crate::hasher::HashMap::default();
+        let mut type_candidates = 0;
         {
+            let mut seen_types = crate::hasher::HashMap::default();
             let mut constants = BindConstants {
                 parameters: &elab.parameters,
                 top: &elab.name,
@@ -5182,14 +5229,13 @@ impl<'a> IncrementalBindResolver<'a> {
             let mod_site_count = elab.bind_sites.len();
             let unit_count = self.unit_binds.len();
             for idx in 0..(mod_site_count + unit_count) {
-                let (scope, b, unit_scope, site_id, local_idx, is_new) = if idx < mod_site_count {
+                let (scope, b, unit_scope, site_id, is_new) = if idx < mod_site_count {
                     let (ref sc, ref bd) = elab.bind_sites[idx];
                     (
                         sc.as_str(),
                         bd,
                         false,
                         unit_count + idx,
-                        idx,
                         idx >= self.scanned_bind_sites,
                     )
                 } else {
@@ -5198,7 +5244,6 @@ impl<'a> IncrementalBindResolver<'a> {
                         "",
                         &self.unit_binds[u_idx],
                         true,
-                        u_idx,
                         u_idx,
                         !self.scanned_unit_binds,
                     )
@@ -5230,7 +5275,9 @@ impl<'a> IncrementalBindResolver<'a> {
                         } else {
                             all_hosts.len()
                         };
-                        targets.extend(all_hosts[start..].iter().map(|p| p.to_string()));
+                        let hosts = unvisited_bind_hosts(&mut seen_types, b, all_hosts, start);
+                        type_candidates += hosts.len();
+                        targets.extend(hosts.iter().map(|p| p.to_string()));
                     }
                 } else {
                     let mut total_paths = 0usize;
@@ -5261,7 +5308,15 @@ impl<'a> IncrementalBindResolver<'a> {
                 targets.sort();
                 targets.dedup();
                 for target in targets {
-                    additions.push((target, unit_scope, local_idx));
+                    let bound = elab.resolved_binds.entry(target.clone()).or_default();
+                    if !bound.iter().any(|prev| bind_directive_matches(prev, b)) {
+                        bound.push(b.clone());
+                        let entry = by_target.entry(target.clone()).or_insert_with(|| {
+                            order.push(target);
+                            Vec::new()
+                        });
+                        entry.push(b.clone());
+                    }
                 }
             }
         }
@@ -5269,25 +5324,10 @@ impl<'a> IncrementalBindResolver<'a> {
         self.scanned_bind_sites = elab.bind_sites.len();
         self.scanned_unit_binds = true;
 
-        let mut order: Vec<String> = Vec::new();
-        let mut by_target: crate::hasher::HashMap<String, Vec<ast::decl::BindDirective>> =
-            crate::hasher::HashMap::default();
-        for (target, unit_scope, local_idx) in additions {
-            let b = if unit_scope {
-                &self.unit_binds[local_idx]
-            } else {
-                &elab.bind_sites[local_idx].1
-            };
-            let bound = elab.resolved_binds.entry(target.clone()).or_default();
-            if !bound.iter().any(|prev| bind_directive_matches(prev, b)) {
-                bound.push(b.clone());
-                let entry = by_target.entry(target.clone()).or_insert_with(|| {
-                    order.push(target);
-                    Vec::new()
-                });
-                entry.push(b.clone());
-            }
-        }
+        oom_trace::note(
+            "bind.target_resolution",
+            &[("recheck", 0), ("type_candidates", type_candidates)],
+        );
 
         if order.is_empty() {
             let mut unresolved = Vec::new();
@@ -5339,14 +5379,12 @@ fn resolve_instance_binds(
     unit_binds: &[ast::decl::BindDirective],
     unit_params: &crate::hasher::HashMap<String, Value>,
 ) -> Result<bool, String> {
-    let mut sites: Vec<_> = elab
+    let sites = elab
         .bind_sites
         .iter()
-        .cloned()
-        .map(|(scope, b)| (scope, b, false))
-        .collect();
-    sites.extend(unit_binds.iter().cloned().map(|b| (String::new(), b, true)));
-    if sites.is_empty() {
+        .map(|(scope, b)| (scope.as_str(), b, false))
+        .chain(unit_binds.iter().map(|b| ("", b, true)));
+    if elab.bind_sites.is_empty() && unit_binds.is_empty() {
         return Ok(false);
     }
     // A target names an instance by path or a module by name: index both
@@ -5374,8 +5412,10 @@ fn resolve_instance_binds(
     };
     let mut changed = false;
     let mut unresolved = Vec::new();
+    let mut seen_types = crate::hasher::HashMap::default();
+    let mut type_candidates = 0;
     for (scope, b, unit_scope) in sites {
-        let ancestors = collect_bind_ancestors(&scope);
+        let ancestors = collect_bind_ancestors(scope);
         let mut targets = Vec::new();
         if b.target_path.is_empty() {
             // §23.11: a single identifier can name an instance as well as a
@@ -5385,14 +5425,10 @@ fn resolve_instance_binds(
                 find_lexical_bind_target(&ancestors, &b.target_module.name, &host_paths)
             {
                 targets.push(instance);
-            } else {
-                targets.extend(
-                    hosts_of
-                        .get(b.target_module.name.as_str())
-                        .into_iter()
-                        .flatten()
-                        .map(|p| p.to_string()),
-                );
+            } else if let Some(all_hosts) = hosts_of.get(b.target_module.name.as_str()) {
+                let hosts = unvisited_bind_hosts(&mut seen_types, b, all_hosts, 0);
+                type_candidates += hosts.len();
+                targets.extend(hosts.iter().map(|p| p.to_string()));
             }
         } else {
             for path in std::iter::once(&b.target_path).chain(b.extra_paths.iter()) {
@@ -5423,12 +5459,16 @@ fn resolve_instance_binds(
         targets.dedup();
         for target in targets {
             let bound = elab.resolved_binds.entry(target).or_default();
-            if !bound.iter().any(|previous| bind_directive_matches(previous, &b)) {
+            if !bound.iter().any(|previous| bind_directive_matches(previous, b)) {
                 bound.push(b.clone());
                 changed = true;
             }
         }
     }
+    oom_trace::note(
+        "bind.target_resolution",
+        &[("recheck", 1), ("type_candidates", type_candidates)],
+    );
     if !changed {
         unresolved.sort();
         unresolved.dedup();
