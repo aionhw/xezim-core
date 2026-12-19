@@ -511,7 +511,8 @@ fn trace_undeclared(
             && full.ends_with(name)
             && full.as_bytes()[full.len() - name.len() - 1] == b'.'
     };
-    let owner_kind = match definitions.get(owner) {
+    let owner_def = definitions.get(owner);
+    let owner_kind = match owner_def {
         Some(Definition::Module(_)) => 1,
         Some(Definition::Interface(_)) => 2,
         Some(Definition::Program(_)) => 3,
@@ -520,6 +521,36 @@ fn trace_undeclared(
         Some(_) => 6,
         None => 0,
     };
+    let mut package_declarators = 0;
+    let mut package_array_rank = 0;
+    let mut package_model_array_rank = 0;
+    let mut package_model_signal = false;
+    if let Some(Definition::Package(package)) = owner_def {
+        let bare = match name.split_once("::") {
+            Some((package, name)) if package == owner => Some(name),
+            Some(_) => None,
+            None => Some(name),
+        };
+        if let Some(bare) = bare {
+            for item in &package.items {
+                if let crate::ast::decl::PackageItem::Data(data) = item {
+                    for decl in data.declarators.iter().filter(|decl| decl.name.name == bare) {
+                        package_declarators += 1;
+                        package_array_rank = package_array_rank.max(decl.dimensions.len());
+                    }
+                }
+            }
+            let qualified = format!("{owner}::{bare}");
+            package_model_signal = elab.signals.contains_key(qualified.as_str());
+            package_model_array_rank = if let Some((dims, _)) = elab.arrays_nd.get(&qualified) {
+                dims.len()
+            } else if elab.arrays_2d.contains_key(&qualified) {
+                2
+            } else {
+                usize::from(elab.arrays.contains_key(&qualified))
+            };
+        }
+    }
     let class_entry = elab.classes.get(class);
     let mut base_depth = 0;
     let mut base_missing = 0;
@@ -546,6 +577,10 @@ fn trace_undeclared(
     let counts = [
         ("site", site),
         ("owner_kind", owner_kind),
+        ("package_declarators", package_declarators),
+        ("package_array_rank", package_array_rank),
+        ("package_model_array_rank", package_model_array_rank),
+        ("package_model_signal", usize::from(package_model_signal)),
         ("in_class", usize::from(!class.is_empty())),
         ("class_elaborated", usize::from(class_entry.is_some())),
         (
