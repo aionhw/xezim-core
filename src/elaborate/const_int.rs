@@ -868,25 +868,40 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                 None
                             }
                         }
-                        // LRM §11.4.3 power. A negative exponent is 1 divided by the
-                        // base raised to the absolute exponent, truncated toward zero
-                        // (so `1 ** -3` folds to 1, `2 ** -3` to 0); a zero base with a
-                        // negative exponent is division by zero and cannot be a static
-                        // bound. Previously every negative exponent fell off to `None`
-                        // and the packed/generate range bound wrongly read 0 (issue
-                        // #2026 #10).
+                        // LRM §11.4.3 power. The result is truncated to the BASE
+                        // operand's self-determined width and takes the base's
+                        // signedness (§11.8.1, Table 11-21): `4'sd3 ** 3` is -5, not
+                        // 2**3=8's 27, so a signed 4-bit base wraps (`3**2` = -7, `2**4`
+                        // = 0) exactly as `Value::power` and the reference's runtime
+                        // do. A negative exponent is 1 divided by the absolute power
+                        // (`1 ** -3` = 1, `2 ** -3` = 0; `0 ** -n` is division by zero).
+                        // The eager i64 operands have lost the base width, and the
+                        // value evaluator must run the exponent at full width to detect
+                        // a sign bit, so delegate the whole power to `Value::power`;
+                        // only a clean (x/z-free, non-real) result is a static bound.
+                        // The packed-dimension size then takes the bound's magnitude
+                        // (`(hi - lo).abs() + 1`) like the reference (issue #2026 #10).
                         BinaryOp::Power => {
-                            if r < 0 {
-                                let e = u32::try_from(r.unsigned_abs()).ok()?;
-                                let den = l.checked_pow(e)?;
-                                if den == 0 {
+                            let p = params?;
+                            let lv = eval_const_expr_val_inner(
+                                left,
+                                p,
+                                &mut const_context::Types::default(),
+                            );
+                            let rv = eval_const_expr_val_inner(
+                                right,
+                                p,
+                                &mut const_context::Types::default(),
+                            );
+                            if lv.is_real || rv.is_real || lv.has_xz() || rv.has_xz() {
+                                None
+                            } else {
+                                let res = lv.power(&rv);
+                                if res.is_real || res.has_xz() {
                                     None
                                 } else {
-                                    Some(1 / den)
+                                    res.to_i64()
                                 }
-                            } else {
-                                let e = u32::try_from(r).ok()?;
-                                l.checked_pow(e)
                             }
                         }
                         BinaryOp::ShiftLeft | BinaryOp::ArithShiftLeft => {
