@@ -827,6 +827,26 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     let r = const_eval_i64_with_params_env(right, params)?;
                     Some(if r != 0 { 1 } else { 0 })
                 }
+                // LRM §11.4.6 wildcard equality `==?` / inequality `!=?`: the
+                // right operand's x/z are don't-cares, and a left x at a non-masked
+                // position makes the result x. Handled before the `_` block because
+                // an x-bearing operand (`4'b1010 ==? 4'b10xx`) does not fold to i64
+                // and would otherwise defeat the eager `?`. Fold the whole
+                // expression through the full value evaluator; an x/z or real result
+                // is not a static bound.
+                BinaryOp::WildcardEq | BinaryOp::WildcardNeq => {
+                    let p = params?;
+                    let v = eval_const_expr_val_inner(
+                        expr,
+                        p,
+                        &mut const_context::Types::default(),
+                    );
+                    if v.is_real || v.has_xz() {
+                        None
+                    } else {
+                        v.to_i64()
+                    }
+                }
                 _ => {
                     let l = const_eval_i64_with_params_env(left, params)?;
                     let r = const_eval_i64_with_params_env(right, params)?;
@@ -848,13 +868,26 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                 None
                             }
                         }
-                        // LRM §11.4.3 power.
+                        // LRM §11.4.3 power. A negative exponent is 1 divided by the
+                        // base raised to the absolute exponent, truncated toward zero
+                        // (so `1 ** -3` folds to 1, `2 ** -3` to 0); a zero base with a
+                        // negative exponent is division by zero and cannot be a static
+                        // bound. Previously every negative exponent fell off to `None`
+                        // and the packed/generate range bound wrongly read 0 (issue
+                        // #2026 #10).
                         BinaryOp::Power => {
                             if r < 0 {
-                                return None;
+                                let e = u32::try_from(r.unsigned_abs()).ok()?;
+                                let den = l.checked_pow(e)?;
+                                if den == 0 {
+                                    None
+                                } else {
+                                    Some(1 / den)
+                                }
+                            } else {
+                                let e = u32::try_from(r).ok()?;
+                                l.checked_pow(e)
                             }
-                            let e = u32::try_from(r).ok()?;
-                            l.checked_pow(e)
                         }
                         BinaryOp::ShiftLeft | BinaryOp::ArithShiftLeft => {
                             // Overshifting a 64-bit const past its width leaves
@@ -889,6 +922,14 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         // LRM §11.4.4 equality / §11.4.5 case equality.
                         BinaryOp::Eq | BinaryOp::CaseEq => Some(if l == r { 1 } else { 0 }),
                         BinaryOp::Neq | BinaryOp::CaseNeq => Some(if l != r { 1 } else { 0 }),
+                        // LRM §11.4.6 logical implication `->` (`!l || r`) and
+                        // equivalence `<->` (`l == r` as truth values).
+                        BinaryOp::LogImplies => {
+                            Some(if l == 0 { 1 } else if r == 0 { 0 } else { 1 })
+                        }
+                        BinaryOp::LogEquiv => {
+                            Some(if (l != 0) == (r != 0) { 1 } else { 0 })
+                        }
                         // LRM §11.4.6 relational.
                         BinaryOp::Lt => Some(if l < r { 1 } else { 0 }),
                         BinaryOp::Leq => Some(if l <= r { 1 } else { 0 }),

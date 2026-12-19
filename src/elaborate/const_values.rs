@@ -1390,12 +1390,13 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             ) {
                 return elem;
             }
-            let i = idx as usize;
-            if (i as u32) < base_val.width {
-                base_val.range_select(i, i)
-            } else {
-                Value::zero(1)
-            }
+            // §11.5.1: a bit-select with an address outside the vector bounds
+            // reads as x for a 4-state base (the OOB bits of a 2-state base are
+            // coerced to 0 downstream by `to_two_state`), and the single in-
+            // range bit selects as usual. `bit_select` returns `Value::new(1)`
+            // (the X sentinel) on overrun for a non-fill value, matching the
+            // RangeSelect arm's `range_select_signed` behaviour (issue #2028 #2).
+            base_val.bit_select(idx as usize)
         }
         // §11.5.1 part-select in CONSTANT context: `P[11:4]`, `P[7-:8]`,
         // `P[4+:8]` on a parameter. There was no arm, so every range form
