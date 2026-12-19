@@ -1732,7 +1732,7 @@ impl<'a> Parser<'a> {
         let clocked = |body: &mut Option<Expression>| {
             if let Some(b) = body.take() {
                 let span = b.span;
-                *body = Some(if events.is_empty() || matches!(b.kind, ExprKind::SvaClocked { .. }) {
+                *body = Some(if events.is_empty() || matches!(b.kind, ExprKind::SvaClocked(_)) {
                     b
                 } else {
                     Expression::new(

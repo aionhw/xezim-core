@@ -452,7 +452,7 @@ fn lsdd_eval(e: &Expression, env: &HashMap<String, Value>) -> Option<i64> {
     for_each_sub_expr(e, &mut |x| {
         sized |= matches!(&x.kind, ExprKind::SystemCall(sc)
             if sc.name == "$signed" || sc.name == "$unsigned" || lsdd_is_decl_query(sc.name.as_str()));
-        call |= matches!(x.kind, ExprKind::Call { .. });
+        call |= matches!(x.kind, ExprKind::Call(_));
     });
     // The plain reading must resolve too: the sized evaluator reads what it
     // does not model as a known 0. With a constant function call in it, a

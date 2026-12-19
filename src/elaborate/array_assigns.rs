@@ -113,8 +113,8 @@ pub fn slice_array_assign_parts(
     decl_dims: Option<&crate::shared_names::SharedSliceMap<(i64, i64)>>,
     params: &HashMap<String, Value>,
 ) -> Option<Vec<ContinuousAssignment>> {
-    if !matches!(lhs.kind, ExprKind::RangeSelect { .. })
-        && !matches!(rhs.kind, ExprKind::RangeSelect { .. })
+    if !matches!(lhs.kind, ExprKind::RangeSelect(_))
+        && !matches!(rhs.kind, ExprKind::RangeSelect(_))
     {
         return None;
     }
@@ -660,8 +660,8 @@ impl ElaboratedModule {
             }
         }
         // Case 2: constant 1-D slice `assign dst[a:b] = src[c:d];` (or whole 1-D side).
-        if matches!(lhs.kind, ExprKind::RangeSelect { .. })
-            || matches!(rhs.kind, ExprKind::RangeSelect { .. })
+        if matches!(lhs.kind, ExprKind::RangeSelect(_))
+            || matches!(rhs.kind, ExprKind::RangeSelect(_))
         {
             let side_const_len = |e: &Expression| -> Option<(String, usize)> {
                 match &e.kind {

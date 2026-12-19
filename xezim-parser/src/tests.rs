@@ -1121,7 +1121,7 @@ fn randomize_with_bare_constraint_block() {
         panic!("{:?}", class_method_expr(&result))
     };
     assert!(
-        matches!(&bx_randomize_with.call.kind, ExprKind::MemberAccess { .. }),
+        matches!(&bx_randomize_with.call.kind, ExprKind::MemberAccess(_)),
         "{:?}",
         bx_randomize_with.call
     );

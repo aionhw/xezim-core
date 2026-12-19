@@ -301,8 +301,8 @@ fn is_lvalue_expr(e: &crate::ast::expr::Expression) -> bool {
         &e.kind,
         ExprKind::Ident(_)
             | ExprKind::Index { .. }
-            | ExprKind::RangeSelect { .. }
-            | ExprKind::MemberAccess { .. }
+            | ExprKind::RangeSelect(_)
+            | ExprKind::MemberAccess(_)
             | ExprKind::Concatenation(_)
     )
 }

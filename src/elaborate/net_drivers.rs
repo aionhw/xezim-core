@@ -1098,7 +1098,7 @@ pub fn continuous_assign_delay_select(
     };
     let vector = match &lhs.kind {
         ExprKind::Index { .. } => false,
-        ExprKind::RangeSelect { .. } => true,
+        ExprKind::RangeSelect(_) => true,
         _ => hi > lo || elab.vector_nets.contains(&n),
     };
     Some((lo, hi - lo + 1, vector))
@@ -1132,7 +1132,7 @@ fn widen_overlapping_select_drivers(elab: &mut ElaboratedModule, include: impl F
         ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
             !elab.packed_struct_fields.is_empty() && packed_member_net_span(lhs, elab).is_some()
         }
-        ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+        ExprKind::Ident(_) | ExprKind::MemberAccess(_) => {
             packed_member_net_span(lhs, elab).is_some()
                 || !matches!(&lhs.kind, ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()))
         }
@@ -1175,7 +1175,7 @@ fn widen_overlapping_select_drivers(elab: &mut ElaboratedModule, include: impl F
             continue;
         };
         let is_select = match &f.lhs.kind {
-            ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+            ExprKind::Ident(_) | ExprKind::MemberAccess(_) => {
                 !elab.packed_struct_fields.is_empty()
                     && packed_member_net_span(&f.lhs, elab).is_some()
                     || !matches!(&f.lhs.kind, ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()))
@@ -1211,7 +1211,7 @@ fn widen_overlapping_select_drivers(elab: &mut ElaboratedModule, include: impl F
             let is_select = match ca {
                 ContinuousAssignment::PlainLink { .. } => false,
                 ContinuousAssignment::Full(f) => match &f.lhs.kind {
-                    ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+                    ExprKind::Ident(_) | ExprKind::MemberAccess(_) => {
                         packed_member_net_span(&f.lhs, elab).is_some()
                     }
                     _ => true,
@@ -2985,16 +2985,16 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
             };
             let passed = |v: &Expression| {
                 let (inner, code) = match &v.kind {
-                    ExprKind::SystemCall { name, args }
+                    ExprKind::SystemCall(sc)
                         if matches!(
-                            name.as_str(),
+                            sc.name.as_str(),
                             "$__supply" | "$__drive" | "$__pull" | "$__weak"
-                        ) && args.len() >= 2 =>
+                        ) && sc.args.len() >= 2 =>
                     {
-                        let raw_code = const_eval_i64_with_params(&args[1], None)
+                        let raw_code = const_eval_i64_with_params(&sc.args[1], None)
                             .map(|c| c as u8)
                             .unwrap_or(6 * 8 + 6);
-                        (args[0].clone(), raw_code)
+                        (sc.args[0].clone(), raw_code)
                     }
                     _ => (v.clone(), 6 * 8 + 6),
                 };

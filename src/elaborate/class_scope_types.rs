@@ -259,7 +259,7 @@ fn bind_type_param(
         Some(e) => e,
         None => args
             .iter()
-            .filter(|a| !matches!(a.kind, ExprKind::NamedArg { .. }))
+            .filter(|a| !matches!(a.kind, ExprKind::NamedArg(_)))
             .nth(position),
     };
     if let Some(e) = explicit {

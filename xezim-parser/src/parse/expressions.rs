@@ -1099,8 +1099,8 @@ impl<'a> Parser<'a> {
                         | ExprKind::Binary { .. }
                         | ExprKind::Unary { .. }
                         | ExprKind::Conditional { .. }
-                        | ExprKind::SystemCall { .. }
-                        | ExprKind::Call { .. }
+                        | ExprKind::SystemCall(_)
+                        | ExprKind::Call(_)
                 ) {
                     lhs = Expression::new(
                         ExprKind::SystemCall(Box::new(SystemCallData {
@@ -1153,7 +1153,7 @@ impl<'a> Parser<'a> {
             // in the primary; the scoped name only exists here, as a member
             // access chain.
             if self.at(TokenKind::ApostropheLBrace)
-                && ((matches!(lhs.kind, ExprKind::MemberAccess { .. })
+                && ((matches!(lhs.kind, ExprKind::MemberAccess(_))
                     && Self::scoped_name_expr(&lhs))
                     || Self::is_type_op_expr(&lhs))
             {
@@ -2161,7 +2161,7 @@ impl<'a> Parser<'a> {
                                     | ExprKind::Binary { .. }
                                     | ExprKind::Conditional { .. }
                                     | ExprKind::Concatenation(_)
-                                    | ExprKind::Replication { .. }
+                                    | ExprKind::Replication(_)
                             )
                         {
                             self.diagnostics.push(crate::diagnostics::Diagnostic::error(
@@ -2581,7 +2581,7 @@ impl<'a> Parser<'a> {
             matches!(
                 items.first(),
                 Some(AssignmentPatternItem::Ordered(e))
-                    if matches!(e.kind, ExprKind::Replication { .. })
+                    if matches!(e.kind, ExprKind::Replication(_))
             )
         };
         loop {
@@ -2710,7 +2710,7 @@ impl<'a> Parser<'a> {
                             "cannot mix positional and keyed items in an assignment pattern",
                         );
                     }
-                    let item_expr = if matches!(count_expr.kind, ExprKind::Replication { .. }) {
+                    let item_expr = if matches!(count_expr.kind, ExprKind::Replication(_)) {
                         Expression::new(
                             ExprKind::Paren(Box::new(count_expr)),
                             self.span_from(start),
@@ -3372,7 +3372,7 @@ impl<'a> Parser<'a> {
         let mut count = self.parse_prefix();
         while matches!(
             count.kind,
-            ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
+            ExprKind::Ident(_) | ExprKind::MemberAccess(_)
         ) && self.at(TokenKind::DoubleColon)
             && matches!(
                 self.peek_kind(),

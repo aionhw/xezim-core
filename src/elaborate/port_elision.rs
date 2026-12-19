@@ -631,12 +631,12 @@ pub(super) fn actual_is_risky_packed_select(
     while let ExprKind::Paren(inner) = &bare.kind {
         bare = inner;
     }
-    if matches!(&bare.kind, ExprKind::MemberAccess { .. }) {
+    if matches!(&bare.kind, ExprKind::MemberAccess(_)) {
         return false;
     }
     let select_shaped = matches!(
         &bare.kind,
-        ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+        ExprKind::Index { .. } | ExprKind::RangeSelect(_)
     ) || matches!(
         &bare.kind,
         ExprKind::Ident(h) if h.path.last().is_some_and(|s| !s.selects.is_empty())

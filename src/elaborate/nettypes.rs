@@ -970,7 +970,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
             }
             return Some(name);
         }
-        if !matches!(e.kind, ExprKind::MemberAccess { .. } | ExprKind::Ident(_)) {
+        if !matches!(e.kind, ExprKind::MemberAccess(_) | ExprKind::Ident(_)) {
             return None;
         }
         let prefix = scope.trim_end_matches('.');

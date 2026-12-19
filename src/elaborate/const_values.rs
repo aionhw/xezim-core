@@ -524,7 +524,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             let w: u32 = match &inner.kind {
                 // §7.4.5/§20.6.2: an element or slice of a declared variable
                 // — see the matching arm in `const_eval_i64_with_params`.
-                ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+                ExprKind::Index { .. } | ExprKind::RangeSelect(_)
                     if decl_select_bits(inner, Some(params)).is_some() =>
                 {
                     decl_select_bits(inner, Some(params)).map_or(0, |b| b as u32)
@@ -567,7 +567,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 // §20.6.2, §8.25: `$bits(cls#(args)::td)` — see the matching
                 // arm in `const_eval_i64_with_params`.
                 ExprKind::MemberAccess(bx_member_access1)
-                    if matches!(bx_member_access1.expr.kind, ExprKind::Specialization { .. }) =>
+                    if matches!(bx_member_access1.expr.kind, ExprKind::Specialization(_)) =>
                 {let (base, member) = (&bx_member_access1.expr, &bx_member_access1.member); 
                     class_spec_typedef_bits(base, &member.name, Some(params))
                         .and_then(|b| u32::try_from(b).ok())

@@ -104,7 +104,7 @@ pub(super) fn apply_child_alias_groups(
 }
 
 fn packed_port_select(elab: &ElaboratedModule, expr: &Expression) -> bool {
-    matches!(expr.kind, ExprKind::RangeSelect { .. } | ExprKind::Index { .. })
+    matches!(expr.kind, ExprKind::RangeSelect(_) | ExprKind::Index { .. })
         && fixed_net_cell(elab, expr).is_none()
 }
 
@@ -669,7 +669,7 @@ pub(super) fn tri_port_select_pull(
     };
     if !matches!(
         actual.kind,
-        ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+        ExprKind::Index { .. } | ExprKind::RangeSelect(_)
     ) {
         return None;
     }

@@ -547,7 +547,7 @@ impl<'a> Parser<'a> {
                     // nonexistent event and the real one never fired. Flatten
                     // the chain to a dotted name; the simulator resolves the
                     // receiver to a heap handle.
-                    ExprKind::MemberAccess { .. } => {
+                    ExprKind::MemberAccess(_) => {
                         fn flatten(e: &Expression, out: &mut Vec<String>) -> bool {
                             match &e.kind {
                                 ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); 
@@ -1183,7 +1183,7 @@ impl<'a> Parser<'a> {
                     // later stage (blocking analysis, inlining, lint) sees a
                     // call instead of a bare read that does nothing.
                     let expr = match &expr.kind {
-                        ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+                        ExprKind::Ident(_) | ExprKind::MemberAccess(_) => {
                             let span = expr.span;
                             Expression::new(
                                 ExprKind::Call(Box::new(CallData {
@@ -2155,10 +2155,10 @@ impl<'a> Parser<'a> {
                 }
                 matches!(
                     e.kind,
-                    ExprKind::Call { .. }
-                        | ExprKind::SystemCall { .. }
+                    ExprKind::Call(_)
+                        | ExprKind::SystemCall(_)
                         | ExprKind::Ident(_)
-                        | ExprKind::MemberAccess { .. }
+                        | ExprKind::MemberAccess(_)
                 )
             }
             _ => false,

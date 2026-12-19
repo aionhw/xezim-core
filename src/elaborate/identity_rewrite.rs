@@ -330,7 +330,7 @@ fn expr_rejection(expr: &Expression) -> Option<RootRejection> {
             expr_rejection(base).or_else(|| expr_rejection(index))
         }
         ExprKind::RangeSelect(bx_range_select) => {let (base, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right); 
-            if matches!(base.kind, ExprKind::RangeSelect { .. }) {
+            if matches!(base.kind, ExprKind::RangeSelect(_)) {
                 return Some(rejection("identity.reject.nested_range", expr.span, 0));
             }
             expr_rejection(base)
@@ -515,7 +515,7 @@ fn identity_expr(expr: &Expression) -> bool {
         ExprKind::RangeSelect(bx_range_select1) => {let (base, left, right) = (&bx_range_select1.expr, &bx_range_select1.left, &bx_range_select1.right); 
             // An identical range over another range can collapse. Keep
             // every direct nested range on the complete rewrite path.
-            !matches!(base.kind, ExprKind::RangeSelect { .. })
+            !matches!(base.kind, ExprKind::RangeSelect(_))
                 && identity_expr(base)
                 && identity_expr(left)
                 && identity_expr(right)

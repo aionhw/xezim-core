@@ -645,7 +645,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
     params: Option<&P>,
 ) -> Option<i64> {
     if matches!(&expr.kind, ExprKind::Ident(h) if h.path.len() > 1)
-        || matches!(&expr.kind, ExprKind::MemberAccess { .. })
+        || matches!(&expr.kind, ExprKind::MemberAccess(_))
     {
         if let Some(value) = params.and_then(|p| p.get(&const_parameter_path(expr, params)?)) {
             return value.to_i64();
@@ -1222,7 +1222,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     // §7.4.5/§20.6.2: an element or slice of a declared
                     // variable (`pk[2]` of `logic [3:0][1:0] pk`) has the
                     // width of the dimensions its index selects leave.
-                    ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+                    ExprKind::Index { .. } | ExprKind::RangeSelect(_)
                         if decl_select_bits(inner, params).is_some() =>
                     {
                         decl_select_bits(inner, params)
@@ -1272,7 +1272,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     // §20.6.2, §8.25: `$bits(cls#(args)::td)` sizes the
                     // typedef under that specialization's constants.
                     ExprKind::MemberAccess(bx_member_access6)
-                        if matches!(bx_member_access6.expr.kind, ExprKind::Specialization { .. }) =>
+                        if matches!(bx_member_access6.expr.kind, ExprKind::Specialization(_)) =>
                     {let (base, member) = (&bx_member_access6.expr, &bx_member_access6.member); 
                         class_spec_typedef_bits(base, &member.name, params)
                     }
@@ -1283,7 +1283,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     // a miss falls through to the expression-width arms
                     // exactly as before.
                     ExprKind::MemberAccess(bx_member_access7)
-                        if matches!(bx_member_access7.expr.kind, ExprKind::MemberAccess { .. }) =>
+                        if matches!(bx_member_access7.expr.kind, ExprKind::MemberAccess(_)) =>
                     {let _base = &bx_member_access7.expr; 
                         member_access_chain_as_scopes(inner)
                             .and_then(|(scopes, leaf)| {
@@ -1808,7 +1808,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
         ExprKind::RangeSelect(bx_range_select3)
             if matches!(
                 &bx_range_select3.expr.kind,
-                ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
+                ExprKind::Ident(_) | ExprKind::MemberAccess(_)
             ) && const_parameter_path(&bx_range_select3.expr, params)
                 .is_some_and(|k| params.is_some_and(|p| p.get(&k).is_some())) =>
         {let _base = &bx_range_select3.expr; 

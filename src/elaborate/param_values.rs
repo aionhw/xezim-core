@@ -29,7 +29,7 @@ pub(super) fn param_init_is_tagged_value(init: &Expression) -> bool {
             _ => break,
         }
     }
-    matches!(e.kind, ExprKind::Tagged { .. })
+    matches!(e.kind, ExprKind::Tagged(_))
 }
 
 /// §6.16: a `string` parameter holds its text at the text's own length. A

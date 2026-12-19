@@ -6652,7 +6652,7 @@ pub(super) fn inline_instantiation_items(
                             ExprKind::Ident(h) => {
                                 h.path.last().is_some_and(|s| !s.selects.is_empty())
                             }
-                            ExprKind::Index { .. } | ExprKind::RangeSelect { .. } => true,
+                            ExprKind::Index { .. } | ExprKind::RangeSelect(_) => true,
                             _ => false,
                         }
                     {
