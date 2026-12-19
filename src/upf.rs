@@ -2386,18 +2386,31 @@ fn generate(
                 .strip_prefix(parent)
                 .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('.'))
     };
+    // Strict descendant (same separators as above): `child` lies below `parent`.
+    let strictly_within = |child: &str, parent: &str| -> bool {
+        if parent.is_empty() {
+            return !child.is_empty();
+        }
+        child
+            .strip_prefix(parent)
+            .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('.'))
+    };
     let within_domain_extent = |d: &Domain, e: &str| -> bool {
         let inside = d.elements.iter().any(|own| within_element_path(e, own));
         let excluded = d
             .exclude_elements
             .iter()
             .any(|ex| within_element_path(e, ex));
+        // IEEE 1801 §6.17: an element owned by a domain nested strictly inside
+        // this one is not part of this domain's extent. A domain that merely
+        // encloses this one (e.g. a root `-elements {.}` domain) does not
+        // exclude our own elements.
         let nested_other = model.domains.iter().any(|other| {
             other.name != d.name
-                && other
-                    .elements
-                    .iter()
-                    .any(|oe| within_element_path(e, oe))
+                && other.elements.iter().any(|oe| {
+                    d.elements.iter().any(|own| strictly_within(oe, own))
+                        && within_element_path(e, oe)
+                })
         });
         inside && !excluded && !nested_other
     };
@@ -3773,6 +3786,45 @@ set_retention RET -domain PD2 -elements {u2.r}
         assert!(
             glue.items.contains("force u2.r = u2.r;"),
             "dot-separated retained leaf must be held:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.17/§6.49: a retention strategy on a nested domain keeps
+    /// its elements even when an enclosing root domain (`-elements {.}`)
+    /// covers the same scope; only domains nested strictly inside the
+    /// retention's domain exclude elements from its extent.
+    #[test]
+    fn retention_on_nested_domain_survives_enclosing_root_domain() {
+        let design = "
+module leaf;
+  logic r;
+endmodule
+module top;
+  leaf u_ret();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD_TOP -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_SW -elements {u_ret}
+set_domain_supply_net PD_SW -primary_power_net VDD -primary_ground_net VSS
+set_retention ret0 -domain PD_SW -elements {u_ret/r}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("force u_ret.r = u_ret.r;"),
+            "nested-domain retention element must be held:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("force u_ret.r = 'x;"),
+            "nested-domain retention element must not be corrupted:\n{}",
             glue.items
         );
     }
