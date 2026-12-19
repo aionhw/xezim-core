@@ -76,3 +76,32 @@ fn two_modules_cannot_export_one_task_without_forkjoin() {
     .expect_err("two exports of a plain extern task");
     assert!(err.contains("§25.7.4"), "{err}");
 }
+
+#[test]
+fn a_forkjoin_task_with_no_definition_reports_an_error_when_called() {
+    // §25.7.4: no connected module defines the task, so a call reports a
+    // run-time error and returns with no effect.
+    let m = elaborate(
+        "interface ifc;
+           extern forkjoin task ping();
+           modport tgt(export ping);
+         endinterface
+         module quiet(ifc.tgt a);
+         endmodule
+         module top;
+           ifc i1();
+           quiet q(i1);
+           initial i1.ping;
+         endmodule",
+    )
+    .expect("elaboration failed");
+    let task = &m.tasks["i1.ping"];
+    let [stmt] = &task.items[..] else {
+        panic!("expected one statement, got {:?}", task.items);
+    };
+    let StatementKind::Expr(e) = &stmt.kind else {
+        panic!("expected a system call, got {:?}", stmt.kind);
+    };
+    let text = format!("{e:?}");
+    assert!(text.contains("$error") && text.contains("forkjoin"), "{text}");
+}
