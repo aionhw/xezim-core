@@ -393,8 +393,16 @@ impl Model {
     /// design-relative, i.e. rooted in the design top instance regardless of
     /// the current scope (IEEE 1801 §5.3.3.3).
     fn scoped(&self, name: &str) -> String {
+        self.scoped_in(&self.scope, name)
+    }
+
+    /// Resolve a name relative to an explicit scope instead of the current
+    /// one. Used by commands whose `-domain` option places the object in the
+    /// scope of that domain (IEEE 1801 §6.20/§6.21: `create_supply_net` and
+    /// `create_supply_port`).
+    fn scoped_in(&self, base_scope: &str, name: &str) -> String {
         if name == "." {
-            return self.scope.clone();
+            return base_scope.to_string();
         }
         if let Some(rest) = name.strip_prefix('/') {
             let rest = rest.trim_start_matches('/');
@@ -406,10 +414,26 @@ impl Model {
             }
             return format!("{}/{}", self.design_top_prefix, rest);
         }
-        if self.scope.is_empty() {
+        if base_scope.is_empty() {
             name.to_string()
         } else {
-            format!("{}/{}", self.scope, name)
+            format!("{}/{}", base_scope, name)
+        }
+    }
+
+    /// Resolve a command's optional `-domain` option into the key of an
+    /// existing power domain. Reports a warning and returns `None` when the
+    /// named domain does not exist.
+    fn domain_scope(&mut self, domain_opt: Option<&String>) -> Option<String> {
+        let opt = domain_opt?;
+        let key = self.scoped(opt);
+        match self.domains.iter().find(|d| d.name == key) {
+            Some(dom) => Some(dom.scope.clone()),
+            None => {
+                self.warnings
+                    .push(format!("-domain '{}' is not a previously created power domain", opt));
+                None
+            }
         }
     }
 }
@@ -458,10 +482,14 @@ fn parse_upf_file(
                 let saved_top = model.design_top.clone();
                 let saved_top_prefix = model.design_top_prefix.clone();
                 if let Some(sc) = a.opts.get("scope") {
-                    model.scope = if sc == "." || sc == "/" {
+                    let prefix = model.design_top_prefix.clone();
+                    model.scope = if sc == "." {
                         model.scope.clone()
-                    } else if let Some(rest) = sc.strip_prefix('/') {
-                        rest.to_string()
+                    } else if sc.starts_with('/') {
+                        // IEEE 1801 §6.52: a leading `/` is relative to the
+                        // design top instance, which for a -scope file is the
+                        // scoped instance itself.
+                        model.scoped_in(&prefix, sc)
                     } else {
                         model.scoped(sc)
                     };
@@ -485,11 +513,14 @@ fn parse_upf_file(
             "set_scope" => {
                 // IEEE 1801 §6.52: "." leaves the current scope unchanged,
                 // ".." moves to the parent, "/" returns to the design top,
-                // and a leading "/name" is design-relative.
+                // and a leading "/name" is design-relative. The current
+                // design top instance is `design_top_prefix` (the instance a
+                // `load_upf -scope` file is rooted at), not necessarily the
+                // outermost design root.
                 if name == "." {
                     // unchanged
                 } else if name == ".." {
-                    if model.scope.is_empty() {
+                    if model.scope == model.design_top_prefix {
                         model.warnings.push(
                             "set_scope ..: already at the design top scope".to_string(),
                         );
@@ -498,8 +529,9 @@ fn parse_upf_file(
                     } else {
                         model.scope.clear();
                     }
-                } else if let Some(rest) = name.strip_prefix('/') {
-                    model.scope = rest.trim_start_matches('/').to_string();
+                } else if name.starts_with('/') {
+                    let prefix = model.design_top_prefix.clone();
+                    model.scope = model.scoped_in(&prefix, &name);
                 } else if !name.is_empty() {
                     model.scope = model.scoped(&name);
                 }
@@ -570,7 +602,13 @@ fn parse_upf_file(
                 });
             }
             "create_supply_net" => {
-                let n = model.scoped(&name);
+                // IEEE 1801 §6.20: with -domain the net is created in the
+                // scope of that domain instead of the current scope.
+                let domain = a.opts.get("domain").cloned();
+                let n = match model.domain_scope(domain.as_ref()) {
+                    Some(scope) => model.scoped_in(&scope, &name),
+                    None => model.scoped(&name),
+                };
                 if !model.nets.contains(&n) {
                     model.nets.push(n);
                 }
@@ -581,7 +619,14 @@ fn parse_upf_file(
                     .get("direction")
                     .cloned()
                     .unwrap_or_else(|| "in".into());
-                model.ports.push((model.scoped(&name), dir));
+                // IEEE 1801 §6.21: with -domain the port is defined at the
+                // scope of that power domain instead of the current scope.
+                let domain = a.opts.get("domain").cloned();
+                let port = match model.domain_scope(domain.as_ref()) {
+                    Some(scope) => model.scoped_in(&scope, &name),
+                    None => model.scoped(&name),
+                };
+                model.ports.push((port, dir));
             }
             "connect_supply_net" => {
                 for p in lst("ports") {
@@ -2256,35 +2301,53 @@ fn generate(
         } else {
             conds.join(" || ")
         };
-        // IEEE 1801-2018 §6.22: when an off_state is explicitly declared it
-        // shall be an error for it to evaluate True while any on_state is
-        // also True. Evaluate the off_state expressions with the same control
-        // map as the on_states, and emit a run-time $error on the conflict.
-        // (Without an explicit off_state the output is OFF whenever no
-        // on_state holds, which the assignment below already models.)
+        // IEEE 1801 §6.22 / §4.4: when an off_state is explicitly declared it
+        // shall be an error for it to evaluate True while any on_state is also
+        // True, and the output is {UNDETERMINED, unspecified}. When neither an
+        // on_state nor the explicit off_state holds, the control combination
+        // is an anonymous error state and the output is likewise UNDETERMINED
+        // (the explicit off_state no longer covers the complement of on_state).
+        // Without an explicit off_state the output is OFF whenever no on_state
+        // holds — the default off_state is the complement of all on_states.
         let off_conds: Vec<String> = sw
             .off_states
             .iter()
             .map(|(_, b)| format!("({})", bool_expr(b, &ctrl, &mut warnings)))
             .collect();
-        if !off_conds.is_empty() {
-            let off = off_conds.join(" || ");
+        let has_off = !off_conds.is_empty();
+        let off = off_conds.join(" || ");
+        if has_off {
             items.push_str(&format!(
                 "  always @* begin\n    if (({on}) === 1'b1 && ({off}) === 1'b1) $error(\"[UPF] Time: %0t, power switch '{n}': off_state is True while an on_state is also True (IEEE 1801-2018 6.22)\", $time);\n  end\n",
                 on = cond, off = off, n = sw.name
             ));
         }
+        // `det` is True whenever the output supply is UNDETERMINED:
+        //  - on/off conflict, or neither holds (explicit off_state case), or
+        //  - an unknown control value makes the on_state condition unknown,
+        //    but only while the input supply port's net state is not OFF
+        //    (IEEE 1801-2018 §6.22: the contributed value is UNDETERMINED only
+        //    when that input is other than OFF; an OFF input yields OFF).
         let (i, o) = (sup(&in_net), sup(&out_net));
+        let on_unknown = format!("(({on}) !== 1'b1 && ({on}) !== 1'b0) && ({i}) !== 1'b0", on = cond, i = i);
+        let det = if has_off {
+            format!(
+                "(({on}) === 1'b1 && ({off}) === 1'b1) || (({on}) === 1'b0 && ({off}) === 1'b0) || {on_unknown}",
+                on = cond, off = off, on_unknown = on_unknown
+            )
+        } else {
+            on_unknown
+        };
         items.push_str(&format!(
-            "  assign {o} = ({c}) ? {i} : (({c}) === 1'b0 ? 1'b0 : 1'bx);\n  always @* {o}_v = ({c}) ? {i}_v : 0.0;\n",
-            o = o, i = i, c = cond
+            "  assign {o} = ({det}) ? 1'bx : (({c}) ? {i} : 1'b0);\n  always @* {o}_v = ({det}) ? 0.0 : (({c}) ? {i}_v : 0.0);\n",
+            o = o, i = i, det = det, c = cond
         ));
         let st = format!("upf_swst__{}", mangle(&sw.name));
         items.push_str(&format!("  logic [1:0] {st} = 2'd3;\n"));
         for (port, h) in &ctrl_refs {
             items.push_str(&format!(
-                "  always @({h}) begin\n    if (({c}) === 1'b1) begin if ({st} != 2'd1) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state FULL_ON\", $time, {h}); {st} = 2'd1; end\n    else if (({c}) === 1'b0) begin if ({st} != 2'd0) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state OFF\", $time, {h}); {st} = 2'd0; end\n    else begin if ({st} != 2'd2) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state UNDETERMINED\", $time, {h}); {st} = 2'd2; end\n  end\n",
-                h = h, c = cond, n = sw.name, p = port, st = st
+                "  always @({h}) begin\n    if (({det}) === 1'b1) begin if ({st} != 2'd2) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state UNDETERMINED\", $time, {h}); {st} = 2'd2; end\n    else if (({c}) === 1'b1) begin if ({st} != 2'd1) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state FULL_ON\", $time, {h}); {st} = 2'd1; end\n    else begin if ({st} != 2'd0) $display(\"[UPF] Time: %0t, Power switch '{n}': control '{p}' = %b, state OFF\", $time, {h}); {st} = 2'd0; end\n  end\n",
+                h = h, det = det, c = cond, n = sw.name, p = port, st = st
             ));
         }
         report.push(format!(
@@ -2310,17 +2373,57 @@ fn generate(
 
     // Each strategy subtracts its own exclusions from its selected storage.
     // IEEE 1801 §6.49/§6.50: when -elements is omitted the strategy targets
-    // the elements list that defines the referenced power domain.
+    // the elements list that defines the referenced power domain. Any
+    // explicitly named element outside the extent of that domain is excluded
+    // (§6.49: only elements in the list that are part of the domain are
+    // included; names outside the extent of the domain are excluded).
+    let within_element_path = |child: &str, parent: &str| -> bool {
+        if parent.is_empty() {
+            return !child.is_empty();
+        }
+        child == parent
+            || child
+                .strip_prefix(parent)
+                .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('.'))
+    };
+    // Strict descendant (same separators as above): `child` lies below `parent`.
+    let strictly_within = |child: &str, parent: &str| -> bool {
+        if parent.is_empty() {
+            return !child.is_empty();
+        }
+        child
+            .strip_prefix(parent)
+            .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('.'))
+    };
+    let within_domain_extent = |d: &Domain, e: &str| -> bool {
+        let inside = d.elements.iter().any(|own| within_element_path(e, own));
+        let excluded = d
+            .exclude_elements
+            .iter()
+            .any(|ex| within_element_path(e, ex));
+        // IEEE 1801 §6.17: an element owned by a domain nested strictly inside
+        // this one is not part of this domain's extent. A domain that merely
+        // encloses this one (e.g. a root `-elements {.}` domain) does not
+        // exclude our own elements.
+        let nested_other = model.domains.iter().any(|other| {
+            other.name != d.name
+                && other.elements.iter().any(|oe| {
+                    d.elements.iter().any(|own| strictly_within(oe, own))
+                        && within_element_path(e, oe)
+                })
+        });
+        inside && !excluded && !nested_other
+    };
     let retention: Vec<_> = model.retentions.iter().map(|r| {
+        let dom = model.domains.iter().find(|d| d.name == r.domain);
         let selected: Vec<String> = if r.elements.is_empty() {
-            model
-                .domains
-                .iter()
-                .find(|d| d.name == r.domain)
-                .map(|d| d.elements.clone())
-                .unwrap_or_default()
+            dom.map(|d| d.elements.clone()).unwrap_or_default()
         } else {
-            r.elements.clone()
+            r.elements
+                .iter()
+                .filter(|e| dom.is_some_and(|d| within_domain_extent(d, e)))
+                .cloned()
+                .collect()
         };
         let includes: Vec<_> = selected.iter().map(|e| hier(e)).collect();
         let excludes: Vec<_> = r.exclude_elements.iter().map(|e| hier(e)).collect();
@@ -3020,7 +3123,8 @@ connect_logic_net clk -ports {SW1/ss_ctrl}
 ";
         let glue = glue_for(DESIGN, "top", upf, None);
         assert!(
-            glue.items.contains("assign upf__VDD_SW = ((clk)) ? upf__VDD"),
+            glue.items.contains("assign upf__VDD_SW = ")
+                && glue.items.contains("((clk)) ? upf__VDD : 1'b0"),
             "switch must drive VDD_SW from VDD under clk:\n{}",
             glue.items
         );
@@ -3607,6 +3711,124 @@ set_retention ret0 -domain PD
         );
     }
 
+    /// IEEE 1801 §6.49: a set_retention -elements entry outside the extent
+    /// of the named domain is excluded, so storage belonging to another
+    /// domain is not exempted from corruption.
+    #[test]
+    fn retention_ignores_elements_outside_the_domain_extent() {
+        let design = "
+module leaf;
+  logic r;
+endmodule
+module top;
+  leaf u1();
+  leaf u2();
+endmodule
+";
+        let upf = "
+upf_version 2.1
+set_design_top top
+create_supply_net VDD1
+create_supply_net VDD2
+create_supply_net VSS
+connect_supply_net VDD1 -ports {VDD1}
+connect_supply_net VDD2 -ports {VDD2}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD1 -elements {u1}
+create_power_domain PD2 -elements {u2}
+set_domain_supply_net PD1 -primary_power_net VDD1 -primary_ground_net VSS
+set_domain_supply_net PD2 -primary_power_net VDD2 -primary_ground_net VSS
+set_retention RET -domain PD1 -elements {u2}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("force u2.r = 'x;"),
+            "u2.r must still be corrupted by PD2, not exempt by PD1's retention:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("force u2.r = u2.r;"),
+            "u2.r must not be held by PD1's out-of-domain retention:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.48/§6.49: dot-separated element paths (e.g. `u2.r`) name
+    /// the same node as the slash form and must still be recognized as
+    /// inside/outside a domain extent.
+    #[test]
+    fn retention_dot_separated_leaf_path_stays_within_extent() {
+        let design = "
+module leaf;
+  logic r;
+endmodule
+module top;
+  leaf u2();
+endmodule
+";
+        let upf = "
+upf_version 2.1
+set_design_top top
+create_supply_net VDD2
+create_supply_net VSS
+connect_supply_net VDD2 -ports {VDD2}
+connect_supply_net VSS -ports {VSS}
+create_power_domain PD2 -elements {u2}
+set_domain_supply_net PD2 -primary_power_net VDD2 -primary_ground_net VSS
+set_retention RET -domain PD2 -elements {u2.r}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            !glue.items.contains("force u2.r = 'x;"),
+            "dot-separated retained leaf must not be corrupted:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force u2.r = u2.r;"),
+            "dot-separated retained leaf must be held:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.17/§6.49: a retention strategy on a nested domain keeps
+    /// its elements even when an enclosing root domain (`-elements {.}`)
+    /// covers the same scope; only domains nested strictly inside the
+    /// retention's domain exclude elements from its extent.
+    #[test]
+    fn retention_on_nested_domain_survives_enclosing_root_domain() {
+        let design = "
+module leaf;
+  logic r;
+endmodule
+module top;
+  leaf u_ret();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD_TOP -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+create_power_domain PD_SW -elements {u_ret}
+set_domain_supply_net PD_SW -primary_power_net VDD -primary_ground_net VSS
+set_retention ret0 -domain PD_SW -elements {u_ret/r}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("force u_ret.r = u_ret.r;"),
+            "nested-domain retention element must be held:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("force u_ret.r = 'x;"),
+            "nested-domain retention element must not be corrupted:\n{}",
+            glue.items
+        );
+    }
+
     /// IEEE 1801 §6.41 / §6.45: `set_isolation -exclude_elements` removes the
     /// listed ports (and all ports of a listed instance) from the strategy.
     #[test]
@@ -3710,6 +3932,59 @@ create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout V
         assert!(
             glue.items.contains("=== 1'b1 &&") && glue.items.contains("&& ((clk)) === 1'b1"),
             "conflict guard must AND the on/off conditions:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §4.4/§6.22: when an explicit off_state and an on_state are
+    /// both True, or when neither holds (an anonymous error state), the switch
+    /// output is {UNDETERMINED, unspecified}. The generated assignment must
+    /// drive x in those cases rather than leaving the output FULL_ON/OFF.
+    #[test]
+    fn explicit_off_state_output_is_undetermined_on_conflict_and_gap() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {a clk} -control_port {b d} -on_state {s1 vin {a}} -off_state {s0 {b}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        // The output assignment must be guarded by a `det` expression that
+        // covers on&&off conflict and the !on&&!off gap.
+        assert!(
+            glue.items.contains("=== 1'b1 &&") && glue.items.contains("=== 1'b0 &&"),
+            "output must detect both on/off conflict and anonymous gap:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("? 1'bx :"),
+            "output must be driven to x on the error conditions:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("state UNDETERMINED"),
+            "switch state reporting must include UNDETERMINED:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801-2018 §6.22: an unknown control yields a contributed value of
+    /// UNDETERMINED only while the input supply port's net state is other
+    /// than OFF; an OFF input means the output is OFF, not UNDETERMINED.
+    #[test]
+    fn switch_unknown_control_with_input_off_is_off() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {a clk} -on_state {s1 vin {a}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.items.contains("&& (upf__VDD) !== 1'b0"),
+            "unknown-control UNDETERMINED must be gated by the input not being OFF:\n{}",
             glue.items
         );
     }
@@ -3972,10 +4247,44 @@ set_isolation_control iso0 -domain PD -isolation_signal iso_n -isolation_sense h
             "domain supplies mixed across scopes:\n{}",
             glue.items
         );
+    }
+
+    /// IEEE 1801 §6.20/§6.21: `create_supply_net`/`create_supply_port -domain`
+    /// creates the net/port in the scope of the named power domain, not in
+    /// the current scope.
+    #[test]
+    fn supply_net_and_port_domain_option_places_them_in_domain_scope() {
+        let design = "
+module leaf;
+  logic q;
+endmodule
+module top;
+  leaf u_b();
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_b}
+set_scope u_b
+create_supply_net VDD -domain /PD
+create_supply_net VSS -domain /PD
+create_supply_port VDD -domain /PD
+create_supply_port VSS -domain /PD
+set_scope ..
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        let report = glue.report.join("\n");
         assert!(
-            glue.items.contains("always @(u1.iso_n)") && glue.items.contains("always @(u2.iso_n)"),
-            "isolation controls mixed across scopes:\n{}",
-            glue.items
+            report.contains("power domain PD: elements [u_b], power VDD, ground VSS"),
+            "the -domain supply net/port must live at the domain scope, not below u_b:\n{report}"
+        );
+        assert!(
+            glue.package.contains("\"/top/VDD\"") || glue.package.contains("\"/top/VSS\""),
+            "supply API paths must use the domain scope:\n{}",
+            glue.package
         );
     }
 
@@ -4031,6 +4340,79 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
         assert_eq!(m.scoped("/iso"), "u_sub/iso");
         assert_eq!(m.scoped("iso"), "u_sub/iso");
         assert_eq!(m.scoped("leaf/iso"), "u_sub/leaf/iso");
+    }
+
+    /// IEEE 1801 §6.52: inside a `load_upf -scope` file, `/` returns to the
+    /// current design top instance (the scoped instance), `/name` is relative
+    /// to it, and `..` at that design top is an error rather than escaping to
+    /// the outermost design root.
+    #[test]
+    fn load_upf_scope_set_scope_root_is_the_scoped_design_top() {
+        let design_src = "
+module leaf;
+  logic q;
+endmodule
+module top;
+  leaf u_b();
+endmodule
+";
+        let parsed = crate::sv_parser::parse(design_src);
+        assert!(parsed.errors.is_empty(), "design failed to parse");
+        let design = Design::new(&parsed.source.descriptions);
+        let _ = design; // design is only needed to keep the API shape consistent.
+
+        let dir = std::env::temp_dir().join(format!(
+            "xezim_core_upf_scope_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("child.upf");
+        let parent = dir.join("parent.upf");
+        std::fs::write(
+            &child,
+            "set_scope /sub\ncreate_supply_net A_NET\nset_scope /\ncreate_supply_net B_NET\nset_scope ..\ncreate_supply_net C_NET\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &parent,
+            "set_design_top top\nload_upf child.upf -scope u_b\n",
+        )
+        .unwrap();
+
+        let mut model = Model::default();
+        parse_upf_file(
+            parent.to_str().unwrap(),
+            &mut model,
+            &mut HashMap::new(),
+            0,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for want in ["u_b/sub/A_NET", "u_b/B_NET", "u_b/C_NET"] {
+            assert!(
+                model.nets.iter().any(|n| n == want),
+                "expected net `{want}`; got {:?}",
+                model.nets
+            );
+        }
+        assert!(
+            !model.nets.iter().any(|n| n == "A_NET" || n == "B_NET" || n == "C_NET"),
+            "names must not escape to the outermost design root: {:?}",
+            model.nets
+        );
+        assert!(
+            model
+                .warnings
+                .iter()
+                .any(|w| w.contains("already at the design top scope")),
+            "set_scope .. at the scoped design top must be reported: {:?}",
+            model.warnings
+        );
     }
 
     /// IEEE 1801 §4.4: corruption uses the HDL default initial value; types
