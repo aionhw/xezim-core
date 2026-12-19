@@ -626,6 +626,33 @@ fn sampled_clock_arguments_preserve_sequence_actuals() {
     assert!(!sequence.contains("$__xz_clocking_arg"), "{sequence}");
 }
 
+/// §16.8.2, A.2.10: an event_expression actual of a sequence instance, positional or named,
+/// parses to the edge marker a checker's event actual uses.
+#[test]
+fn event_expression_actuals_of_a_sequence_instance() {
+    let result = parse(
+        "module m; bit c, a; sequence q(event e); @(e) a; endsequence \
+         a1: assert property (q(posedge c)); a2: assert property (q(.e(negedge c))); \
+         a3: assert property (q(edge c)); endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let Some(Description::Module(module)) = result.source.descriptions.first() else {
+        panic!("not a module")
+    };
+    let text: Vec<String> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ModuleItem::AssertionItem(a) => Some(format!("{a:?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text.len(), 3);
+    assert!(text[0].contains("\"$__posedge\""), "{}", text[0]);
+    assert!(text[1].contains("\"$__negedge\""), "{}", text[1]);
+    assert!(text[2].contains("\"$__edge\""), "{}", text[2]);
+}
+
 /// §16.12.9 / Table 16-3: a followed-by RHS is a property, associated right.
 /// The cover of `src` in its only module, with its outer clock removed.
 fn multiclock_cover_body(src: &str) -> crate::ast::expr::Expression {
