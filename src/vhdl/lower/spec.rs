@@ -240,6 +240,23 @@ impl<'a> Lw<'a> {
                 useful = true;
             }
         }
+        // A function whose formals are all constrained can still return
+        // one static shape (`return addr(3 downto 0)` with `addr :
+        // unsigned(6 downto 0)`, declared `return unsigned`). Without a copy
+        // its result is a struct of dynamic arrays, and every operator on it
+        // runs the IEEE source body in the interpreter.
+        if !useful
+            && info.is_function
+            && let Some(rt) = info.ret
+            && self.ndims(rt) == 1
+            && self.static_bounds(rt).is_none()
+            && let Some(body) = info.body.as_ref()
+        {
+            self.spec_depth += 1;
+            let shape = self.ret_shape(&body.stmts);
+            self.spec_depth -= 1;
+            useful = shape.is_some();
+        }
         if !useful {
             return None;
         }
