@@ -1,8 +1,10 @@
 //! Value types for SystemVerilog simulation.
 //! Supports 4-state logic (0, 1, X, Z) with arbitrary-width bit vectors.
 //!
-//! Optimized representation: values ≤64 bits use inline u64 storage,
-//! avoiding heap allocation entirely. Wider values fall back to Vec<LogicBit>.
+//! Optimized representation: values ≤64 bits use inline `u64` storage,
+//! avoiding heap allocation entirely. Wider values use packed two-plane
+//! word storage (`Wide2State`/`Wide4State`) or a byte slice (`Bytes`), not a
+//! per-bit `Vec<LogicBit>`.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
