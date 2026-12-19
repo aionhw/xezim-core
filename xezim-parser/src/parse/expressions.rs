@@ -3940,7 +3940,14 @@ fn postfix_bp() -> (u8, ()) {
 const REPETITION_BP: u8 = 8;
 
 fn ternary_bp() -> (u8, u8) {
-    (1, 1)
+    // Higher than `->`/`<->` (which sit at (2, 1)) so `a ? b : c -> d` reads
+    // `(a ? b : c) -> d` and `a ? b : c <-> d` reads `(a ? b : c) <-> d`,
+    // per Table 11-2 where `?:` binds tighter than logical implication/
+    // equivalence. The else branch is parsed at this same `l_bp`, so nested
+    // ternaries still chain right-associatively (`a ? b : c ? d : e`), and
+    // `a -> (b ? c : d)` still nests the ternary in the RHS (`->`'s RHS
+    // parses at r_bp=1 <= 3) (issue #2026 #1).
+    (3, 1)
 }
 
 /// Parse a number literal string into our AST representation.
