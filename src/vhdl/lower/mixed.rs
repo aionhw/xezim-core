@@ -793,6 +793,34 @@ impl<'a> Lw<'a> {
                 let n = (l - r).abs() + 1;
                 self.tmp += 1;
                 let iv = format!("vh_p{}", self.tmp);
+                // A record array stored as one vector: each field is a
+                // part-select of it, element 0 at the high end.
+                if let (Bnd::Rec(fields), Some((ew, pn))) = (elem.as_ref(), self.record_array_pack(ty))
+                    && let Some(et) = self.d.element_subtype(ty)
+                {
+                    let _ = writeln!(body, "    for (int {iv} = 0; {iv} < {n}; {iv}++) begin");
+                    let base = format!("{ew} * ({} - ({first} + {iv}))", pn - 1);
+                    let loc = self.d.objects[0].loc.clone();
+                    for (i, (fb, ft)) in fields.iter().zip(self.field_storage(et)).enumerate() {
+                        let Some((lo, w)) = self.record_field_lo(et, i) else { continue };
+                        match (fb, self.repr(ft, &loc)) {
+                            (Bnd::Vec(true, vn), Repr::Pk(4, fln)) if *vn == fln && *vn >= 8 => {
+                                let convert = self.to_logic_fn(*vn);
+                                let _ = writeln!(body, "    {dst}[vh_bit -: {vn}] = {convert}({src}[{base} + {lo} +: {w}]); vh_bit = vh_bit - {vn};");
+                            }
+                            (Bnd::Vec(ul, vn), Repr::Pk(fw, fln)) if *vn == fln => {
+                                self.tmp += 1;
+                                let jv = format!("vh_p{}", self.tmp);
+                                let e = format!("{src}[{base} + {lo} + {fw} * ({} - {jv}) +: {fw}]", fln - 1);
+                                let b = if *ul { format!("vh_u2l({e})") } else { format!("logic'({e} != 0)") };
+                                let _ = writeln!(body, "    for (int {jv} = 0; {jv} < {vn}; {jv}++) begin {dst}[vh_bit] = {b}; vh_bit = vh_bit - 1; end");
+                            }
+                            _ => self.pack_out(dst, &format!("{src}[{base} + {lo} +: {w}]"), fb, ft, 0, 0, body),
+                        }
+                    }
+                    let _ = writeln!(body, "    end");
+                    return;
+                }
                 let _ = writeln!(body, "    for (int {iv} = 0; {iv} < {n}; {iv}++) begin");
                 let inner = format!("{src}.d[{first} + {iv}]");
                 let (sub, sub_dim) = self.next_dim(ty, dim);
