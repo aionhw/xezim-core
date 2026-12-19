@@ -2872,6 +2872,40 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn at_edge_keyword(&self) -> bool {
+        matches!(
+            self.current_kind(),
+            TokenKind::KwPosedge | TokenKind::KwNegedge | TokenKind::KwEdge
+        )
+    }
+
+    /// §16.8.2, A.2.10: an actual argument of a sequence or property
+    /// instance may be an event_expression, `q(posedge clk2)` for a formal of
+    /// type `event`. It is carried as the `$__posedge(e)` / `$__negedge(e)` /
+    /// `$__edge(e)` marker a checker's event actual uses (§17.2); substituting
+    /// the formal into a clocking event folds the edge back in.
+    fn parse_sva_event_actual(&mut self) -> Expression {
+        let start = self.current_span().start;
+        let name = match self.current_kind() {
+            TokenKind::KwPosedge => "$__posedge",
+            TokenKind::KwNegedge => "$__negedge",
+            _ => "$__edge",
+        };
+        self.bump();
+        // The edge's operand is an expression, not a sequence: `or` after it
+        // is not a sequence operator.
+        let saved_sva = std::mem::replace(&mut self.in_sva_seq, false);
+        let e = self.parse_expression();
+        self.in_sva_seq = saved_sva;
+        Expression::new(
+            ExprKind::SystemCall(Box::new(SystemCallData {
+                name: name.to_string(),
+                args: vec![e],
+            })),
+            self.span_from(start),
+        )
+    }
+
     pub(super) fn parse_call_args(&mut self) -> Vec<Expression> {
         self.parse_call_args_inner(false)
     }
@@ -2932,7 +2966,9 @@ impl<'a> Parser<'a> {
             } else if self.eat(TokenKind::Dot).is_some() {
                 let name = self.parse_binding_name();
                 let expr = if self.eat(TokenKind::LParen).is_some() {
-                    let e = if !self.at(TokenKind::RParen) {
+                    let e = if self.in_sva_seq && !sampled_clock && self.at_edge_keyword() {
+                        Some(Box::new(self.parse_sva_event_actual()))
+                    } else if !self.at(TokenKind::RParen) {
                         Some(Box::new(self.parse_expression()))
                     } else {
                         None
@@ -2946,6 +2982,8 @@ impl<'a> Parser<'a> {
                     ExprKind::NamedArg(Box::new(NamedArgData { name, expr })),
                     self.span_from(start),
                 ));
+            } else if self.in_sva_seq && !sampled_clock && self.at_edge_keyword() {
+                args.push(self.parse_sva_event_actual());
             } else {
                 // §16.9.3: arguments are expressions even inside a property;
                 // an explicit @ clock is a sampled-function argument here.
