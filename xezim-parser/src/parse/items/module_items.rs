@@ -39,6 +39,7 @@ impl<'a> Parser<'a> {
     pub(in crate::parse) fn parse_module_item(&mut self) -> Option<ModuleItem> {
         let start = self.current_span().start;
         let mut is_extern = false;
+        let mut is_forkjoin = false;
         let mut is_virtual = false;
         let mut _is_static = false;
         loop {
@@ -46,6 +47,11 @@ impl<'a> Parser<'a> {
                 TokenKind::KwExtern => {
                     self.bump();
                     is_extern = true;
+                    // §25.7.4: `extern forkjoin task_prototype ;`
+                    if self.at(TokenKind::KwForkjoin) && self.peek_kind() == TokenKind::KwTask {
+                        self.bump();
+                        is_forkjoin = true;
+                    }
                 }
                 TokenKind::KwVirtual
                     if self.peek_kind() == TokenKind::KwFunction
@@ -314,6 +320,32 @@ impl<'a> Parser<'a> {
             TokenKind::KwInterconnect => {
                 Some(ModuleItem::NetDeclaration(self.parse_net_declaration()))
             }
+            // A.1.4: an interface declared inside a module. It is carried as
+            // a nested definition and hoisted like a nested module (§23.4).
+            TokenKind::KwInterface if self.peek_kind() != TokenKind::KwClass => {
+                if self.generate_depth > 0 && crate::strict_checks() {
+                    self.error(
+                        "an interface declaration is not allowed inside a generate block \
+                         (IEEE 1800-2017 §23.4, §27)",
+                    );
+                }
+                let i = self.parse_interface_declaration();
+                Some(ModuleItem::NestedModule(Box::new(
+                    crate::ast::module::ModuleDeclaration {
+                        default_net_type: i.default_net_type,
+                        lexical_parent: None,
+                        attrs: i.attrs,
+                        kind: crate::ast::module::ModuleKind::Interface,
+                        lifetime: i.lifetime,
+                        name: i.name,
+                        params: i.params,
+                        ports: i.ports,
+                        items: i.items,
+                        endlabel: i.endlabel,
+                        span: i.span,
+                    },
+                )))
+            }
             TokenKind::KwInterface if self.peek_kind() == TokenKind::KwClass => {
                 // `interface class Name; ... endclass` — treat as a class decl.
                 self.bump();
@@ -511,9 +543,9 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwTask => {
                 if is_extern {
-                    Some(ModuleItem::TaskDeclaration(Box::new(
-                        self.parse_task_prototype(),
-                    )))
+                    let mut proto = self.parse_task_prototype();
+                    proto.forkjoin = is_forkjoin;
+                    Some(ModuleItem::TaskDeclaration(Box::new(proto)))
                 } else {
                     Some(ModuleItem::TaskDeclaration(Box::new(
                         self.parse_task_declaration(),

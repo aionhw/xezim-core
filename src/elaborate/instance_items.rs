@@ -52,7 +52,7 @@ pub(super) fn inline_instantiation_items(
     items: &[ModuleItem],
     mut bind_state: Option<&mut BindWorklistState>,
 ) -> Result<(), String> {
-    let has_header_elements = matches!(source_def, Definition::Module(m) if m.lexical_parent.is_some())
+    let has_header_elements = source_def.lexical_parent().is_some()
         || source_def.params().iter().any(|p| matches!(&p.kind, ParameterKind::Data { assignments, .. }
             if assignments.iter().any(|a| !a.dimensions.is_empty())));
     let nonlexical_params: std::cell::OnceCell<HashMap<String, Value>> = std::cell::OnceCell::new();
@@ -1279,6 +1279,43 @@ pub(super) fn inline_instantiation_items(
                 // Internal parameter map for resolving default parameters that depend on each other.
                 // Moved (was clone): sub_params is not used after this line.
                 let mut sub_local_params = sub_params;
+                // §23.4, A.1.4: a module or interface declared inside the
+                // instantiating module sees that module's parameters, so a
+                // header default (`interface inner_if #(int ID = P)`) may
+                // name one. Visible while the header is evaluated; the body
+                // reaches them through the inherited table as before.
+                let lexical_seeds: Vec<String> =
+                    if sub_mod.lexical_parent() == Some(source_def.name()) {
+                        let own: HashSet<&str> = sub_mod
+                            .params()
+                            .iter()
+                            .flat_map(|p| -> Vec<&str> {
+                                match &p.kind {
+                                    ParameterKind::Data { assignments, .. } => assignments
+                                        .iter()
+                                        .map(|a| a.name.name.as_str())
+                                        .collect(),
+                                    ParameterKind::Type { assignments } => assignments
+                                        .iter()
+                                        .map(|a| a.name.name.as_str())
+                                        .collect(),
+                                }
+                            })
+                            .collect();
+                        let seeds: Vec<String> = local_params
+                            .keys()
+                            .filter(|k| {
+                                !own.contains(k.as_str()) && !sub_local_params.contains_key(*k)
+                            })
+                            .cloned()
+                            .collect();
+                        for k in &seeds {
+                            sub_local_params.insert(k.clone(), local_params[k].clone());
+                        }
+                        seeds
+                    } else {
+                        Vec::new()
+                    };
 
                 // Bind collected TYPE parameter overrides as scoped typedefs
                 // for the duration of this instance's inlining (including the
@@ -1357,8 +1394,7 @@ pub(super) fn inline_instantiation_items(
                 // instance's own bindings installed below. A nested module
                 // (§23.4) sees its enclosing module's types, so it keeps them.
                 // The actuals above were resolved in the instantiating scope.
-                let hidden_parent_typedefs = if matches!(sub_mod, Definition::Module(m)
-                    if m.lexical_parent.is_some())
+                let hidden_parent_typedefs = if sub_mod.lexical_parent().is_some()
                 {
                     Vec::new()
                 } else {
@@ -2433,6 +2469,9 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
 
+                for k in &lexical_seeds {
+                    sub_local_params.remove(k);
+                }
                 // The header's type-parameter bindings: step 1b installs its
                 // own per-round overlay and must see the design's table.
                 for (name, (old_w, old_dt)) in header_type_saves {
@@ -2898,8 +2937,7 @@ pub(super) fn inline_instantiation_items(
                 // parent's array element names. Its other children can still
                 // use them in their actual parameters above. Share the compact
                 // inherited table among siblings of an array-bearing parent.
-                let lexical_child = matches!(sub_mod, Definition::Module(m)
-                    if m.lexical_parent.as_deref() == Some(source_def.name()));
+                let lexical_child = sub_mod.lexical_parent() == Some(source_def.name());
                 let inherited = if has_header_elements && !lexical_child {
                     nonlexical_params.get_or_init(|| local_params.iter()
                         .filter(|(key, _)| key.split_once('[').is_none_or(|(base, _)| base.contains("::") || base.contains('.')))
@@ -7172,7 +7210,7 @@ pub(super) fn inline_instantiation_items(
                 // the bare tables that keep the top module's entry. A nested
                 // module (§23.4) sees the top module's type, and a package
                 // import may supply the name, so neither is bound here.
-                if !matches!(sub_mod, Definition::Module(m) if m.lexical_parent.is_some())
+                if sub_mod.lexical_parent().is_none()
                     && !prepared_sub
                         .effective_items
                         .iter()
@@ -7700,7 +7738,23 @@ pub(super) fn inline_instantiation_items(
                     }
                     if let ModuleItem::TaskDeclaration(td) = sub_item {
                         let mut new_td = td.as_ref().clone();
-                        new_td.name.name.name = cat2(&inst_prefix, &td.name.name.name);
+                        new_td.name.name.name = match &td.interface_port {
+                            // §25.7: `task port.name` is the task of the interface
+                            // instance bound to `port`; a call through that
+                            // interface (`ifc_inst.name(...)`) runs this body,
+                            // which still reads the module's own scope.
+                            Some(port) => {
+                                let Some(ifc) = sub_interface_map.get(&port.name) else {
+                                    return Err(format!(
+                                        "task '{}.{}': '{}' is not an interface port of \
+                                         module '{}' (IEEE 1800 §25.7)",
+                                        port.name, td.name.name.name, port.name, sub_mod_name
+                                    ));
+                                };
+                                format!("{ifc}.{}", td.name.name.name)
+                            }
+                            None => cat2(&inst_prefix, &td.name.name.name),
+                        };
                         for p in &mut new_td.ports {
                             bake_formal_type(p);
                         }
@@ -7726,20 +7780,53 @@ pub(super) fn inline_instantiation_items(
                             }
                         }
                         let key = new_td.name.name.name.clone();
+                        // §25.7: an interface's `extern` prototype only declares
+                        // the task; it never replaces the body a connected module
+                        // defines for it, whichever is inlined first.
+                        if td.prototype {
+                            if td.forkjoin {
+                                elab.forkjoin_tasks.insert(key.clone());
+                            }
+                            if elab.tasks.contains_key(&key) {
+                                continue;
+                            }
+                        }
+                        // §25.7.4: each module's definition is also kept under
+                        // its own module-instance name (`u1.port.t`), which
+                        // `resolve_exported_tasks` forks over for `extern
+                        // forkjoin` or uses to report a second exporter.
+                        let own_key = td.interface_port.as_ref().map(|port| {
+                            format!("{inst_prefix}{}.{}", port.name, td.name.name.name)
+                        });
+                        if let Some(own) = &own_key {
+                            elab.deferred_task_bodies.remove(&key);
+                            elab.exported_tasks
+                                .entry(key.clone())
+                                .or_default()
+                                .push(own.clone());
+                        }
                         match &callable_ctx {
                             Some(cctx) if callable_body_names_scopes(&td.items) => {
                                 new_td.items = cache.callable_bodies.intern(
                                     cctx.rewrite_body_now(&td.ports, &td.items).into(),
                                 );
-                                elab.tasks.insert(key, new_td);
+                                elab.tasks.insert(key.clone(), new_td);
                             }
                             _ => {
                                 new_td.items = cache.share_callable_source(&td.items);
                                 elab.tasks.insert(key.clone(), new_td);
                                 if let Some(cctx) = &callable_ctx {
-                                    elab.deferred_task_bodies.insert(key, Rc::clone(cctx));
+                                    elab.deferred_task_bodies.insert(key.clone(), Rc::clone(cctx));
                                 }
                             }
+                        }
+                        if let Some(own) = own_key {
+                            let mut own_td = elab.tasks[&key].clone();
+                            own_td.name.name.name = own.clone();
+                            if let Some(cctx) = elab.deferred_task_bodies.get(&key).cloned() {
+                                elab.deferred_task_bodies.insert(own.clone(), cctx);
+                            }
+                            elab.tasks.insert(own, own_td);
                         }
                     }
                     if let ModuleItem::ClassDeclaration(cd) = sub_item {

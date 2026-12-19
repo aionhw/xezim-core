@@ -433,7 +433,10 @@ pub use value::Value;
 ///         v0x98: stage strength-marked concatenation drivers once.
 ///         v0x99: preserve elaborated port shapes, driver stages, type scopes, and delays.
 ///         v0x9a: retain nested bit-concatenation widths and randomize typed checker variables.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9a";
+///         v0x9b: nested interfaces inside modules (§23.4, §25.3), resistive bidirectional
+///         switches (§28.8), exported/`extern forkjoin` interface tasks (§25.7, §25.7.4),
+///         and UPF array power-down updates.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9b";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -514,7 +517,7 @@ pub fn xez_bincode_config() -> impl bincode::config::Config + Copy {
 
 /// Maximum decoded artifact/checkpoint size, independent of compressed size.
 pub const XEZIM_DECODE_LIMIT: usize = if usize::BITS >= 64 {
-    (8_u64 << 30) as usize
+    (64_u64 << 30) as usize
 } else {
     1_usize << 30
 };
@@ -2818,11 +2821,30 @@ fn parse_and_elaborate(
                 hoist_nested(&mut m, &mut nested);
                 for n in nested {
                     let nname = n.name.name.clone();
-                    note_if_redefined(&definitions, &nname, "module");
                     let (unit_s, prec_s) = eff_ts.get(&nname).copied().unwrap_or((tick_s, tick_s));
                     let mut n = n;
                     elaborate::rewrite_module_delays_pub(&mut n.items, unit_s, prec_s, tick_s);
                     elaborate::scope_time_param_ports_pub(&mut n.params, unit_s, prec_s);
+                    // A.1.4, §25.3: a nested interface declaration is an
+                    // interface definition, visible in its enclosing module.
+                    if n.kind == ast::module::ModuleKind::Interface {
+                        note_if_redefined(&definitions, &nname, "interface");
+                        let i = ast::module::InterfaceDeclaration {
+                            default_net_type: n.default_net_type,
+                            lexical_parent: n.lexical_parent,
+                            attrs: n.attrs,
+                            lifetime: n.lifetime,
+                            name: n.name,
+                            params: n.params,
+                            ports: n.ports,
+                            items: n.items,
+                            endlabel: n.endlabel,
+                            span: n.span,
+                        };
+                        definitions.insert(nname, SourceDefinition::Interface(Rc::new(i)));
+                        continue;
+                    }
+                    note_if_redefined(&definitions, &nname, "module");
                     definitions.insert(nname, SourceDefinition::Module(Rc::new(n)));
                 }
                 let name = m.name.name.clone();
@@ -4702,6 +4724,8 @@ fn parse_and_elaborate(
     elab_phase("class/typedef re-registration", &mut phase_t);
     elaborate::expand_whole_struct_continuous_assigns(&mut elab);
     elab_phase("whole-struct assign expansion", &mut phase_t);
+    // §25.7.4: every connected module's task definitions are in hand.
+    elaborate::resolve_exported_tasks(&mut elab)?;
     // §28.8: bidirectional switches need every terminal's drivers in hand.
     elaborate::validate_uwire_drivers(&elab)?;
     elaborate::resolve_bidirectional_switches(&mut elab);

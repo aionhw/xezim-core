@@ -2754,6 +2754,7 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         span: Span,
         ctl: Option<Expression>,
         active_high: bool,
+        resistive: bool,
     }
     let mut parsed: Vec<ParsedSwitch> = Vec::with_capacity(switches.len());
     let mut all_terminals: HashSet<String> = HashSet::default();
@@ -2767,7 +2768,10 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         };
         all_terminals.insert(na.clone());
         all_terminals.insert(nb.clone());
-        if sw.ctl.is_some() {
+        // A resistive switch reduces the strength of what it passes (§28.8),
+        // so its terminals are not one net: like a conditional switch, it
+        // keeps its component on the per-switch path.
+        if sw.ctl.is_some() || sw.resistive {
             cond_terminals.insert(na.clone());
             cond_terminals.insert(nb.clone());
         }
@@ -2777,6 +2781,7 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
             span: sw.a.span,
             ctl: sw.ctl,
             active_high: sw.active_high,
+            resistive: sw.resistive,
         });
     }
     if parsed.is_empty() {
@@ -2850,7 +2855,7 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         }
     };
     for sw in &parsed {
-        if sw.ctl.is_none() {
+        if sw.ctl.is_none() && !sw.resistive {
             let ia = get_dsu_id(&sw.na, sw.span, &mut dsu);
             let ib = get_dsu_id(&sw.nb, sw.span, &mut dsu);
             dsu.union(ia, ib);
@@ -2938,6 +2943,7 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
     };
     for sw in parsed {
         let is_pure_uncond = sw.ctl.is_none()
+            && !sw.resistive
             && dsu_ids
                 .get(&sw.na)
                 .is_some_and(|&id| !cond_roots.contains(&dsu.find(id)));
@@ -2945,8 +2951,77 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
             continue;
         }
         let span = sw.span;
-        let own_a = take_drivers(&mut drivers_by_lhs, &sw.na, span).unwrap_or_else(|| make_z_expr(span));
-        let own_b = take_drivers(&mut drivers_by_lhs, &sw.nb, span).unwrap_or_else(|| make_z_expr(span));
+        if sw.resistive {
+            // §28.8, §28.14 (Table 28-8): each terminal keeps its own raw
+            // drivers (never collapsing distinct strengths via `$__wres`) and
+            // receives each driver from the other side reduced in strength.
+            let raw_a = drivers_by_lhs.remove(&sw.na).unwrap_or_default();
+            let raw_b = drivers_by_lhs.remove(&sw.nb).unwrap_or_default();
+            let gated = |v: Expression| match &sw.ctl {
+                None => v,
+                Some(c) => {
+                    let cond = if sw.active_high {
+                        c.clone()
+                    } else {
+                        Expression::new(
+                            ExprKind::Unary {
+                                op: UnaryOp::LogNot,
+                                operand: Box::new(c.clone()),
+                            },
+                            span,
+                        )
+                    };
+                    make_tristate(cond, v, span)
+                }
+            };
+            let reduce_level = |lvl: u8| -> u8 {
+                match lvl {
+                    7 | 6 => 5, // supply/strong -> pull
+                    5 => 3,     // pull -> weak
+                    4 | 3 => 2, // large/weak -> medium
+                    2 | 1 => 1, // medium/small -> small
+                    _ => 0,     // highz -> highz
+                }
+            };
+            let passed = |v: &Expression| {
+                let (inner, code) = match &v.kind {
+                    ExprKind::SystemCall { name, args }
+                        if matches!(
+                            name.as_str(),
+                            "$__supply" | "$__drive" | "$__pull" | "$__weak"
+                        ) && args.len() >= 2 =>
+                    {
+                        let raw_code = const_eval_i64_with_params(&args[1], None)
+                            .map(|c| c as u8)
+                            .unwrap_or(6 * 8 + 6);
+                        (args[0].clone(), raw_code)
+                    }
+                    _ => (v.clone(), 6 * 8 + 6),
+                };
+                let s0 = reduce_level(code / 8);
+                let s1 = reduce_level(code % 8);
+                let new_code = s0 * 8 + s1;
+                let marker = if s0.max(s1) <= 3 { "$__weak" } else { "$__pull" };
+                make_syscall(
+                    marker,
+                    vec![gated(inner), strength_code_literal(new_code, span)],
+                    span,
+                )
+            };
+            for (me, own_me, other) in [(&sw.na, &raw_a, &raw_b), (&sw.nb, &raw_b, &raw_a)] {
+                if emitted_seen.insert(me.clone()) {
+                    emitted_order.push(me.clone());
+                }
+                let slot = drivers_by_lhs.entry(me.clone()).or_default();
+                slot.extend(own_me.iter().cloned());
+                slot.extend(other.iter().map(passed));
+            }
+            continue;
+        }
+        let own_a = take_drivers(&mut drivers_by_lhs, &sw.na, span);
+        let own_b = take_drivers(&mut drivers_by_lhs, &sw.nb, span);
+        let own_a = own_a.unwrap_or_else(|| make_z_expr(span));
+        let own_b = own_b.unwrap_or_else(|| make_z_expr(span));
 
         let ctl = sw.ctl.unwrap_or_else(|| {
             Expression::new(
@@ -3030,6 +3105,7 @@ mod tran_switch_dsu_tests {
                 b: make_ident_expr(&format!("n{}", i + 1)),
                 ctl: None,
                 active_high: true,
+                resistive: false,
             });
         }
         resolve_bidirectional_switches(&mut elab);
@@ -3050,12 +3126,14 @@ mod tran_switch_dsu_tests {
             b: make_ident_expr("b"),
             ctl: None,
             active_high: true,
+            resistive: false,
         });
         mixed.tran_switches.push(crate::elaborate::TranSwitch {
             a: make_ident_expr("b"),
             b: make_ident_expr("c"),
             ctl: Some(make_ident_expr("en")),
             active_high: true,
+            resistive: false,
         });
         resolve_bidirectional_switches(&mut mixed);
         let tranif_count = mixed

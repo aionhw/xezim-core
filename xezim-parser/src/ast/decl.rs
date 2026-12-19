@@ -1679,6 +1679,18 @@ pub struct TaskDeclaration {
     /// only for the strict-check pass. Not consumed by elaboration.
     #[cfg_attr(feature = "serde", serde(default))]
     pub strict_body_ports: Vec<Identifier>,
+    /// §25.7: `task port.name`, a task a module defines for the interface
+    /// connected to its interface port `port`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub interface_port: Option<Identifier>,
+    /// §25.7: an `extern` prototype (`extern task t(...);`), which declares
+    /// a task defined elsewhere and has no body of its own.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub prototype: bool,
+    /// §25.7.4: an `extern forkjoin` prototype: every module connected to
+    /// the interface may define the task, and a call runs them all.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub forkjoin: bool,
     /// The declaration's own id in its definition's tree (`Bound::decl`);
     /// `UNSET` when not bound. Written by the lexical binder (§23.9).
     #[cfg_attr(feature = "serde", serde(skip))]

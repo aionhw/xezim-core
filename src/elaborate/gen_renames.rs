@@ -140,7 +140,9 @@ pub(super) fn visit_renamed_decls(
             ModuleItem::FunctionDeclaration(fd) if fd.name.scopes.is_empty() => {
                 visit(&fd.name.name.name, fd.decl, DeclKind::Function);
             }
-            ModuleItem::TaskDeclaration(td) if td.name.scopes.is_empty() => {
+            ModuleItem::TaskDeclaration(td)
+                if td.name.scopes.is_empty() && td.interface_port.is_none() =>
+            {
                 visit(&td.name.name.name, td.decl, DeclKind::Task);
             }
             // §16.12, §16.8.
@@ -622,7 +624,9 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
         }
         ModuleItem::TaskDeclaration(td) => {
             let mut new_td = td.clone();
-            gen_rename(td.decl, &mut new_td.name.name.name);
+            if td.interface_port.is_none() {
+                gen_rename(td.decl, &mut new_td.name.name.name);
+            }
             rename_subroutine_ports(&mut new_td.ports);
             new_td.items = rename_subroutine_body(&td.items, &td.ports);
             ModuleItem::TaskDeclaration(new_td)

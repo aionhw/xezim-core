@@ -307,6 +307,8 @@ impl Serialize for ElaboratedModule {
             pending_cont_assign,
             deferred_function_bodies,
             deferred_task_bodies,
+            exported_tasks: _,
+            forkjoin_tasks: _,
             net_delays: _,
             const_decl_inits,
             forward_typedef_names,

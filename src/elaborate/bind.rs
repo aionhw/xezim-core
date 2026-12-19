@@ -1212,7 +1212,9 @@ impl<'a> Binder<'a> {
             }
             ModuleItem::TaskDeclaration(t) => {
                 if t.name.scopes.is_empty() {
-                    t.decl = self.own_decl(&t.name.name.name);
+                    if t.interface_port.is_none() {
+                        t.decl = self.own_decl(&t.name.name.name);
+                    }
                     self.with_pos("subroutine", |b| b.task(t));
                 } else {
                     self.out_of_block(&t.name.scopes[0].name.name.clone(), |b| b.task(t));

@@ -28,6 +28,8 @@ mod context_maps;
 mod context_maps_tests;
 mod interface_arrays;
 pub mod interface_ports;
+mod exported_tasks;
+pub use exported_tasks::resolve_exported_tasks;
 mod module_class_scope;
 mod net_drivers;
 use net_drivers::{cont_assign_has_own_delay, cont_assign_net_span, fixed_net_cell};
@@ -3480,6 +3482,15 @@ pub struct ElaboratedModule {
     /// (keyed by `tasks` key).
     #[serde(skip)]
     pub deferred_task_bodies: HashMap<String, Rc<CallableRewriteCtx>>,
+    /// §25.7: for each interface task a connected module defines
+    /// (`task port.name`), keyed by the interface's task key (`i1.t`), the
+    /// keys of the module definitions (`u1.port.t`), in elaboration order.
+    /// Consumed by `resolve_exported_tasks`.
+    #[serde(skip)]
+    pub exported_tasks: HashMap<String, Vec<String>>,
+    /// §25.7.4: interface task keys declared `extern forkjoin`.
+    #[serde(skip)]
+    pub forkjoin_tasks: HashSet<String>,
     /// §6.7.1 / §28.16 net delays, keyed by flat net name, as (rise, fall,
     /// turn-off) in ticks. A net delay belongs to the NET: it delays every
     /// driver of it, not only a declaration assignment. Recorded where each
@@ -3663,6 +3674,9 @@ pub struct TranSwitch {
     pub b: Expression,
     pub ctl: Option<Expression>,
     pub active_high: bool,
+    /// §28.8, §28.14 (Table 28-8): `rtran`, `rtranif0` and `rtranif1` reduce
+    /// the strength of the value they pass.
+    pub resistive: bool,
 }
 
 impl ElaboratedModule {
@@ -3956,6 +3970,8 @@ impl ElaboratedModule {
             pending_cont_assign: Vec::new(),
             deferred_function_bodies: HashMap::default(),
             deferred_task_bodies: HashMap::default(),
+            exported_tasks: HashMap::default(),
+            forkjoin_tasks: HashSet::default(),
             tri_select_pulls: HashSet::default(),
             net_delays: HashMap::default(),
             const_decl_inits: HashSet::default(),
@@ -4218,6 +4234,16 @@ pub enum Definition<'a> {
 }
 
 impl<'a> Definition<'a> {
+    /// The enclosing module of a nested module or interface declaration
+    /// (§23.4, A.1.4).
+    pub fn lexical_parent(self) -> Option<&'a str> {
+        match self {
+            Self::Module(m) => m.lexical_parent.as_deref(),
+            Self::Interface(i) => i.lexical_parent.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn default_net_type(self) -> Option<NetType> {
         match self {
             Self::Module(m) => m.default_net_type,

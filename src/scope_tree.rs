@@ -369,7 +369,9 @@ impl Builder<'_> {
                     let n = &f.name.name;
                     self.declare(s, K::Function, &n.name, n.span);
                 }
-                ModuleItem::TaskDeclaration(t) if t.name.scopes.is_empty() => {
+                ModuleItem::TaskDeclaration(t)
+                    if t.name.scopes.is_empty() && t.interface_port.is_none() =>
+                {
                     let n = &t.name.name;
                     self.declare(s, K::Task, &n.name, n.span);
                 }

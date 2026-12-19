@@ -2339,6 +2339,10 @@ where
         return false;
     }
     let conditional = !matches!(gi.gate_type, GateType::Tran | GateType::Rtran);
+    let resistive = matches!(
+        gi.gate_type,
+        GateType::Rtran | GateType::Rtranif0 | GateType::Rtranif1
+    );
     // An unconditional `tran` always conducts: it is modelled with a synthetic
     // control of 1, so it must be ACTIVE HIGH. Treating it like a `tranif0`
     // left the switch permanently open.
@@ -2379,6 +2383,7 @@ where
             b,
             ctl,
             active_high,
+            resistive,
         });
     }
     true
