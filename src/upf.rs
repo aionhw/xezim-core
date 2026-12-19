@@ -312,7 +312,6 @@ struct Domain {
     power: Option<String>,
     ground: Option<String>,
     primary_supply_set: Option<String>,
-    #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     scope: String,
     #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     file: String,
@@ -427,6 +426,32 @@ impl Model {
             name.to_string()
         } else {
             format!("{}/{}", self.scope, name)
+        }
+    }
+
+    /// IEEE 1801 §6.20: `-domain` changes the declaration scope to the
+    /// domain's scope. The domain name itself resolves in the caller's scope.
+    fn supply_declaration_name(
+        &self,
+        name: &str,
+        domain: Option<&str>,
+    ) -> Result<String, String> {
+        let Some(domain) = domain else {
+            return Ok(self.scoped(name));
+        };
+        let key = self.scoped(domain);
+        let scope = &self
+            .domains
+            .iter()
+            .find(|d| d.name == key)
+            .ok_or_else(|| format!("unknown power domain '{domain}'"))?
+            .scope;
+        if name.starts_with('/') {
+            Ok(self.scoped(name))
+        } else if scope.is_empty() {
+            Ok(name.to_string())
+        } else {
+            Ok(format!("{scope}/{name}"))
         }
     }
 }
@@ -586,19 +611,23 @@ fn parse_upf_file(
                     file: file_label.clone(),
                 });
             }
-            "create_supply_net" => {
-                let n = model.scoped(&name);
-                if !model.nets.contains(&n) {
+            "create_supply_net" | "create_supply_port" => {
+                let n = match model.supply_declaration_name(
+                    &name,
+                    a.opts.get("domain").map(String::as_str),
+                ) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        model.warnings.push(format!("{cmd}: {error}"));
+                        continue;
+                    }
+                };
+                if cmd == "create_supply_port" {
+                    let dir = a.opts.get("direction").cloned().unwrap_or_else(|| "in".into());
+                    model.ports.push((n, dir));
+                } else if !model.nets.contains(&n) {
                     model.nets.push(n);
                 }
-            }
-            "create_supply_port" => {
-                let dir = a
-                    .opts
-                    .get("direction")
-                    .cloned()
-                    .unwrap_or_else(|| "in".into());
-                model.ports.push((model.scoped(&name), dir));
             }
             "connect_supply_net" => {
                 let net = model.scoped(&name);
