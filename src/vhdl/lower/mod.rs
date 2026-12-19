@@ -207,6 +207,10 @@ struct Lw<'a> {
     /// signal of it has one driver and only zero-delay field assigns, so
     /// the packed form cannot be told from the per-element form.
     record_pack_ok: BTreeSet<TypeId>,
+    /// Of those, the types a record field holds: stored as one vector but
+    /// driven by field (`leaves::Step::PRec`), one leaf per element and
+    /// field, so several processes may drive different elements.
+    record_pack_split: BTreeSet<TypeId>,
     /// Procedures lowered per calling process and signal actuals.
     specs: Vec<elab::Spec>,
     spec_keys: HashMap<String, usize>,
@@ -379,6 +383,7 @@ impl<'a> Lw<'a> {
             read_drv: None,
             forced: BTreeSet::new(),
             record_pack_ok: BTreeSet::new(),
+            record_pack_split: BTreeSet::new(),
             specs: Vec::new(),
             spec_keys: HashMap::new(),
             spec_todo: Vec::new(),

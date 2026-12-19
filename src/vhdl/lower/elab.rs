@@ -244,6 +244,12 @@ struct PackSt {
     bad: bool,
     signals: usize,
     drivers: BTreeSet<(usize, usize)>,
+    /// Held by a record field of a signal or port (`hwif_in.arr`): driven
+    /// by field (`record_pack_split`), so any number of processes.
+    nested: bool,
+    /// A process assigns part of a field (`r(i).v(3)`), which a leaf per
+    /// field cannot hold for one driver of several.
+    part_target: bool,
 }
 
 impl<'a> Lw<'a> {
@@ -255,7 +261,7 @@ impl<'a> Lw<'a> {
     /// or a field element. Two drivers, a delayed assignment, an initial
     /// value, a port and a whole-element use keep the per-element form
     /// (§14.7.2, §10.5.2.2).
-    fn select_record_packs(&mut self) {
+    fn select_record_packs(&mut self, top: usize) {
         let mut st: BTreeMap<TypeId, PackSt> = BTreeMap::new();
         let objs = self.d.objects.clone();
         for (o, info) in objs.iter().enumerate() {
@@ -280,19 +286,34 @@ impl<'a> Lw<'a> {
                 | ObjKind::LoopParam => e.bad = true,
             }
         }
+        // The top's ports meet SV, whose conversions read a record array
+        // element by element (`mixed::unpack_in`).
+        let top_ports: BTreeSet<ObjId> = self.d.archs[top].ports.iter().copied().collect();
+        for (o, info) in objs.iter().enumerate() {
+            if self.record_array_shape(info.ty).is_some() {
+                // Below a record array there are only packable fields.
+                continue;
+            }
+            // A record array reached from a signal or port through record
+            // fields only is a candidate stored by field; any other
+            // nesting (array elements, variables, parameters) is not.
+            let holder = match info.kind {
+                ObjKind::Signal => info.init.is_none() && !self.d.sig_kinds.contains_key(&o),
+                ObjKind::Port(_) => info.init.is_none() && !top_ports.contains(&o),
+                _ => false,
+            };
+            self.pack_scan_fields(info.ty, holder, &mut BTreeSet::new(), &mut st);
+        }
         if st.is_empty() {
             return;
         }
         for info in &objs {
             // A permission applies to the base type wherever it is reused.
-            // Nested storage and unconstrained objects do not pass through
-            // the direct signal/driver checks above.
-            self.pack_reject_type_uses(
-                info.ty,
-                self.record_array_shape(info.ty).is_none(),
-                &mut BTreeSet::new(),
-                &mut st,
-            );
+            // Unconstrained objects do not pass through the direct
+            // signal/driver checks above.
+            if self.record_array_shape(info.ty).is_some() {
+                self.pack_reject_type_uses(info.ty, false, &mut BTreeSet::new(), &mut st);
+            }
             if let Some(init) = &info.init {
                 self.pack_visit_expr(init, None, false, &mut st);
             }
@@ -343,14 +364,98 @@ impl<'a> Lw<'a> {
             }
         }
         for (ty, e) in st {
-            if !e.bad
-                && e.signals > 0
-                && e.drivers.len() <= 1
-                && !e.drivers.contains(&subprogram_driver)
-            {
+            let drivers_ok = if e.nested {
+                !e.part_target
+            } else {
+                e.drivers.len() <= 1
+            };
+            if !e.bad && e.signals > 0 && drivers_ok && !e.drivers.contains(&subprogram_driver) {
                 self.record_pack_ok.insert(ty);
+                if e.nested {
+                    self.record_pack_split.insert(ty);
+                }
             }
         }
+    }
+
+    /// Record arrays in type `ty` reached through record fields: held by
+    /// a signal or port (`holder`) they are candidates stored by field;
+    /// below an array element, or held otherwise, they are not packed.
+    fn pack_scan_fields(
+        &self,
+        ty: TypeId,
+        holder: bool,
+        seen: &mut BTreeSet<TypeId>,
+        st: &mut BTreeMap<TypeId, PackSt>,
+    ) {
+        if !seen.insert(ty) {
+            return;
+        }
+        let b = self.base(ty);
+        match &self.d.types[b].kind {
+            TypeKind::Record(fields) => {
+                for (_, ft) in fields {
+                    if self.record_array_shape(*ft).is_some() {
+                        let slot = st.entry(self.base(*ft)).or_default();
+                        if holder {
+                            slot.nested = true;
+                            slot.signals += 1;
+                        } else {
+                            slot.bad = true;
+                        }
+                    } else {
+                        self.pack_scan_fields(*ft, holder, seen, st);
+                    }
+                }
+            }
+            TypeKind::Array { elem, .. } | TypeKind::Access(elem) | TypeKind::File(elem) => {
+                self.pack_scan_fields(*elem, false, seen, st);
+            }
+            _ => {}
+        }
+    }
+
+    /// A record array reached from an object through record fields
+    /// (`hwif_in.arr(i).f`), and how the expression uses it. `None` when
+    /// the root object's own type is the record array (`pack_access`).
+    fn pack_nested_access(&self, e: &HExpr) -> Option<(TypeId, PackUse)> {
+        let mut chain: Vec<&HExpr> = Vec::new();
+        let mut cur = e;
+        let root = loop {
+            match &cur.kind {
+                HExprKind::Obj(o) => break *o,
+                HExprKind::Field(b, _) | HExprKind::Index(b, _) | HExprKind::Slice(b, _) => {
+                    chain.push(cur);
+                    cur = b;
+                }
+                _ => return None,
+            }
+        };
+        chain.reverse();
+        let mut ty = self.d.objects.get(root)?.ty;
+        if self.record_array_shape(ty).is_some() {
+            return None;
+        }
+        for (k, x) in chain.iter().enumerate() {
+            let HExprKind::Field(_, fi) = &x.kind else {
+                return None;
+            };
+            ty = self.d.record_fields(ty).get(*fi)?.1;
+            if self.record_array_shape(ty).is_none() {
+                continue;
+            }
+            let index1 = |x: &HExpr| matches!(&x.kind, HExprKind::Index(_, idx) if idx.len() == 1);
+            let field = |x: &HExpr| matches!(&x.kind, HExprKind::Field(..));
+            let use_ = match &chain[k + 1..] {
+                [] => PackUse::Whole,
+                [i] if index1(i) => PackUse::Elem,
+                [i, f] if index1(i) && field(f) => PackUse::Field,
+                [i, f, j] if index1(i) && field(f) && index1(j) => PackUse::FieldElem,
+                _ => PackUse::Other,
+            };
+            return Some((self.base(ty), use_));
+        }
+        None
     }
 
     /// A candidate used inside another type has storage and value paths the
@@ -387,6 +492,9 @@ impl<'a> Lw<'a> {
         if let Some(b) = self.pack_root_type(e) {
             st.entry(b).or_default().bad = true;
         }
+        if let Some((b, _)) = self.pack_nested_access(e) {
+            st.entry(b).or_default().bad = true;
+        }
         self.pack_visit_expr(e, None, false, st);
     }
 
@@ -414,6 +522,11 @@ impl<'a> Lw<'a> {
                 if delayed && let Some(b) = self.pack_root_type(target) {
                     st.entry(b).or_default().bad = true;
                 }
+                if delayed && let Some((b, _)) = self.pack_nested_access(target) {
+                    st.entry(b).or_default().bad = true;
+                }
+                // A write of a whole record holding a record array.
+                self.pack_reject_type_uses(target.ty, false, &mut BTreeSet::new(), st);
                 self.pack_visit_expr(target, key, true, st);
                 for w in waves {
                     if let Some(v) = &w.value {
@@ -445,6 +558,10 @@ impl<'a> Lw<'a> {
                 if let Some(b) = self.pack_root_type(target) {
                     st.entry(b).or_default().bad = true;
                 }
+                if let Some((b, _)) = self.pack_nested_access(target) {
+                    st.entry(b).or_default().bad = true;
+                }
+                self.pack_reject_type_uses(target.ty, false, &mut BTreeSet::new(), st);
                 self.pack_visit_expr(target, key, false, st);
                 if let Some(v) = value {
                     self.pack_visit_expr(v, key, false, st);
@@ -531,7 +648,31 @@ impl<'a> Lw<'a> {
                     if target && let Some(p) = proc {
                         slot.drivers.insert(p);
                     }
+                    if target && matches!(kind, PackUse::FieldElem) {
+                        slot.part_target = true;
+                    }
                 }
+                PackUse::Whole | PackUse::Elem | PackUse::Other => slot.bad = true,
+            }
+            self.pack_visit_indexes(e, proc, st);
+            return;
+        }
+        if let Some((b, kind)) = self.pack_nested_access(e) {
+            let slot = st.entry(b).or_default();
+            match kind {
+                PackUse::Field => {
+                    if target && let Some(p) = proc {
+                        slot.drivers.insert(p);
+                    }
+                }
+                PackUse::FieldElem => {
+                    if target {
+                        slot.part_target = true;
+                    }
+                }
+                // Reading the whole array is reading one vector; writing
+                // it, or an element, is not by field.
+                PackUse::Whole if !target => {}
                 PackUse::Whole | PackUse::Elem | PackUse::Other => slot.bad = true,
             }
             self.pack_visit_indexes(e, proc, st);
@@ -680,7 +821,7 @@ impl<'a> Lw<'a> {
     /// Elaborate the hierarchy below the top architecture: signals,
     /// port associations and processes in elaboration order.
     pub(super) fn elaborate(&mut self, top: usize) {
-        self.select_record_packs();
+        self.select_record_packs(top);
         // The objects each architecture's scope declares (for the scopes
         // of blocks and generate iterations).
         self.arch_objs = self
