@@ -22,6 +22,11 @@ pub fn elaborate_module_with_defs(
     // apply to a name declared LATER). Check every data expression, including
     // call arguments and event/assertion expressions.
     validate_module_data_declarations(Some(module), all_defs, top_level_imports)?;
+    // §11.13 / issue #2029 #7: package-level `let` recursion (direct or
+    // mutual) is caught here, matching the reference simulator's
+    // reject-at-elaboration; module-scope lets are already rejected by the
+    // §23.11.1 forward-reference walk above.
+    validate_package_let_recursion(all_defs)?;
     // §20.6.2/§20.7: the module's declarations answer `$bits` and the array
     // queries in its constant expressions for the whole elaboration.
     DECL_SHAPES_CACHE.with(|c| c.borrow_mut().clear());

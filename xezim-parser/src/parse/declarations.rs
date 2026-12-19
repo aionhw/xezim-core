@@ -159,7 +159,11 @@ impl<'a> Parser<'a> {
             let name = self.parse_identifier();
             let dimensions = self.parse_unpacked_dimensions();
             let init = if self.eat(TokenKind::Assign).is_some() {
-                Some(self.parse_expression())
+                // §A.2.4: a constant parameter initializer may be a
+                // `constant_mintypmax_expression` (`localparam int P = 1:2:3;`),
+                // with `+mindelays/+typdelays/+maxdelays` selecting the element.
+                let first = self.parse_expression();
+                Some(self.parse_mintypmax_rest(first))
             } else {
                 None
             };

@@ -3109,15 +3109,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// IEEE 1800-2023 §A.8.3 `mintypmax_expression`: `min:typ:max`. The
+    /// `+mindelays/+typdelays/+maxdelays` CLI selection (via `delay_select()`,
+    /// the same knob the specify-path parser uses) picks which element is
+    /// kept; default is `typ`. Without two colons (or outside a mintypmax
+    /// position) `first` is returned as-is.
     pub(super) fn parse_mintypmax_rest(&mut self, first: Expression) -> Expression {
         if self.in_constraint || !self.at(TokenKind::Colon) {
             return first;
         }
         self.bump();
         let typ = self.parse_expression();
-        self.expect(TokenKind::Colon);
-        let _max = self.parse_expression();
-        typ
+        if !self.at(TokenKind::Colon) {
+            return typ;
+        }
+        self.bump();
+        let max = self.parse_expression();
+        match crate::delay_select() {
+            0 => first, // +mindelays
+            2 => max,   // +maxdelays
+            _ => typ,   // +typdelays / default
+        }
     }
 
     pub(super) fn parse_hierarchical_identifier(&mut self) -> HierarchicalIdentifier {

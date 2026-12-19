@@ -642,15 +642,23 @@ impl<'a> Parser<'a> {
             TokenKind::Hash => {
                 self.bump();
                 // §11.11: a delay value may be a `(min:typ:max)` triple —
-                // `#(100:200:300)`. Use the typical (middle) value.
+                // `#(100:200:300)`; `+mindelays/+typdelays/+maxdelays` picks
+                // which element is used (default `typ`).
                 let delay = if self.at(TokenKind::LParen) {
                     self.bump();
                     let first = self.parse_expression();
                     let chosen = if self.eat(TokenKind::Colon).is_some() {
                         let typ = self.parse_expression();
-                        self.expect(TokenKind::Colon);
-                        let _max = self.parse_expression();
-                        typ
+                        let mut chosen = typ;
+                        if self.eat(TokenKind::Colon).is_some() {
+                            let max = self.parse_expression();
+                            chosen = match crate::delay_select() {
+                                0 => first, // +mindelays
+                                2 => max,   // +maxdelays
+                                _ => chosen, // +typdelays / default
+                            };
+                        }
+                        chosen
                     } else {
                         first
                     };

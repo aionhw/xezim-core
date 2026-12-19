@@ -1897,6 +1897,252 @@ pub(super) fn check_module_use_before_decl(
     (out, fwd)
 }
 
+/// ATP: reserved for the package-level forward/recursion checks below.
+
+/// IEEE 1800-2023 §11.13 / issue #2029 #7: a `let` may not call itself —
+/// directly (`let a(x) = a(x);`) or mutually (`let a(x) = b(x); let b(x) =
+/// a(x);`). Within a MODULE this is already rejected as a §23.11.1 forward
+/// reference by `check_module_use_before_decl`; PACKAGE lets have no such
+/// walk, so the recursion slips through to a runtime re-entry guard. Reject
+/// it statically here, as the reference simulator does at elaboration time.
+pub(super) fn validate_package_let_recursion(
+    all_defs: Option<&HashMap<String, Definition>>,
+) -> Result<(), String> {
+    let Some(defs) = all_defs else { return Ok(()) };
+    for def in defs.values() {
+        let Definition::Package(pkg) = def else { continue };
+        // Names (in source order) and bodies of this package's own lets.
+        let mut names: Vec<&str> = Vec::new();
+        let mut lets: HashMap<&str, &LetDeclaration> = HashMap::default();
+        for item in &pkg.items {
+            if let PackageItem::Let(l) = item {
+                names.push(&l.name.name);
+                lets.insert(&l.name.name, l);
+            }
+        }
+        if lets.is_empty() {
+            continue;
+        }
+        // A call to a name that is one of the enclosing let's OWN formals is a
+        // parameter use, not a recursive call. (A single let can still be
+        // directly self-recursive, so there is no `len < 2` shortcut.)
+        let formals: HashMap<&str, std::collections::HashSet<String>> = lets
+            .iter()
+            .map(|(n, l)| {
+                let fs = l
+                    .formals()
+                    .into_iter()
+                    .map(|(i, _, _)| i.name.clone())
+                    .collect();
+                (*n, fs)
+            })
+            .collect();
+        // Adjacency: let -> the distinct package lets its body calls.
+        let mut adj: HashMap<&str, Vec<&str>> = HashMap::default();
+        for (&n, l) in &lets {
+            let mut targets: Vec<&str> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            collect_let_call_targets(&l.expr, &lets, &formals[n], &mut targets, &mut seen);
+            adj.insert(n, targets);
+        }
+        // Report the first-declared let that is on (or leads to / from) a
+        // cycle. A plain DFS back-edge test is enough: recursion is exactly a
+        // non-trivial SCC or a self-loop.
+        let mut state: HashMap<&str, u8> = names.iter().map(|n| (*n, 0u8)).collect(); // 0=unvis 1=instack 2=done
+        let mut order: Vec<&str> = Vec::new();
+        let mut offender: Option<&str> = None;
+        for &n in &names {
+            if state[n] == 0 && let_cycle_dfs(n, &adj, &mut state, &mut order, &mut offender) {
+                break;
+            }
+        }
+        if let Some(name) = offender {
+            return Err(format!(
+                "Recursive let declaration '{}' in package '{}' is illegal \
+                 (IEEE 1800-2023 §11.13: a let body may not call itself, directly or mutually)",
+                name,
+                pkg.name.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_let_call_targets<'a>(
+    e: &'a Expression,
+    lets: &HashMap<&str, &'a LetDeclaration>,
+    formals: &std::collections::HashSet<String>,
+    out: &mut Vec<&'a str>,
+    seen: &mut std::collections::HashSet<&'a str>,
+) {
+    match &e.kind {
+        ExprKind::Call(c) => {
+            // `func(args)` — is the callee a bare sibling package let (and not
+            // one of this let's own formals)?
+            if let ExprKind::Ident(h) = &c.func.kind
+                && let Some(first) = h.path.first()
+                && h.root.is_none()
+                && h.path.len() == 1
+                && !formals.contains(&first.name.name)
+                && lets.contains_key(first.name.name.as_str())
+                && seen.insert(first.name.name.as_str())
+            {
+                out.push(first.name.name.as_str());
+            }
+            collect_let_call_targets(&c.func, lets, formals, out, seen);
+            for a in &c.args {
+                collect_let_call_targets(a, lets, formals, out, seen);
+            }
+        }
+        ExprKind::Unary { operand, .. } => {
+            collect_let_call_targets(operand, lets, formals, out, seen)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_let_call_targets(left, lets, formals, out, seen);
+            collect_let_call_targets(right, lets, formals, out, seen);
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_let_call_targets(condition, lets, formals, out, seen);
+            collect_let_call_targets(then_expr, lets, formals, out, seen);
+            collect_let_call_targets(else_expr, lets, formals, out, seen);
+        }
+        ExprKind::Concatenation(es) => {
+            for c in es {
+                collect_let_call_targets(c, lets, formals, out, seen);
+            }
+        }
+        ExprKind::Range(l, r) => {
+            collect_let_call_targets(l, lets, formals, out, seen);
+            collect_let_call_targets(r, lets, formals, out, seen);
+        }
+        ExprKind::Replication(r) => {
+            collect_let_call_targets(&r.count, lets, formals, out, seen);
+            for c in &r.exprs {
+                collect_let_call_targets(c, lets, formals, out, seen);
+            }
+        }
+        ExprKind::AssignmentPattern(items) => {
+            for i in items {
+                match i {
+                    crate::ast::expr::AssignmentPatternItem::Ordered(e)
+                    | crate::ast::expr::AssignmentPatternItem::Default(e) => {
+                        collect_let_call_targets(e, lets, formals, out, seen)
+                    }
+                    crate::ast::expr::AssignmentPatternItem::Named(_, e)
+                    | crate::ast::expr::AssignmentPatternItem::Typed(_, e)
+                    | crate::ast::expr::AssignmentPatternItem::Keyed(_, e) => {
+                        collect_let_call_targets(e, lets, formals, out, seen)
+                    }
+                }
+            }
+        }
+        ExprKind::SystemCall(sc) => {
+            for a in &sc.args {
+                collect_let_call_targets(a, lets, formals, out, seen);
+            }
+        }
+        ExprKind::NamedArg(na) => {
+            if let Some(e) = &na.expr {
+                collect_let_call_targets(e, lets, formals, out, seen);
+            }
+        }
+        ExprKind::Inside(ids) => {
+            collect_let_call_targets(&ids.expr, lets, formals, out, seen);
+            for r in &ids.ranges {
+                collect_let_call_targets(r, lets, formals, out, seen);
+            }
+        }
+        ExprKind::Matches { expr, pattern } => {
+            collect_let_call_targets(expr, lets, formals, out, seen);
+            let _ = pattern;
+        }
+        ExprKind::MemberAccess(ma) => {
+            collect_let_call_targets(&ma.expr, lets, formals, out, seen)
+        }
+        ExprKind::Specialization(s) => collect_let_call_targets(&s.base, lets, formals, out, seen),
+        ExprKind::Index { expr, index } => {
+            collect_let_call_targets(expr, lets, formals, out, seen);
+            collect_let_call_targets(index, lets, formals, out, seen);
+        }
+        ExprKind::RangeSelect(rs) => {
+            collect_let_call_targets(&rs.expr, lets, formals, out, seen);
+            collect_let_call_targets(&rs.left, lets, formals, out, seen);
+            collect_let_call_targets(&rs.right, lets, formals, out, seen);
+        }
+        ExprKind::Paren(p) | ExprKind::TypedPattern { pattern: p, .. } | ExprKind::ShallowCopy {
+            source: p,
+        } => collect_let_call_targets(p, lets, formals, out, seen),
+        ExprKind::WithClause { expr, filter } => {
+            collect_let_call_targets(expr, lets, formals, out, seen);
+            collect_let_call_targets(filter, lets, formals, out, seen);
+        }
+        ExprKind::RandomizeWith(rw) => collect_let_call_targets(&rw.call, lets, formals, out, seen),
+        ExprKind::StreamOp(so) => {
+            if let Some(s) = &so.slice_size {
+                collect_let_call_targets(s, lets, formals, out, seen);
+            }
+            for c in &so.exprs {
+                collect_let_call_targets(c, lets, formals, out, seen);
+            }
+        }
+        ExprKind::Tagged(t) => {
+            if let Some(inner) = &t.inner {
+                collect_let_call_targets(inner, lets, formals, out, seen);
+            }
+        }
+        ExprKind::SvaClocked(sc) => {
+            collect_let_call_targets(&sc.body, lets, formals, out, seen);
+        }
+        ExprKind::AssignExpr { lvalue, rvalue } => {
+            collect_let_call_targets(lvalue, lets, formals, out, seen);
+            collect_let_call_targets(rvalue, lets, formals, out, seen);
+        }
+        ExprKind::Ident(_)
+        | ExprKind::Number(_)
+        | ExprKind::StringLiteral(_)
+        | ExprKind::TypeLiteral(_)
+        | ExprKind::Dollar
+        | ExprKind::Null
+        | ExprKind::This
+        | ExprKind::Empty => {}
+    }
+}
+
+
+fn let_cycle_dfs<'a>(
+    n: &'a str,
+    adj: &HashMap<&str, Vec<&'a str>>,
+    state: &mut HashMap<&'a str, u8>,
+    _order: &mut Vec<&'a str>,
+    offender: &mut Option<&'a str>,
+) -> bool {
+    state.insert(n, 1); // in-stack
+    for &m in adj.get(n).map(Vec::as_slice).unwrap_or(&[]) {
+        match state.get(m).copied().unwrap_or(0) {
+            0 => {
+                if let_cycle_dfs(m, adj, state, _order, offender) {
+                    return true;
+                }
+            }
+            1 => {
+                // Back-edge: m is on the current path -> cycle. Report the
+                // first-declared participant (the one that reached the cycle is
+                // fine; prefer the lexically-first offender for determinism).
+                *offender = Some(n);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    state.insert(n, 2); // done
+    false
+}
+
+
 #[derive(Default)]
 struct DeclarationOrderRun {
     checked: HashSet<String>,
