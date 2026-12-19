@@ -162,7 +162,7 @@ impl<'a> Parser<'a> {
                 // §A.2.4: a constant parameter initializer may be a
                 // `constant_mintypmax_expression` (`localparam int P = 1:2:3;`),
                 // with `+mindelays/+typdelays/+maxdelays` selecting the element.
-                let first = self.parse_expression();
+                let first = self.parse_ctor_initializer(!dimensions.is_empty());
                 Some(self.parse_mintypmax_rest(first))
             } else {
                 None
@@ -586,7 +586,10 @@ impl<'a> Parser<'a> {
             let name = self.parse_identifier();
             let dimensions = self.parse_unpacked_dimensions();
             let init = if self.eat(TokenKind::Assign).is_some() {
-                Some(self.parse_expression())
+                // An unpacked declarator (queue/array) is an element list —
+                // never a value concatenation — so unsized members inside it
+                // must not warn.
+                Some(self.parse_ctor_initializer(!dimensions.is_empty()))
             } else {
                 None
             };

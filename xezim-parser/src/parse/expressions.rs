@@ -2730,6 +2730,42 @@ impl<'a> Parser<'a> {
         items
     }
 
+    /// §11.4.11: a concatenation element that is an UNSIZED integer constant
+    /// (e.g. `1`, `3`, with no width) is illegal; the reference treats it as
+    /// a 32-bit value and warns (vlog-2121 "Illegal concatenation of an
+    /// unsized constant"). Emit a matching non-fatal warning here — UNLESS we
+    /// are inside the initializer of an UNPACKED declarator (queue/array
+    /// literal `{a, b}`), where the braces are an element list, not a value
+    /// concatenation. A `(4)` wrapper is still the same literal.
+    fn concat_warn_unsized(&mut self, e: &Expression) {
+        if self.unsized_concat_suppress {
+            return;
+        }
+        let inner = match &e.kind {
+            ExprKind::Paren(x) => &x.kind,
+            k => k,
+        };
+        if let ExprKind::Number(bx_n) = inner
+            && matches!(**bx_n, NumberLiteral::Integer { size: None, .. })
+        {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::warning(
+                "illegal concatenation of an unsized constant; treating it as a 32-bit value \
+                 (IEEE 1800-2023 §11.4.11)",
+                e.span,
+            ));
+        }
+    }
+
+    /// Parse a `{ ... }` as the VALUE of a declaration initializer, keeping
+    /// `unsized_concat_suppress` aligned with whether the declarator is
+    /// unpacked (`parse_expression` may itself nest other braces).
+    pub(super) fn parse_ctor_initializer(&mut self, suppress: bool) -> Expression {
+        let prev = std::mem::replace(&mut self.unsized_concat_suppress, suppress);
+        let e = self.parse_expression();
+        self.unsized_concat_suppress = prev;
+        e
+    }
+
     fn parse_concatenation(&mut self) -> Expression {
         let start = self.current_span().start;
         self.expect(TokenKind::LBrace);
@@ -2821,11 +2857,14 @@ impl<'a> Parser<'a> {
             );
         }
         let mut exprs = vec![first];
+        self.concat_warn_unsized(&exprs[0]);
         while self.eat(TokenKind::Comma).is_some() {
             if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
                 break;
             }
-            exprs.push(self.parse_expression());
+            let e = self.parse_expression();
+            self.concat_warn_unsized(&e);
+            exprs.push(e);
         }
         self.expect(TokenKind::RBrace);
         Expression::new(ExprKind::Concatenation(exprs), self.span_from(start))
