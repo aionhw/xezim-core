@@ -48,6 +48,10 @@ enum Step {
     Dim(i64),
     /// The dimension of a packed array: its length and element bits.
     PDim(i64, u32),
+    /// One field of every element of a packed record array (a type in
+    /// `record_pack_split`): `n` elements of `ew` bits, field `f` at bits
+    /// `lo .. lo + w` of each. The leaf is the whole field.
+    PRec { n: i64, ew: u32, f: usize, lo: u32, w: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -71,7 +75,7 @@ impl LeafClass {
         self.steps
             .iter()
             .filter_map(|s| match s {
-                Step::Dim(n) | Step::PDim(n, _) => Some(*n),
+                Step::Dim(n) | Step::PDim(n, _) | Step::PRec { n, .. } => Some(*n),
                 _ => None,
             })
             .collect()
@@ -115,13 +119,40 @@ impl<'a> Lw<'a> {
                 // overlays that vector (`packed_record_drive`); two
                 // drivers overlap it and are rejected as an unresolved
                 // signal with several drivers.
+                if packed
+                    && let Some((ew, n)) = self.record_array_pack(t)
+                    && self.record_pack_split.contains(&b)
+                {
+                    // One class per field: element k's field is leaf k, so
+                    // processes driving different elements do not overlap.
+                    let elem = self.d.element_subtype(t)?;
+                    let outer: i64 = steps
+                        .iter()
+                        .map(|s| match s {
+                            Step::Dim(n) | Step::PDim(n, _) | Step::PRec { n, .. } => *n,
+                            _ => 1,
+                        })
+                        .product();
+                    for (f, ft) in self.field_storage(elem).into_iter().enumerate() {
+                        let (lo, w) = self.record_field_lo(elem, f)?;
+                        steps.push(Step::PRec { n, ew, f, lo, w });
+                        out.push(LeafClass {
+                            steps: steps.clone(),
+                            scalar: ft,
+                            count: outer * n,
+                            base: 0,
+                        });
+                        steps.pop();
+                    }
+                    return Some(());
+                }
                 if packed && let Some((ew, n)) = self.record_array_pack(t) {
                     let total = ew as i64 * n;
                     steps.push(Step::PDim(1, total as u32));
                     let count = steps
                         .iter()
                         .map(|s| match s {
-                            Step::Dim(n) | Step::PDim(n, _) => *n,
+                            Step::Dim(n) | Step::PDim(n, _) | Step::PRec { n, .. } => *n,
                             _ => 1,
                         })
                         .product();
@@ -154,7 +185,7 @@ impl<'a> Lw<'a> {
                 let count = steps
                     .iter()
                     .map(|s| match s {
-                        Step::Dim(n) | Step::PDim(n, _) => *n,
+                        Step::Dim(n) | Step::PDim(n, _) | Step::PRec { n, .. } => *n,
                         _ => 1,
                     })
                     .product();
@@ -179,7 +210,7 @@ impl<'a> Lw<'a> {
                 Step::Field(i) => {
                     let _ = write!(out, ".f{}", i);
                 }
-                Step::Dim(n) | Step::PDim(n, _) => {
+                Step::Dim(n) | Step::PDim(n, _) | Step::PRec { n, .. } => {
                     let stride: i64 = dims[di + 1..].iter().product();
                     di += 1;
                     let idx = match (stride, dims.len() == 1) {
@@ -190,6 +221,9 @@ impl<'a> Lw<'a> {
                     match s {
                         Step::PDim(n, w) => {
                             let _ = write!(out, "[{} * ({} - ({})) +: {}]", w, n - 1, idx, w);
+                        }
+                        Step::PRec { n, ew, lo, w, .. } => {
+                            let _ = write!(out, "[{} * ({} - ({})) + {} +: {}]", ew, n - 1, idx, lo, w);
                         }
                         _ => {
                             let _ = write!(out, ".d[{}]", idx);
@@ -260,7 +294,7 @@ impl<'a> Lw<'a> {
         let dims: Vec<i64> = c.steps[..last]
             .iter()
             .filter_map(|s| match s {
-                Step::Dim(d) | Step::PDim(d, _) => Some(*d),
+                Step::Dim(d) | Step::PDim(d, _) | Step::PRec { n: d, .. } => Some(*d),
                 Step::Field(_) => None,
             })
             .collect();
@@ -271,7 +305,7 @@ impl<'a> Lw<'a> {
                 Step::Field(i) => {
                     let _ = write!(out, ".f{}", i);
                 }
-                Step::Dim(d) | Step::PDim(d, _) => {
+                Step::Dim(d) | Step::PDim(d, _) | Step::PRec { n: d, .. } => {
                     let stride: i64 = dims[di + 1..].iter().copied().product();
                     di += 1;
                     let idx = match (stride, dims.len() == 1) {
@@ -315,7 +349,7 @@ impl<'a> Lw<'a> {
         let dims: Vec<i64> = c.steps[..last]
             .iter()
             .filter_map(|s| match s {
-                Step::Dim(d) | Step::PDim(d, _) => Some(*d),
+                Step::Dim(d) | Step::PDim(d, _) | Step::PRec { n: d, .. } => Some(*d),
                 Step::Field(_) => None,
             })
             .collect();
@@ -385,11 +419,20 @@ impl<'a> Lw<'a> {
         for class in &classes {
             let mut steps = class.steps.iter();
             let mut compatible = true;
+            let mut want_field: Option<usize> = None;
             for sel in path {
+                if let Some(f) = want_field.take() {
+                    compatible = matches!(sel, DSel::Field(j) if *j == f);
+                    break;
+                }
                 match (sel, steps.next()) {
                     (DSel::Field(i), Some(Step::Field(j))) if i == j => {}
                     (DSel::Elem(_, Some(k)), Some(Step::Dim(n) | Step::PDim(n, _))) => {
                         if *k < 0 || *k >= *n { return false; }
+                    }
+                    (DSel::Elem(_, Some(k)), Some(Step::PRec { n, f, .. })) => {
+                        if *k < 0 || *k >= *n { return false; }
+                        want_field = Some(*f);
                     }
                     (DSel::Slice(_, _, Some((off, len))), Some(Step::Dim(n) | Step::PDim(n, _))) => {
                         if *len < 0 || (*len > 0 && (*off < 0 || *off > *n || *len > *n - *off)) {
@@ -423,7 +466,7 @@ impl<'a> Lw<'a> {
     /// offset computed at run time covers every offset of its dimension.
     pub(super) fn path_cov(&self, t: TypeId, path: &[DSel]) -> Cov {
         // The packed record array is one leaf: every part drives it.
-        if self.record_array_pack(t).is_some() {
+        if self.record_array_pack(t).is_some() && !self.record_pack_split.contains(&self.base(t)) {
             return Cov::All;
         }
         let Some(classes) = self.leaf_classes(t) else {
@@ -437,7 +480,14 @@ impl<'a> Lw<'a> {
             let mut di = 0;
             let mut ok = true;
             let mut steps = c.steps.iter();
+            // After the element of a `PRec` step: the field it holds.
+            let mut want_field: Option<usize> = None;
             for sel in path {
+                if let Some(f) = want_field.take() {
+                    // The field's leaf holds every part below it.
+                    ok = matches!(sel, DSel::Field(j) if *j == f);
+                    break;
+                }
                 // Skip to the step this selector applies to.
                 let Some(step) = steps.next() else {
                     ok = false;
@@ -452,6 +502,16 @@ impl<'a> Lw<'a> {
                     (DSel::Slice(_, _, v), Step::Dim(_) | Step::PDim(..)) => {
                         allowed[di] = *v;
                         di += 1;
+                    }
+                    (DSel::Elem(_, v), Step::PRec { f, .. }) => {
+                        allowed[di] = v.map(|k| (k, 1));
+                        di += 1;
+                        want_field = Some(*f);
+                    }
+                    (DSel::Slice(_, _, v), Step::PRec { f, .. }) => {
+                        allowed[di] = *v;
+                        di += 1;
+                        want_field = Some(*f);
                     }
                     _ => {
                         ok = false;
@@ -714,6 +774,42 @@ impl<'a> Lw<'a> {
         let pad = " ".repeat(ind);
         let pending_only = self.pending_slot_drivers.contains(&(s, p));
         let singleton = self.singleton_slot_drivers.contains_key(&(s, p));
+        // A field of one element of a packed record array driven by field
+        // (`Step::PRec`): one leaf, the whole field.
+        if slice_start.is_none()
+            && let Some(classes) = self.leaf_classes(self.sigs[s].ty)
+            && let Some(ci) = Self::prec_leaf(&classes, path)
+        {
+            let key = Self::leaf_key(&classes[ci], path);
+            self.emit_leaf_write(s, p, ci, &key, val, &pad, out);
+            return;
+        }
+        // The whole of such an array: each element's fields from the
+        // packed value.
+        if slice_start.is_none()
+            && let Some((ew, n)) = self.record_array_pack(t)
+            && self.record_pack_split.contains(&self.base(t))
+            && let Some(elem) = self.d.element_subtype(t)
+            && let Some(classes) = self.leaf_classes(self.sigs[s].ty)
+        {
+            let iv = format!("vh_li{}_0", depth);
+            self.leaf_vars.insert(iv.clone());
+            let _ = writeln!(out, "{pad}for ({iv} = 0; {iv} < {n}; {iv} = {iv} + 1) begin");
+            path.push((None, iv.clone()));
+            for f in 0..self.field_storage(elem).len() {
+                let Some((lo, w)) = self.record_field_lo(elem, f) else { continue };
+                path.push((Some(f), String::new()));
+                if let Some(ci) = Self::prec_leaf(&classes, path) {
+                    let key = Self::leaf_key(&classes[ci], path);
+                    let fv = format!("{val}[{ew} * ({} - {iv}) + {lo} +: {w}]", n - 1);
+                    self.emit_leaf_write(s, p, ci, &key, &fv, &format!("{pad}  "), out);
+                }
+                path.pop();
+            }
+            path.pop();
+            let _ = writeln!(out, "{pad}end");
+            return;
+        }
         // A whole packed record array is one pending vector. Parts are
         // overlaid by `drive_path` before this is reached.
         if path.is_empty()
@@ -893,52 +989,81 @@ impl<'a> Lw<'a> {
                 }) else {
                     return;
                 };
-                let dims = c.dims();
-                let offs: Vec<&String> = path.iter().filter(|(f, _)| f.is_none()).map(|(_, o)| o).collect();
-                let mut key = String::from("0");
-                for (k, n) in dims.iter().enumerate() {
-                    key = if key == "0" {
-                        offs[k].clone()
-                    } else {
-                        format!("({}) * {} + {}", key, n, offs[k])
-                    };
-                }
-                if self.leaf_zero && self.sig_kind(s).is_none() {
-                    if singleton {
-                        // §10.5.2, §14.7.2: only one scalar can be pending.
-                        // Keep selector evaluation, including its bound checks.
-                        let _ = writeln!(out, "{pad}vh_lk = {key};\n{pad}vh_spv{s}_{p} = {val}; vh_spend{s}_{p} = 1; vh_delta_pending = 1;");
-                        return;
-                    }
-                    if pending_only {
-                        let _ = writeln!(
-                            out,
-                            "{pad}vh_lk = {key};\n{pad}vh_pf{s}_{p}_c{ci}[vh_lk] = {val}; if (!vh_pm{s}_{p}_c{ci}[vh_lk]) begin vh_pm{s}_{p}_c{ci}[vh_lk] = 1; vh_pl{s}_{p}_c{ci}[vh_pn{s}_{p}_c{ci}] = vh_lk; vh_pn{s}_{p}_c{ci} = vh_pn{s}_{p}_c{ci} + 1; end vh_delta_pending = 1;"
-                        );
-                        return;
-                    }
-                    // A zero-delay assignment to a leaf without queued
-                    // transactions: a pending value (compiled code), applied
-                    // by the update phase; else the queue (`vh_drs`).
-                    let _ = writeln!(
-                        out,
-                        "{pad}vh_lk = {key};\n{pad}if (vh_sqn{s}_{p}_c{c} == 0) begin vh_pf{s}_{p}_c{c}[vh_lk] = {val}; if (!vh_pm{s}_{p}_c{c}[vh_lk]) begin vh_pm{s}_{p}_c{c}[vh_lk] = 1; vh_pl{s}_{p}_c{c}[vh_pn{s}_{p}_c{c}] = vh_lk; vh_pn{s}_{p}_c{c} = vh_pn{s}_{p}_c{c} + 1; end end else vh_drs_{s}_{p}_c{c}(vh_lk, {val}, after, rej, mode);",
-                        pad = pad,
-                        key = key,
-                        s = s,
-                        p = p,
-                        c = ci,
-                        val = val
-                    );
-                    return;
-                }
-                let _ = writeln!(
-                    out,
-                    "{}vh_drs_{}_{}_c{}({}, {}, after, rej, mode);",
-                    pad, s, p, ci, key, val
-                );
+                let key = Self::leaf_key(c, path);
+                self.emit_leaf_write(s, p, ci, &key, val, &pad, out);
             }
         }
+    }
+
+    /// The leaf number within class `c` of the element offsets in `path`
+    /// (mixed radix, outermost first).
+    fn leaf_key(c: &LeafClass, path: &[(Option<usize>, String)]) -> String {
+        let dims = c.dims();
+        let offs: Vec<&String> = path.iter().filter(|(f, _)| f.is_none()).map(|(_, o)| o).collect();
+        let mut key = String::from("0");
+        for (k, n) in dims.iter().enumerate() {
+            key = if key == "0" {
+                offs[k].clone()
+            } else {
+                format!("({}) * {} + {}", key, n, offs[k])
+            };
+        }
+        key
+    }
+
+    /// Driver (s, p) assigns `val` to leaf `key` of class `ci`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_leaf_write(&mut self, s: usize, p: usize, ci: usize, key: &str, val: &str, pad: &str, out: &mut String) {
+        let pending_only = self.pending_slot_drivers.contains(&(s, p));
+        let singleton = self.singleton_slot_drivers.contains_key(&(s, p));
+        if self.leaf_zero && self.sig_kind(s).is_none() {
+            if singleton {
+                // §10.5.2, §14.7.2: only one scalar can be pending.
+                // Keep selector evaluation, including its bound checks.
+                let _ = writeln!(out, "{pad}vh_lk = {key};\n{pad}vh_spv{s}_{p} = {val}; vh_spend{s}_{p} = 1; vh_delta_pending = 1;");
+                return;
+            }
+            if pending_only {
+                let _ = writeln!(
+                    out,
+                    "{pad}vh_lk = {key};\n{pad}vh_pf{s}_{p}_c{ci}[vh_lk] = {val}; if (!vh_pm{s}_{p}_c{ci}[vh_lk]) begin vh_pm{s}_{p}_c{ci}[vh_lk] = 1; vh_pl{s}_{p}_c{ci}[vh_pn{s}_{p}_c{ci}] = vh_lk; vh_pn{s}_{p}_c{ci} = vh_pn{s}_{p}_c{ci} + 1; end vh_delta_pending = 1;"
+                );
+                return;
+            }
+            // A zero-delay assignment to a leaf without queued
+            // transactions: a pending value (compiled code), applied
+            // by the update phase; else the queue (`vh_drs`).
+            let _ = writeln!(
+                out,
+                "{pad}vh_lk = {key};\n{pad}if (vh_sqn{s}_{p}_c{c} == 0) begin vh_pf{s}_{p}_c{c}[vh_lk] = {val}; if (!vh_pm{s}_{p}_c{c}[vh_lk]) begin vh_pm{s}_{p}_c{c}[vh_lk] = 1; vh_pl{s}_{p}_c{c}[vh_pn{s}_{p}_c{c}] = vh_lk; vh_pn{s}_{p}_c{c} = vh_pn{s}_{p}_c{c} + 1; end end else vh_drs_{s}_{p}_c{c}(vh_lk, {val}, after, rej, mode);",
+                pad = pad,
+                key = key,
+                s = s,
+                p = p,
+                c = ci,
+                val = val
+            );
+            return;
+        }
+        let _ = writeln!(out, "{}vh_drs_{}_{}_c{}({}, {}, after, rej, mode);", pad, s, p, ci, key, val);
+    }
+
+    /// The `PRec` class whose leaf `path` names: the path of the class's
+    /// steps, the element offset of its `PRec`, then its field.
+    fn prec_leaf(classes: &[LeafClass], path: &[(Option<usize>, String)]) -> Option<usize> {
+        classes.iter().position(|c| {
+            let Some((Step::PRec { f, .. }, above)) = c.steps.split_last() else {
+                return false;
+            };
+            path.len() == c.steps.len() + 1
+                && above.iter().zip(path).all(|(a, (fp, _))| match (a, fp) {
+                    (Step::Field(x), Some(y)) => x == y,
+                    (Step::Dim(_) | Step::PDim(..), None) => true,
+                    _ => false,
+                })
+                && path[above.len()].0.is_none()
+                && path[above.len() + 1].0 == Some(*f)
+        })
     }
 
     /// Kernel: apply the due transactions of driver (s, p) by parts.
