@@ -1185,6 +1185,29 @@ pub(super) fn rewrite_expr_impl(
                 .map(|e| rewrite_expr(e, prefix, port_map, local_names, interface_map))
                 .collect(),
         },
+        // §8.12: so does the object a shallow copy (`new a`) copies.
+        ExprKind::ShallowCopy { source } => ExprKind::ShallowCopy {
+            source: Box::new(rewrite_expr(
+                source,
+                prefix,
+                port_map,
+                local_names,
+                interface_map,
+            )),
+        },
+        // §11.9: and a tagged union expression's member value.
+        ExprKind::Tagged { tag, inner } => ExprKind::Tagged {
+            tag: tag.clone(),
+            inner: inner.as_ref().map(|e| {
+                Box::new(rewrite_expr(
+                    e,
+                    prefix,
+                    port_map,
+                    local_names,
+                    interface_map,
+                ))
+            }),
+        },
         other => other.clone(),
     };
     Expression::new(new_kind, expr.span)
