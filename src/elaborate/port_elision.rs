@@ -628,7 +628,7 @@ pub(super) fn actual_packed_shape(
         .map(|d| normalized_packed_shape(Some(d.as_slice())))
 }
 
-fn actual_raw_packed_dims(
+pub(super) fn actual_raw_packed_dims(
     e: &Expression,
     elab: &ElaboratedModule,
     params: &HashMap<String, Value>,

@@ -7265,7 +7265,7 @@ pub(super) fn inline_instantiation_items(
                 // of this instance and its input-port actuals read this one
                 // copy; each used to retain a deep copy of every actual.
                 // §23.3.3.3: selects of an inout port connected to a
-                // concatenation name the nets behind it.
+                // concatenation or a part-select name the nets behind it.
                 let concat_bits: Vec<_> = rewrite_port_map
                     .iter()
                     .filter(|(name, _)| {
@@ -7276,6 +7276,7 @@ pub(super) fn inline_instantiation_items(
                         let bits = expr_rewrite::inout_concat_bits(
                             actual,
                             &cat2(&inst_prefix, name),
+                            local_params,
                             elab,
                         )?;
                         Some((expr_rewrite::port_bits_key(name), bits))
