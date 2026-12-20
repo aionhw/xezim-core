@@ -506,7 +506,8 @@ struct Binder<'a> {
     unknown_members: u32,
     /// §23.4: the scopes a nested definition is declared in, innermost last.
     outer: Vec<(&'a ScopeTree, ScopeId)>,
-    /// The formals before the default being visited (§13.5.3).
+    /// The formals before the default being visited (§13.5.3), or the local
+    /// whose initializer is (`own_initializer`).
     formals: Vec<String>,
     /// The next head is the callee of a call.
     callee: bool,
@@ -1481,6 +1482,14 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// §6.19.6: the initializer of the local `name`. A name found nowhere
+    /// else may be the local itself (`int x = x;`).
+    fn own_initializer(&mut self, name: &str, init: &mut Expression) {
+        self.formals.push(name.to_string());
+        self.expr(init);
+        self.formals.pop();
+    }
+
     /// §13.5.3: types and defaults bind in the declaring scope. A name
     /// found nowhere there may be a formal before it.
     fn formal_types(&mut self, ports: &mut [FunctionPort]) {
@@ -1755,6 +1764,7 @@ impl<'a> Binder<'a> {
 
     fn stmt(&mut self, stmt: &mut Statement) {
         let mark = self.hidden.len();
+        let is_param = matches!(stmt.kind, StatementKind::ParamDecl { .. });
         match &mut stmt.kind {
             StatementKind::Null
             | StatementKind::ScopePop
@@ -1824,7 +1834,7 @@ impl<'a> Binder<'a> {
                             init,
                         } => {
                             self.with_pos("local-dim", |b| b.data_type(data_type));
-                            self.expr(init);
+                            self.own_initializer(&name.name, init);
                             self.hide_typed(&name.name, Hide::Loop, data_type);
                         }
                         ForInit::Assign { lvalue, rvalue } => {
@@ -1923,7 +1933,11 @@ impl<'a> Binder<'a> {
                 for d in declarators.iter_mut() {
                     self.with_pos("local-dim", |b| b.unpacked(&mut d.dimensions));
                     if let Some(init) = &mut d.init {
-                        self.expr(init);
+                        if is_param {
+                            self.expr(init);
+                        } else {
+                            self.own_initializer(&d.name.name, init);
+                        }
                     }
                     self.hide_typed(&d.name.name, Hide::Local, data_type);
                 }
