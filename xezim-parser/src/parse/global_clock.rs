@@ -201,7 +201,11 @@ impl<'a> Parser<'a> {
     /// `$changed_gclk`. The call is rewritten to that form when the global
     /// clock resolves; otherwise it is left as it is, with the warning
     /// `resolve_global_clock_term` gives.
-    pub(super) fn desugar_past_gclk(
+    ///
+    /// A future sampled value function (`$future_gclk` and the others of
+    /// `is_future_gclk`) has no such form: the call keeps its name and gets
+    /// the global clock as a clocking argument after its operand.
+    pub(super) fn desugar_gclk(
         &mut self,
         name: &mut String,
         args: &mut Vec<Expression>,
@@ -213,6 +217,7 @@ impl<'a> Parser<'a> {
             "$fell_gclk" => "$fell",
             "$stable_gclk" => "$stable",
             "$changed_gclk" => "$changed",
+            n if Self::is_future_gclk(n) => n,
             _ => return,
         };
         if args.len() != 1 {
@@ -261,6 +266,41 @@ impl<'a> Parser<'a> {
         } else {
             args.push(clocking);
         }
-        *name = base.to_string();
+        let base = base.to_string();
+        *name = base;
+    }
+
+    /// The global clocking future sampled value functions (§16.9.4).
+    pub(super) fn is_future_gclk(name: &str) -> bool {
+        matches!(
+            name,
+            "$future_gclk" | "$rising_gclk" | "$falling_gclk" | "$steady_gclk" | "$changing_gclk"
+        )
+    }
+
+    /// The arguments of system call `name`, which starts at `span`. §16.9.4:
+    /// the future sampled value functions shall not be nested.
+    pub(super) fn parse_sampled_call_args(
+        &mut self,
+        name: &str,
+        span: crate::ast::Span,
+    ) -> Vec<Expression> {
+        let clocked = matches!(name, "$past" | "$rose" | "$fell" | "$stable" | "$changed");
+        if !Self::is_future_gclk(name) {
+            return self.parse_call_args_inner(clocked);
+        }
+        if self.in_future_gclk {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                format!(
+                    "`{name}` inside a global clocking future sampled value function: these \
+                     functions shall not be nested (IEEE 1800-2023 §16.9.4)"
+                ),
+                span,
+            ));
+        }
+        let outer = std::mem::replace(&mut self.in_future_gclk, true);
+        let args = self.parse_call_args_inner(clocked);
+        self.in_future_gclk = outer;
+        args
     }
 }

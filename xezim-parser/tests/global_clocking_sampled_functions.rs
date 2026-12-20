@@ -61,3 +61,36 @@ endmodule
     assert!(t.contains("$rose_gclk"), "{t}");
     assert!(warnings.iter().any(|w| w.contains("global_clock")), "{warnings:?}");
 }
+
+#[test]
+fn future_gclk_functions_carry_the_global_clock() {
+    let (t, errors, warnings) = run(r#"
+module m(input logic clk, x);
+  global clocking gck @(posedge clk); endclocking
+  a1: assert property (@($global_clock) $rising_gclk(x) |-> $future_gclk(x));
+  a2: assert property (@($global_clock) $falling_gclk(x) or $steady_gclk(x) or $changing_gclk(x));
+endmodule
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(warnings.iter().all(|w| !w.contains("global_clock")), "{warnings:?}");
+    for f in ["$rising_gclk", "$future_gclk", "$falling_gclk", "$steady_gclk", "$changing_gclk"] {
+        assert!(t.contains(&format!("\"{f}\"")), "{f}: {t}");
+    }
+    assert_eq!(t.matches("$__xz_clocking_arg").count(), 5, "{t}");
+}
+
+#[test]
+fn future_gclk_functions_cannot_be_nested() {
+    let nested = |body: &str| {
+        run(&format!(
+            "module m(input logic clk, a, b);\n  global clocking @(posedge clk); endclocking\n  \
+             a1: assert property (@(posedge clk) {body});\nendmodule\n"
+        ))
+        .1
+    };
+    let errors = nested("$future_gclk(a || $rising_gclk(b))");
+    assert!(errors.iter().any(|e| e.contains("shall not be nested")), "{errors:?}");
+    // Side by side, or around a past function, they are legal.
+    assert!(nested("$future_gclk(a) || $rising_gclk(b)").is_empty());
+    assert!(nested("$future_gclk(a || $past_gclk(b))").is_empty());
+}

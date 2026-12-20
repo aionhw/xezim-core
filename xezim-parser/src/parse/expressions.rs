@@ -1861,14 +1861,11 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let mut args = if self.at(TokenKind::LParen) {
-                    self.parse_call_args_inner(matches!(
-                        name.as_str(),
-                        "$past" | "$rose" | "$fell" | "$stable" | "$changed"
-                    ))
+                    self.parse_sampled_call_args(&name, self.span_from(start))
                 } else {
                     Vec::new()
                 };
-                self.desugar_past_gclk(&mut name, &mut args, self.span_from(start));
+                self.desugar_gclk(&mut name, &mut args, self.span_from(start));
                 Expression::new(ExprKind::SystemCall { name, args }, self.span_from(start))
             }
 
@@ -2874,7 +2871,7 @@ impl<'a> Parser<'a> {
         self.parse_call_args_inner(false)
     }
 
-    fn parse_call_args_inner(&mut self, sampled_clock: bool) -> Vec<Expression> {
+    pub(super) fn parse_call_args_inner(&mut self, sampled_clock: bool) -> Vec<Expression> {
         let mut args = Vec::new();
         self.expect(TokenKind::LParen);
         if self.at(TokenKind::RParen) {
