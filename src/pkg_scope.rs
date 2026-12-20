@@ -368,7 +368,7 @@ fn type_mentions(dt: &DataType, names: &HashSet<String>) -> bool {
 /// dimensions of the reference outermost), and every bare value name in
 /// `vmap` replaced in its dimension expressions. `None` when a name maps to
 /// nothing usable or the dimensions cannot be merged.
-fn subst_type(
+pub(crate) fn subst_type(
     dt: &DataType,
     tmap: &HashMap<String, Option<DataType>>,
     vmap: &HashMap<String, Expression>,
@@ -489,7 +489,7 @@ fn subst_udims(dims: &mut [UnpackedDimension], vmap: &HashMap<String, Expression
 }
 
 /// Replace bare value names in a constant expression.
-fn subst_expr(e: &mut Expression, vmap: &HashMap<String, Expression>) {
+pub(crate) fn subst_expr(e: &mut Expression, vmap: &HashMap<String, Expression>) {
     match &mut e.kind {
         ExprKind::Ident(_) => {
             if let Some(r) = plain_ident(e).and_then(|n| vmap.get(n)) {
@@ -512,8 +512,36 @@ fn subst_expr(e: &mut Expression, vmap: &HashMap<String, Expression>) {
             subst_expr(else_expr, vmap);
         }
         ExprKind::Paren(x) => subst_expr(x, vmap),
+        // §6.24.1: `N'(x)` names its size like a type; a value in the place
+        // of `N` makes it a size cast.
+        ExprKind::SystemCall { name, args }
+            if name == "$__xz_named_cast"
+                && args
+                    .first()
+                    .and_then(plain_ident)
+                    .is_some_and(|n| vmap.contains_key(n)) =>
+        {
+            *name = "$__xz_size_cast".to_string();
+            args.iter_mut().for_each(|a| subst_expr(a, vmap))
+        }
         ExprKind::SystemCall { args, .. } | ExprKind::Call { args, .. } => {
             args.iter_mut().for_each(|a| subst_expr(a, vmap))
+        }
+        ExprKind::Concatenation(parts) => parts.iter_mut().for_each(|p| subst_expr(p, vmap)),
+        ExprKind::Replication { count, exprs } => {
+            subst_expr(count, vmap);
+            exprs.iter_mut().for_each(|p| subst_expr(p, vmap))
+        }
+        ExprKind::Index { expr, index } => {
+            subst_expr(expr, vmap);
+            subst_expr(index, vmap);
+        }
+        ExprKind::RangeSelect {
+            expr, left, right, ..
+        } => {
+            subst_expr(expr, vmap);
+            subst_expr(left, vmap);
+            subst_expr(right, vmap);
         }
         _ => {}
     }

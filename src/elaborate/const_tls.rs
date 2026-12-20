@@ -501,15 +501,14 @@ pub(super) fn tls_register_elem_low(name: &str, low: i64) -> Option<i64> {
     })
 }
 
-/// Record the packed dimensions of `dt` below its outermost one for `name`
-/// (see `PACKED_ELEM_INNER_TLS`); a type with one packed dimension clears it.
-pub(super) fn tls_register_elem_inner(
-    name: &str,
+/// The bounds of every packed dimension of `dt`, outermost first, and the
+/// width of what they hold.
+fn packed_dims_shape(
     dt: &DataType,
     params: &dyn ParamLookup,
     typedef_types: &HashMap<String, DataType>,
-) {
-    let shape = packed_struct_array_info_env(dt, params, typedef_types)
+) -> Option<(Vec<(i64, i64)>, u32)> {
+    packed_struct_array_info_env(dt, params, typedef_types)
         .and_then(|(dims, elem)| {
             let leaf = typedefs_snapshot(|td| resolve_type_width_env(&elem, Some(&params), td));
             (leaf > 0).then_some((dims, leaf))
@@ -527,7 +526,48 @@ pub(super) fn tls_register_elem_inner(
                 ));
             }
             Some((out, leaf.max(1)))
-        });
+        })
+}
+
+/// §7.4.1: the layout (see `packed_select_layout`) that a select under
+/// `depth` other selects finds in a parameter's value, when the value still
+/// carries the declared type as a cast (`body_const_params`).
+fn cast_select_layout(
+    root: &Expression,
+    depth: usize,
+    params: &dyn ParamLookup,
+) -> Option<(u32, bool, i64)> {
+    let ExprKind::SystemCall { name, args } = &root.kind else {
+        return None;
+    };
+    let ExprKind::TypeLiteral(dt) = &args.first()?.kind else {
+        return None;
+    };
+    if name != "$__xz_type_cast" {
+        return None;
+    }
+    let types = TYPEDEF_TYPES_TLS.with(|c| c.borrow().clone());
+    let (dims, leaf) = match &types {
+        Some(types) => packed_dims_shape(dt, params, types),
+        None => packed_dims_shape(dt, params, &HashMap::default()),
+    }?;
+    let &(l, r) = dims.get(depth)?;
+    let mut width = leaf;
+    for (l, r) in &dims[depth + 1..] {
+        width = width.checked_mul(u32::try_from((l - r).unsigned_abs() + 1).ok()?)?;
+    }
+    Some((width, l < r, l.min(r)))
+}
+
+/// Record the packed dimensions of `dt` below its outermost one for `name`
+/// (see `PACKED_ELEM_INNER_TLS`); a type with one packed dimension clears it.
+pub(super) fn tls_register_elem_inner(
+    name: &str,
+    dt: &DataType,
+    params: &dyn ParamLookup,
+    typedef_types: &HashMap<String, DataType>,
+) {
+    let shape = packed_dims_shape(dt, params, typedef_types);
     let mut inner = Vec::new();
     if let Some((dims, leaf)) = shape {
         let mut ew = leaf;
@@ -669,6 +709,9 @@ fn packed_select_layout<P: ParamLookup>(base: &Expression, params: &P) -> Option
             }
             _ => break,
         }
+    }
+    if let Some(layout) = cast_select_layout(root, depth, params) {
+        return Some(layout);
     }
     if depth > 0 {
         let mut keys = Vec::new();

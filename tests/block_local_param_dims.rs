@@ -168,3 +168,161 @@ bind topb chk u_chk ();",
     );
     assert_eq!(initial_local_width(&m, "b"), 3);
 }
+
+/// §26.2, §3.12.1: the same in a package and in the compilation unit, whose
+/// bodies no instance's parameters are folded into.
+#[test]
+fn body_parameter_sizes_a_local_of_a_package_or_unit_body() {
+    let m = elaborate(
+        "package k; parameter int W = 64; endpackage
+package p;
+  localparam int BASE = 8;
+  function automatic void pf(logic [63:0] v);
+    localparam int N = k::W;
+    localparam int HALF = N / 2;
+    typedef bit [HALF-1:0] half_t;
+    bit [N-1:0] whole;
+    half_t part;
+    for (int i = 0; i < N; i += HALF) begin
+      localparam int N = BASE + 1;
+      bit [N-1:0] inner;
+    end
+  endfunction
+  class c;
+    function void m();
+      localparam int N = k::W;
+      bit [N-1:0] held;
+    endfunction
+  endclass
+endpackage
+task automatic ut;
+  localparam int N = 12;
+  bit [N-1:0] unit_local;
+endtask
+module topp; import p::*; c o; initial begin pf(0); ut; end endmodule",
+        "topp",
+    );
+    let pf = m.functions.get("pf").expect("function pf");
+    assert_eq!(local_width(&pf.items, "whole", &m), Some(64));
+    let body = pf.items.iter().find_map(|s| match &s.kind {
+        StatementKind::For { body, .. } => Some(std::slice::from_ref(&**body)),
+        _ => None,
+    });
+    assert_eq!(local_width(body.expect("the loop"), "inner", &m), Some(9));
+    let half = pf.items.iter().find_map(|s| match &s.kind {
+        StatementKind::Typedef(td) => Some(&td.data_type),
+        _ => None,
+    });
+    let width =
+        |dt| xezim_core::elaborate::resolve_type_width(dt, Some(&m.parameters), Some(&m.typedefs));
+    assert_eq!(half.map(width), Some(32));
+    let ut = m.tasks.get("ut").expect("task ut");
+    assert_eq!(local_width(&ut.items, "unit_local", &m), Some(12));
+    let method = &m.classes["c"].methods["m"];
+    let items = match &method.kind {
+        xezim_core::ast::decl::ClassMethodKind::Function(f) => &f.items,
+        _ => panic!("m is a function"),
+    };
+    assert_eq!(local_width(items, "held", &m), Some(64));
+}
+
+/// §6.20.2, §6.24.1: the parameter's declared type and a cast to its size
+/// still apply to the value that sizes the local. Widths as in Verilator.
+#[test]
+fn body_parameter_keeps_its_type_and_casts() {
+    let m = elaborate(
+        "package p;
+  localparam int W = 9;
+  typedef bit [2:0] small_t;
+  function automatic int vbits(int v); return v <= 1 ? 1 : $clog2(v); endfunction
+  function automatic void pf();
+    localparam bit [3:0] T = 17;
+    localparam [3:0] I = 18;
+    localparam byte B = 8'd12;
+    localparam int C = vbits(W);
+    localparam int N = 3;
+    localparam int M = N'(9);
+    localparam int L = 64'h100000003;
+    localparam small_t R = 10;
+    bit [T:0] of_vector;
+    bit [I:0] of_implicit;
+    bit [B-1:0] of_byte;
+    bit [C-1:0] of_call;
+    bit [M:0] of_cast;
+    bit [N'(9):0] in_cast;
+    bit [$clog2(L)-1:0] of_int;
+    bit [R:0] of_typedef;
+    bit [{N}-1:0] in_concat;
+    bit [{2{N[1:0]}}-1:0] in_replication;
+    bit [B[3:2]:0] in_range;
+    bit [B[2]+1:0] in_bit;
+  endfunction
+endpackage
+module topc; import p::*; initial pf(); endmodule",
+        "topc",
+    );
+    let pf = m.functions.get("pf").expect("function pf");
+    for (name, width) in [
+        ("of_vector", 2),
+        ("of_implicit", 3),
+        ("of_byte", 12),
+        ("of_call", 4),
+        ("of_cast", 2),
+        ("in_cast", 2),
+        ("of_int", 2),
+        ("of_typedef", 3),
+        ("in_concat", 3),
+        ("in_replication", 15),
+        ("in_range", 4),
+        ("in_bit", 3),
+    ] {
+        assert_eq!(local_width(&pf.items, name, &m), Some(width), "{name}");
+    }
+}
+
+/// §7.4.1, §11.5.1: a select of a body parameter follows the bounds and the
+/// element widths the parameter was declared with. Widths as in Verilator.
+#[test]
+fn select_of_a_body_parameter_keeps_its_declared_layout() {
+    let m = elaborate(
+        "package p;
+  typedef logic [0:3] up_t;
+  function automatic void pf();
+    localparam logic [0:3] A = 4'b1000;
+    localparam logic [7:4] H = 4'b0110;
+    localparam logic [0:1][3:0] E = 8'h52;
+    localparam logic [1:0][0:3] D = 8'h86;
+    localparam up_t T = 4'b1000;
+    bit [A[0]+1:0] ascending;
+    bit [A[0:1]+1:0] ascending_range;
+    bit [A[0+:2]+1:0] indexed_range;
+    bit [H[6]+1:0] offset;
+    bit [H[6:5]+1:0] offset_range;
+    bit [E[0]:0] element;
+    bit [E[1]:0] second_element;
+    bit [E[0][2]+1:0] element_bit;
+    bit [D[1][0]+1:0] inner_ascending;
+    bit [D[0][1:2]+1:0] inner_range;
+    bit [T[0]+1:0] of_typedef;
+  endfunction
+endpackage
+module topl; import p::*; initial pf(); endmodule",
+        "topl",
+    );
+    let pf = m.functions.get("pf").expect("function pf");
+    for (name, width) in [
+        ("ascending", 3),
+        ("ascending_range", 4),
+        ("indexed_range", 4),
+        ("offset", 3),
+        ("offset_range", 5),
+        ("element", 6),
+        ("second_element", 3),
+        ("element_bit", 3),
+        ("inner_ascending", 3),
+        ("inner_range", 5),
+        ("of_typedef", 3),
+    ] {
+        assert_eq!(local_width(&pf.items, name, &m), Some(width), "{name}");
+    }
+}
