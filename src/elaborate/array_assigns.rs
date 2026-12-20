@@ -821,6 +821,104 @@ impl ElaboratedModule {
             Some(&self.parameters),
         )
         .or_else(|| self.nd_whole_array_assign_parts(lhs, rhs, delay, decl_dims))
+        .or_else(|| self.conditional_array_assign_parts(lhs, rhs, delay, decl_dims))
+    }
+
+    /// §11.4.11: `assign dst = sel ? a : b;` over whole unpacked arrays (or a
+    /// slice of one) selects element by element. Each branch is expanded like
+    /// an assignment of its own, so it may be anything a plain assignment
+    /// takes: an array, a slice, a row, a pattern or another conditional.
+    ///
+    /// With an x or z `sel`, an element whose two sources differ keeps the bits
+    /// they share, where §11.4.11 makes all of it x. The exact form has to name
+    /// each source two or three times, at every level of a nested conditional.
+    fn conditional_array_assign_parts(
+        &self,
+        lhs: &Expression,
+        rhs: &Expression,
+        delay: u64,
+        decl_dims: &crate::shared_names::SharedSliceMap<(i64, i64)>,
+    ) -> Option<Vec<ContinuousAssignment>> {
+        let mut choice = rhs;
+        while let ExprKind::Paren(inner) = &choice.kind {
+            choice = inner;
+        }
+        let ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } = &choice.kind
+        else {
+            return None;
+        };
+        let target = match &lhs.kind {
+            ExprKind::RangeSelect { expr, .. } => expr,
+            _ => lhs,
+        };
+        let name = whole_net_ident_name(target)?;
+        if !self.arrays.contains_key(&name)
+            && !self.arrays_2d.contains_key(&name)
+            && !self.arrays_nd.contains_key(&name)
+        {
+            return None;
+        }
+        let branch = |e: &Expression| {
+            let mut e = e;
+            while let ExprKind::Paren(inner) = &e.kind {
+                e = inner;
+            }
+            self.whole_array_driver_parts(lhs, e, delay, decl_dims)
+                .or_else(|| {
+                    whole_array_row_assign_parts(
+                        lhs,
+                        e,
+                        delay,
+                        &self.arrays,
+                        &self.arrays_2d,
+                        &self.parameters,
+                        Some(&self.descending_arrays),
+                        Some(decl_dims),
+                    )
+                })
+                .or_else(|| {
+                    slice_array_assign_parts(
+                        lhs,
+                        e,
+                        delay,
+                        &self.arrays,
+                        Some(&self.descending_arrays),
+                        Some(decl_dims),
+                        &self.parameters,
+                    )
+                })
+                .or_else(|| {
+                    self.with_unpacked_array_tables(|t| concat_array_assign_parts(lhs, e, delay, t))
+                })
+        };
+        let taken = branch(then_expr)?;
+        // The branches may list the elements in different orders.
+        let mut other: HashMap<Vec<i64>, Expression> = HashMap::default();
+        for part in branch(else_expr)? {
+            let indices = constant_indices(&part.lhs_expr())?;
+            other.insert(indices, part.rhs_expr().into_owned());
+        }
+        if other.len() != taken.len() {
+            return None;
+        }
+        taken
+            .iter()
+            .map(|part| {
+                let element = part.lhs_expr().into_owned();
+                let else_expr = other.remove(&constant_indices(&element)?)?;
+                let value = ExprKind::Conditional {
+                    condition: condition.clone(),
+                    then_expr: Box::new(part.rhs_expr().into_owned()),
+                    else_expr: Box::new(else_expr),
+                };
+                let value = Expression::new(value, choice.span);
+                Some(ContinuousAssignment::with_delay(element, value, delay))
+            })
+            .collect()
     }
 
     /// §7.6 / §10.3: fallback element-wise expansion for 2-D/N-D whole-array
@@ -929,6 +1027,18 @@ impl ElaboratedModule {
                 .collect(),
         )
     }
+}
+
+/// The indices of `name[i0][i1]...`, outermost first, when all are literals.
+fn constant_indices(element: &Expression) -> Option<Vec<i64>> {
+    let mut indices = Vec::new();
+    let mut e = element;
+    while let ExprKind::Index { expr, index } = &e.kind {
+        indices.push(const_eval_i64_with_params(index, None)?);
+        e = expr;
+    }
+    indices.reverse();
+    Some(indices)
 }
 
 /// §10.3 / §10.9: `assign arr = '{...};` — a continuous assignment of an
