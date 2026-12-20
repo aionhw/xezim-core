@@ -5996,7 +5996,14 @@ pub(super) fn inline_instantiation_items(
                         continue;
                     }
                     let sub_sig_name = cat2(&inst_prefix, &port_name);
-                    let isolated = cache.isolated_ports.contains(sub_sig_name.as_str());
+                    let isolated = cache.own_storage(
+                        elab,
+                        sub_mod_name,
+                        &sub_sig_name,
+                        port_name,
+                        prepared_sub.port_directions.get(port_name),
+                        parent_expr,
+                    );
                     // §6.6.8: a declared `interconnect` net is TYPELESS — it
                     // adopts the type of the port it connects. The declaration
                     // registered a 1-bit z placeholder; the first
@@ -6542,8 +6549,14 @@ pub(super) fn inline_instantiation_items(
                 for (pname, actual) in port_map.iter() {
                     // §23.3.3: an unpacked formal keeps its own index range.
                     let array_formal = cat2(&inst_prefix, pname);
-                    if cache.isolated_ports.contains(array_formal.as_str())
-                        || elab.arrays.contains_key(&array_formal)
+                    if cache.own_storage(
+                        elab,
+                        sub_mod_name,
+                        &array_formal,
+                        pname,
+                        prepared_sub.port_directions.get(pname.as_str()),
+                        actual,
+                    ) || elab.arrays.contains_key(&array_formal)
                         || elab.arrays_2d.contains_key(&array_formal)
                         || elab.arrays_nd.contains_key(&array_formal)
                     {
