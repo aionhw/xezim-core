@@ -1948,7 +1948,7 @@ pub(super) fn inline_instantiation_items(
                         .iter()
                         .filter_map(|it| match it {
                             ModuleItem::FunctionDeclaration(fd)
-                                if !u.contains(&(
+                                if fd.name.scopes.is_empty() && !u.contains(&(
                                     fd.name.name.name.clone(),
                                     fd.span.start,
                                     fd.span.end,
@@ -7573,12 +7573,18 @@ pub(super) fn inline_instantiation_items(
                         _ => None,
                     })
                     .collect();
-                for (sub_item, body_src) in prepared_sub
+                let extern_bodies = ExternBodies::of(&prepared_sub.effective_items);
+                for (sub_item_at, (sub_item, body_src)) in prepared_sub
                     .effective_items
                     .iter()
                     .zip(prepared_sub.body_sources.iter())
+                    .enumerate()
                 {
-                    if let ModuleItem::FunctionDeclaration(fd) = sub_item {
+                    // §8.24: an out-of-block body (`function C::f`) is its
+                    // class's, not a subroutine `f` of the module.
+                    if let ModuleItem::FunctionDeclaration(fd) = sub_item
+                        && !fd.name.has_scope()
+                    {
                         let mut new_fd = fd.as_ref().clone();
                         new_fd.name.name.name = cat2(&inst_prefix, &fd.name.name.name);
                         // Return-type width can also use a module parameter.
@@ -7737,7 +7743,9 @@ pub(super) fn inline_instantiation_items(
                     if let ModuleItem::DPIExport(e) = sub_item {
                         register_instance_dpi_export(e, &inst_prefix, elab);
                     }
-                    if let ModuleItem::TaskDeclaration(td) = sub_item {
+                    if let ModuleItem::TaskDeclaration(td) = sub_item
+                        && !td.name.has_scope()
+                    {
                         let mut new_td = td.as_ref().clone();
                         new_td.name.name.name = match &td.interface_port {
                             // §25.7: `task port.name` is the task of the interface
@@ -7850,6 +7858,9 @@ pub(super) fn inline_instantiation_items(
                                 bindings.entry(n.to_string()).or_insert(key);
                             }
                         });
+                        // §8.24: with its out-of-block bodies, which read this
+                        // instance's scope as the class's own do.
+                        let cd = &*extern_bodies.complete(sub_item_at, cd, &elab.typedef_types)?;
                         let mut scoped = module_class_scope::class(cd, &inst_prefix, &bindings);
                         for item in &mut scoped.items {
                             if let ClassItem::Method(method) = item {

@@ -4776,14 +4776,17 @@ fn parse_and_elaborate(
             let Some(elaborate::Definition::Module(mdef)) = def_refs.get(mname) else {
                 continue;
             };
-            for item in &mdef.items {
+            let extern_bodies = elaborate::ExternBodies::of(&mdef.items);
+            for (at, item) in mdef.items.iter().enumerate() {
                 match item {
                     ast::decl::ModuleItem::ClassDeclaration(cd) => {
                         elaborate::register_class_enum_members(cd, &mut elab);
+                        // §8.24: the hoisted copy has its out-of-block bodies.
+                        let cd = extern_bodies.complete(at, cd, &elab.typedef_types)?;
                         elab.classes.insert(
                             cd.name.name.clone(),
                             std::sync::Arc::new(elaborate::elaborate_class_with_params(
-                                cd,
+                                &cd,
                                 Some(&elab.parameters),
                             )),
                         );

@@ -43,11 +43,11 @@ fn merge_extern_defaults(proto: &ClassMethodKind, def: &mut ClassMethodKind) {
 /// definition. Whole-type equivalence is what matters (`int` vs `bit`, a
 /// `typedef` alias of `int`), not object identity, so every compatible way
 /// of spelling one type must yield the same `.strip()` result.
-fn extern_type_shape(dt: &DataType, typedef_types: &HashMap<String, DataType>) -> String {
+fn extern_type_shape(dt: &DataType, resolve: &dyn Fn(&DataType) -> DataType) -> String {
     // Follow a typedef alias to its root type before comparing, so `T` (a
     // renamed `int`) and a literal `int` match, and `int` vs `bit` do not.
-    let root = super::collections::resolve_typedef_chain(dt, typedef_types);
-    match root {
+    let root = resolve(dt);
+    match &root {
         DataType::IntegerVector { kind, signing, dimensions, .. } => format!(
             "v{:?}{}{}",
             kind,
@@ -139,7 +139,7 @@ fn validate_extern_definition(
     class_name: &str,
     proto: &ClassMethodKind,
     def: &ClassMethodKind,
-    typedef_types: &HashMap<String, DataType>,
+    resolve: &dyn Fn(&DataType) -> DataType,
 ) -> Result<(), String> {
     let (proto_ret, proto_ps) = proto_ports(proto);
     let (def_ret, def_ps) = proto_ports(def);
@@ -147,7 +147,7 @@ fn validate_extern_definition(
     // Return type: functions only (tasks have none).
     match (proto_ret, def_ret) {
         (Some(a), Some(b))
-            if extern_type_shape(a, typedef_types) != extern_type_shape(b, typedef_types) =>
+            if extern_type_shape(a, resolve) != extern_type_shape(b, resolve) =>
         {
             return Err(format!(
                 "Return type of extern method '{class_name}::{method_name}' does not match its prototype"
@@ -187,9 +187,7 @@ fn validate_extern_definition(
             ));
         }
         // Types must match (after typedef resolution).
-        if extern_type_shape(&p.data_type, typedef_types)
-            != extern_type_shape(&d.data_type, typedef_types)
-        {
+        if extern_type_shape(&p.data_type, resolve) != extern_type_shape(&d.data_type, resolve) {
             return Err(format!(
                 "Type of argument '{}' for extern method '{class_name}::{method_name}' does not match its prototype",
                 d.name.name
@@ -226,6 +224,46 @@ fn is_extern_prototype(kind: &ClassMethodKind) -> bool {
     }
 }
 
+/// §8.24: a body for a method its class does not declare.
+pub(super) fn missing_prototype(class_name: &str, method_name: &str) -> String {
+    format!(
+        "Class '{class_name}' does not declare a prototype for out-of-block method '{method_name}' (IEEE 1800-2017 §8.24)"
+    )
+}
+
+/// §8.24: the method that `def`, an out-of-block body, makes of the prototype
+/// `proto` of its class. `resolve` follows a type of either header through
+/// the typedefs visible where they are written.
+pub(super) fn complete_prototype(
+    method_name: &str,
+    class_name: &str,
+    proto: &ClassMethodKind,
+    mut def: ClassMethodKind,
+    resolve: &dyn Fn(&DataType) -> DataType,
+) -> Result<ClassMethodKind, String> {
+    // Attaching a second body (or a body for a method already defined with a
+    // body in the class) is a duplicate/illegal redefinition, not a valid
+    // prototype completion.
+    if !is_extern_prototype(proto) {
+        return Err(format!(
+            "Out-of-block method '{class_name}::{method_name}' would re-define a method that already has a body in its class (IEEE 1800-2017 §8.24)"
+        ));
+    }
+    // Validate the body's header against the prototype before linking
+    // (return type, args, direction, defaults).
+    validate_extern_definition(method_name, class_name, proto, &def, resolve)?;
+    // §8.24/§8.23: the out-of-block body replaces the prototype; default
+    // values live on the prototype, so the class keeps the prototype's
+    // defaults when the body omits them.
+    merge_extern_defaults(proto, &mut def);
+    // §8.24: the body's header must name a class's own return type through the
+    // class (`C::t`). It is the same type, so keep the name the class resolves.
+    if let (ClassMethodKind::Function(f), (Some(ret), _)) = (&mut def, proto_ports(proto)) {
+        f.return_type = ret.clone();
+    }
+    Ok(def)
+}
+
 /// Extract (return_type, &ports) for a function-kind method; `None` return
 /// for tasks.
 fn proto_ports(kind: &ClassMethodKind) -> (Option<&DataType>, &[FunctionPort]) {
@@ -255,9 +293,12 @@ pub fn null_init_class_handles(elab: &mut ElaboratedModule) {
 /// Link out-of-class method bodies (`function ClassName::m(); ... endfunction`)
 /// into their classes, replacing the `extern` prototype with the real body.
 /// Run after `inline_instantiations`, which (re)populates `elab.classes` from
-/// the AST and would otherwise clobber any earlier linking.
+/// the AST and would otherwise clobber any earlier linking. A class of an
+/// instantiated module took its bodies where its copies were made
+/// (`ExternBodies`).
 pub fn link_extern_methods(elab: &mut ElaboratedModule, definitions: &HashMap<String, Definition>) -> Result<(), String> {
     use crate::ast::decl::{ClassMethodKind, PackageItem};
+    let top = elab.name.clone();
     // Attach a single out-of-body method body to its class, replacing the
     // `extern`/`pure virtual` prototype after validating the body's header
     // against it (§8.24).
@@ -317,31 +358,17 @@ pub fn link_extern_methods(elab: &mut ElaboratedModule, definitions: &HashMap<St
             // `pure virtual` prototype declared in the class.
             let existing = methods.get(&method_name).map(|m| m.kind.clone());
             if let Some(proto) = existing {
-                // Attaching a second body (or a body for a method already
-                // defined with a body in the class) is a duplicate/illegal
-                // redefinition, not a valid prototype completion.
-                if !is_extern_prototype(&proto) {
-                    return Err(format!(
-                        "Out-of-block method '{key}::{method_name}' would re-define a method that already has a body in its class (IEEE 1800-2017 §8.24)"
-                    ));
-                }
-                // Validate the body's header against the prototype before
-                // linking (return type, args, direction, defaults).
-                validate_extern_definition(&method_name, &key, &proto, &kind, &elab.typedef_types)?;
-                // §8.24/§8.23: the out-of-block body replaces the prototype;
-                // default values live on the prototype, so the class keeps the
-                // prototype's defaults when the body omits them.
-                let mut kind = kind.clone();
-                merge_extern_defaults(&proto, &mut kind);
+                let kind =
+                    complete_prototype(&method_name, &key, &proto, kind.clone(), &|dt| {
+                        super::collections::resolve_typedef_chain(dt, &elab.typedef_types).clone()
+                    })?;
                 methods.get_mut(&method_name).expect("present").kind = kind;
             } else {
                 // §8.24: an out-of-block method body must have a matching
                 // `extern`/`pure virtual` prototype in the class; attaching a
                 // body for a method the class never declared (extern or not)
                 // is an error.
-                return Err(format!(
-                    "Class '{key}' does not declare a prototype for out-of-block method '{method_name}' (IEEE 1800-2017 §8.24)"
-                ));
+                return Err(missing_prototype(&key, &method_name));
             }
             for alias in aliases {
                 elab.classes.insert(alias, linked.clone());
@@ -404,9 +431,15 @@ pub fn link_extern_methods(elab: &mut ElaboratedModule, definitions: &HashMap<St
                     }
                 }
             }
-            Definition::Module(m) => link_module_items(&m.items, &mut attach)?,
-            Definition::Interface(i) => link_module_items(&i.items, &mut attach)?,
-            Definition::Program(p) => link_module_items(&p.items, &mut attach)?,
+            Definition::Module(m) => {
+                link_module_items(&m.items, m.name.name == top, &mut attach)?
+            }
+            Definition::Interface(i) => {
+                link_module_items(&i.items, i.name.name == top, &mut attach)?
+            }
+            Definition::Program(p) => {
+                link_module_items(&p.items, p.name.name == top, &mut attach)?
+            }
             Definition::Class(c) => link_class_items(c, &c.name.name, &mut attach)?,
             _ => {}
         }
@@ -485,8 +518,14 @@ where
 /// items for out-of-body class method definitions (`ModuleItem::Function` /
 /// `Task` whose name carries a `ClassName::` scope) and attach each to its
 /// class. Mirrors the package-item path; `ModuleItem` and `PackageItem` wrap
-/// the same `FunctionDeclaration`/`TaskDeclaration` types.
-fn link_module_items<F>(items: &[crate::ast::decl::ModuleItem], attach: &mut F) -> Result<(), String>
+/// the same `FunctionDeclaration`/`TaskDeclaration` types. Only the top's own
+/// classes are linked here: those of any other definition have a copy per
+/// instance, complete since it was made, and the bare name may be another's.
+fn link_module_items<F>(
+    items: &[crate::ast::decl::ModuleItem],
+    is_top: bool,
+    attach: &mut F,
+) -> Result<(), String>
 where
     F: FnMut(
         String,
@@ -496,7 +535,11 @@ where
     ) -> Result<(), String>,
 {
     use crate::ast::decl::{ClassMethodKind, ModuleItem};
-    for item in items {
+    let own = (!is_top).then(|| ExternBodies::of(items));
+    for (at, item) in items.iter().enumerate() {
+        if own.as_ref().is_some_and(|own| own.owns(at)) {
+            continue;
+        }
         match item {
             ModuleItem::FunctionDeclaration(f) if f.name.has_scope() => {
                 let scope = f
@@ -528,7 +571,9 @@ where
                     t.span,
                 )?;
             }
-            ModuleItem::ClassDeclaration(c) => link_class_items(c, &c.name.name, attach)?,
+            ModuleItem::ClassDeclaration(c) if is_top => {
+                link_class_items(c, &c.name.name, attach)?
+            }
             _ => {}
         }
     }

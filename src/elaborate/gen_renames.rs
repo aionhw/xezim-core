@@ -387,6 +387,14 @@ pub(super) fn gen_in_class() -> bool {
     })
 }
 
+/// Run `f` on a part of the block that is, or is not, a class body.
+fn in_class_body(class: bool, f: impl FnOnce()) {
+    let set = |v| GEN_RENAME_TLS.with(|g| g.borrow().last().map(|t| t.class.set(v)));
+    set(class);
+    f();
+    set(false);
+}
+
 /// `f` with the genvar map of the substitution in progress.
 fn with_genvar<R>(f: impl FnOnce(&HashMap<String, Expression>) -> R) -> R {
     let none = HashMap::default();
@@ -617,9 +625,12 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
         ModuleItem::FunctionDeclaration(fd) => {
             let mut new_fd = fd.clone();
             gen_rename(fd.decl, &mut new_fd.name.name.name);
-            new_fd.return_type = gen_type(&fd.return_type);
-            rename_subroutine_ports(&mut new_fd.ports);
-            new_fd.items = rename_subroutine_body(&fd.items, &fd.ports);
+            // §8.24: an out-of-block method body is its class's.
+            in_class_body(fd.name.has_scope(), || {
+                new_fd.return_type = gen_type(&fd.return_type);
+                rename_subroutine_ports(&mut new_fd.ports);
+                new_fd.items = rename_subroutine_body(&fd.items, &fd.ports);
+            });
             ModuleItem::FunctionDeclaration(new_fd)
         }
         ModuleItem::TaskDeclaration(td) => {
@@ -627,8 +638,10 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
             if td.interface_port.is_none() {
                 gen_rename(td.decl, &mut new_td.name.name.name);
             }
-            rename_subroutine_ports(&mut new_td.ports);
-            new_td.items = rename_subroutine_body(&td.items, &td.ports);
+            in_class_body(td.name.has_scope(), || {
+                rename_subroutine_ports(&mut new_td.ports);
+                new_td.items = rename_subroutine_body(&td.items, &td.ports);
+            });
             ModuleItem::TaskDeclaration(new_td)
         }
         ModuleItem::DPIImport(di) => {
@@ -814,10 +827,7 @@ fn rename_item_refs(item: &ModuleItem) -> ModuleItem {
             c.items = c.items.iter().map(gen_stmt).collect();
         }
         ModuleItem::ClassDeclaration(c) => {
-            let in_class = |v| GEN_RENAME_TLS.with(|g| g.borrow().last().map(|t| t.class.set(v)));
-            in_class(true);
-            rename_class_refs(c);
-            in_class(false);
+            in_class_body(true, || rename_class_refs(c));
         }
         ModuleItem::OutOfClassConstraint { items, .. } => {
             *items = with_gen_part(constraint_takes, || {

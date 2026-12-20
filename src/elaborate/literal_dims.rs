@@ -122,6 +122,8 @@ fn lsdd_items(
     params: &HashMap<String, Value>,
     tds: &HashMap<String, DataType>,
 ) {
+    let has_class = items.iter().any(|i| matches!(i, ModuleItem::ClassDeclaration(_)));
+    let classes = has_class.then(|| bind::DesignNames::of_classes(items));
     for item in items.iter_mut() {
         match item {
             ModuleItem::AlwaysConstruct(ac) => {
@@ -133,9 +135,17 @@ fn lsdd_items(
             ModuleItem::FinalConstruct(fc) => {
                 lsdd_body(std::slice::from_mut(&mut fc.stmt), params, tds)
             }
-            ModuleItem::TaskDeclaration(td) => lsdd_shared_body(&mut td.items, params, tds),
-            ModuleItem::FunctionDeclaration(fd) => lsdd_shared_body(&mut fd.items, params, tds),
-            ModuleItem::ClassDeclaration(cd) => lsdd_class(cd, params, tds),
+            ModuleItem::TaskDeclaration(td) => {
+                let seen = LsddNames::new(params, tds).in_class(&classes, &td.name.scopes);
+                lsdd_shared_body(&mut td.items, &seen.params, &seen.tds)
+            }
+            ModuleItem::FunctionDeclaration(fd) => {
+                let seen = LsddNames::new(params, tds).in_class(&classes, &fd.name.scopes);
+                lsdd_shared_body(&mut fd.items, &seen.params, &seen.tds)
+            }
+            ModuleItem::ClassDeclaration(cd) => {
+                lsdd_class(cd, &classes, &LsddNames::new(params, tds))
+            }
             // A module-level typedef is resolved for its own WIDTH while the
             // parameters are still bare-bound, but its member LAYOUT is built
             // later from the flat map — so a `logic [DW-1:0]` member still
@@ -158,21 +168,80 @@ fn lsdd_items(
     }
 }
 
+/// The module's parameters and typedefs a body may fold.
+#[derive(Clone)]
+struct LsddNames<'a> {
+    params: std::borrow::Cow<'a, HashMap<String, Value>>,
+    tds: std::borrow::Cow<'a, HashMap<String, DataType>>,
+}
+
+impl<'a> LsddNames<'a> {
+    fn new(params: &'a HashMap<String, Value>, tds: &'a HashMap<String, DataType>) -> Self {
+        use std::borrow::Cow;
+        LsddNames { params: Cow::Borrowed(params), tds: Cow::Borrowed(tds) }
+    }
+
+    /// §23.9: without those that a member of the class `path` names hides in
+    /// its methods.
+    fn in_class(
+        mut self,
+        classes: &Option<bind::DesignNames>,
+        path: &[crate::ast::types::TypeScope],
+    ) -> Self {
+        let mut hidden = Vec::new();
+        if let Some(classes) = classes {
+            classes.members_seen(path, &mut |name| {
+                if self.params.contains_key(name) || self.tds.contains_key(name) {
+                    hidden.push(name.to_string());
+                }
+            });
+        }
+        // The module's other typedefs still mean the hidden ones they name.
+        if hidden.iter().any(|name| self.tds.contains_key(name)) {
+            let all = self.tds.clone();
+            for dt in self.tds.to_mut().values_mut() {
+                if let Some(resolved) = lsdd_resolve_local_typedef(dt, &all) {
+                    *dt = resolved;
+                } else if let DataType::Struct(su) = dt {
+                    lsdd_subst_struct_members(su, &all);
+                }
+            }
+        }
+        for name in &hidden {
+            if self.params.contains_key(name) {
+                self.params.to_mut().remove(name);
+            }
+            if self.tds.contains_key(name) {
+                self.tds.to_mut().remove(name);
+            }
+        }
+        self
+    }
+}
+
 fn lsdd_class(
     c: &mut crate::ast::decl::ClassDeclaration,
-    params: &HashMap<String, Value>,
-    tds: &HashMap<String, DataType>,
+    classes: &Option<bind::DesignNames>,
+    outer: &LsddNames,
 ) {
     use crate::ast::decl::{ClassItem, ClassMethodKind};
+    let own = crate::ast::types::TypeScope { name: c.name.clone(), type_args: Vec::new() };
+    let seen = outer.clone().in_class(classes, std::slice::from_ref(&own));
     for item in &mut c.items {
         match item {
             ClassItem::Method(m) => match &mut m.kind {
                 ClassMethodKind::Function(fd)
                 | ClassMethodKind::PureVirtual(fd)
-                | ClassMethodKind::Extern(fd) => lsdd_shared_body(&mut fd.items, params, tds),
-                ClassMethodKind::Task(td) => lsdd_shared_body(&mut td.items, params, tds),
+                | ClassMethodKind::Extern(fd) => {
+                    let seen = seen.clone().in_class(classes, &fd.name.scopes);
+                    lsdd_shared_body(&mut fd.items, &seen.params, &seen.tds)
+                }
+                ClassMethodKind::Task(td) => {
+                    let seen = seen.clone().in_class(classes, &td.name.scopes);
+                    lsdd_shared_body(&mut td.items, &seen.params, &seen.tds)
+                }
             },
-            ClassItem::Class(nc) => lsdd_class(nc, params, tds),
+            ClassItem::Class(nc) => lsdd_class(nc, classes, &seen),
             _ => {}
         }
     }

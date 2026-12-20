@@ -10,7 +10,10 @@ pub(super) fn elaborate_items(
     // Classes declared in THIS body must be visible to each other's `extends`.
     let local_defs = defs_with_local_classes(items, all_defs);
     let cls_defs = local_defs.as_ref().or(all_defs);
-    for item in items {
+    // §8.24: `link_extern_methods` sees only the top's own items, not which
+    // generate blocks (§27.5) were taken.
+    let extern_bodies = ExternBodies::of(items);
+    for (item_at, item) in items.iter().enumerate() {
         match item {
             ModuleItem::PortDeclaration(pd) => {
                 if let Some(nt) = pd.net_type {
@@ -1473,6 +1476,7 @@ pub(super) fn elaborate_items(
                 // registered).
                 register_class_enum_members(cd, elab);
                 register_class_scoped_typedef_aliases(cd, None, elab);
+                let cd = &*extern_bodies.complete(item_at, cd, &elab.typedef_types)?;
                 let cls =
                     std::sync::Arc::new(elaborate_class_with_params(cd, Some(&elab.parameters)));
                 elab.classes.insert(cd.name.name.clone(), cls);
