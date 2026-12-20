@@ -6531,11 +6531,9 @@ mod tests {
                         let mut want = Value::zero(target);
                         want.is_signed = signed;
                         let msb = v.get_bit((width - 1) as usize);
-                        let pad = if signed && msb == LogicBit::One {
-                            LogicBit::One
-                        } else {
-                            LogicBit::Zero
-                        };
+                        // §11.8.2: a signed value sign-extends its MSB exactly
+                        // (One->One, Zero->Zero), and an X/Z MSB extends as X/Z.
+                        let pad = if signed { msb } else { LogicBit::Zero };
                         for i in 0..target as usize {
                             want.set_bit(
                                 i,
@@ -6825,11 +6823,9 @@ mod tests {
                         let mut want = Value::zero(target);
                         want.is_signed = signed;
                         let msb = v.get_bit((width - 1) as usize);
-                        let pad = if signed && msb == LogicBit::One {
-                            LogicBit::One
-                        } else {
-                            LogicBit::Zero
-                        };
+                        // §11.8.2: a signed value sign-extends its MSB exactly
+                        // (One->One, Zero->Zero), and an X/Z MSB extends as X/Z.
+                        let pad = if signed { msb } else { LogicBit::Zero };
                         for i in 0..target as usize {
                             want.set_bit(
                                 i,
@@ -6883,25 +6879,17 @@ mod tests {
             let mut r = Value::zero(w as u32);
             let both_signed = a.is_signed && b.is_signed;
             for i in 0..w {
-                // `Value::resize` replicates the MSB only when it is a known 1
-                // (an X/Z MSB widens as 0s), so mirror that here.
+                // `Value::resize` sign-extends the MSB exactly, including an
+                // X/Z MSB extending as X/Z (§11.8.2), so mirror that here.
                 let sign_ai = a.get_bit((a.width - 1) as usize);
                 let sign_bi = b.get_bit((b.width - 1) as usize);
                 let ai = if both_signed && (i as u32) >= a.width {
-                    if sign_ai == LogicBit::One {
-                        LogicBit::One
-                    } else {
-                        LogicBit::Zero
-                    }
+                    sign_ai
                 } else {
                     a.get_bit(i)
                 };
                 let bi = if both_signed && (i as u32) >= b.width {
-                    if sign_bi == LogicBit::One {
-                        LogicBit::One
-                    } else {
-                        LogicBit::Zero
-                    }
+                    sign_bi
                 } else {
                     b.get_bit(i)
                 };
