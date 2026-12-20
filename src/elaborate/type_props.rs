@@ -1970,6 +1970,20 @@ pub(super) fn register_net_type(
     }
 }
 
+/// `register_net_type` for a net declaration, with the charge strength it
+/// gives a trireg (§6.3.2.1).
+pub(super) fn register_declared_net(elab: &mut ElaboratedModule, name: &str, nd: &NetDeclaration) {
+    register_net_type(elab, name, nd.net_type, Some(&nd.data_type));
+    let charge = match nd.strength() {
+        Some("small") => 1,
+        Some("large") => 4,
+        _ => return,
+    };
+    if let Some(ResolvedNetKind::ChargeStorage(level)) = elab.resolved_net_kinds.get_mut(name) {
+        *level = charge;
+    }
+}
+
 pub(super) fn unregister_net_type(elab: &mut ElaboratedModule, name: &str) {
     elab.nets.remove(name);
     elab.net_types.remove(name);

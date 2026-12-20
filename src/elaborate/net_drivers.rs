@@ -633,7 +633,7 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
                     elab.resolved_net_kinds.get(n),
                     Some(ResolvedNetKind::Tri0)
                         | Some(ResolvedNetKind::Tri1)
-                        | Some(ResolvedNetKind::ChargeStorage)
+                        | Some(ResolvedNetKind::ChargeStorage(_))
                 )
                 && !elab.signals.contains_key(&format!("{n}$netdrv"))
                 && !elab.parameters.contains_key(&format!("{n}$netdrv"))
@@ -2269,7 +2269,7 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
                     elab.resolved_net_kinds.get(n.as_str()),
                     Some(ResolvedNetKind::Tri0)
                         | Some(ResolvedNetKind::Tri1)
-                        | Some(ResolvedNetKind::ChargeStorage)
+                        | Some(ResolvedNetKind::ChargeStorage(_))
                         | Some(ResolvedNetKind::Supply0 | ResolvedNetKind::Supply1)
                 )
             {
@@ -2296,7 +2296,7 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
         .resolved_net_kinds
         .iter()
         .filter(|(n, k)| {
-            matches!(k, ResolvedNetKind::ChargeStorage) && !counts.contains_key(n.as_str())
+            matches!(k, ResolvedNetKind::ChargeStorage(_)) && !counts.contains_key(n.as_str())
         })
         .map(|(n, _)| n.clone())
         .collect();
@@ -2631,19 +2631,19 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
         // §6.6.4 trireg: undriven bits HOLD the previous value — the implicit
         // weak driver is the net's own current value. The self-reference is a
         // fixpoint (held bits re-read unchanged), so settling converges.
-        if matches!(
-            elab.resolved_net_kinds.get(name),
-            Some(ResolvedNetKind::ChargeStorage)
-        ) && acc.weak.is_none()
+        if let Some(&ResolvedNetKind::ChargeStorage(charge)) = elab.resolved_net_kinds.get(name)
         {
-            acc.weak = Some(make_ident_expr(name));
-            // §28.12: the held charge is of medium strength.
+            if acc.weak.is_none() {
+                acc.weak = Some(make_ident_expr(name));
+            }
+            // §28.12: the strength of the held charge is its declared size.
+            // It is the last entry, also beside a driver of pull strength.
             let e = strength.entry(name.clone()).or_default();
             e.0.push(StrengthDriver {
                 value: make_ident_expr(name),
                 ctl: None,
-                s0: 2,
-                s1: 2,
+                s0: charge,
+                s1: charge,
             });
             e.1 = true;
         }
@@ -2686,8 +2686,17 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
                         const_value_literal(&Value::from_u64(u64::from(w), 32), span)
                             .expect("width literal"),
                     ];
-                    for d in drivers {
-                        args.push(strength_code_literal(d.s0 * 8 + d.s1, span));
+                    // §6.6.4: any driver overrides a trireg's charge, the
+                    // last entry, so a large charge does not resolve above
+                    // a weak driver.
+                    let charge = matches!(
+                        elab.resolved_net_kinds.get(&name),
+                        Some(ResolvedNetKind::ChargeStorage(_))
+                    )
+                    .then(|| drivers.len() - 1);
+                    for (i, d) in drivers.iter().enumerate() {
+                        let code = if charge == Some(i) { 2 * 8 + 2 } else { d.s0 * 8 + d.s1 };
+                        args.push(strength_code_literal(code, span));
                         args.push(d.ctl.clone().unwrap_or_else(|| make_fill_expr(true, span)));
                         args.push(d.value.clone());
                     }

@@ -179,7 +179,7 @@ pub(super) fn elaborate_items(
                     if let Some(d) = net_delay_of(decl, nd, &elab.parameters) {
                         elab.net_delays.insert(decl.name.name.clone(), d);
                     }
-                    register_net_type(elab, &decl.name.name, nd.net_type, Some(&nd.data_type));
+                    register_declared_net(elab, &decl.name.name, nd);
                     let init_value = default_net_value(nd.net_type, width, is_real);
                     let sig = Signal {
                         is_const: false,

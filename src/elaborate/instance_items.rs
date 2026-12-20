@@ -4439,12 +4439,7 @@ pub(super) fn inline_instantiation_items(
                                 }
                                 let net_is_real =
                                     is_type_real_resolved(&nd.data_type, &elab.typedef_types);
-                                register_net_type(
-                                    elab,
-                                    &sig_name,
-                                    nd.net_type,
-                                    Some(&nd.data_type),
-                                );
+                                register_declared_net(elab, &sig_name, nd);
                                 // §7.2.1, §6.7.1: a packed-struct NET's declared
                                 // type and field layout, as the top-level net
                                 // arm and this instance's variable and port arms
@@ -6882,7 +6877,7 @@ pub(super) fn inline_instantiation_items(
                             Some(
                                 ResolvedNetKind::Tri0
                                     | ResolvedNetKind::Tri1
-                                    | ResolvedNetKind::ChargeStorage
+                                    | ResolvedNetKind::ChargeStorage(_)
                             )
                         )
                     {

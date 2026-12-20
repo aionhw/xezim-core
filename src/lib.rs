@@ -437,7 +437,8 @@ pub use value::Value;
 ///         v0x9b: nested interfaces inside modules (§23.4, §25.3), resistive bidirectional
 ///         switches (§28.8), exported/`extern forkjoin` interface tasks (§25.7, §25.7.4),
 ///         and UPF array power-down updates.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9b";
+///         v0x9d: trireg charge strength (§6.3.2.1).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9d";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
