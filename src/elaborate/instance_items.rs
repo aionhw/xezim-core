@@ -2008,7 +2008,7 @@ pub(super) fn inline_instantiation_items(
                                         Some(&elab.typedefs),
                                     );
                                     let resolved_dt =
-                                        resolve_typedef_chain(def_dt, &elab.typedef_types).clone();
+                                        resolve_typedef_chain_packed(def_dt, &elab.typedef_types);
                                     header_type_saves.entry(a.name.name.clone()).or_insert_with(
                                         || {
                                             (
@@ -2600,7 +2600,7 @@ pub(super) fn inline_instantiation_items(
                                     // `saved_type_shapes`), kept for the
                                     // rest of this instance.
                                     let resolved_dt =
-                                        resolve_typedef_chain(def_dt, &elab.typedef_types).clone();
+                                        resolve_typedef_chain_packed(def_dt, &elab.typedef_types);
                                     if !saved_type_shapes.iter().any(|(n, _)| *n == a.name.name) {
                                         saved_type_shapes.push((
                                             a.name.name.clone(),
@@ -3085,8 +3085,12 @@ pub(super) fn inline_instantiation_items(
                             let Some(def_dt) = &a.init else {
                                 continue;
                             };
+                            // §6.20.3, §7.4.1: a default that is a packed
+                            // array of another type parameter
+                            // (`localparam type rt_t = id_t [D-1:0]`) keeps
+                            // its dimensions outside `id_t`'s binding.
                             let resolved_dt =
-                                resolve_typedef_chain(def_dt, &elab.typedef_types).clone();
+                                resolve_typedef_chain_packed(def_dt, &elab.typedef_types);
                             let w = resolve_type_width(
                                 &resolved_dt,
                                 Some(&sub_merged_params),
@@ -7191,7 +7195,7 @@ pub(super) fn inline_instantiation_items(
                                 .map(|(_, dt)| dt.clone())
                                 .or_else(|| {
                                     a.init.as_ref().map(|dt| {
-                                        resolve_typedef_chain(dt, &elab.typedef_types).clone()
+                                        resolve_typedef_chain_packed(dt, &elab.typedef_types)
                                     })
                                 });
                             if let Some(mut resolved) = resolved {
