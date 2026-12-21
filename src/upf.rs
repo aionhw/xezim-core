@@ -3176,6 +3176,99 @@ fn generate(
     for (n, d) in &model.level_shifters {
         report.push(format!("level shifter {} on {}: transparent", n, d));
     }
+    // A PST state names one port state per PST supply and a port state is either
+    // "off" or a voltage, so the state is a predicate over the supply nets: the
+    // first state whose supplies all match wins, anything else is UNDETERMINED.
+    // Re-evaluate the predicates whenever a supply changes and report the
+    // transitions; `UPF::get_pst_state` exposes the same evaluation.
+    fn pst_base(name: &str) -> &str {
+        name.rsplit_once('/').map_or(name, |(_, n)| n)
+    }
+    let pst_same = |a: &str, b: &str| a == b || pst_base(a) == pst_base(b);
+    let net_of = |supply: &str| -> Option<String> {
+        if let Some(net) = supply_aliases.get(supply) {
+            return Some(net.clone());
+        }
+        nets.iter().find(|n| pst_same(n, supply)).cloned()
+    };
+    let state_is_off = |supply: &str, state: &str| -> bool {
+        if state.eq_ignore_ascii_case("off") {
+            return true;
+        }
+        model
+            .port_states
+            .iter()
+            .find(|(s, _)| pst_same(s, supply))
+            .and_then(|(_, states)| states.iter().find(|(n, _)| n == state))
+            .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+            .is_some_and(|v| v == 0.0)
+    };
+    /// One PST: its name, each state with the predicate over the supply nets, and
+    /// the supply nets the predicates read (the transition sensitivity list).
+    type PstPredicate = (String, Vec<(String, String)>, Vec<String>);
+    let pst_predicates = |qualified: bool| -> Vec<PstPredicate> {
+        let mut out = Vec::new();
+        for p in &model.psts {
+            let mut states: Vec<(String, String)> = Vec::new();
+            let mut touched: Vec<String> = Vec::new();
+            for (state, entries) in &p.states {
+                let mut terms: Vec<String> = Vec::new();
+                let mut resolved = entries.len() == p.supplies.len();
+                if resolved {
+                    for (supply, entry) in p.supplies.iter().zip(entries) {
+                        let Some(net) = net_of(supply) else {
+                            resolved = false;
+                            break;
+                        };
+                        let s = sup(&net);
+                        let q = if qualified {
+                            format!("{top_name}.{s}")
+                        } else {
+                            s
+                        };
+                        terms.push(if state_is_off(supply, entry) {
+                            format!("({q} === 1'b0)")
+                        } else if model.partial_on_is_full {
+                            format!("({q} === 1'b1)")
+                        } else {
+                            format!("({q} === 1'b1 && !{q}_partial)")
+                        });
+                        if !touched.contains(&net) {
+                            touched.push(net.clone());
+                        }
+                    }
+                }
+                if resolved {
+                    states.push((state.clone(), terms.join(" && ")));
+                }
+            }
+            if !states.is_empty() {
+                out.push((p.name.clone(), states, touched));
+            }
+        }
+        out
+    };
+    let pst_unqualified = pst_predicates(false);
+    for (index, (name, states, touched)) in pst_unqualified.iter().enumerate() {
+        let sensitivity = touched
+            .iter()
+            .map(|net| sup(net))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let mut chain = String::new();
+        for (i, (state, cond)) in states.iter().enumerate() {
+            chain.push_str(&format!(
+                "    {} ({cond}) begin\n      if (upf_pst__{index} != {i}) begin\n        upf_pst__{index} = {i};\n        $display(\"[UPF] Time: %0t, PST '{name}' state '{state}'\", $time);\n      end\n",
+                if i == 0 { "if" } else { "end else if" }
+            ));
+        }
+        chain.push_str(&format!(
+            "    end else begin\n      if (upf_pst__{index} != -1) begin\n        upf_pst__{index} = -1;\n        $display(\"[UPF] Time: %0t, PST '{name}' state UNDETERMINED\", $time);\n      end\n    end\n"
+        ));
+        items.push_str(&format!(
+            "  int upf_pst__{index} = -1;\n  always @({sensitivity}) begin\n{chain}  end\n"
+        ));
+    }
     for p in &model.psts {
         report.push(format!(
             "PST {} over [{}]: {}",
@@ -3187,6 +3280,17 @@ fn generate(
                 .collect::<Vec<_>>()
                 .join(" ")
         ));
+        if pst_unqualified.iter().any(|(name, _, _)| *name == p.name) {
+            report.push(format!(
+                "PST {}: states advance with the supply nets (first match in declaration order, otherwise UNDETERMINED)",
+                p.name
+            ));
+        } else {
+            report.push(format!(
+                "PST {}: parsed and reported only, its supplies cannot be resolved to supply nets",
+                p.name
+            ));
+        }
     }
     for w in &warnings {
         report.push(format!("warning: {}", w));
@@ -3269,6 +3373,29 @@ fn generate(
         ));
     }
     pkg.push_str("      default: return 0.0;\n    endcase\n  endfunction\n");
+    let pst_qualified = pst_predicates(true);
+    if !pst_qualified.is_empty() {
+        let known_psts = pst_qualified
+            .iter()
+            .map(|(name, _, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        pkg.push_str("  function automatic string get_pst_state(string pst);\n    case (pst)\n");
+        for (name, states, _) in &pst_qualified {
+            pkg.push_str(&format!("      \"{}\": begin\n", sv_str(name)));
+            for (state, cond) in states {
+                pkg.push_str(&format!(
+                    "        if ({cond}) return \"{}\";\n",
+                    sv_str(state)
+                ));
+            }
+            pkg.push_str("        return \"UNDETERMINED\";\n      end\n");
+        }
+        pkg.push_str(&format!(
+            "      default: begin $error(\"[UPF] get_pst_state: unknown PST '%s' (known PSTs: {})\", pst); return \"UNDETERMINED\"; end\n    endcase\n  endfunction\n",
+            sv_str(&known_psts)
+        ));
+    }
     pkg.push_str("endpackage\n");
 
     report.insert(
@@ -3418,6 +3545,103 @@ create_supply_net VDD -domain PD_TOP
 create_supply_net VSS -domain PD_TOP
 set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
 ";
+
+    /// IEEE 1801 §6.21: a PST state names one port state per PST supply and a port
+    /// state is either "off" or a voltage, so the state follows the supply nets.
+    /// The glue re-evaluates the states on every supply change and the UPF package
+    /// exposes the same evaluation to testbenches.
+    #[test]
+    fn pst_states_advance_with_the_supply_nets() {
+        let upf = "
+set_design_top top
+create_power_domain PD_TOP -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+add_port_state VDD -state {MainVolt 1.0}
+add_port_state VSS -state {ZeroVolt 0.0}
+create_pst ok_pst -supplies {VDD VSS}
+add_pst_state ON -pst ok_pst -state {MainVolt ZeroVolt}
+add_pst_state OFF -pst ok_pst -state {off ZeroVolt}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.items.contains("int upf_pst__0 = -1;"),
+            "state cache:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items
+                .contains("always @(upf__VDD or upf__VSS) begin"),
+            "sensitivity must follow the PST supplies:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains(
+                "if ((upf__VDD === 1'b1 && !upf__VDD_partial) && (upf__VSS === 1'b0)) begin"
+            ),
+            "ON state predicate:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items
+                .contains("if ((upf__VDD === 1'b0) && (upf__VSS === 1'b0)) begin"),
+            "OFF state predicate:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("state UNDETERMINED"),
+            "unmatched supplies must report UNDETERMINED:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.package
+                .contains("function automatic string get_pst_state(string pst);"),
+            "package query:\n{}",
+            glue.package
+        );
+        assert!(
+            glue.package.contains(
+                "if ((top.upf__VDD === 1'b1 && !top.upf__VDD_partial) && (top.upf__VSS === 1'b0)) return \"ON\";"
+            ),
+            "package predicate must use the top-scoped nets:\n{}",
+            glue.package
+        );
+        assert!(
+            glue.report
+                .iter()
+                .any(|r| r.contains("PST ok_pst: states advance with the supply nets")),
+            "report:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// A PST whose supplies cannot be resolved reports the states instead of
+    /// generating a predicate that reads a net that does not exist.
+    #[test]
+    fn pst_with_unresolvable_supply_stays_report_only() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_pst odd_pst -supplies {VDD NO_SUCH_NET}
+add_pst_state ON -pst odd_pst -state {MainVolt ZeroVolt}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(!glue.items.contains("upf_pst__0"), "{}", glue.items);
+        assert!(
+            !glue.package.contains("get_pst_state"),
+            "{}",
+            glue.package
+        );
+        assert!(
+            glue.report
+                .iter()
+                .any(|r| r.contains("PST odd_pst: parsed and reported only")),
+            "report:\n{:?}",
+            glue.report
+        );
+    }
 
     /// IEEE 1801 §8.1: UPF commands take effect immediately when executed by
     /// a Tcl interpreter, so a `set` must be visible to `$var` in the commands
