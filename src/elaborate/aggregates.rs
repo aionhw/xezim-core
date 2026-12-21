@@ -273,7 +273,7 @@ pub(super) fn expand_struct_driver(
                 leaf_name(expr, elab)?,
                 const_eval_i64_with_params(index, Some(&elab.parameters))?
             )),
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 Some(format!("{}.{}", leaf_name(expr, elab)?, member.name))
             }
             _ => ident_flat_name(e),

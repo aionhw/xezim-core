@@ -2108,7 +2108,7 @@ impl<'a> Binder<'a> {
             tail: &mut Vec<Result<&'a Identifier, &'a Expression>>,
         ) -> Option<&'a HierarchicalIdentifier> {
             match &e.kind {
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess { expr, member, .. } => {
                     tail.push(Ok(member));
                     collect(expr, tail)
                 }
@@ -2147,6 +2147,7 @@ impl<'a> Binder<'a> {
                 Ok(name) => path.push(crate::ast::expr::HierPathSegment {
                     name: name.clone(),
                     selects: Vec::new(),
+                    scoped: false,
                 }),
                 Err(index) => path.last_mut()?.selects.push(index.clone()),
             }
@@ -2510,7 +2511,7 @@ fn receiver_name(target: &Expression) -> Option<&str> {
         {
             Some(&h.path[0].name.name)
         }
-        ExprKind::MemberAccess { expr, member } if member.name == "randomize" => match &expr.kind {
+        ExprKind::MemberAccess { expr, member, .. } if member.name == "randomize" => match &expr.kind {
             ExprKind::Ident(h) if h.path.len() == 1 && head(h) => Some(&h.path[0].name.name),
             _ => None,
         },

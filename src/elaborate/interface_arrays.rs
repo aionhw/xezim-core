@@ -195,6 +195,7 @@ impl View {
                     ExprKind::MemberAccess {
                         expr: Box::new(e),
                         member: seg.name.clone(),
+                        scoped: false,
                     },
                     span,
                 );

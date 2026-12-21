@@ -407,7 +407,7 @@ fn const_struct_select_root(expr: &Expression) -> Option<(String, String)> {
                 .join(".");
             Some((root, prefix))
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             let (root, prefix) = const_struct_select_root(expr)?;
             let path = if prefix.is_empty() {
                 member.name.clone()
@@ -1091,7 +1091,7 @@ fn decl_select_chain(
     params: &HashMap<String, Value>,
 ) -> Option<(String, Vec<DeclSelect>)> {
     let (inner, step) = match &e.kind {
-        ExprKind::MemberAccess { expr, member } => (expr, DeclSelect::Member(member.name.clone())),
+        ExprKind::MemberAccess { expr, member, .. } => (expr, DeclSelect::Member(member.name.clone())),
         ExprKind::Index { expr, .. } => (expr, DeclSelect::Element),
         ExprKind::RangeSelect {
             expr,
@@ -1299,7 +1299,7 @@ fn member_path_type(
 fn flatten_member_chain(e: &Expression) -> Option<(String, Vec<String>)> {
     match &e.kind {
         ExprKind::Ident(h) => Some((h.path.last()?.name.name.clone(), Vec::new())),
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             let (base, mut path) = flatten_member_chain(expr)?;
             path.push(member.name.clone());
             Some((base, path))

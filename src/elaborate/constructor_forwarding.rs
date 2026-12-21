@@ -141,6 +141,7 @@ fn ident(path: &[&str], span: crate::ast::Span) -> Expression {
                         span,
                     },
                     selects: Vec::new(),
+                    scoped: false,
                 })
                 .collect(),
             span,
@@ -169,7 +170,7 @@ fn super_new_args(e: &mut Expression) -> Option<&mut Vec<Expression>> {
         ExprKind::Ident(h) => {
             h.path.len() == 2 && h.path[0].name.name == "super" && h.path[1].name.name == "new"
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             member.name == "new"
                 && matches!(&expr.kind, ExprKind::Ident(h)
                     if h.path.len() == 1 && h.path[0].name.name == "super")
@@ -306,7 +307,7 @@ fn expr_refs_local(
             .as_deref()
             .and_then(|x| expr_refs_local(x, locals)),
         ExprKind::SystemCall { args, .. } => args.iter().find_map(|x| expr_refs_local(x, locals)),
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             if matches!(&expr.kind, ExprKind::This) && locals.contains(&member.name) {
                 return Some(member.name.clone());
             }

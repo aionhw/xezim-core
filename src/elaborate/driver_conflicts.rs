@@ -197,7 +197,7 @@ fn lvalue_write_spans(
         // enclosing `s`/`p` signal (the member and element are packed into
         // the parent's storage), so overlapping writes of the same member or
         // element conflict while disjoint members do not.
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             if let Some(name) = ident_flat_name(lv)
                 && elab.signals.contains_key(&name)
             {

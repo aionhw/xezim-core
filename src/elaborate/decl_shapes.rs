@@ -592,7 +592,7 @@ fn decl_shape_operand_name(e: &Expression) -> Option<String> {
                 out.push_str(&format!("[{i}]"));
                 Some(())
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 block_path(expr, out)?;
                 out.push('.');
                 out.push_str(&member.name);

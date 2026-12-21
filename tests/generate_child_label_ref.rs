@@ -57,7 +57,7 @@ fn names(e: &Expression, out: &mut Vec<String>) {
                 _ => out.extend(base),
             }
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             let mut base = Vec::new();
             names(expr, &mut base);
             match base.as_slice() {

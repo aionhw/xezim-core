@@ -166,7 +166,7 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
         // a generate-if on a config-struct parameter field `CVA6Cfg.RVF` (ariane)
         // or `all_cfgs_gp[idx]`. eval_const_expr_val resolves these via the
         // struct-layout / elem-width TLS context (see the Index/MemberAccess arms).
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             // `s.field` (const struct base) OR `pkg::CONST` (the scoped member is
             // an imported package constant / enum value, resolved by bare name).
             is_const_expr(expr, params)
@@ -238,7 +238,7 @@ fn cast_target_is_type(target: &Expression) -> bool {
         ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
             h.path[0].name.name.clone()
         }
-        ExprKind::MemberAccess { expr, member } => match &expr.kind {
+        ExprKind::MemberAccess { expr, member, .. } => match &expr.kind {
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                 format!("{}::{}", h.path[0].name.name, member.name)
             }

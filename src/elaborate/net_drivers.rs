@@ -1039,7 +1039,7 @@ fn packed_member_net_span(
                 .join(".");
             (base, member)
         }
-        ExprKind::MemberAccess { expr, member } => (ident_flat_name(expr)?, member.name.clone()),
+        ExprKind::MemberAccess { expr, member, .. } => (ident_flat_name(expr)?, member.name.clone()),
         _ => return None,
     };
     // The base must be a WHOLE net: a further select addresses a part of

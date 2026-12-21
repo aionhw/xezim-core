@@ -102,7 +102,7 @@ fn expr_is_new(expr: &Expression) -> bool {
 
 fn expr_explicit_new_class(expr: &Expression) -> Option<String> {
     match &expr.kind {
-        ExprKind::MemberAccess { expr: base, member } if member.name == "new" => {
+        ExprKind::MemberAccess { expr: base, member, .. } if member.name == "new" => {
             let mut b = base.as_ref();
             while let ExprKind::Specialization { base: inner, .. } = &b.kind {
                 b = inner.as_ref();

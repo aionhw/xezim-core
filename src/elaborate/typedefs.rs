@@ -180,7 +180,7 @@ pub fn member_access_chain_as_scopes(
     let mut cur = e;
     for _ in 0..16 {
         match &cur.kind {
-            crate::ast::expr::ExprKind::MemberAccess { expr, member } => {
+            crate::ast::expr::ExprKind::MemberAccess { expr, member, .. } => {
                 links.push(member.clone());
                 cur = expr;
             }

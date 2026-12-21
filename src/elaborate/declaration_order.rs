@@ -1446,7 +1446,7 @@ pub(super) fn check_module_use_before_decl(
             }
         }
         fn randomize_scope(&self, func: &Expression, scope: &Scope) -> Option<Scope> {
-            let ExprKind::MemberAccess { expr, member } = &func.kind else {
+            let ExprKind::MemberAccess { expr, member, .. } = &func.kind else {
                 return None;
             };
             if member.name != "randomize" {

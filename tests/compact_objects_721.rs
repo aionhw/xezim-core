@@ -67,8 +67,10 @@ fn core_ast_and_elaboration_object_sizes_stay_compact() {
         "Identifier grew to {} B",
         size_of::<Identifier>()
     );
+    // 64 B since the §8.23 scope marker (`scoped: bool`) joined the
+    // segment: explicit `C::seqs` must stay distinct from `C.seqs`.
     assert!(
-        size_of::<HierPathSegment>() <= 56,
+        size_of::<HierPathSegment>() <= 64,
         "HierPathSegment grew to {} B",
         size_of::<HierPathSegment>()
     );

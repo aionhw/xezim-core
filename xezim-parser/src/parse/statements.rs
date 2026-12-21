@@ -544,7 +544,7 @@ impl<'a> Parser<'a> {
                     ExprKind::MemberAccess { .. } => {
                         fn flatten(e: &Expression, out: &mut Vec<String>) -> bool {
                             match &e.kind {
-                                ExprKind::MemberAccess { expr, member } => {
+                                ExprKind::MemberAccess { expr, member, .. } => {
                                     if !flatten(expr, out) {
                                         return false;
                                     }
@@ -1844,12 +1844,16 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::KwForeach);
         self.expect(TokenKind::LParen);
 
-        // Array name: can be hierarchical, but NO indices yet.
+        // Array name: a ps_or_hierarchical_array_identifier (§12.7.3) —
+        // hierarchical, package- or class-scoped, with any selects on
+        // the way to the array itself. The trailing `[loop_variables]`
+        // is read below, so the name parse leaves it in place.
         let array_hier = self.parse_hierarchical_identifier();
-        let array_expr = Expression::new(ExprKind::Ident(array_hier), self.span_from(start));
-        // Actually, parse_expression_prefix might be too limited.
-        // Let's just parse a HierarchicalIdentifier manually or via a new helper.
-        // For UVM, most are simple or pkg::name.
+        let array_expr = if self.at(TokenKind::Hash) && self.peek_kind() == TokenKind::LParen {
+            self.parse_foreach_parameterized_scope(array_hier, start)
+        } else {
+            Expression::new(ExprKind::Ident(array_hier), self.span_from(start))
+        };
 
         let mut vars = Vec::new();
         self.expect(TokenKind::LBracket);
@@ -1882,6 +1886,146 @@ impl<'a> Parser<'a> {
             },
             self.span_from(start),
         )
+    }
+
+    /// §8.25 with §12.7.3: the array of a `foreach` may be named through
+    /// a parameterized class scope — `foreach (p::lib#(W)::seqs[i])`,
+    /// `foreach (lib#(W)::seqs[i])`, nested specializations, a selected
+    /// row (`…::a[k][i]`) or a member below one (`…::o.arr[i]`).
+    /// `parse_hierarchical_identifier` stops at the `#`, so lower the
+    /// path it read to the MemberAccess chain the expression parser
+    /// builds for the same spelling, then keep reading `#(…)`, `::`/`.`
+    /// members and internal selects as it does: the array expression is
+    /// then exactly the `MemberAccess(Specialization(…), member)` shape
+    /// every other `cls#(params)::member` reference carries, and the
+    /// simulator keys the static collection per specialization from it.
+    /// An unparameterized array keeps its flat `Ident` shape untouched.
+    fn parse_foreach_parameterized_scope(
+        &mut self,
+        hier: crate::ast::expr::HierarchicalIdentifier,
+        start: u32,
+    ) -> Expression {
+        use crate::ast::expr::{HierPathSegment, HierarchicalIdentifier};
+        let span = hier.span;
+        let mut segments = hier.path.into_iter();
+        let first = segments.next().expect("hierarchical path is non-empty");
+        let mut expr = Expression::new(
+            ExprKind::Ident(HierarchicalIdentifier {
+                root: hier.root,
+                module_scoped: hier.module_scoped,
+                path: vec![HierPathSegment {
+                    name: first.name,
+                    selects: Vec::new(),
+                    scoped: first.scoped,
+                }],
+                span,
+                cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                cached_resolved_name: crate::ast::cache::NameCache::new(),
+                bound: hier.bound,
+            }),
+            self.span_from(start),
+        );
+        for sel in first.selects {
+            expr = Expression::new(
+                ExprKind::Index {
+                    expr: Box::new(expr),
+                    index: Box::new(sel),
+                },
+                self.span_from(start),
+            );
+        }
+        for seg in segments {
+            expr = Expression::new(
+                ExprKind::MemberAccess {
+                    expr: Box::new(expr),
+                    member: seg.name,
+                    scoped: seg.scoped,
+                },
+                self.span_from(start),
+            );
+            for sel in seg.selects {
+                expr = Expression::new(
+                    ExprKind::Index {
+                        expr: Box::new(expr),
+                        index: Box::new(sel),
+                    },
+                    self.span_from(start),
+                );
+            }
+        }
+        loop {
+            if self.at(TokenKind::Hash) && self.peek_kind() == TokenKind::LParen {
+                let text = self.parse_hash_param_text();
+                expr = Expression::new(
+                    ExprKind::Specialization {
+                        base: Box::new(expr),
+                        type_args_text: text,
+                    },
+                    self.span_from(start),
+                );
+                // A class scope names a member of the specialization;
+                // `foreach (lib#(W)[i])` names no array at all.
+                if !self.at(TokenKind::DoubleColon) {
+                    self.error(
+                        "expected `::` and a member name after a parameterized \
+                         class scope in a foreach array (IEEE 1800-2023 §8.25, §12.7.3)",
+                    );
+                    break;
+                }
+            } else if self.at(TokenKind::DoubleColon) || self.at(TokenKind::Dot) {
+                let scoped = self.at(TokenKind::DoubleColon);
+                self.bump();
+                let member = self.parse_identifier();
+                expr = Expression::new(
+                    ExprKind::MemberAccess {
+                        expr: Box::new(expr),
+                        member,
+                        scoped,
+                    },
+                    self.span_from(start),
+                );
+            } else if self.at(TokenKind::LBracket) && self.bracket_is_internal_select() {
+                // A select on the way to the array (`a[k][i]`,
+                // `o[k].arr[i]`): a chain link follows its `]`. The
+                // final bracket holds the loop variables and is left
+                // for the caller, as in parse_hierarchical_identifier.
+                self.bump();
+                let idx = self.parse_expression();
+                self.expect(TokenKind::RBracket);
+                expr = Expression::new(
+                    ExprKind::Index {
+                        expr: Box::new(expr),
+                        index: Box::new(idx),
+                    },
+                    self.span_from(start),
+                );
+            } else {
+                break;
+            }
+        }
+        expr
+    }
+
+    /// The current `[` opens an internal select — past its balanced
+    /// `]` a `.`, `::` or another `[` continues the name — rather than
+    /// the final bracket of a `foreach` header.
+    fn bracket_is_internal_select(&self) -> bool {
+        let mut p = self.pos + 1;
+        let mut depth = 1;
+        while depth > 0 && p < self.tokens.len() {
+            match self.tokens[p].kind {
+                TokenKind::LBracket => depth += 1,
+                TokenKind::RBracket => depth -= 1,
+                _ => {}
+            }
+            p += 1;
+        }
+        self.tokens.get(p).is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Dot | TokenKind::DoubleColon | TokenKind::LBracket
+            )
+        })
     }
 
     fn parse_while_statement(&mut self) -> Statement {
@@ -2870,6 +3014,7 @@ fn rs_name(name: &str, span: crate::ast::Span) -> Expression {
         path: vec![crate::ast::expr::HierPathSegment {
             name: crate::ast::Identifier { name: name.to_string(), span },
             selects: Vec::new(),
+            scoped: false,
         }],
         span,
         cached_signal_id: crate::ast::cache::SignalCache::new(None),

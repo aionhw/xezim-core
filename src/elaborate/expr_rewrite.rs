@@ -537,6 +537,7 @@ pub(super) fn rewrite_expr_impl(
                         ExprKind::MemberAccess {
                             expr: Box::new(acc),
                             member: seg.name.clone(),
+                            scoped: seg.scoped,
                         },
                         expr.span,
                     );
@@ -815,7 +816,11 @@ pub(super) fn rewrite_expr_impl(
             )),
             type_args_text: module_class_scope::spec_args_text(type_args_text, prefix, local_names),
         },
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess {
+            expr: base,
+            member,
+            scoped,
+        } => {
             // §6.20.2: `Cfg.VLEN` as member access on a packed-struct
             // parameter — the member is mapped under its dotted spelling
             // (see the Ident arm); take it whole.
@@ -850,6 +855,7 @@ pub(super) fn rewrite_expr_impl(
                     ExprKind::MemberAccess {
                         expr: Box::new(rewritten_base),
                         member: member.clone(),
+                        scoped: *scoped,
                     },
                     expr.span,
                 );
@@ -869,6 +875,7 @@ pub(super) fn rewrite_expr_impl(
                 hier.path.push(HierPathSegment {
                     name: member.clone(),
                     selects: Vec::new(),
+                    scoped: *scoped,
                 });
                 // §23.8: `node1.req1` parses as a member access on the bare
                 // `node1`; folded into one path, its head may name an
@@ -882,6 +889,7 @@ pub(super) fn rewrite_expr_impl(
                 ExprKind::MemberAccess {
                     expr: Box::new(rewritten_base),
                     member: member.clone(),
+                    scoped: *scoped,
                 }
             }
         }
@@ -1236,9 +1244,14 @@ fn rescope_expr(
             let renamed = Expression::new(ExprKind::Ident(h), e.span);
             return rewrite_expr_impl(&renamed, prefix, port_map, local_names, interface_map);
         }
-        ExprKind::MemberAccess { expr: base, member } => ExprKind::MemberAccess {
+        ExprKind::MemberAccess {
+            expr: base,
+            member,
+            scoped,
+        } => ExprKind::MemberAccess {
             expr: bx(base),
             member: member.clone(),
+            scoped: *scoped,
         },
         ExprKind::WithClause { expr: base, filter } => {
             // The iterator (`item`, or the method's single identifier

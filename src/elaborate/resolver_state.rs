@@ -167,7 +167,7 @@ fn member_path(e: &Expression) -> Option<(&str, Option<&str>)> {
             }
             _ => None,
         },
-        ExprKind::MemberAccess { expr, member } => match member_path(expr)? {
+        ExprKind::MemberAccess { expr, member, .. } => match member_path(expr)? {
             (v, None) => Some((v, Some(member.name.as_str()))),
             _ => None,
         },

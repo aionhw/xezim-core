@@ -12,7 +12,12 @@ pub(super) fn specialized_receiver(
     local_names: &std::collections::HashSet<String>,
     interfaces: &HashMap<String, String>,
 ) -> Expression {
-    if let ExprKind::MemberAccess { expr, member } = &e.kind {
+    if let ExprKind::MemberAccess {
+        expr,
+        member,
+        scoped,
+    } = &e.kind
+    {
         Expression::new(
             ExprKind::MemberAccess {
                 expr: Box::new(specialized_receiver(
@@ -23,6 +28,7 @@ pub(super) fn specialized_receiver(
                     interfaces,
                 )),
                 member: member.clone(),
+                scoped: *scoped,
             },
             e.span,
         )
@@ -106,7 +112,7 @@ fn receiver_text(e: &Expression) -> Option<String> {
                     .join("::"),
             )
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             Some(format!("{}::{}", receiver_text(expr)?, member.name))
         }
         ExprKind::Specialization {
@@ -175,6 +181,7 @@ pub(super) fn receiver(dt: &DataType) -> Option<Expression> {
                 ExprKind::MemberAccess {
                     expr: Box::new(expr),
                     member: name.clone(),
+                    scoped: true,
                 },
                 name.span,
             )

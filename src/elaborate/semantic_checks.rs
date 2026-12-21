@@ -375,7 +375,7 @@ pub(super) fn validate_ref_arg_lvalues(elab: &ElaboratedModule) -> Result<(), St
                         .join(sep),
                 )
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 let base = callee_key(expr, None, locals, elab)?;
                 let sep = if is_package(&base) {
                     "::"
@@ -727,7 +727,7 @@ pub(super) fn validate_modport_writes_at_ast(
         context: &str,
     ) -> Result<(), String> {
         match &lv.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 if let ExprKind::Ident(h) = &expr.kind {
                     if h.path.len() == 1 {
                         check_member(
@@ -781,7 +781,7 @@ pub(super) fn validate_modport_writes_at_ast(
         context: &str,
     ) -> Result<(), String> {
         match &e.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 if let ExprKind::Ident(h) = &expr.kind {
                     if h.path.len() == 1 {
                         check_member(
@@ -1027,7 +1027,7 @@ fn validate_modport_writes(elab: &ElaboratedModule) -> Result<(), String> {
     use crate::ast::types::PortDirection;
 
     fn check_lvalue(lv: &Expression, elab: &ElaboratedModule, context: &str) -> Result<(), String> {
-        if let ExprKind::MemberAccess { expr, member } = &lv.kind {
+        if let ExprKind::MemberAccess { expr, member, .. } = &lv.kind {
             if let ExprKind::Ident(h) = &expr.kind {
                 let base = h.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
                 if let Some(view) = elab.modport_views.get(base) {

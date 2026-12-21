@@ -721,7 +721,7 @@ fn strip_own_definition_head(e: &mut Expression, own: &str) {
                 && h.path[0].name.name == own)
         };
         let member = match &e.kind {
-            ExprKind::MemberAccess { expr, member } if names_own(expr) => Some(member.clone()),
+            ExprKind::MemberAccess { expr, member, .. } if names_own(expr) => Some(member.clone()),
             _ => None,
         };
         if let Some(member) = member {

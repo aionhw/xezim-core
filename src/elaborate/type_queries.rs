@@ -81,7 +81,7 @@ pub(super) fn const_cast_bits<P: ParamLookup>(e: &Expression, params: &P) -> Opt
                         .with(|td| td.borrow().as_ref().and_then(|m| m.get(n).copied()))?,
                 }
             }
-            ExprKind::MemberAccess { expr: base, member } => {
+            ExprKind::MemberAccess { expr: base, member, .. } => {
                 let ExprKind::Ident(h) = &base.kind else {
                     return None;
                 };
@@ -873,7 +873,7 @@ pub fn untyped_param_width(e: &Expression, params: &HashMap<String, Value>) -> O
                 .map(|v| v.width)
         }
         // `pkg::P`
-        ExprKind::MemberAccess { expr, member } => match &expr.kind {
+        ExprKind::MemberAccess { expr, member, .. } => match &expr.kind {
             ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => params
                 .get(&format!("{}::{}", h.path[0].name.name, member.name))
                 .filter(|v| !v.is_real)

@@ -348,7 +348,7 @@ pub(super) fn simple_actual_signedness(
                 || elab.arrays_nd.contains_key(&base);
             (!unpacked && elab.signals.contains_key(base.as_str())).then_some(false)
         }
-        ExprKind::MemberAccess { expr, member } => match &expr.kind {
+        ExprKind::MemberAccess { expr, member, .. } => match &expr.kind {
             ExprKind::Ident(bh)
                 if bh.path.len() == 1
                     && bh.path[0].selects.is_empty()
@@ -389,7 +389,7 @@ pub(super) fn declared_select_signedness(
     ) -> Option<String> {
         match &e.kind {
             ExprKind::Paren(inner) => flatten(inner, elab, steps),
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 let root = flatten(expr, elab, steps)?;
                 steps.push(Step::Member(member.name.as_str()));
                 Some(root)

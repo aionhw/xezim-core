@@ -1364,6 +1364,7 @@ fn prefix_defparam_target(target: &mut Expression, scope: &str, instances: &[Str
                             span,
                         },
                         selects: Vec::new(),
+                        scoped: false,
                     },
                 );
             }

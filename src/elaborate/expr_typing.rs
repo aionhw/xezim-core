@@ -221,7 +221,7 @@ impl TypeEnv for HashMap<String, Value> {
                         .unwrap_or(true)
                 }
             }
-            ExprKind::MemberAccess { expr, member } => match &expr.kind {
+            ExprKind::MemberAccess { expr, member, .. } => match &expr.kind {
                 ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => lookup(&format!(
                     "{}::{}",
                     h.path[0].name.name, member.name

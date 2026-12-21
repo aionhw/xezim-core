@@ -237,7 +237,7 @@ fn collect_write_targets(
                         .join("."),
                 );
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 let mut base = crate::hasher::HashSet::default();
                 flat(expr, &mut base);
                 for b in base {

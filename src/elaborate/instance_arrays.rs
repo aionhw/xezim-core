@@ -1451,7 +1451,7 @@ pub(super) fn iface_conn_path(
             }
             // `r[0].snk` can also arrive as a MemberAccess over the index
             // rather than as one Ident whose segment carries the select.
-            ExprKind::MemberAccess { expr: base, member } => {
+            ExprKind::MemberAccess { expr: base, member, .. } => {
                 let b = walk(base, params)?;
                 Some(format!("{}.{}", b, member.name))
             }

@@ -532,7 +532,7 @@ pub(super) fn class_scoped_const<P: ParamLookup>(
                 segs.extend(h.path.iter().map(|s| s.name.name.as_str()));
                 true
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 walk(expr, segs) && {
                     segs.push(member.name.as_str());
                     true

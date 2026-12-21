@@ -268,7 +268,7 @@ pub(super) fn describe_packed_range(
             ExprKind::Ident(h) if h.path.len() == 2 => {
                 out.push(format!("{}::{}", h.path[0].name.name, h.path[1].name.name));
             }
-            ExprKind::MemberAccess { expr: base, member } => {
+            ExprKind::MemberAccess { expr: base, member, .. } => {
                 if let ExprKind::Ident(bh) = &base.kind {
                     if bh.path.len() == 1 {
                         out.push(format!("{}::{}", bh.path[0].name.name, member.name));

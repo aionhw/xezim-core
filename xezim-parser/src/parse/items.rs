@@ -82,6 +82,7 @@ impl<'a> Parser<'a> {
                             span: sp,
                         },
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span: sp,
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -112,6 +113,7 @@ impl<'a> Parser<'a> {
                 path: vec![HierPathSegment {
                     name: id,
                     selects: Vec::new(),
+                    scoped: false,
                 }],
                 span: sp,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),

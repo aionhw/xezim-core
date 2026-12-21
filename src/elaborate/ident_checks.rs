@@ -183,7 +183,7 @@ pub(super) fn validate_stmt_idents(
                     }
                 }
             }
-            if let ExprKind::MemberAccess { expr, member } = &lvalue.kind {
+            if let ExprKind::MemberAccess { expr, member, .. } = &lvalue.kind {
                 if let ExprKind::Ident(hier) = &expr.kind {
                     if hier.path.len() == 1 {
                         let base = &hier.path[0].name.name;
@@ -743,7 +743,7 @@ fn member_chain_names<'a>(expr: &'a Expression, member: &'a str) -> Vec<&'a str>
     let mut cur: &'a Expression = expr;
     loop {
         match &cur.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 inner.push(member.name.as_str());
                 cur = expr;
             }
@@ -846,7 +846,7 @@ fn validate_expr_idents_as(
         expr: &Expression,
         params: &HashMap<String, Value>,
     ) -> Option<String> {
-        let ExprKind::MemberAccess { expr: base, member } = &expr.kind else {
+        let ExprKind::MemberAccess { expr: base, member, .. } = &expr.kind else {
             return None;
         };
         let ExprKind::Index { expr: scope, index } = &base.kind else {
@@ -1034,7 +1034,7 @@ fn validate_expr_idents_as(
                 for a in args { validate_expr_idents(a, elab, locals)?; }
             }
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             // Skip validation for package scopes (`pkg::name`) and for
             // hierarchical references rooted at the current top module name
             // (e.g. `tb.x_soc...` inside the testbench) ... but still enforce

@@ -1354,3 +1354,42 @@ fn ansi_port_inherits_only_when_it_omits_direction_kind_and_type() {
     assert_eq!(p[1].direction, Some(PortDirection::Input));
     assert!(p[1].net_type.is_none());
 }
+
+/// §8.25 with §12.7.3: a `foreach` array may be named through a
+/// parameterized class scope. The array expression takes the same
+/// `MemberAccess(Specialization(…), member)` shape an ordinary
+/// `cls#(params)::member` reference carries; an unparameterized array
+/// keeps its flat hierarchical-identifier shape.
+#[test]
+fn foreach_over_parameterized_class_scope() {
+    for (header, shape) in [
+        ("p::lib#(W)::seqs[i]", "Specialization"),
+        ("lib#(W)::seqs[i]", "Specialization"),
+        ("p::outer#(1)::inner#(2)::seqs[i]", "Specialization"),
+        ("p::lib#(.W(W))::seqs[i, j]", "Specialization"),
+        ("p::lib#(other::cls#(int))::seqs[i]", "Specialization"),
+        ("p::lib#(W)::a[k][i]", "Index"),
+        ("p::lib#(W)::o[k].arr[i]", "MemberAccess"),
+        ("p::lib::seqs[i]", "Ident"),
+        ("u.sub[0].arr[i]", "Ident"),
+    ] {
+        let src = format!(
+            "module m; initial begin int k; foreach ({header}) $display(\"%0d\", k); end endmodule"
+        );
+        let result = parse(&src);
+        assert!(result.errors.is_empty(), "{header}: {:?}", result.errors);
+        let ast = format!("{:?}", result.source);
+        assert!(ast.contains("Foreach"), "{header}: {ast}");
+        assert!(ast.contains(shape), "{header}: no {shape} in {ast}");
+    }
+    // A parameterized scope with no member names no array.
+    let result = parse("module m; initial foreach (p::lib#(8)[i]) $display(i); endmodule");
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|e| e.message.contains("parameterized class scope")),
+        "{:?}",
+        result.errors
+    );
+}

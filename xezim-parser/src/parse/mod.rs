@@ -520,7 +520,11 @@ impl<'a> Parser<'a> {
                 selects.push(self.parse_expression());
                 self.expect(TokenKind::RBracket);
             }
-            path.push(crate::ast::expr::HierPathSegment { name, selects });
+            path.push(crate::ast::expr::HierPathSegment {
+                name,
+                selects,
+                scoped: false,
+            });
             if self.eat(TokenKind::Dot).is_none() {
                 break;
             }

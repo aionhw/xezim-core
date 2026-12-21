@@ -1623,6 +1623,7 @@ fn ident_expr(name: String, span: crate::ast::Span) -> Expression {
             path: vec![HierPathSegment {
                 name: crate::ast::Identifier { name, span },
                 selects: Vec::new(),
+                scoped: false,
             }],
             span,
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1639,7 +1640,7 @@ fn scope_chain(e: &Expression) -> Option<Vec<String>> {
         ExprKind::Ident(h) if h.root.is_none() && h.path.iter().all(|s| s.selects.is_empty()) => {
             Some(h.path.iter().map(|s| s.name.name.clone()).collect())
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             let mut v = scope_chain(expr)?;
             v.push(member.name.clone());
             Some(v)
@@ -1935,6 +1936,7 @@ impl Rw<'_> {
             ExprKind::MemberAccess {
                 expr: Box::new(ident_expr(p, span)),
                 member,
+                scoped: true,
             },
             span,
         );
@@ -2440,6 +2442,7 @@ impl Rw<'_> {
             ExprKind::MemberAccess {
                 expr: Box::new(ident_expr(pkg, span)),
                 member,
+                scoped: true,
             },
             span,
         ))
@@ -2459,7 +2462,7 @@ impl Rw<'_> {
 
     fn expr(&mut self, e: &mut Expression) {
         match &mut e.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 // `Q::v` naming a renamed package variable.
                 if let Some(q) = plain_ident(expr) {
                     if let Some(m) = self.mangled_qualified(q, &member.name) {
@@ -2578,6 +2581,7 @@ impl Rw<'_> {
                             ExprKind::MemberAccess {
                                 expr: Box::new(ident_expr(p, span)),
                                 member,
+                                scoped: true,
                             },
                             span,
                         );
@@ -3507,6 +3511,7 @@ impl Rw<'_> {
                 ExprKind::MemberAccess {
                     expr: Box::new(ident_expr(p, span)),
                     member,
+                    scoped: true,
                 },
                 span,
             );
@@ -4100,7 +4105,7 @@ endmodule
         let StatementKind::Return(Some(expr)) = &imported.items[0].kind else {
             panic!("expected a return");
         };
-        let ExprKind::MemberAccess { expr, member } = &expr.kind else {
+        let ExprKind::MemberAccess { expr, member, .. } = &expr.kind else {
             panic!("expected the package member");
         };
         assert_eq!(plain_ident(expr), Some("p"));

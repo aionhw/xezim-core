@@ -1132,7 +1132,7 @@ fn check_resolver_no_formal_mutation(
             }
             ExprKind::Call { func, args } => {
                 let mutating_method = match &func.kind {
-                    ExprKind::MemberAccess { expr, member }
+                    ExprKind::MemberAccess { expr, member, .. }
                         if lvalue_root_ident(expr) == Some(formal)
                             && matches!(
                                 member.name.as_str(),
@@ -1666,7 +1666,7 @@ pub fn untyped_param_is_signed(init: &Expression, params: &HashMap<String, Value
                 .or_else(|| lookup(crate::sv_parser::strip_unit_scope_name(raw).unwrap_or(raw)))
                 .unwrap_or(true)
         }
-        ExprKind::MemberAccess { expr, member } => match &expr.kind {
+        ExprKind::MemberAccess { expr, member, .. } => match &expr.kind {
             ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
                 lookup(&format!("{}::{}", h.path[0].name.name, member.name)).unwrap_or(true)
             }

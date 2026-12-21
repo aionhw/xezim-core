@@ -83,7 +83,7 @@ endmodule
         .collect();
     assert_eq!(connections.len(), 1);
     let lhs0 = connections[0].lhs_expr();
-    let ExprKind::MemberAccess { expr, member } = &lhs0.kind else {
+    let ExprKind::MemberAccess { expr, member, .. } = &lhs0.kind else {
         panic!("runtime member select was lost: {:?}", lhs0);
     };
     assert_eq!(member.name, "in");

@@ -138,7 +138,7 @@ fn text(e: &Expression) -> String {
             }
         }
         ExprKind::Index { expr, index } => format!("{}[{}]", text(expr), text(index)),
-        ExprKind::MemberAccess { expr, member } => format!("{}.{}", text(expr), member.name),
+        ExprKind::MemberAccess { expr, member, .. } => format!("{}.{}", text(expr), member.name),
         ExprKind::Paren(inner) => text(inner),
         ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.clone(),
         other => panic!("unexpected actual {other:?}"),

@@ -99,6 +99,13 @@ pub enum ExprKind {
     MemberAccess {
         expr: Box<Expression>,
         member: Identifier,
+        /// §8.23/§26.3: the member was joined by the scope-resolution
+        /// operator (`C::seqs`, `pkg::name`), not member access (`C.seqs`).
+        /// The distinction decides name resolution when a class property
+        /// shadows the class name: `C.seqs` is the property's member,
+        /// `C::seqs` is the class-scope static (§8.3).
+        #[cfg_attr(feature = "serde", serde(default))]
+        scoped: bool,
     },
     /// §8.25 parameterized-class specialization in a scoped reference, e.g. the
     /// `C#(int,"a")` in `C#(int,"a")::member`. `base` is the (unparameterized)
@@ -494,4 +501,9 @@ impl std::fmt::Debug for HierarchicalIdentifier {
 pub struct HierPathSegment {
     pub name: Identifier,
     pub selects: Vec<Expression>,
+    /// §8.23/§26.3: this segment was joined to the previous one by the
+    /// scope-resolution operator (`C::seqs`), not `.` (`C.seqs`); see
+    /// `ExprKind::MemberAccess::scoped`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub scoped: bool,
 }

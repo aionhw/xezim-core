@@ -299,7 +299,7 @@ pub(super) fn defparam_path_segments(e: &Expression) -> Option<Vec<String>> {
                 }
                 true
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 walk(expr, out) && {
                     out.push(member.name.clone());
                     true

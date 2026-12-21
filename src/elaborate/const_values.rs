@@ -254,7 +254,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
     // spellings once (a single `format!` pair), returning early only when
     // the key exists so an unbound member falls through to the general
     // struct/field handler below.
-    if let ExprKind::MemberAccess { expr: base, member } = &expr.kind
+    if let ExprKind::MemberAccess { expr: base, member, .. } = &expr.kind
         && let ExprKind::Ident(h) = &base.kind
         && h.path.len() == 1
         && h.path[0].selects.is_empty()
@@ -566,7 +566,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 }
                 // §20.6.2, §8.25: `$bits(cls#(args)::td)` — see the matching
                 // arm in `const_eval_i64_with_params`.
-                ExprKind::MemberAccess { expr: base, member }
+                ExprKind::MemberAccess { expr: base, member, .. }
                     if matches!(base.kind, ExprKind::Specialization { .. }) =>
                 {
                     class_spec_typedef_bits(base, &member.name, Some(params))
@@ -574,7 +574,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                         .unwrap_or(0)
                 }
                 // §7.2.2: `a[i].field.subfield` — the base is not a bare ident.
-                ExprKind::MemberAccess { expr: base, member }
+                ExprKind::MemberAccess { expr: base, member, .. }
                     if !matches!(base.kind, ExprKind::Ident(_)) =>
                 {
                     const_struct_field_in_base(base, &member.name)
@@ -584,7 +584,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 // §26.3 package-/class-scoped type — see the matching arm in
                 // `const_eval_i64_with_params`. A struct MEMBER select
                 // (`$bits(CDEF.b)`) answers from the base's field layout.
-                ExprKind::MemberAccess { expr: base, member }
+                ExprKind::MemberAccess { expr: base, member, .. }
                     if matches!(base.kind, ExprKind::Ident(_)) =>
                 {
                     let from_layout =
@@ -796,7 +796,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 ExprKind::Ident(h) if h.path.len() == 1 => {
                     (Some(h.path[0].name.name.clone()), None)
                 }
-                ExprKind::MemberAccess { expr: base, member } => match &base.kind {
+                ExprKind::MemberAccess { expr: base, member, .. } => match &base.kind {
                     ExprKind::Ident(h) if h.path.len() == 1 => (
                         Some(member.name.clone()),
                         Some(format!("{}::{}", h.path[0].name.name, member.name)),
@@ -1210,7 +1210,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         // field out of the struct-typed parameter Value using its registered
         // packed layout. Enables black-parrot's
         // `localparam icache_sets_p = proc_param_lp.icache_sets`.
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess { expr: base, member, .. } => {
             // A whole parameter (`pkg::C`, `u.P`). An indexed field
             // (`ENC[i].exp_bits`) must be sliced from the element; a stored
             // `ENC[0].exp_bits` from an earlier, still-zero pack was winning

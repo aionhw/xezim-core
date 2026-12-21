@@ -110,7 +110,7 @@ fn expr_has_unbound_ident<P: ParamLookup>(e: &Expression, params: Option<&P>) ->
                 || expr_has_unbound_ident(left, params)
                 || expr_has_unbound_ident(right, params)
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             if let ExprKind::Ident(h) = &expr.kind
                 && h.path.len() == 1
                 && h.path[0].selects.is_empty()
@@ -203,7 +203,7 @@ pub(super) fn const_eval_user_call(
                 .then(|| format!("{}::{}", h.path[h.path.len() - 2].name.name, leaf));
             (leaf, sk)
         }
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess { expr: base, member, .. } => {
             let sk = match &base.kind {
                 ExprKind::Ident(bh) if bh.path.len() == 1 => {
                     Some(format!("{}::{}", bh.path[0].name.name, member.name))
@@ -372,7 +372,7 @@ pub(crate) fn const_index_base_keys<P: ParamLookup>(
                 out.push((*last).to_string());
             }
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             let mut subs = Vec::new();
             const_index_base_keys(expr, params, &mut subs);
             for s in subs {
@@ -413,7 +413,7 @@ pub(super) fn const_parameter_path<P: ParamLookup>(
             }
             Some(path)
         }
-        ExprKind::MemberAccess { expr, member } => Some(format!(
+        ExprKind::MemberAccess { expr, member, .. } => Some(format!(
             "{}.{}",
             const_parameter_path(expr, params)?,
             member.name
@@ -498,7 +498,7 @@ fn const_eval_typed_pattern_index_env<P: ParamLookup>(
                     .then_some(())
             }
             // `pkg::NAME` parses as a member access of the package name.
-            ExprKind::MemberAccess { expr: base, member } => {
+            ExprKind::MemberAccess { expr: base, member, .. } => {
                 let ExprKind::Ident(h) = &base.kind else {
                     return None;
                 };
@@ -655,7 +655,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
     // §25.5 interface-port parameter (`c.DEPTH`) — dotted key seeded at
     // child inlining; parses as MemberAccess. Resolve once without building
     // format! strings in a match guard.
-    if let ExprKind::MemberAccess { expr: base, member } = &expr.kind
+    if let ExprKind::MemberAccess { expr: base, member, .. } = &expr.kind
         && let ExprKind::Ident(h) = &base.kind
         && h.path.len() == 1
         && h.path[0].selects.is_empty()
@@ -1215,7 +1215,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     }
                     // §20.6.2, §8.25: `$bits(cls#(args)::td)` sizes the
                     // typedef under that specialization's constants.
-                    ExprKind::MemberAccess { expr: base, member }
+                    ExprKind::MemberAccess { expr: base, member, .. }
                         if matches!(base.kind, ExprKind::Specialization { .. }) =>
                     {
                         class_spec_typedef_bits(base, &member.name, params)
@@ -1245,7 +1245,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                 })
                             })
                             .or_else(|| {
-                                if let ExprKind::MemberAccess { expr: base, member } = &inner.kind {
+                                if let ExprKind::MemberAccess { expr: base, member, .. } = &inner.kind {
                                     const_struct_field_in_base(base, &member.name)
                                         .map(|(_, w)| w as i64)
                                 } else {
@@ -1254,7 +1254,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                             })
                     }
                     // §7.2.2: `a[i].field.subfield` — the base is not a bare ident.
-                    ExprKind::MemberAccess { expr: base, member }
+                    ExprKind::MemberAccess { expr: base, member, .. }
                         if !matches!(base.kind, ExprKind::Ident(_)) =>
                     {
                         const_struct_field_in_base(base, &member.name).map(|(_, w)| w as i64)
@@ -1269,7 +1269,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     // silently truncated the bus. A struct MEMBER select
                     // (`$bits(CDEF.b)`) answers from the base's registered
                     // field layout.
-                    ExprKind::MemberAccess { expr: base, member }
+                    ExprKind::MemberAccess { expr: base, member, .. }
                         if matches!(base.kind, ExprKind::Ident(_)) =>
                     {
                         let from_layout =

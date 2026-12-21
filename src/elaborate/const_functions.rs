@@ -361,7 +361,7 @@ fn const_fn_member_target(target: &Expression) -> Option<(String, String)> {
                 .join(".");
             Some((h.path[0].name.name.clone(), field))
         }
-        ExprKind::MemberAccess { expr, member } => match &expr.kind {
+        ExprKind::MemberAccess { expr, member, .. } => match &expr.kind {
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                 Some((h.path[0].name.name.clone(), member.name.clone()))
             }
@@ -1799,6 +1799,7 @@ pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
         ExprKind::MemberAccess {
             expr: base,
             member: _,
+            ..
         } => match &base.kind {
             ExprKind::Ident(h)
                 if h.path.len() == 1 && h.path[0].selects.is_empty() =>
@@ -2070,7 +2071,7 @@ fn const_fn_cast_typedef(target: &Expression, elab: &ElaboratedModule) -> Option
             ),
             _ => return None,
         },
-        ExprKind::MemberAccess { expr: base, member } => match &base.kind {
+        ExprKind::MemberAccess { expr: base, member, .. } => match &base.kind {
             ExprKind::Ident(bh) if bh.path.len() == 1 && bh.path[0].selects.is_empty() => (
                 member.name.clone(),
                 Some(format!("{}::{}", bh.path[0].name.name, member.name)),
@@ -2311,7 +2312,11 @@ pub(super) fn const_fn_call_name(func: &Expression) -> Option<(String, Option<St
                 .then(|| format!("{}::{}", h.path[h.path.len() - 2].name.name, leaf));
             Some((leaf, sk))
         }
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess {
+            expr: base,
+            member,
+            scoped: _,
+        } => {
             let sk = match &base.kind {
                 ExprKind::Ident(bh) if bh.path.len() == 1 => {
                     Some(format!("{}::{}", bh.path[0].name.name, member.name))
@@ -2338,7 +2343,7 @@ fn const_class_static_call<P: ParamLookup>(
     depth: u32,
 ) -> Option<Value> {
     let (base, method): (&Expression, &str) = match &func.kind {
-        ExprKind::MemberAccess { expr, member } => (expr, member.name.as_str()),
+        ExprKind::MemberAccess { expr, member, .. } => (expr, member.name.as_str()),
         _ => return None,
     };
     let (scope, spec_args) = match &base.kind {
@@ -2576,7 +2581,11 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
             expr: Box::new(sub(expr)?),
             index: Box::new(sub(index)?),
         }),
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess {
+            expr: base,
+            member,
+            scoped,
+        } => {
             // §7.2.1: `f().a.b` selects the member by the layout of the
             // function's packed-struct return type; the folded call is a plain
             // literal that no longer carries that layout.
@@ -2586,6 +2595,7 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
             rebuild(ExprKind::MemberAccess {
                 expr: Box::new(sub(base)?),
                 member: member.clone(),
+                scoped: *scoped,
             })
         }
         // Leaves (idents, numbers, strings, …): unchanged.
@@ -2600,7 +2610,7 @@ fn call_member_path(expr: &Expression) -> Option<(&Expression, String)> {
     let mut cur = expr;
     loop {
         match &cur.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess { expr, member, .. } => {
                 path.push(member.name.as_str());
                 cur = expr;
             }

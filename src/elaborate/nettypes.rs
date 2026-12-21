@@ -409,6 +409,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                         name: cls.to_string(),
                         span,
                     },
+                    scoped: true,
                 },
                 span,
             )
@@ -429,6 +430,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                     name: method.to_string(),
                     span,
                 },
+                scoped: true,
             },
             span,
         );
@@ -441,6 +443,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                     name: method.to_string(),
                     span,
                 },
+                scoped: true,
             },
             span,
         );
@@ -454,6 +457,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                     span,
                 },
                 selects: Vec::new(),
+                scoped: true,
             })
             .collect();
         path.push(HierPathSegment {
@@ -462,6 +466,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                 span,
             },
             selects: Vec::new(),
+            scoped: true,
         });
         return Expression::new(
             ExprKind::Ident(HierarchicalIdentifier {
@@ -483,6 +488,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                 name: method.to_string(),
                 span,
             },
+            scoped: true,
         },
         span,
     )
@@ -2019,6 +2025,7 @@ pub(super) fn retarget_lvalue_net(e: &mut Expression, from: &str, to: &str) {
                         span,
                     },
                     selects,
+                    scoped: false,
                 }];
                 h.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 h.cached_resolved_name = crate::ast::cache::NameCache::new();

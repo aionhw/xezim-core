@@ -437,7 +437,9 @@ pub use value::Value;
 ///         v0x9b: nested interfaces inside modules (§23.4, §25.3), resistive bidirectional
 ///         switches (§28.8), exported/`extern forkjoin` interface tasks (§25.7, §25.7.4),
 ///         and UPF array power-down updates.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9b";
+///         v0xa4: member accesses and hierarchical segments retain scope
+///         resolution (`C::m` vs `C.m`, §8.3, §8.23).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa4";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -4080,6 +4082,7 @@ fn parse_and_elaborate(
                                 span,
                             },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -4093,6 +4096,7 @@ fn parse_and_elaborate(
                                 span,
                             )),
                             member,
+                            scoped: true,
                         },
                         span,
                     );

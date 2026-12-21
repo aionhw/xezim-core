@@ -25,7 +25,7 @@ fn static_base_class(
             resolve_name_class(name, current_class, locals, elab)
                 .or_else(|| resolve_known_class(elab, name))
         }
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess { expr: base, member, .. } => {
             let base_cls = static_base_class(base, current_class, locals, elab)?;
             let nested = format!("{}::{}", base_cls, member.name);
             if elab.classes.contains_key(&nested) {
@@ -637,7 +637,7 @@ fn check_const_write(
                 None
             }
         }
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess { expr: base, member, .. } => {
             static_base_class(base, access_scope, locals, elab).map(|bc| {
                 let is_this = matches!(base.kind, ExprKind::This)
                     || matches!(
@@ -936,7 +936,7 @@ fn check_expr_member_access(
 ) {
     use crate::ast::expr::UnaryOp;
     match &x.kind {
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess { expr: base, member, .. } => {
             let bc = static_base_class(base, access_scope, locals, elab);
             if err.is_none() {
                 if let Err(m) =

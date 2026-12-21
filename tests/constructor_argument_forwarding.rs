@@ -49,7 +49,7 @@ fn ctor_shape(elab: &xezim_core::elaborate::ElaboratedModule, class: &str) -> (V
                 // a member access on `super`.
                 let is_super_new = match &func.kind {
                     ExprKind::Ident(h) => h.path.len() == 2 && h.path[0].name.name == "super",
-                    ExprKind::MemberAccess { expr, member } => {
+                    ExprKind::MemberAccess { expr, member, .. } => {
                         member.name == "new"
                             && matches!(&expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "super")
                     }

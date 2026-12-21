@@ -362,7 +362,7 @@ pub(super) fn ident_flat_name(e: &Expression) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join("."),
         ),
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess { expr, member, .. } => {
             Some(format!("{}.{}", ident_flat_name(expr)?, member.name))
         }
         _ => None,
