@@ -340,6 +340,9 @@ struct Switch {
 struct Isolation {
     name: String,
     domain: String,
+    /// IEEE 1801 §6.41: `-no_isolation` suppresses isolation on the selected
+    /// elements instead of defining a clamp strategy.
+    disabled: bool,
     applies_to: Option<String>,
     elements: Vec<String>,
     exclude_elements: Vec<String>,
@@ -824,12 +827,7 @@ fn parse_upf_file(
                     .iter()
                     .map(|e| model.scoped(e))
                     .collect();
-                if a.flags.iter().any(|f| f == "no_isolation") {
-                    model
-                        .warnings
-                        .push(format!("set_isolation {}: -no_isolation, ignored", name));
-                    continue;
-                }
+                let disabled = a.flags.iter().any(|f| f == "no_isolation");
                 let opt_signal = a.opts.get("isolation_signal").map(|v| model.scoped(v));
                 let supply_set = a.opts.get("isolation_supply").map(|v| model.scoped(v));
                 let opt_power = a.opts.get("isolation_power_net").map(|v| model.scoped(v));
@@ -863,6 +861,9 @@ fn parse_upf_file(
                         if let Some(v) = a.opts.get("isolation_sense") {
                             st.sense = v.clone();
                         }
+                        if disabled {
+                            st.disabled = true;
+                        }
                         if supply_set.is_some() {
                             st.supply_set = supply_set;
                         }
@@ -878,6 +879,7 @@ fn parse_upf_file(
                 model.isolations.push(Isolation {
                     name: strat,
                     domain,
+                    disabled,
                     applies_to: a.opts.get("applies_to").cloned(),
                     elements,
                     exclude_elements,
@@ -2755,14 +2757,21 @@ fn generate(
         signal: String,
         active: &'static str,
         powered: String,
+        veto: String,
     }
     let mut iso_ports: Vec<IsoPort> = Vec::new();
     let mut isolated_ports = crate::hasher::HashSet::default();
     let mut covered: Vec<String> = Vec::new();
     let mut iso_sorted: Vec<&Isolation> = model.isolations.iter().collect();
+    // IEEE 1801 §6.41: a `-no_isolation` strategy vetoes positive isolation
+    // in the same domain, just as `-no_retention` vetoes retention.
+    let no_iso: Vec<&Isolation> = model.isolations.iter().filter(|i| i.disabled).collect();
     // Element-specific strategies first: they take precedence.
     iso_sorted.sort_by_key(|s| s.elements.is_empty());
     for iso in iso_sorted {
+        if iso.disabled {
+            continue;
+        }
         let Some(sig) = &iso.signal else {
             warnings.push(format!(
                 "isolation strategy '{}' has no -isolation_signal; not simulated",
@@ -2908,6 +2917,37 @@ fn generate(
                 warnings.push(format!("isolation strategy '{}': port '{}' has no supported storage to clamp", iso.name, key));
                 continue;
             }
+            let mut veto_checks = Vec::new();
+            for rule in &no_iso {
+                if rule.domain != iso.domain {
+                    continue;
+                }
+                for target in &targets {
+                    let include = if rule.elements.is_empty() {
+                        Some("1'b1".to_string())
+                    } else {
+                        target.matches_any(&rule.elements)
+                    };
+                    let Some(include) = include else { continue };
+                    let exclude = target.matches_any(&rule.exclude_elements);
+                    let condition = match exclude.as_deref() {
+                        Some("1'b1") => continue,
+                        Some(exclude) => format!("(({include}) && !({exclude}))"),
+                        None => include,
+                    };
+                    veto_checks.push(condition);
+                }
+            }
+            let veto = if veto_checks.iter().any(|c| c == "1'b1") {
+                "1'b1".to_string()
+            } else if veto_checks.is_empty() {
+                "1'b0".to_string()
+            } else {
+                veto_checks.join(" || ")
+            };
+            if veto == "1'b1" {
+                continue;
+            }
             isolated_ports.insert(formal);
             covered.push(key.clone());
             iso_ports.push(IsoPort {
@@ -2918,6 +2958,7 @@ fn generate(
                 signal: sig_h.clone(),
                 active,
                 powered: powered.clone(),
+                veto,
             });
         }
         report.push(format!(
@@ -2952,7 +2993,15 @@ fn generate(
         //    (x), not the driver value. Only a known inactive level releases.
         let inactive = if *active == "1'b1" { "1'b0" } else { "1'b1" };
         let mut body = format!("    if (({powered}) && ({sig} === {active})) begin\n");
+        let open_veto = |p: &IsoPort| {
+            (p.veto != "1'b0").then(|| format!("    if (!({})) begin\n", p.veto))
+        };
+        let close_veto =
+            |p: &IsoPort| (p.veto != "1'b0").then_some("    end\n");
         for p in &ports {
+            if let Some(open) = open_veto(p) {
+                body.push_str(&open);
+            }
             for target in &p.targets {
                 body.push_str(&target.isolation_statement(Some(&p.clamp)));
             }
@@ -2960,11 +3009,17 @@ fn generate(
                 "      $display(\"[UPF] Time: %0t, Isolation enabled (strategy {}) on port '{}', clamp {}\", $time);\n",
                 p.strategy, p.port_path, p.clamp.trim_start_matches('\'')
             ));
+            if let Some(close) = close_veto(p) {
+                body.push_str(close);
+            }
         }
         body.push_str(&format!(
             "    end else if (({powered}) && ({sig} === {inactive})) begin\n"
         ));
         for p in &ports {
+            if let Some(open) = open_veto(p) {
+                body.push_str(&open);
+            }
             for target in &p.targets {
                 body.push_str(&target.isolation_statement(None));
             }
@@ -2972,12 +3027,21 @@ fn generate(
                 "      $display(\"[UPF] Time: %0t, Isolation disabled (strategy {}) on port '{}'\", $time);\n",
                 p.strategy, p.port_path
             ));
+            if let Some(close) = close_veto(p) {
+                body.push_str(close);
+            }
         }
         // x/z control: corrupt the isolated net to x (IEEE 1801 §9.8).
         body.push_str("    end else begin\n");
         for p in &ports {
+            if let Some(open) = open_veto(p) {
+                body.push_str(&open);
+            }
             for target in &p.targets {
                 body.push_str(&target.isolation_statement(Some("'x")));
+            }
+            if let Some(close) = close_veto(p) {
+                body.push_str(close);
             }
         }
         body.push_str("    end\n");
@@ -3802,6 +3866,42 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
                 .contains("if (!upf_apply(\"supply_partial_on\", path, 1'b1, 1'b1, value)) return 0;"),
             "{}",
             glue.package
+        );
+    }
+
+    /// IEEE 1801 §6.41: `-no_isolation` suppresses isolation on the selected
+    /// elements, overriding a domain-wide clamp strategy.
+    #[test]
+    fn no_isolation_overrides_a_domain_wide_strategy() {
+        let design = "
+module core(input logic iso, output logic q);
+  assign q = 1'b1;
+endmodule
+module tb;
+  logic iso = 0, q;
+  core dut(.iso(iso), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top core
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
+";
+        let with_veto = format!("{upf}\nset_isolation iso_off -domain PD -elements {{q}} -no_isolation\n");
+        let glue = glue_for(design, "tb", &with_veto, Some("/tb/dut"));
+        assert!(
+            !glue.items.contains("force q = '0;"),
+            "no_isolation must veto the clamp:\n{}",
+            glue.items
+        );
+        let glue = glue_for(design, "tb", upf, Some("/tb/dut"));
+        assert!(
+            glue.items.contains("force q = '0;"),
+            "the positive strategy must clamp without a veto:\n{}",
+            glue.items
         );
     }
 
