@@ -34,6 +34,19 @@ impl<'a> Parser<'a> {
         )
     }
 
+    /// §25.9: the current tokens start a virtual-interface type —
+    /// `virtual [interface] <iface> …`. The lookahead keeps `virtual
+    /// function` / `virtual class` (qualifiers, not types) out; that is
+    /// also why `KwVirtual` is not in `is_data_type_keyword`, whose other
+    /// callers probe declaration starts where those forms appear.
+    pub(super) fn starts_virtual_interface_type(&self) -> bool {
+        self.at(TokenKind::KwVirtual)
+            && matches!(
+                self.peek_kind(),
+                TokenKind::Identifier | TokenKind::KwInterface
+            )
+    }
+
     #[allow(dead_code)]
     pub(super) fn is_type_start(&self) -> bool {
         self.is_data_type_keyword() || self.at(TokenKind::Identifier)
