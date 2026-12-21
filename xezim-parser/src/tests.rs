@@ -1354,3 +1354,126 @@ fn ansi_port_inherits_only_when_it_omits_direction_kind_and_type() {
     assert_eq!(p[1].direction, Some(PortDirection::Input));
     assert!(p[1].net_type.is_none());
 }
+
+/// §19.5/§19.6: a covergroup `iff` guard without the LRM's parentheses
+/// (`cross ca, cb iff sof === 1;`) parses on a coverpoint, a bin, a cross
+/// and a cross bin, and lands in the AST as the guard — not dropped.
+#[test]
+fn covergroup_iff_guard_unparenthesized() {
+    let result = parse(
+        "module top; bit sof; bit [1:0] a; bit [1:0] b;\n\
+         covergroup cg;\n\
+           ca: coverpoint a iff sof === 1 { bins lo = {0} iff sof === 1; }\n\
+           cb: coverpoint b;\n\
+           cx: cross ca, cb iff sof === 1 {\n\
+             bins sel = binsof(ca) iff sof === 1;\n\
+           }\n\
+         endgroup\n\
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let ast = format!("{:?}", result.source);
+    assert_eq!(ast.matches("iff_guard: Some").count(), 4, "{ast}");
+    // Strict mode (the default) warns once per unparenthesized guard.
+    assert_eq!(result.warnings.len(), 4, "{:?}", result.warnings);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .all(|w| w.message.contains("without parentheses")),
+        "{:?}",
+        result.warnings
+    );
+}
+
+
+/// §19.5/§19.6: a ternary on either side of a coverpoint `iff` guard, and
+/// a cross tuple-list bin's guard, land in the AST as guards — the
+/// expression parser's low-precedence `iff` op must not swallow them.
+#[test]
+fn covergroup_iff_guard_ternary_and_tuple() {
+    let result = parse(
+        "module top; bit sof; bit [1:0] a; bit [1:0] b;\n\
+         covergroup cg;\n\
+           ca: coverpoint a iff sof ? 1'b1 : 1'b0;\n\
+           cb: coverpoint sof ? b : 2'd0 iff (sof === 1'b1);\n\
+           cc: coverpoint sof ? b : 2'd0 iff sof === 1'b1;\n\
+           cx: cross ca, cb { bins one = '{'{1,2}} iff sof === 1'b1; }\n\
+         endgroup\n\
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let ast = format!("{:?}", result.source);
+    assert_eq!(ast.matches("iff_guard: Some").count(), 4, "{ast}");
+}
+
+/// §19.5/§19.6: the parenthesized guard is the LRM spelling and warns
+/// about nothing; `iff (g) === 1` is not parenthesized as a whole and
+/// does warn.
+#[test]
+fn covergroup_iff_guard_parenthesized_no_warning() {
+    let result = parse(
+        "module top; bit sof; bit [1:0] a;\
+         covergroup cg;\
+           ca: coverpoint a iff (sof === 1) { bins lo = {0} iff (sof === 1); }\
+           cb: coverpoint a iff (sof) === 1;\
+         endgroup \
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+}
+
+/// §19.5: every coverpoint bin kind routes its guard through the same
+/// parse — transition, `wildcard`, `ignore_bins`, `illegal_bins` and
+/// `default` bins included — and cross ignore/illegal bins too.
+#[test]
+fn covergroup_iff_guard_all_bin_kinds() {
+    let result = parse(
+        "module top; bit sof; bit [1:0] a; bit [1:0] b;\
+         covergroup cg;\
+           ca: coverpoint a {\
+             bins tr = (0 => 1) iff sof === 1;\
+             wildcard bins wc = {2'b0?} iff sof === 1;\
+             ignore_bins ig = {2} iff sof === 1;\
+             illegal_bins il = {3} iff sof === 1;\
+             bins other = default iff sof === 1;\
+           }\
+           cb: coverpoint b;\
+           cx: cross ca, cb {\
+             ignore_bins xig = binsof(ca) iff sof === 1;\
+             illegal_bins xil = binsof(cb) iff sof === 1;\
+           }\
+         endgroup \
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let ast = format!("{:?}", result.source);
+    assert_eq!(ast.matches("iff_guard: Some").count(), 7, "{ast}");
+}
+
+/// §19.5: a guard built from the loosest expression operators lands in
+/// the guard whole — `->` and `<->` (Table 11-2), `||`, and an `inside`
+/// set before the bins body — and the coverpoint expression survives.
+#[test]
+fn covergroup_iff_guard_low_precedence_operators() {
+    let result = parse(
+        "module top; bit sof; bit [1:0] a; bit [1:0] b;\
+         covergroup cg;\
+           ca: coverpoint a iff sof -> a == 0 { bins lo = {0}; }\
+           cb: coverpoint b iff sof <-> a == 0;\
+           cc: coverpoint a iff sof || b === 1;\
+           cd: coverpoint b iff a inside {1, 2} { bins lo = {0}; }\
+         endgroup \
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let ast = format!("{:?}", result.source);
+    assert_eq!(ast.matches("iff_guard: Some").count(), 4, "{ast}");
+    assert!(ast.contains("LogImplies"), "arrow guard lost: {ast}");
+    assert!(ast.contains("LogEquiv"), "equivalence guard lost: {ast}");
+    assert!(ast.contains("LogOr"), "or guard lost: {ast}");
+    assert!(ast.contains("Inside"), "inside guard lost: {ast}");
+}
+
+

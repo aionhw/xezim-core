@@ -1,6 +1,146 @@
 use super::*;
 
 impl<'a> Parser<'a> {
+    /// The LRM guard syntax is `iff ( expression )` (§19.5, §19.6); the
+    /// unparenthesized spelling real code uses is accepted for
+    /// compatibility with the reference simulator, and strict mode (the
+    /// default) warns about it — the same warn-and-accept the
+    /// parenthesized `dist` constraint gets. `--no-strict` silences it.
+    fn warn_unparenthesized_iff(&mut self, span: crate::ast::Span) {
+        if crate::strict_checks() {
+            self.diagnostics
+                .push(crate::diagnostics::Diagnostic::warning(
+                    "covergroup 'iff' guard without parentheses is nonstandard \
+                     (IEEE 1800-2023 §19.5, §19.6; accepted for compatibility, \
+                     --no-strict silences this)",
+                    span,
+                ));
+        }
+    }
+
+    /// Split a coverpoint expression (or a cross bin's tuple list) from an
+    /// `iff` guard the expression parser absorbed: `iff` is a
+    /// low-precedence binary op there, so `v iff g` arrives as
+    /// `Binary(Iff, v, g)`. A ternary on either side wraps that node —
+    /// `v iff c ? x : y` is `Conditional(Binary(Iff, v, c), x, y)` and
+    /// `c ? a : b iff g` is `Conditional(c, a, Binary(Iff, b, g))` — so
+    /// split recursively and rebuild the ternary on the side it belongs
+    /// to. A looser operator wrapping the node (`v iff g |-> h`) rebuilds
+    /// the same way, so the guard is never silently absorbed into the
+    /// coverpoint expression. (`->` and `<->` need no such help: their
+    /// left binding power equals `iff`'s right, so `v iff a -> b` already
+    /// parses the implication into the guard.) A parenthesized `iff` is a
+    /// `Paren` node and never splits.
+    fn split_cover_iff(
+        &mut self,
+        expr: crate::ast::expr::Expression,
+    ) -> (
+        crate::ast::expr::Expression,
+        Option<crate::ast::expr::Expression>,
+    ) {
+        use crate::ast::expr::{BinaryOp, ExprKind, Expression};
+        let span = expr.span;
+        match expr.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Iff,
+                left,
+                right,
+            } => {
+                let guard = match right.kind {
+                    ExprKind::Paren(inner) => *inner,
+                    _ => {
+                        self.warn_unparenthesized_iff(right.span);
+                        *right
+                    }
+                };
+                (*left, Some(guard))
+            }
+            ExprKind::Binary { op, left, right } => {
+                let (left, guard) = self.split_cover_iff(*left);
+                match guard {
+                    Some(guard) => {
+                        let guard = Expression::new(
+                            ExprKind::Binary {
+                                op,
+                                left: Box::new(guard),
+                                right,
+                            },
+                            span,
+                        );
+                        (left, Some(guard))
+                    }
+                    None => (
+                        Expression::new(
+                            ExprKind::Binary {
+                                op,
+                                left: Box::new(left),
+                                right,
+                            },
+                            span,
+                        ),
+                        None,
+                    ),
+                }
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                let (condition, cond_guard) = self.split_cover_iff(*condition);
+                if let Some(guard) = cond_guard {
+                    let guard = Expression::new(
+                        ExprKind::Conditional {
+                            condition: Box::new(guard),
+                            then_expr,
+                            else_expr,
+                        },
+                        span,
+                    );
+                    return (condition, Some(guard));
+                }
+                let (else_expr, else_guard) = self.split_cover_iff(*else_expr);
+                let expr = Expression::new(
+                    ExprKind::Conditional {
+                        condition: Box::new(condition),
+                        then_expr,
+                        else_expr: Box::new(else_expr),
+                    },
+                    span,
+                );
+                (expr, else_guard)
+            }
+            kind => (Expression::new(kind, span), None),
+        }
+    }
+
+    /// §19.5/§19.6 `iff (guard)` on a bin, a cross or a cross bin: sample
+    /// (or count the bin) only while the guard holds. The LRM syntax
+    /// parenthesizes the guard, but real code omits the parentheses
+    /// (`cross ca, cb iff sof === 1;`) and the reference simulator
+    /// accepts it, so read a full expression either way: a parenthesized
+    /// guard parses as a parenthesized expression, and the expression
+    /// ends at the `;` or the `{` that opens the bins body. `None` when
+    /// no `iff` follows. Every coverpoint bin kind — value, transition,
+    /// `default`, `wildcard`, `ignore_bins`, `illegal_bins` — reaches
+    /// this one call after its body, as do cross bins.
+    fn parse_cover_iff_guard(&mut self) -> Option<crate::ast::expr::Expression> {
+        self.eat(TokenKind::KwIff)?;
+        let guard = self.parse_expression();
+        // Keep the guard node the parenthesized spelling always produced:
+        // `iff (format inside {2,3})` is the `inside` expression itself,
+        // not a parenthesized wrapper around it. Anything else — `iff g`,
+        // and `iff (g) === 1`, whose parentheses close before the
+        // comparison — is the unparenthesized form.
+        Some(match guard.kind {
+            crate::ast::expr::ExprKind::Paren(inner) => *inner,
+            _ => {
+                self.warn_unparenthesized_iff(guard.span);
+                guard
+            }
+        })
+    }
+
     /// Skip an unmodeled coverpoint bin body up to (but not consuming) the
     /// terminating `;` at nesting depth 0, or a `}` / `)` / `]` that CLOSES
     /// the enclosing scope. Depth-aware so bodies like
@@ -362,30 +502,13 @@ impl<'a> Parser<'a> {
                 let is_real = crate::is_sv2023()
                     && !self.followed_by_cast_quote()
                     && self.eat(TokenKind::KwReal).is_some();
-                // `parse_expression` includes `iff` as a low-precedence
-                // binary op (`BinaryOp::Iff`), so `v iff (guard)` parses
-                // as `Binary(Iff, v, guard)` — split that back into
-                // `expr = v, iff_guard = guard` here. Standalone `iff` in
-                // its own token still works as a fallback.
-                let mut iff_guard: Option<crate::ast::expr::Expression> = None;
-                let parsed_expr = self.parse_expression();
-                let expr = match parsed_expr.kind {
-                    crate::ast::expr::ExprKind::Binary {
-                        op: crate::ast::expr::BinaryOp::Iff,
-                        left,
-                        right,
-                    } => {
-                        iff_guard = Some(*right);
-                        *left
-                    }
-                    _ => parsed_expr,
-                };
-                if self.at(TokenKind::KwIff) {
-                    self.bump();
-                    if self.eat(TokenKind::LParen).is_some() {
-                        iff_guard = Some(self.parse_expression());
-                        let _ = self.eat(TokenKind::RParen);
-                    }
+                // `parse_expression` absorbs the `iff` guard (see
+                // `split_cover_iff`); a standalone `iff` token still
+                // works as a fallback.
+                let parsed = self.parse_expression();
+                let (expr, mut iff_guard) = self.split_cover_iff(parsed);
+                if let Some(g) = self.parse_cover_iff_guard() {
+                    iff_guard = Some(g);
                 }
                 let mut bins: Vec<crate::ast::decl::CoverBin> = Vec::new();
                 let mut cp_options: Vec<(String, crate::ast::expr::Expression)> = Vec::new();
@@ -498,14 +621,7 @@ impl<'a> Parser<'a> {
                                 // Unparsed, its tokens were skipped one by one
                                 // and the guard was lost, or tripped the
                                 // covergroup parser on an `inside` (#605).
-                                let iff_guard = if self.eat(TokenKind::KwIff).is_some() {
-                                    self.expect(TokenKind::LParen);
-                                    let g = self.parse_expression();
-                                    self.expect(TokenKind::RParen);
-                                    Some(g)
-                                } else {
-                                    None
-                                };
+                                let iff_guard = self.parse_cover_iff_guard();
                                 bins.push(crate::ast::decl::CoverBin {
                                     iff_guard,
                                     with_filter,
@@ -601,14 +717,7 @@ impl<'a> Parser<'a> {
                 // is false. (Note: unlike for coverpoint, `parse_expression`
                 // doesn't slurp `iff` here because we already consumed
                 // identifiers.)
-                let mut iff_guard: Option<crate::ast::expr::Expression> = None;
-                if self.at(TokenKind::KwIff) {
-                    self.bump();
-                    if self.eat(TokenKind::LParen).is_some() {
-                        iff_guard = Some(self.parse_expression());
-                        let _ = self.eat(TokenKind::RParen);
-                    }
-                }
+                let iff_guard = self.parse_cover_iff_guard();
                 let mut bins: Vec<crate::ast::decl::CrossBin> = Vec::new();
                 let mut options: Vec<(String, crate::ast::expr::Expression)> = Vec::new();
                 if self.at(TokenKind::LBrace) {
@@ -646,22 +755,24 @@ impl<'a> Parser<'a> {
                             }
                             let bin_name = self.parse_identifier();
                             self.expect(TokenKind::Assign);
-                            let select = if self.at(TokenKind::ApostropheLBrace) {
-                                let set = self.parse_expression();
-                                self.cross_tuple_select(&set, &ids)
-                            } else {
-                                let names = ids.iter().map(|i| i.name.clone()).collect();
-                                let saved = std::mem::replace(&mut self.cross_items, names);
-                                let select = self.parse_cross_select_or();
-                                self.cross_items = saved;
-                                select
-                            };
-                            let mut iff_guard = None;
-                            if self.eat(TokenKind::KwIff).is_some() {
-                                self.expect(TokenKind::LParen);
-                                iff_guard = Some(self.parse_expression());
-                                self.expect(TokenKind::RParen);
-                            }
+                            let (select, tuple_guard) =
+                                if self.at(TokenKind::ApostropheLBrace) {
+                                    // The tuple list absorbs a following
+                                    // `iff` guard the same way a coverpoint
+                                    // expression does.
+                                    let parsed = self.parse_expression();
+                                    let (set, guard) = self.split_cover_iff(parsed);
+                                    (self.cross_tuple_select(&set, &ids), guard)
+                                } else {
+                                    let names =
+                                        ids.iter().map(|i| i.name.clone()).collect();
+                                    let saved =
+                                        std::mem::replace(&mut self.cross_items, names);
+                                    let select = self.parse_cross_select_or();
+                                    self.cross_items = saved;
+                                    (select, None)
+                                };
+                            let iff_guard = tuple_guard.or_else(|| self.parse_cover_iff_guard());
                             self.expect(TokenKind::Semicolon);
                             bins.push(crate::ast::decl::CrossBin {
                                 name: bin_name,
