@@ -199,15 +199,27 @@ fn collect_class_member_names(
     if !seen.insert(c.name.name.clone()) {
         return;
     }
+    // §6.19.2/§8.25: header parameters and body `localparam`s bound
+    // the name ranges of the class's anonymous enums.
+    let params = class_const_scope(c, None);
     for item in &c.items {
         match item {
             ClassItem::Property(p) => {
+                // §6.19/§18.3: members of an anonymous enum declared as a
+                // property's type are class-scope constants, legal in a
+                // constraint (`if (scale == LOW) ...`) like typedef-enum
+                // members.
+                collect_dt_enum_member_names(&p.data_type, allowed, &params);
                 for d in &p.declarators {
                     allowed.insert(d.name.name.clone());
                 }
             }
             ClassItem::Parameter(pd) => match &pd.kind {
-                ParameterKind::Data { assignments, .. } => {
+                ParameterKind::Data {
+                    data_type,
+                    assignments,
+                } => {
+                    collect_dt_enum_member_names(data_type, allowed, &params);
                     for a in assignments {
                         allowed.insert(a.name.name.clone());
                     }
@@ -229,18 +241,19 @@ fn collect_class_member_names(
             }
             ClassItem::Typedef(td) => {
                 allowed.insert(td.name.name.clone());
-                if let DataType::Enum(et) = &td.data_type {
-                    for m in &et.members {
-                        allowed.insert(m.name.name.clone());
-                    }
-                }
+                // §6.19: direct, struct-embedded, and name-range members.
+                collect_dt_enum_member_names(&td.data_type, allowed, &params);
             }
             _ => {}
         }
     }
     for p in &c.params {
         match &p.kind {
-            ParameterKind::Data { assignments, .. } => {
+            ParameterKind::Data {
+                data_type,
+                assignments,
+            } => {
+                collect_dt_enum_member_names(data_type, allowed, &params);
                 for a in assignments {
                     allowed.insert(a.name.name.clone());
                 }
@@ -301,13 +314,40 @@ fn find_base_class_in_packages<'a>(
     None
 }
 
-/// Add the enum constant names introduced by an enum typedef to `allowed`.
-fn collect_enum_member_names(td: &TypedefDeclaration, allowed: &mut HashSet<String>) {
-    if let DataType::Enum(et) = &td.data_type {
-        for m in &et.members {
-            allowed.insert(m.name.name.clone());
+/// Add the member names of an anonymous enum declared in a type (§6.19),
+/// directly or inside a struct member's type, to `allowed`.
+/// `params` is the enclosing constant scope: a §6.19.2 name range may
+/// be bounded by a `localparam` (`enum {R[N]}`), and expanding against
+/// an empty map kept only `R0`, rejecting legal `R1`/`R2` in a
+/// constraint as undeclared.
+fn collect_dt_enum_member_names(
+    dt: &DataType,
+    allowed: &mut HashSet<String>,
+    params: &HashMap<String, Value>,
+) {
+    match dt {
+        DataType::Enum(et) => {
+            // §6.19.2: `A[3]` declares A0/A1/A2, not `A`.
+            for m in &et.members {
+                allowed.extend(enums::enum_member_expanded_names(m, params));
+            }
         }
+        DataType::Struct(su) => {
+            for m in &su.members {
+                collect_dt_enum_member_names(&m.data_type, allowed, params);
+            }
+        }
+        _ => {}
     }
+}
+
+/// Add the enum constant names introduced by an enum typedef to `allowed`.
+fn collect_enum_member_names(
+    td: &TypedefDeclaration,
+    allowed: &mut HashSet<String>,
+    params: &HashMap<String, Value>,
+) {
+    collect_dt_enum_member_names(&td.data_type, allowed, params);
 }
 
 /// Collect identifier names that are legal to reference from any class
@@ -324,8 +364,17 @@ fn collect_global_constraint_names(
         // references (`pkg::CONST`, `ClassName::STATIC`).
         allowed.insert(def.name().to_string());
         match def {
-            Definition::Typedef(td) => collect_enum_member_names(td, allowed),
+            Definition::Typedef(td) => {
+                collect_enum_member_names(td, allowed, &HashMap::default())
+            }
             Definition::Package(p) => {
+                let params = enums::param_scope(
+                    p.items.iter().filter_map(|it| match it {
+                        crate::ast::decl::PackageItem::Parameter(pd) => Some(pd),
+                        _ => None,
+                    }),
+                    &HashMap::default(),
+                );
                 for item in &p.items {
                     match item {
                         // §8.23 / §18.3 / §26.3: a package class is a legal
@@ -336,16 +385,24 @@ fn collect_global_constraint_names(
                         }
                         crate::ast::decl::PackageItem::Typedef(td) => {
                             allowed.insert(td.name.name.clone());
-                            collect_enum_member_names(td, allowed);
+                            collect_enum_member_names(td, allowed, &params);
                         }
                         crate::ast::decl::PackageItem::Parameter(pd) => {
-                            if let ParameterKind::Data { assignments, .. } = &pd.kind {
+                            if let ParameterKind::Data {
+                                data_type,
+                                assignments,
+                            } = &pd.kind
+                            {
+                                // §6.19: `parameter enum {PA, PB} P` in a
+                                // package installs PA/PB in that scope.
+                                collect_dt_enum_member_names(data_type, allowed, &params);
                                 for a in assignments {
                                     allowed.insert(a.name.name.clone());
                                 }
                             }
                         }
                         crate::ast::decl::PackageItem::Data(d) => {
+                            collect_dt_enum_member_names(&d.data_type, allowed, &params);
                             for decl in &d.declarators {
                                 allowed.insert(decl.name.name.clone());
                             }

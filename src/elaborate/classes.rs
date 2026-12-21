@@ -2142,6 +2142,9 @@ fn elaborate_class_in_scope(
     }
     // Collect class parameters (name + optional default expression).
     let mut param_defaults: Vec<(String, Option<crate::ast::expr::Expression>)> = Vec::new();
+    // §6.19: declared type of every value parameter/localparam, so an
+    // anonymous enum in that position keeps its members resolvable.
+    let mut param_types: HashMap<String, DataType> = HashMap::default();
     for p in &c.params {
         if let crate::ast::decl::ParameterKind::Data {
             data_type,
@@ -2151,6 +2154,7 @@ fn elaborate_class_in_scope(
         {
             for a in assignments {
                 param_defaults.push((a.name.name.clone(), a.init.clone()));
+                param_types.insert(a.name.name.clone(), data_type.clone());
                 // A value parameter is bound as an INSTANCE PROPERTY at
                 // construction (§8.25), so record its declared type in the same
                 // map — that is what lets an indexed read of a packed-array
@@ -2210,6 +2214,7 @@ fn elaborate_class_in_scope(
             } = &pd.kind
             {
                 for a in assignments {
+                    param_types.insert(a.name.name.clone(), data_type.clone());
                     // §6.20.2: a class-scope `localparam`/`parameter` carrying an
                     // UNPACKED dimension is a constant ARRAY, not a scalar. The
                     // dimension used to be dropped here, collapsing the whole
@@ -2378,6 +2383,7 @@ fn elaborate_class_in_scope(
             .unwrap_or_default(),
         properties,
         property_types,
+        param_types,
         property_order,
         string_properties,
         methods: std::sync::Arc::new(methods),

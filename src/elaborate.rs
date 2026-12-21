@@ -2598,6 +2598,14 @@ pub struct ElaboratedClass {
     /// `Simulator::respec_packed_width`.
     #[serde(default)]
     pub property_types: HashMap<String, DataType>,
+    /// Declared type of each value parameter / body `parameter` /
+    /// `localparam`, keyed by name. `property_types` carries header
+    /// parameters but not body ones, so the members of an anonymous enum
+    /// declared as a body parameter's type (`localparam enum {LA, LB} LP`)
+    /// — class-scope constants (§6.19, §8.23) — had no type left for the
+    /// runtime to resolve them from.
+    #[serde(default)]
+    pub param_types: HashMap<String, DataType>,
     /// ALL arguments in the `extends Base#(arg1, arg2, ...)` clause as textual
     /// fragments, preserving order (both type and value params). Used to
     /// resolve ancestor type/value parameters: when a method of

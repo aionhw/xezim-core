@@ -11,7 +11,7 @@
 //! `XEZIM_BIND_AUDIT` prints each binding with the key the generate rename
 //! gives it (`rename_decls_in_iter`).
 
-use super::{constraint_takes, local_type_takes};
+use super::{class_const_scope, constraint_takes, eval_const_expr_val, local_type_takes, param_scope};
 use crate::ast::binding::{Bound, DeclId, DeclKind, ScopeId};
 use crate::ast::decl::*;
 use crate::ast::expr::{
@@ -91,6 +91,14 @@ impl DesignNames {
             n.ports.insert(name.name.clone(), named_ports(ports));
         }
         n.tops.retain(|t| !instantiated.contains(t));
+        // §6.19.2: $unit parameters bound $unit enum name ranges.
+        let unit_params = param_scope(
+            descs.iter().filter_map(|d| match d {
+                Description::PackageItem(PackageItem::Parameter(p)) => Some(p),
+                _ => None,
+            }),
+            &HashMap::default(),
+        );
         for d in descs {
             let def = match d {
                 Description::Module(m) => Some(&m.name),
@@ -112,7 +120,7 @@ impl DesignNames {
                     n.class(c);
                 }
                 Description::TypedefDecl(t) => {
-                    typedef_names(t, &mut n.unit);
+                    typedef_names(t, &mut n.unit, &unit_params);
                 }
                 Description::ImportDecl(i) => n.unit_import(i),
                 Description::DPIImport(i) => {
@@ -123,7 +131,7 @@ impl DesignNames {
                         n.unit_import(i);
                     }
                     let mut names = std::mem::take(&mut n.unit);
-                    package_item_names(item, &mut names);
+                    package_item_names(item, &mut names, &unit_params);
                     n.unit = names;
                     n.classes_in_package_item(item);
                 }
@@ -136,6 +144,13 @@ impl DesignNames {
     pub(crate) fn register_package(&mut self, p: &crate::ast::module::PackageDeclaration) {
         self.definitions.insert(p.name.name.clone());
         let mut names = HashSet::default();
+        let params = param_scope(
+            p.items.iter().filter_map(|it| match it {
+                PackageItem::Parameter(pd) => Some(pd),
+                _ => None,
+            }),
+            &HashMap::default(),
+        );
         let mut exports = Vec::new();
         let mut imports = Vec::new();
         for item in &p.items {
@@ -150,7 +165,7 @@ impl DesignNames {
                     )
                 }));
             }
-            package_item_names(item, &mut names);
+            package_item_names(item, &mut names, &params);
             self.classes_in_package_item(item);
         }
         self.packages.insert(p.name.name.clone(), names);
@@ -261,52 +276,64 @@ fn dpi_name(p: &DPIProto) -> &str {
     }
 }
 
-fn typedef_names(t: &TypedefDeclaration, out: &mut HashSet<String>) {
+fn typedef_names(
+    t: &TypedefDeclaration,
+    out: &mut HashSet<String>,
+    params: &HashMap<String, crate::Value>,
+) {
     out.insert(t.name.name.clone());
-    for_each_enum_member(&t.data_type, &mut |n| {
+    for_each_enum_member(&t.data_type, params, &mut |n| {
         out.insert(n.name.clone());
     });
 }
 
-fn param_names(p: &ParameterDeclaration, f: &mut dyn FnMut(&str)) {
+fn param_names(
+    p: &ParameterDeclaration,
+    f: &mut dyn FnMut(&str),
+    params: &HashMap<String, crate::Value>,
+) {
     match &p.kind {
         ParameterKind::Data {
             data_type,
             assignments,
         } => {
-            for_each_enum_member(data_type, &mut |n| f(&n.name));
+            for_each_enum_member(data_type, params, &mut |n| f(&n.name));
             assignments.iter().for_each(|a| f(&a.name.name));
         }
         ParameterKind::Type { assignments } => assignments.iter().for_each(|a| f(&a.name.name)),
     }
 }
 
-fn package_item_names(item: &PackageItem, out: &mut HashSet<String>) {
+fn package_item_names(
+    item: &PackageItem,
+    out: &mut HashSet<String>,
+    params: &HashMap<String, crate::Value>,
+) {
     let mut add = |n: &str| {
         out.insert(n.to_string());
     };
     match item {
-        PackageItem::Parameter(p) => param_names(p, &mut add),
-        PackageItem::Typedef(t) => typedef_names(t, out),
+        PackageItem::Parameter(p) => param_names(p, &mut add, params),
+        PackageItem::Typedef(t) => typedef_names(t, out, params),
         PackageItem::Function(f) => add(&f.name.name.name),
         PackageItem::Task(t) => add(&t.name.name.name),
         PackageItem::DPIImport(i) => add(dpi_name(&i.proto)),
         PackageItem::Data(d) => {
-            for_each_enum_member(&d.data_type, &mut |n| add(&n.name));
+            for_each_enum_member(&d.data_type, params, &mut |n| add(&n.name));
             d.declarators.iter().for_each(|v| add(&v.name.name));
         }
         PackageItem::Class(c) => add(&c.name.name),
         PackageItem::Checker(c) => add(&c.name.name),
         PackageItem::Let(l) => add(&l.name.name),
         PackageItem::Nettype(n) => {
-            for_each_enum_member(&n.data_type, &mut |m| add(&m.name));
+            for_each_enum_member(&n.data_type, params, &mut |m| add(&m.name));
             add(&n.name.name);
         }
         PackageItem::Property(p) => add(&p.name.name),
         PackageItem::Sequence(s) => add(&s.name.name),
         PackageItem::Covergroup(c) => add(&c.name.name),
         PackageItem::Net(n) => {
-            for_each_enum_member(&n.data_type, &mut |m| add(&m.name));
+            for_each_enum_member(&n.data_type, params, &mut |m| add(&m.name));
             n.declarators.iter().for_each(|v| add(&v.name.name));
         }
         PackageItem::Import(_)
@@ -319,11 +346,14 @@ fn package_item_names(item: &PackageItem, out: &mut HashSet<String>) {
 
 /// §8.3: the names a class body declares, itself excluded.
 fn class_member_names(c: &ClassDeclaration, f: &mut dyn FnMut(&str)) {
-    c.params.iter().for_each(|p| param_names(p, f));
+    // §6.19.2/§8.25: header parameters and body `localparam`s bound
+    // the class's anonymous-enum name ranges.
+    let params = class_const_scope(c, None);
+    c.params.iter().for_each(|p| param_names(p, f, &params));
     for item in &c.items {
         match item {
             ClassItem::Property(p) => {
-                for_each_enum_member(&p.data_type, &mut |n| f(&n.name));
+                for_each_enum_member(&p.data_type, &params, &mut |n| f(&n.name));
                 p.declarators.iter().for_each(|d| f(&d.name.name));
             }
             ClassItem::Method(m) => match &m.kind {
@@ -334,14 +364,14 @@ fn class_member_names(c: &ClassDeclaration, f: &mut dyn FnMut(&str)) {
             },
             ClassItem::Constraint(k) => f(&k.name.name),
             ClassItem::Typedef(t) => {
-                for_each_enum_member(&t.data_type, &mut |n| f(&n.name));
+                for_each_enum_member(&t.data_type, &params, &mut |n| f(&n.name));
                 f(&t.name.name);
             }
             ClassItem::Nettype(n) => {
-                for_each_enum_member(&n.data_type, &mut |id| f(&id.name));
+                for_each_enum_member(&n.data_type, &params, &mut |id| f(&id.name));
                 f(&n.name.name);
             }
-            ClassItem::Parameter(p) => param_names(p, f),
+            ClassItem::Parameter(p) => param_names(p, f, &params),
             ClassItem::Class(i) => f(&i.name.name),
             ClassItem::Covergroup(g) => f(&g.name.name),
             ClassItem::Import(i) => i
@@ -430,8 +460,10 @@ fn rewritten(pos: &str, k: DeclKind) -> bool {
     }
 }
 
-/// A hidden name, why, and the class its declared type may name.
-type Hidden = (String, Hide, Option<String>);
+/// A hidden name, why, the class its declared type may name, and —
+/// for a block `localparam` — its value, bounding §6.19.2 name
+/// ranges declared later in the block.
+type Hidden = (String, Hide, Option<String>, Option<crate::Value>);
 
 /// The hidden names in scope, innermost last: a stack the walk truncates on
 /// leaving a scope, indexed by name so that a lookup does not scan it.
@@ -532,7 +564,7 @@ impl<'a> Binder<'a> {
     }
 
     fn hide(&mut self, name: &str, why: Hide) {
-        self.hidden.push((name.to_string(), why, None));
+        self.hidden.push((name.to_string(), why, None, None));
     }
 
     /// A declaration of `name` in a scope inside the innermost generate loop
@@ -554,12 +586,52 @@ impl<'a> Binder<'a> {
 
     fn hide_typed(&mut self, name: &str, why: Hide, dt: &DataType) {
         self.hidden
-            .push((name.to_string(), why, class_type_name(dt)));
+            .push((name.to_string(), why, class_type_name(dt), None));
+    }
+
+    fn local_decl(
+        &mut self,
+        data_type: &mut DataType,
+        declarators: &mut [VarDeclarator],
+        is_param: bool,
+    ) {
+        self.with_pos("local-dim", |b| b.data_type(data_type));
+        for d in declarators.iter_mut() {
+            self.with_pos("local-dim", |b| b.unpacked(&mut d.dimensions));
+            if let Some(init) = &mut d.init {
+                self.expr(init);
+            }
+            self.hide_typed(&d.name.name, Hide::Local, data_type);
+            // §6.19.2: a block `localparam`'s value bounds name
+            // ranges declared later in the block.
+            if is_param && let Some(init) = &d.init {
+                let mut params = self.tree.scopes[self.scope.0 as usize].params.clone();
+                for (name, _, _, value) in &self.hidden.stack {
+                    if let Some(v) = value {
+                        params.insert(name.clone(), v.clone());
+                    }
+                }
+                let v = eval_const_expr_val(init, &params);
+                if let Some(top) = self.hidden.stack.last_mut() {
+                    top.3 = Some(v);
+                }
+            }
+        }
+        self.hide_enums(data_type);
     }
 
     fn hide_enums(&mut self, dt: &DataType) {
-        for_each_enum_member(dt, &mut |n| {
-            self.hidden.push((n.name.clone(), Hide::Type, None))
+        // §6.19.2: the enclosing scope's constants (recorded in the
+        // tree) plus block `localparam`s hidden so far bound the
+        // name ranges.
+        let mut params = self.tree.scopes[self.scope.0 as usize].params.clone();
+        for (name, _, _, value) in &self.hidden.stack {
+            if let Some(v) = value {
+                params.insert(name.clone(), v.clone());
+            }
+        }
+        for_each_enum_member(dt, &params, &mut |n| {
+            self.hidden.push((n.name.clone(), Hide::Type, None, None))
         });
     }
 
@@ -593,7 +665,7 @@ impl<'a> Binder<'a> {
             return Outcome::None(Hide::Qualified);
         }
         if !module_scoped {
-            if let Some((_, why, _)) = self.hidden.find(name) {
+            if let Some((_, why, _, _)) = self.hidden.find(name) {
                 // §27.5: a generate block nested in the loop that declares
                 // the genvar's name (`localparam i = 5;`) hides the genvar
                 // there.
@@ -994,7 +1066,7 @@ impl<'a> Binder<'a> {
             return Receiver::Unknown;
         };
         let class = match self.hidden.find(name) {
-            Some((_, _, class)) => class.clone(),
+            Some((_, _, class, _)) => class.clone(),
             None => match self.resolve(name, false) {
                 Outcome::Decl(d) => self.tree.decl_types.get(&d).cloned(),
                 _ => None,
@@ -1369,7 +1441,7 @@ impl<'a> Binder<'a> {
                 return;
             };
             self.hidden
-                .extend(c.members.iter().map(|m| (m.clone(), Hide::Member, None)));
+                .extend(c.members.iter().map(|m| (m.clone(), Hide::Member, None, None)));
             at = c.base.clone();
         }
     }
@@ -1436,7 +1508,7 @@ impl<'a> Binder<'a> {
                         if it.item.is_none() {
                             if let Some(names) = self.names.packages.get(&it.package.name) {
                                 self.hidden
-                                    .extend(names.iter().map(|n| (n.clone(), Hide::Import, None)));
+                                    .extend(names.iter().map(|n| (n.clone(), Hide::Import, None, None)));
                             }
                         }
                     }
@@ -1913,21 +1985,16 @@ impl<'a> Binder<'a> {
                 data_type,
                 declarators,
                 ..
+            } => {
+                self.local_decl(data_type, declarators, false);
+                return;
             }
-            | StatementKind::ParamDecl {
+            StatementKind::ParamDecl {
                 data_type,
                 declarators,
                 ..
             } => {
-                self.with_pos("local-dim", |b| b.data_type(data_type));
-                for d in declarators.iter_mut() {
-                    self.with_pos("local-dim", |b| b.unpacked(&mut d.dimensions));
-                    if let Some(init) = &mut d.init {
-                        self.expr(init);
-                    }
-                    self.hide_typed(&d.name.name, Hide::Local, data_type);
-                }
-                self.hide_enums(data_type);
+                self.local_decl(data_type, declarators, true);
                 return;
             }
             StatementKind::RandCase { items } => {
@@ -2520,7 +2587,7 @@ fn receiver_name(target: &Expression) -> Option<&str> {
 
 fn pattern_vars(p: &Pattern, out: &mut HiddenNames) {
     match p {
-        Pattern::Binding(n) => out.push((n.name.clone(), Hide::Pattern, None)),
+        Pattern::Binding(n) => out.push((n.name.clone(), Hide::Pattern, None, None)),
         Pattern::Tagged { inner: Some(i), .. } => pattern_vars(i, out),
         Pattern::Struct(items) => items.iter().for_each(|(_, i)| pattern_vars(i, out)),
         Pattern::Wildcard | Pattern::Tagged { .. } | Pattern::Expr(_) => {}
@@ -2762,7 +2829,7 @@ pub fn audit_design(descs: &mut [Description]) -> Vec<AuditLine> {
     let mut out = Vec::new();
     for d in descs.iter_mut() {
         let mut trees = Vec::new();
-        let Some(tree) = crate::scope_tree::build_one(d, &mut trees) else {
+        let Some(tree) = crate::scope_tree::build_one(d, &mut trees, &HashMap::default()) else {
             continue;
         };
         trees.push(tree);

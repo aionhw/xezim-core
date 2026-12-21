@@ -53,34 +53,51 @@ pub(super) fn visit_declared_enum_members(
     f: &mut dyn FnMut(&Identifier),
 ) {
     use crate::scope_tree::for_each_enum_member;
-    fn param(p: &ParameterDeclaration, f: &mut dyn FnMut(&Identifier)) {
+    // §6.19.2: header parameters and body `localparam`s bound the
+    // name ranges.
+    let scope = param_scope(
+        items.iter().filter_map(|it| match it {
+            ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => Some(p),
+            _ => None,
+        }),
+        &param_scope(params.iter(), &HashMap::default()),
+    );
+    fn param(
+        p: &ParameterDeclaration,
+        scope: &HashMap<String, Value>,
+        f: &mut dyn FnMut(&Identifier),
+    ) {
         if let ParameterKind::Data { data_type, .. } = &p.kind {
-            for_each_enum_member(data_type, f);
+            for_each_enum_member(data_type, scope, f);
         }
     }
-    fn body(items: &[ModuleItem], f: &mut dyn FnMut(&Identifier)) {
+    fn body(
+        items: &[ModuleItem],
+        scope: &HashMap<String, Value>,
+        f: &mut dyn FnMut(&Identifier),
+    ) {
         for item in items {
             match item {
-                ModuleItem::TypedefDeclaration(t) => for_each_enum_member(&t.data_type, f),
-                ModuleItem::DataDeclaration(d) => for_each_enum_member(&d.data_type, f),
-                ModuleItem::NetDeclaration(d) => for_each_enum_member(&d.data_type, f),
-                ModuleItem::PortDeclaration(d) => for_each_enum_member(&d.data_type, f),
-                ModuleItem::NettypeDeclaration(n) => for_each_enum_member(&n.data_type, f),
+                ModuleItem::TypedefDeclaration(t) => for_each_enum_member(&t.data_type, scope, f),
+                ModuleItem::DataDeclaration(d) => for_each_enum_member(&d.data_type, scope, f),
+                ModuleItem::NetDeclaration(d) => for_each_enum_member(&d.data_type, scope, f),
+                ModuleItem::PortDeclaration(d) => for_each_enum_member(&d.data_type, scope, f),
+                ModuleItem::NettypeDeclaration(n) => for_each_enum_member(&n.data_type, scope, f),
                 ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => {
-                    param(p, f)
+                    param(p, scope, f)
                 }
-                ModuleItem::GenerateRegion(g) => body(&g.items, f),
+                ModuleItem::GenerateRegion(g) => body(&g.items, scope, f),
                 _ => {}
             }
         }
     }
-    params.iter().for_each(|p| param(p, f));
+    params.iter().for_each(|p| param(p, &scope, f));
     if let PortList::Ansi(ps) = ports {
         for dt in ps.iter().filter_map(|p| p.data_type.as_ref()) {
-            for_each_enum_member(dt, f);
+            for_each_enum_member(dt, &scope, f);
         }
     }
-    body(items, f);
+    body(items, &scope, f);
 }
 
 /// The declarations a generate rename applies to: data, nets, parameters,

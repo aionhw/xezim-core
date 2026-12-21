@@ -49,6 +49,9 @@ pub(super) fn check_module_use_before_decl(
         top_imports: &'a [ImportDeclaration],
         classes: std::cell::OnceCell<ClassIndex<'b>>,
         has_classes: bool,
+        /// §6.19.2: the module's constant scope, bounding anonymous-
+        /// enum name ranges (`enum {R[N]}` with a `localparam N`).
+        module_params: HashMap<String, Value>,
     }
     #[derive(Default)]
     struct ClassIndex<'a> {
@@ -540,6 +543,22 @@ pub(super) fn check_module_use_before_decl(
         }
         fn stmts(&mut self, stmts: &[Statement], scope: &Scope) {
             let mut inner = scope.clone();
+            // §6.19.2: block `localparam`s bound name ranges here.
+            let mut params = self.module_params.clone();
+            for s in stmts {
+                if let StatementKind::ParamDecl { declarators, .. } = &s.kind {
+                    for d in declarators {
+                        if let Some(init) = &d.init {
+                            let v = eval_const_expr_val(init, &params);
+                            if !(v.has_xz()
+                                && params.get(&d.name.name).is_some_and(|old| !old.has_xz()))
+                            {
+                                params.insert(d.name.name.clone(), v);
+                            }
+                        }
+                    }
+                }
+            }
             // These names belong to the block, even when their own local
             // declaration order is invalid. This pass checks MODULE data,
             // not the separate ordering of local declarations (§6.21).
@@ -559,11 +578,11 @@ pub(super) fn check_module_use_before_decl(
                             inner.locals.insert(d.name.name.clone());
                             self.object(&d.name.name, data_type, &mut inner);
                         }
-                        enum_names(data_type, &mut inner.locals);
+                        enum_names(data_type, &mut inner.locals, &params);
                     }
                     StatementKind::Typedef(td) => {
                         inner.locals.insert(td.name.name.clone());
-                        enum_names(&td.data_type, &mut inner.locals);
+                        enum_names(&td.data_type, &mut inner.locals, &params);
                     }
                     _ => {}
                 }
@@ -1068,7 +1087,7 @@ pub(super) fn check_module_use_before_decl(
         fn generated(&mut self, items: &[ModuleItem], scope: &Scope, tag: &str) {
             let mut inner = scope.clone();
             inner.owner = format!("{}::{tag}", scope.owner);
-            item_names(items, &mut inner.locals);
+            item_names(items, &mut inner.locals, &self.module_params);
             self.item_import_names(items, &mut inner.locals);
             self.items(items, &mut inner);
         }
@@ -1177,7 +1196,7 @@ pub(super) fn check_module_use_before_decl(
                         // scope; unqualified free names retain lexical lookup.
                         let mut inner = scope.clone();
                         inner.owner = format!("{}::$checker{}", scope.owner, c.span.start);
-                        item_names(&c.items, &mut inner.locals);
+                        item_names(&c.items, &mut inner.locals, &self.module_params);
                         self.item_import_names(&c.items, &mut inner.locals);
                         match &c.ports {
                             PortList::Ansi(ports) => {
@@ -1505,23 +1524,30 @@ pub(super) fn check_module_use_before_decl(
                     && let Some(Definition::Package(p)) =
                         self.defs.and_then(|d| d.get(&i.package.name))
                 {
+                    let params = enums::param_scope(
+                        p.items.iter().filter_map(|it| match it {
+                            PackageItem::Parameter(pd) => Some(pd),
+                            _ => None,
+                        }),
+                        &HashMap::default(),
+                    );
                     for it in &p.items {
                         match it {
                             PackageItem::Data(d) => {
                                 for d in &d.declarators {
                                     names.insert(d.name.name.clone());
                                 }
-                                enum_names(&d.data_type, names);
+                                enum_names(&d.data_type, names, &params);
                             }
                             PackageItem::Net(d) => {
                                 for d in &d.declarators {
                                     names.insert(d.name.name.clone());
                                 }
                             }
-                            PackageItem::Parameter(p) => parameter_names(p, names),
+                            PackageItem::Parameter(p) => parameter_names(p, names, &params),
                             PackageItem::Typedef(td) => {
                                 names.insert(td.name.name.clone());
-                                enum_names(&td.data_type, names);
+                                enum_names(&td.data_type, names, &params);
                             }
                             PackageItem::Function(f) => {
                                 names.insert(f.name.name.name.clone());
@@ -1580,8 +1606,9 @@ pub(super) fn check_module_use_before_decl(
             if !seen.insert(c as *const ClassDeclaration as usize) {
                 return;
             }
+            let params = class_const_scope(c, Some(&self.module_params));
             for p in &c.params {
-                parameter_names(p, names);
+                parameter_names(p, names, &params);
             }
             for it in &c.items {
                 match it {
@@ -1592,7 +1619,7 @@ pub(super) fn check_module_use_before_decl(
                         for d in &p.declarators {
                             names.insert(d.name.name.clone());
                         }
-                        enum_names(&p.data_type, names);
+                        enum_names(&p.data_type, names, &params);
                     }
                     ClassItem::Method(m)
                         if (!inherited || !m.qualifiers.contains(&ClassQualifier::Local))
@@ -1606,14 +1633,14 @@ pub(super) fn check_module_use_before_decl(
                         };
                         names.insert(name.clone());
                     }
-                    ClassItem::Parameter(p) => parameter_names(p, names),
+                    ClassItem::Parameter(p) => parameter_names(p, names, &params),
                     ClassItem::Typedef(td) => {
                         names.insert(td.name.name.clone());
-                        enum_names(&td.data_type, names);
+                        enum_names(&td.data_type, names, &params);
                     }
                     ClassItem::Nettype(nd) => {
                         names.insert(nd.name.name.clone());
-                        enum_names(&nd.data_type, names);
+                        enum_names(&nd.data_type, names, &params);
                     }
                     ClassItem::Class(c) => {
                         names.insert(c.name.name.clone());
@@ -1637,7 +1664,11 @@ pub(super) fn check_module_use_before_decl(
             }
         }
     }
-    fn parameter_names(p: &ParameterDeclaration, names: &mut HashSet<String>) {
+    fn parameter_names(
+        p: &ParameterDeclaration,
+        names: &mut HashSet<String>,
+        params: &HashMap<String, Value>,
+    ) {
         match &p.kind {
             ParameterKind::Data {
                 assignments,
@@ -1646,7 +1677,7 @@ pub(super) fn check_module_use_before_decl(
                 for a in assignments {
                     names.insert(a.name.name.clone());
                 }
-                enum_names(data_type, names);
+                enum_names(data_type, names, params);
             }
             ParameterKind::Type { assignments } => {
                 for a in assignments {
@@ -1701,33 +1732,58 @@ pub(super) fn check_module_use_before_decl(
             _ => {}
         }
     }
-    fn enum_names(ty: &DataType, names: &mut HashSet<String>) {
-        if let DataType::Enum(e) = ty {
-            for m in &e.members {
-                names.insert(m.name.name.clone());
+    fn enum_names(ty: &DataType, names: &mut HashSet<String>, params: &HashMap<String, Value>) {
+        // §6.19: struct-embedded anonymous enums and §6.19.2 name ranges
+        // install their (expanded) members in the enclosing scope.
+        // `params` is that scope: expanding a range against an empty
+        // map kept only its first name.
+        match ty {
+            DataType::Enum(e) => {
+                for m in &e.members {
+                    names.extend(enums::enum_member_expanded_names(m, params));
+                }
             }
+            DataType::Struct(su) => {
+                for m in &su.members {
+                    enum_names(&m.data_type, names, params);
+                }
+            }
+            _ => {}
         }
     }
-    fn item_names(items: &[ModuleItem], names: &mut HashSet<String>) {
+    fn item_names(
+        items: &[ModuleItem],
+        names: &mut HashSet<String>,
+        enclosing: &HashMap<String, Value>,
+    ) {
+        let params = enums::param_scope(
+            items.iter().filter_map(|it| match it {
+                ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => {
+                    Some(p)
+                }
+                _ => None,
+            }),
+            enclosing,
+        );
         for it in items {
             match it {
                 ModuleItem::NetDeclaration(d) => {
                     for d in &d.declarators {
                         names.insert(d.name.name.clone());
                     }
-                    enum_names(&d.data_type, names);
+                    enum_names(&d.data_type, names, &params);
                 }
                 ModuleItem::DataDeclaration(d) => {
                     for d in &d.declarators {
                         names.insert(d.name.name.clone());
                     }
-                    enum_names(&d.data_type, names);
+                    enum_names(&d.data_type, names, &params);
                 }
                 ModuleItem::PortDeclaration(d) => {
                     for d in &d.declarators {
                         names.insert(d.name.name.clone());
                     }
-                    enum_names(&d.data_type, names);
+                    enum_names(&d.data_type, names, &params);
                 }
                 ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => {
                     match &p.kind {
@@ -1738,7 +1794,7 @@ pub(super) fn check_module_use_before_decl(
                             for a in assignments {
                                 names.insert(a.name.name.clone());
                             }
-                            enum_names(data_type, names);
+                            enum_names(data_type, names, &params);
                         }
                         ParameterKind::Type { assignments } => {
                             for a in assignments {
@@ -1749,7 +1805,7 @@ pub(super) fn check_module_use_before_decl(
                 }
                 ModuleItem::TypedefDeclaration(td) => {
                     names.insert(td.name.name.clone());
-                    enum_names(&td.data_type, names);
+                    enum_names(&td.data_type, names, &params);
                 }
                 ModuleItem::GenvarDeclaration(g) => {
                     for n in &g.names {
@@ -1765,7 +1821,7 @@ pub(super) fn check_module_use_before_decl(
                 ModuleItem::ClassDeclaration(c) => {
                     names.insert(c.name.name.clone());
                 }
-                ModuleItem::GenerateRegion(g) => item_names(&g.items, names),
+                ModuleItem::GenerateRegion(g) => item_names(&g.items, names, &params),
                 _ => {}
             }
         }
@@ -1858,6 +1914,17 @@ pub(super) fn check_module_use_before_decl(
         top_imports: top_level_imports,
         classes: std::cell::OnceCell::new(),
         has_classes: design_has_classes || local_classes(module.items()),
+        module_params: {
+            let header = enums::param_scope(module.params().iter(), &HashMap::default());
+            enums::param_scope(
+                module.items().iter().filter_map(|it| match it {
+                    ModuleItem::ParameterDeclaration(p)
+                    | ModuleItem::LocalparamDeclaration(p) => Some(p),
+                    _ => None,
+                }),
+                &header,
+            )
+        },
     };
     let mut scope = Scope {
         owner: "$unit".to_string(),

@@ -49,7 +49,9 @@ pub fn register_class_scoped_typedef_aliases(
         matches!(
             i,
             ClassItem::Typedef(_) | ClassItem::Nettype(_) | ClassItem::Class(_)
-        )
+        ) || class_item_has_anon_enum(i)
+    }) || c.params.iter().any(|p| {
+        matches!(&p.kind, ParameterKind::Data { data_type, .. } if dt_has_anon_enum(data_type))
     }) {
         let params = class_const_scope(c, Some(&elab.parameters));
         walk_class_typedefs(c, &prefixes, &params, elab);
@@ -69,6 +71,64 @@ pub fn forward_nested_class_typedef(c: &ClassDeclaration, td: &TypedefDeclaratio
             .any(|it| matches!(it, ClassItem::Class(inner) if inner.name.name == td.name.name))
 }
 
+/// Whether a type declares an anonymous enum (§6.19), directly or inside
+/// a struct member's type.
+fn dt_has_anon_enum(dt: &DataType) -> bool {
+    match dt {
+        DataType::Enum(_) => true,
+        DataType::Struct(su) => su.members.iter().any(|m| dt_has_anon_enum(&m.data_type)),
+        _ => false,
+    }
+}
+
+/// Whether a class item declares an anonymous enum in a property or
+/// parameter type — its members are class-scope constants (§6.19, §8.23)
+/// even though no typedef names the enum.
+fn class_item_has_anon_enum(item: &ClassItem) -> bool {
+    match item {
+        ClassItem::Property(p) => dt_has_anon_enum(&p.data_type),
+        ClassItem::Parameter(pd) => {
+            matches!(&pd.kind, ParameterKind::Data { data_type, .. } if dt_has_anon_enum(data_type))
+        }
+        // §6.19: `typedef struct { enum {S0, S1} st; } t;` installs S0/S1
+        // in the class scope like a struct property does.
+        ClassItem::Typedef(td) => dt_has_anon_enum(&td.data_type),
+        _ => false,
+    }
+}
+
+/// §6.19/§8.23: register an anonymous enum's members under every
+/// class-qualified prefix (`Cls::MEMBER`, `pkg::Cls::MEMBER`), the scoped
+/// twin of the bare registration in `register_class_enum_members`. Without
+/// it `Cls::LOW` read x for a property-declared enum while the typedef
+/// form resolved.
+fn register_scoped_anon_enum_members(
+    dt: &DataType,
+    prefixes: &[String],
+    params: &HashMap<String, Value>,
+    elab: &mut ElaboratedModule,
+) {
+    if let DataType::Struct(su) = dt {
+        for m in &su.members {
+            register_scoped_anon_enum_members(&m.data_type, prefixes, params, elab);
+        }
+        return;
+    }
+    if let DataType::Enum(et) = dt {
+        let enum_signed = is_type_signed_resolved(dt, &elab.typedef_types);
+        let base_width = et
+            .base_type
+            .as_ref()
+            .map(|bt| resolve_type_width(bt, Some(params), Some(&elab.typedefs)))
+            .unwrap_or(32);
+        for (nm, _, v) in enums::enum_members_values(et, base_width, enum_signed, params) {
+            for pfx in prefixes {
+                elab.set_param(line!(), format!("{}::{}", pfx, nm), v.clone());
+            }
+        }
+    }
+}
+
 /// Recursive worker for [`register_class_scoped_typedef_aliases`]: a
 /// class's own typedefs under every prefix, then its NESTED classes under
 /// the extended chain (§8.23 `pkg::Outer::Inner::td`).
@@ -80,6 +140,9 @@ fn walk_class_typedefs(
 ) {
     let mut local_td: HashMap<String, u32> = HashMap::default();
     for p in &c.params {
+        if let crate::ast::decl::ParameterKind::Data { data_type, .. } = &p.kind {
+            register_scoped_anon_enum_members(data_type, prefixes, params, elab);
+        }
         if let crate::ast::decl::ParameterKind::Type { assignments } = &p.kind {
             for a in assignments {
                 if let Some(dt) = &a.init {
@@ -149,6 +212,13 @@ fn walk_class_typedefs(
                         }
                     }
                 }
+                // §6.19: an anonymous enum inside a typedef STRUCT's member
+                // installs its members in the class scope (`Cls::S1`), the
+                // same as a struct property's. Only the direct
+                // `typedef enum` form was registered scoped above.
+                if matches!(dt, DataType::Struct(_)) {
+                    register_scoped_anon_enum_members(dt, prefixes, params, elab);
+                }
             }
             ClassItem::Nettype(nd) => {
                 let mut merged_td: HashMap<String, u32> =
@@ -189,6 +259,14 @@ fn walk_class_typedefs(
                         );
                         elab.typedef_types.insert(key, resolved_dt.clone());
                     }
+                }
+            }
+            ClassItem::Property(p) => {
+                register_scoped_anon_enum_members(&p.data_type, prefixes, params, elab);
+            }
+            ClassItem::Parameter(pd) => {
+                if let crate::ast::decl::ParameterKind::Data { data_type, .. } = &pd.kind {
+                    register_scoped_anon_enum_members(data_type, prefixes, params, elab);
                 }
             }
             ClassItem::Class(sub) => {

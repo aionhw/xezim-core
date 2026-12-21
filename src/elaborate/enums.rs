@@ -181,38 +181,117 @@ pub fn enum_members_values(
     out
 }
 
-pub fn register_anonymous_enum_members(dt: &DataType, elab: &mut ElaboratedModule) {
-    // §6.19: an enum declared INSIDE a struct member's type installs its
-    // members in the scope enclosing the STRUCT — `struct packed { enum
-    // integer { A } e; } s;` makes `A` visible in the module. Recurse.
-    if let DataType::Struct(su) = dt {
-        for m in &su.members {
-            register_anonymous_enum_members(&m.data_type, elab);
+/// §6.19.2: the concrete names one enum member declares, expanding a
+/// name-sequence range (`A[3]` declares `A0`, `A1`, `A2`; `A[2:4]`
+/// declares `A2`..`A4`). Name collectors that inserted the raw `A`
+/// rejected every legal `A1` reference as undeclared.
+pub(super) fn enum_member_expanded_names(
+    member: &crate::ast::types::EnumMember,
+    params: &HashMap<String, Value>,
+) -> Vec<String> {
+    expand_enum_member(member, 0, params)
+        .0
+        .into_iter()
+        .map(|(nm, _)| nm)
+        .collect()
+}
+
+/// §6.19.2/§6.20.1: the constant scope a name collector expands enum
+/// name ranges against — `base` overlaid with `decls`' value-parameter
+/// defaults, evaluated in order. Collectors that expanded against an
+/// empty map turned `enum {R[N]}` with `localparam int N = 3;` into
+/// just `R0` (the unbound bound folds to the low end), so legal `R1`/
+/// `R2` references were rejected as undeclared. A parameter with no
+/// default stays unbound, as in `class_const_scope`.
+pub(crate) fn param_scope<'a>(
+    decls: impl IntoIterator<Item = &'a ParameterDeclaration>,
+    base: &HashMap<String, Value>,
+) -> HashMap<String, Value> {
+    let mut scope = base.clone();
+    for p in decls {
+        if let ParameterKind::Data { assignments, .. } = &p.kind {
+            for a in assignments {
+                if let Some(init) = &a.init {
+                    let v = eval_const_expr_val(init, &scope);
+                    if v.has_xz() && scope.get(&a.name.name).is_some_and(|old| !old.has_xz()) {
+                        continue;
+                    }
+                    scope.insert(a.name.name.clone(), v);
+                }
+            }
         }
-        return;
     }
-    if let DataType::Enum(et) = dt {
-        let enum_signed = is_type_signed_resolved(dt, &elab.typedef_types);
-        let base_width = et
-            .base_type
-            .as_ref()
-            .map(|bt| resolve_type_width(bt, Some(&elab.parameters), Some(&elab.typedefs)))
-            .unwrap_or(32);
-        for (nm, _val, v) in enum_members_values(et, base_width, enum_signed, &elab.parameters) {
-            elab.parameters
-                .entry(nm.clone())
-                .or_insert_with(|| v.clone());
-            elab.signals.entry(nm.clone()).or_insert_with(|| Signal {
-                is_const: false,
-                name: nm.clone().into(),
-                width: base_width,
-                is_signed: enum_signed,
-                is_real: false,
-                direction: None,
-                value: v.into(),
-                type_name: None,
-            });
+    scope
+}
+
+pub fn register_anonymous_enum_members(dt: &DataType, elab: &mut ElaboratedModule) {
+    let entries = anon_enum_entries(dt, &elab.parameters, elab);
+    insert_anon_enum_entries(entries, elab);
+}
+
+/// [`register_anonymous_enum_members`] evaluated against an explicit
+/// constant scope. A class property/parameter enum may size its base or
+/// seed a member from the class's own `#(...)` parameters and body
+/// `localparam`s (`enum logic [W-1:0] {LOW = K, HIGH}` in
+/// `class cfg #(int W = 8); localparam int K = 5;`): evaluating against
+/// only the design-wide table collapsed `W` to 1 bit and `K` to 0, so
+/// `HIGH` silently read 1 instead of 6 (§6.19, §8.23).
+pub fn register_anonymous_enum_members_with_params(
+    dt: &DataType,
+    params: &HashMap<String, Value>,
+    elab: &mut ElaboratedModule,
+) {
+    let entries = anon_enum_entries(dt, params, elab);
+    insert_anon_enum_entries(entries, elab);
+}
+
+/// `(name, value, base_width, signed)` for every member of an anonymous
+/// enum in `dt`, recursing into struct members (§6.19: an enum declared
+/// INSIDE a struct member's type installs its members in the scope
+/// enclosing the STRUCT).
+fn anon_enum_entries(
+    dt: &DataType,
+    params: &HashMap<String, Value>,
+    elab: &ElaboratedModule,
+) -> Vec<(String, Value, u32, bool)> {
+    let mut out = Vec::new();
+    match dt {
+        DataType::Struct(su) => {
+            for m in &su.members {
+                out.extend(anon_enum_entries(&m.data_type, params, elab));
+            }
         }
+        DataType::Enum(et) => {
+            let enum_signed = is_type_signed_resolved(dt, &elab.typedef_types);
+            let base_width = et
+                .base_type
+                .as_ref()
+                .map(|bt| resolve_type_width(bt, Some(params), Some(&elab.typedefs)))
+                .unwrap_or(32);
+            for (nm, _val, v) in enum_members_values(et, base_width, enum_signed, params) {
+                out.push((nm, v, base_width, enum_signed));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn insert_anon_enum_entries(entries: Vec<(String, Value, u32, bool)>, elab: &mut ElaboratedModule) {
+    for (nm, v, base_width, enum_signed) in entries {
+        elab.parameters
+            .entry(nm.clone())
+            .or_insert_with(|| v.clone());
+        elab.signals.entry(nm.clone()).or_insert_with(|| Signal {
+            is_const: false,
+            name: nm.clone().into(),
+            width: base_width,
+            is_signed: enum_signed,
+            is_real: false,
+            direction: None,
+            value: v.into(),
+            type_name: None,
+        });
     }
 }
 
@@ -229,9 +308,42 @@ pub fn register_anonymous_enum_members(dt: &DataType, elab: &mut ElaboratedModul
 ///    Without it the phase-DAG successor writeback was silently lost and every
 ///    such test stalled at t=0.
 pub fn register_class_enum_members(c: &ClassDeclaration, elab: &mut ElaboratedModule) {
+    // §6.19/§8.23: the members of an ANONYMOUS enum declared as a class
+    // property's (or parameter's) type are constants of the class scope,
+    // exactly like a class-local `typedef enum`'s members — visible bare
+    // in methods, initializers and constraints, and inherited (§8.13).
+    // Only the typedef form was registered, so the property form read as
+    // 0/x in methods and was rejected as undeclared in constraints.
+    fn register_anon_enum_props(c: &ClassDeclaration, elab: &mut ElaboratedModule) {
+        // §6.19/§8.25: evaluate against the class's own constant scope
+        // (header parameter defaults + body localparams over the design
+        // table), not the design table alone.
+        let scope = class_const_scope(c, Some(&elab.parameters));
+        for p in &c.params {
+            if let ParameterKind::Data { data_type, .. } = &p.kind {
+                register_anonymous_enum_members_with_params(data_type, &scope, elab);
+            }
+        }
+        for item in &c.items {
+            match item {
+                ClassItem::Property(p) => {
+                    register_anonymous_enum_members_with_params(&p.data_type, &scope, elab);
+                }
+                ClassItem::Parameter(pd) => {
+                    if let ParameterKind::Data { data_type, .. } = &pd.kind {
+                        register_anonymous_enum_members_with_params(data_type, &scope, elab);
+                    }
+                }
+                ClassItem::Class(inner) => register_anon_enum_props(inner, elab),
+                _ => {}
+            }
+        }
+    }
+    register_anon_enum_props(c, elab);
+    let scope = class_const_scope(c, Some(&elab.parameters));
     for item in &c.items {
         if let ClassItem::Typedef(td) = item {
-            register_anonymous_enum_members(&td.data_type, elab);
+            register_anonymous_enum_members_with_params(&td.data_type, &scope, elab);
             // A class-local typedef must not STOMP an existing package/$unit
             // type of the same name in the global bare table: classes are
             // registered during the design-wide hoist, whose HashMap order is
