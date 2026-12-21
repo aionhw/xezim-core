@@ -69,14 +69,19 @@ pub(super) fn decl_class_member_names(
             }
             CI::Method(m) => match &m.kind {
                 crate::ast::decl::ClassMethodKind::Function(fd)
-                | crate::ast::decl::ClassMethodKind::PureVirtual(fd) => {
+                | crate::ast::decl::ClassMethodKind::PureVirtual(fd)
+                // §8.24: an `extern` prototype declares the method in the
+                // class scope exactly like an in-class body, so a bare call
+                // from the class (or a subclass) names it. Omitting it made
+                // a class-only file reject such calls as undeclared; a
+                // module top masked the omission because the out-of-class
+                // definition's leaf name leaked into the design-wide set.
+                | crate::ast::decl::ClassMethodKind::Extern(fd) => {
                     out.insert(fd.name.name.name.clone());
                 }
                 crate::ast::decl::ClassMethodKind::Task(td) => {
                     out.insert(td.name.name.name.clone());
                 }
-                #[allow(unreachable_patterns)]
-                _ => {}
             },
             CI::Typedef(t) => decl_typedef_names(t, out),
             CI::Parameter(p) => decl_param_names(p, out),

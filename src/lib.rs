@@ -4759,9 +4759,20 @@ fn parse_and_elaborate(
     elaborate::resolve_multi_driver_nets(&mut elab);
     elab_phase("net delays and multi-driver nets", &mut phase_t);
     oom_trace::model("net delays and multi-driver nets.model", &elab, None);
+    // §8.24: with no module/interface/program carrier (a class-only
+    // file), compilation-unit out-of-block method definitions were
+    // injected nowhere: body-check and link them explicitly, or they
+    // are silently dropped. With a carrier they ride its items and
+    // must not be attached twice.
+    let (unit_fns, unit_tasks): (&[_], &[_]) = if unit_carrier.is_none() {
+        (&top_level_functions, &top_level_tasks)
+    } else {
+        (&[], &[])
+    };
+    elaborate::validate_unit_method_bodies(&elab, &def_refs, unit_fns, unit_tasks)?;
     // Link `function ClassName::m(); ...` out-of-class bodies into their
     // classes — must run after inline_instantiations repopulates classes.
-    elaborate::link_extern_methods(&mut elab, &def_refs)?;
+    elaborate::link_extern_methods(&mut elab, &def_refs, unit_fns, unit_tasks)?;
     // Multi-top hoist: a synthetic `__xezim_multi_top` wrapper flattens each
     // top-level module as a child instance (so its signals/initials are
     // namespaced and run), but the child-inline path drops module-LOCAL static
@@ -4798,6 +4809,8 @@ fn parse_and_elaborate(
     }
     // Every class is registered now (the hoists above included).
     elaborate::drop_forward_class_placeholders(&mut elab);
+    // §8.24: every extern prototype must have been completed above.
+    elaborate::validate_extern_methods_linked(&elab)?;
     elaborate::validate_class_fork_rules(&elab)?;
     // §8.25: a property typed through a specialization, sized now that every
     // class it may name is registered.

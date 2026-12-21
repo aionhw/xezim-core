@@ -161,7 +161,7 @@ pub(super) fn validate_inlined_bodies(
             .unwrap_or_default();
         return Err(format!("Undeclared identifier '{}'{}", name, loc));
     }
-    validate_subroutine_bodies(elab, definitions, &known)
+    validate_subroutine_bodies(elab, definitions, &known, Vec::new(), true)
 }
 
 /// Names a statement's constructs bind themselves, for the undeclared-name
@@ -215,7 +215,7 @@ struct SubroutineBody<'a> {
 }
 
 impl<'a> SubroutineBody<'a> {
-    fn task(owner: &'a str, class: &'a str, t: &'a TaskDeclaration) -> Self {
+    fn task(owner: &'a str, class: &str, t: &'a TaskDeclaration) -> Self {
         let class = Self::class_scope(class, &t.name);
         SubroutineBody {
             owner,
@@ -226,7 +226,7 @@ impl<'a> SubroutineBody<'a> {
         }
     }
 
-    fn function(owner: &'a str, class: &'a str, f: &'a FunctionDeclaration) -> Self {
+    fn function(owner: &'a str, class: &str, f: &'a FunctionDeclaration) -> Self {
         let class = Self::class_scope(class, &f.name);
         SubroutineBody {
             owner,
@@ -271,10 +271,43 @@ impl<'a> SubroutineBody<'a> {
 /// plain "declared anywhere" bar, UVM 1.2 code naming the removed global
 /// `factory` compiled because an unrelated class has a `factory` member,
 /// and `factory.set_inst_override_by_name(...)` then did nothing.
+/// §8.24/§3.12.1: body-check compilation-unit out-of-block method
+/// definitions (`function int C::foo(...); ... endfunction`) when no
+/// module/interface/program carrier exists to carry them into
+/// `validate_inlined_bodies` (a class-only file). Without this their
+/// bodies were never checked at all — an undeclared identifier inside
+/// one elaborated silently.
+pub fn validate_unit_method_bodies(
+    elab: &ElaboratedModule,
+    definitions: &HashMap<String, Definition>,
+    unit_functions: &[crate::ast::decl::FunctionDeclaration],
+    unit_tasks: &[crate::ast::decl::TaskDeclaration],
+) -> Result<(), String> {
+    let mut known = collect_design_declared_names(definitions, true);
+    extend_elaborated_decl_leaves(elab, &mut known);
+    let mut extra: Vec<SubroutineBody> = Vec::new();
+    // §8.24: the body is checked in its OWNING class's scope — the
+    // `C` of `C::foo` — so bare property/inherited-member/`this`/
+    // `super`/class-parameter references resolve exactly as in an
+    // in-class method, not against the design-wide name set.
+    for f in unit_functions.iter().filter(|f| f.name.has_scope()) {
+        extra.push(SubroutineBody::function("$unit", &f.name.scope_prefix(), f));
+    }
+    for t in unit_tasks.iter().filter(|t| t.name.has_scope()) {
+        extra.push(SubroutineBody::task("$unit", &t.name.scope_prefix(), t));
+    }
+    if extra.is_empty() {
+        return Ok(());
+    }
+    validate_subroutine_bodies(elab, definitions, &known, extra, false)
+}
+
 fn validate_subroutine_bodies(
     elab: &ElaboratedModule,
     definitions: &HashMap<String, Definition>,
     known: &HashSet<String>,
+    extra_bodies: Vec<SubroutineBody>,
+    include_definition_bodies: bool,
 ) -> Result<(), String> {
     use crate::ast::decl::{ClassItem, ClassMethodKind, PackageItem};
 
@@ -367,7 +400,7 @@ fn validate_subroutine_bodies(
             Definition::Module(_) | Definition::Interface(_) | Definition::Program(_) => {
                 let mut items = Vec::new();
                 flat_items(def.items(), &mut items);
-                let checked = used.contains(name.as_str());
+                let checked = include_definition_bodies && used.contains(name.as_str());
                 for it in items {
                     match it {
                         ModuleItem::ClassDeclaration(c) => {
@@ -389,13 +422,17 @@ fn validate_subroutine_bodies(
             Definition::Package(p) => {
                 for it in &p.items {
                     match it {
-                        PackageItem::Task(t) => bodies.push(SubroutineBody::task(name, "", t)),
-                        PackageItem::Function(f) => {
+                        PackageItem::Task(t) if include_definition_bodies => {
+                            bodies.push(SubroutineBody::task(name, "", t))
+                        }
+                        PackageItem::Function(f) if include_definition_bodies => {
                             bodies.push(SubroutineBody::function(name, "", f))
                         }
                         PackageItem::Class(c) => {
                             all_classes(c, &mut classes, &mut outer, &mut same_name);
-                            class_bodies(name, c, &mut bodies);
+                            if include_definition_bodies {
+                                class_bodies(name, c, &mut bodies);
+                            }
                         }
                         _ => {}
                     }
@@ -403,11 +440,14 @@ fn validate_subroutine_bodies(
             }
             Definition::Class(c) => {
                 all_classes(c, &mut classes, &mut outer, &mut same_name);
-                class_bodies(name, c, &mut bodies);
+                if include_definition_bodies {
+                    class_bodies(name, c, &mut bodies);
+                }
             }
             _ => {}
         }
     }
+    bodies.extend(extra_bodies);
     let bases_declared = |class: &str| -> bool {
         let mut cur = class;
         for _ in 0..64 {
