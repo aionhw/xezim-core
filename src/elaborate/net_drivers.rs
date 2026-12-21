@@ -484,6 +484,33 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
     let mut delays = std::mem::take(&mut elab.net_delays);
     // A later variable redeclaration (`output o; reg o;`) unmade the net.
     delays.retain(|n, _| elab.nets.contains(n) && elab.signals.contains_key(n));
+    // §28.16.2: the third delay of a trireg is its charge decay time, not a
+    // turn-off delay (a trireg never turns off). An unpacked array of
+    // triregs keeps the old reading.
+    for (n, d) in delays.iter_mut() {
+        if !matches!(
+            elab.resolved_net_kinds.get(n),
+            Some(ResolvedNetKind::ChargeStorage(_))
+        ) || elab.arrays.contains_key(n)
+        {
+            continue;
+        }
+        // The decayed x reaches the net through its own delay to x, the
+        // smaller of rise and fall, which counts toward the decay time.
+        let to_x = d.0.min(d.1.unwrap_or(d.0));
+        if let Some(t) = d.2.take().filter(|&t| t > 0) {
+            elab.charge_decays.insert(n.clone(), t.saturating_sub(to_x).max(1));
+        }
+        if let Some(exprs) = d.3.as_mut() {
+            exprs[2] = None;
+        }
+    }
+    delays.retain(|_, (rise, fall, off, exprs)| {
+        *rise != 0
+            || fall.unwrap_or(0) != 0
+            || off.unwrap_or(0) != 0
+            || exprs.as_ref().is_some_and(|e| e.iter().any(Option::is_some))
+    });
     if delays.is_empty() {
         return;
     }
@@ -748,7 +775,11 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
         if elab.descending_arrays.contains(&net) {
             elab.descending_arrays.insert(drv.clone());
         }
-        if let Some(k) = elab.resolved_net_kinds.get(&net).cloned() {
+        // §6.6.4: the charge stays on the trireg itself, so its driver side
+        // goes to z when the drivers turn off (`charge_decay_stage`).
+        if let Some(k) = elab.resolved_net_kinds.get(&net).cloned()
+            && !matches!(k, ResolvedNetKind::ChargeStorage(_))
+        {
             elab.resolved_net_kinds.insert(drv.clone(), k);
         }
         if let Some(v) = elab.ascending_packed.get(&net).copied() {
@@ -2311,6 +2342,8 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
         }
     };
 fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
+    elab.charge_decays.clear();
+    elab.charge_decays.shrink_to_fit();
     elab.alias_groups.clear();
     elab.alias_groups.shrink_to_fit();
     elab.net_port_merges.clear();
@@ -2694,6 +2727,16 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
                         Some(ResolvedNetKind::ChargeStorage(_))
                     )
                     .then(|| drivers.len() - 1);
+                    if charge.is_some()
+                        && let Some(&t) = elab.charge_decays.get(&name)
+                    {
+                        let ds = drivers.to_vec();
+                        let held = charge_decay_stage(elab, &name, w, &ds, t, span);
+                        if let Some(last) = elab.strength_drivers.get_mut(&name).and_then(|d| d.last_mut()) {
+                            last.value = held;
+                        }
+                    }
+                    let drivers = &elab.strength_drivers[&name];
                     for (i, d) in drivers.iter().enumerate() {
                         let code = if charge == Some(i) { 2 * 8 + 2 } else { d.s0 * 8 + d.s1 };
                         args.push(strength_code_literal(code, span));
@@ -2732,6 +2775,103 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
     }
     set_undriven_z(elab);
     clear_elaboration_scratch_tables(elab);
+}
+
+/// §28.16.2.1: the charge a decaying trireg `net` holds. Each bit has a
+/// flag, `<net>$decay<i>`, that rises `decay` ticks after the drivers leave
+/// the bit at z and falls at once when one drives it again; the flag's
+/// inertial delay drops a release shorter than the decay time. While it is
+/// set the bit holds x. The drivers, all but the last entry of `drivers`,
+/// are resolved without the charge onto `<net>$chargedrv`.
+fn charge_decay_stage(
+    elab: &mut ElaboratedModule,
+    net: &str,
+    w: u32,
+    drivers: &[StrengthDriver],
+    decay: u64,
+    span: Span,
+) -> Expression {
+    let hidden = |elab: &mut ElaboratedModule, name: &str, width: u32, value: Value| {
+        elab.signals.insert(
+            name.to_string(),
+            Signal {
+                name: name.to_string().into(),
+                width,
+                is_signed: false,
+                is_real: false,
+                is_const: false,
+                direction: None,
+                value: value.into(),
+                type_name: None,
+            },
+        );
+        elab.nets.insert(name.to_string());
+    };
+    let only = format!("{net}$chargedrv");
+    hidden(elab, &only, w, Value::all_z(w));
+    let rhs = match &drivers[..drivers.len().saturating_sub(1)] {
+        [] => make_z_fill(w, span),
+        ds => {
+            let mut args = vec![const_value_literal(&Value::from_u64(u64::from(w), 32), span)
+                .expect("width literal")];
+            for d in ds {
+                args.push(strength_code_literal(d.s0 * 8 + d.s1, span));
+                args.push(d.ctl.clone().unwrap_or_else(|| make_fill_expr(true, span)));
+                args.push(d.value.clone());
+            }
+            let wired = match elab.resolved_net_kinds.get(net) {
+                Some(ResolvedNetKind::Wand) => "$__sres_and",
+                Some(ResolvedNetKind::Wor) => "$__sres_or",
+                _ => "$__sres",
+            };
+            make_syscall(wired, args, span)
+        }
+    };
+    elab.continuous_assigns
+        .push(ContinuousAssignment::plain(make_ident_expr(&only), rhs));
+    let mut flags = Vec::with_capacity(w as usize);
+    for i in 0..w {
+        let flag = format!("{net}$decay{i}");
+        hidden(elab, &flag, 1, Value::zero(1));
+        let undriven = Expression::new(
+            ExprKind::Binary {
+                op: BinaryOp::CaseEq,
+                left: Box::new(make_bit_sel_idx(&only, i64::from(i))),
+                right: Box::new(make_z_fill(1, span)),
+            },
+            span,
+        );
+        elab.continuous_assigns.push(ContinuousAssignment::with_extras(
+            make_ident_expr(&flag),
+            undriven,
+            decay,
+            false,
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        flags.push(make_ident_expr(&flag));
+    }
+    flags.reverse();
+    let decayed = Expression::new(
+        ExprKind::Binary {
+            op: BinaryOp::BitAnd,
+            left: Box::new(Expression::new(ExprKind::Concatenation(flags), span)),
+            right: Box::new(const_value_literal(&Value::all_x(w), span).expect("x literal")),
+        },
+        span,
+    );
+    Expression::new(
+        ExprKind::Binary {
+            op: BinaryOp::BitXor,
+            left: Box::new(make_ident_expr(net)),
+            right: Box::new(decayed),
+        },
+        span,
+    )
 }
 
 pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {

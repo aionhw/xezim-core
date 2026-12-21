@@ -438,7 +438,8 @@ pub use value::Value;
 ///         switches (§28.8), exported/`extern forkjoin` interface tasks (§25.7, §25.7.4),
 ///         and UPF array power-down updates.
 ///         v0x9d: trireg charge strength (§6.3.2.1).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9d";
+///         v0x9e: trireg charge decay (§28.16.2).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9e";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of

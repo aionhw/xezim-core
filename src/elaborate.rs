@@ -3498,6 +3498,11 @@ pub struct ElaboratedModule {
     /// are folded, so nothing downstream (and no cached artifact) sees it.
     #[serde(skip)]
     pub net_delays: HashMap<String, (u64, Option<u64>, Option<u64>, Option<DelayExpressions>)>,
+    /// §28.16.2: the charge decay time, in ticks, of each trireg that has
+    /// one: the third delay of its declaration. Taken from `net_delays` by
+    /// `apply_net_delays` and consumed by `resolve_multi_driver_nets`.
+    #[serde(skip)]
+    pub charge_decays: HashMap<String, u64>,
     /// §6.20.6: names of `const` variables that carry a declaration-time
     /// initializer (lowered to a synthetic initial assignment). The const's
     /// single legal write is that initializer, so the const-write validator
@@ -3974,6 +3979,7 @@ impl ElaboratedModule {
             forkjoin_tasks: HashSet::default(),
             tri_select_pulls: HashSet::default(),
             net_delays: HashMap::default(),
+            charge_decays: HashMap::default(),
             const_decl_inits: HashSet::default(),
             forward_typedef_names: HashSet::default(),
             forward_class_names: HashSet::default(),

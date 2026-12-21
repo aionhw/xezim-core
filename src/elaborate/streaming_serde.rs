@@ -310,6 +310,7 @@ impl Serialize for ElaboratedModule {
             exported_tasks: _,
             forkjoin_tasks: _,
             net_delays: _,
+            charge_decays: _,
             const_decl_inits,
             forward_typedef_names,
             forward_class_names,
