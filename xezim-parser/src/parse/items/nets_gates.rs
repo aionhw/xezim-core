@@ -303,7 +303,7 @@ impl<'a> Parser<'a> {
             let name = self.parse_identifier();
             let dimensions = self.parse_unpacked_dimensions();
             let init = if self.eat(TokenKind::Assign).is_some() {
-                Some(self.parse_expression())
+                Some(self.parse_ctor_initializer(!dimensions.is_empty()))
             } else {
                 None
             };

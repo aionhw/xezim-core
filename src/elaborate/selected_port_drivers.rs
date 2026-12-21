@@ -104,12 +104,12 @@ pub(super) fn project_selected_port_drivers(elab: &mut ElaboratedModule) {
         let gate = gate_tristate_parts(&ca).map(|(ctl, _)| ctl.clone());
         let mut data = ca.rhs_expr().into_owned();
         let strength = match &data.kind {
-            ExprKind::SystemCall { name, args }
+            ExprKind::SystemCall(bx_system_call)
                 if matches!(
-                    name.as_str(),
+                    bx_system_call.name.as_str(),
                     "$__supply" | "$__drive" | "$__pull" | "$__weak"
-                ) && !args.is_empty() =>
-            {
+                ) && !bx_system_call.args.is_empty() =>
+            {let (name, args) = (&bx_system_call.name, &bx_system_call.args);
                 let marker = (name.clone(), args[1..].to_vec());
                 data = args[0].clone();
                 Some(marker)
@@ -198,11 +198,16 @@ mod tests {
     // calls. Their arguments also contribute drivers to the output.
     fn driver_reads(e: &Expression, out: &mut Vec<String>) {
         match &e.kind {
-            ExprKind::SystemCall { args, .. } | ExprKind::Concatenation(args) => {
+            ExprKind::SystemCall(bx_system_call1) => {let args = &bx_system_call1.args;
                 for arg in args {
                     driver_reads(arg, out);
                 }
-            }
+             },
+            ExprKind::Concatenation(args) => {
+                for arg in args {
+                    driver_reads(arg, out);
+                }
+             }
             _ => collect_ident_names(e, out),
         }
     }

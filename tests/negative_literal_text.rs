@@ -49,12 +49,14 @@ endmodule
     let mut seen = 0;
     for ca in &design.continuous_assigns {
         let Some(f) = ca.as_full() else { continue };
-        if let ExprKind::Number(NumberLiteral::Integer {
-            size,
-            value,
-            signed,
-            ..
-        }) = &f.rhs.kind
+        if let ExprKind::Number(__nb) = &f.rhs.kind
+            && matches!(&**__nb, NumberLiteral::Integer { .. })
+            && let NumberLiteral::Integer {
+                size,
+                value,
+                signed,
+                ..
+            } = &**__nb
             && value.starts_with('-')
         {
             // The text alone, as a loaded design reads it.

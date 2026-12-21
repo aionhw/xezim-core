@@ -90,13 +90,21 @@ fn text(e: &xezim_core::ast::expr::Expression) -> String {
             .collect::<Vec<_>>()
             .join("."),
         ExprKind::Index { expr, index } => format!("{}[{}]", text(expr), text(index)),
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => format!("{}[{}:{}]", text(expr), text(left), text(right)),
-        ExprKind::Number(NumberLiteral::Integer { size, value, .. }) => match size {
-            Some(s) => format!("{s}'{value}"),
-            None => value.clone(),
-        },
+        ExprKind::RangeSelect(rs) => format!(
+            "{}[{}:{}]",
+            text(&rs.expr),
+            text(&rs.left),
+            text(&rs.right)
+        ),
+        ExprKind::Number(__nb) => {
+            let NumberLiteral::Integer { size, value, .. } = &**__nb else {
+                return "?".to_string();
+            };
+            match size {
+                Some(s) => format!("{s}'{value}"),
+                None => value.clone(),
+            }
+        }
         ExprKind::Concatenation(parts) => {
             format!(
                 "{{{}}}",

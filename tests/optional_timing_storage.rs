@@ -16,7 +16,7 @@ use xezim_core::ast::{Identifier, Span};
 fn ident(name: &str) -> Expression {
     let span = Span::new(10, 20);
     Expression::new(
-        ExprKind::Ident(HierarchicalIdentifier {
+        ExprKind::Ident(Box::new(HierarchicalIdentifier {
             root: None,
             module_scoped: false,
             path: vec![HierPathSegment {
@@ -30,20 +30,20 @@ fn ident(name: &str) -> Expression {
             cached_signal_id: SignalCache::default(),
             cached_resolved_name: NameCache::default(),
             bound: Default::default(),
-        }),
+        })),
         span,
     )
 }
 
 fn integer(value: u64) -> Expression {
     Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: Some(32),
             signed: false,
             base: NumberBase::Decimal,
             value: value.to_string(),
             cached_val: LiteralCache::new(Some((value, 0, 32))),
-        }),
+        })),
         Span::new(21, 23),
     )
 }
@@ -143,13 +143,17 @@ fn assert_ident(expr: &Expression, expected: &str) {
 }
 
 fn literal_cache(expr: &Expression, expected: u64) -> Option<(u64, u64, u32)> {
-    let ExprKind::Number(NumberLiteral::Integer {
+    let ExprKind::Number(__nb) = &expr.kind
+    else {
+        panic!("integer expected");
+    };
+    let NumberLiteral::Integer {
         size,
         signed,
         base,
         value,
         cached_val,
-    }) = &expr.kind
+    } = &**__nb
     else {
         panic!("integer expected");
     };

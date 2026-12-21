@@ -17,7 +17,7 @@ fn size_operand_parses_as_the_size_call() {
     assert_eq!(solves.len(), 2, "{ast}");
     for s in &solves {
         let s = &s[..s.find("IfElse").unwrap_or(s.len())];
-        assert!(s.contains("Call {") && s.contains("name: \"size\""), "{s}");
+        assert!(s.contains("Call(CallData") && s.contains("name: \"size\""), "{s}");
     }
     // The array, not `size`, is the operand's root.
     let first = &solves[0][..solves[0].find("before_paths").unwrap()];

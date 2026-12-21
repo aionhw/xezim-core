@@ -47,7 +47,7 @@ fn callee_of(m: &ElaboratedModule, lhs: &str) -> String {
         });
     let rhs = ca.rhs_expr();
     match &rhs.kind {
-        ExprKind::Call { func, .. } => name(func),
+        ExprKind::Call(cd) => name(&cd.func),
         other => panic!("not a call: {other:?}"),
     }
 }

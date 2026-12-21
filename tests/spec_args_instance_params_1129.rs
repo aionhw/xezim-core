@@ -20,18 +20,15 @@ fn elaborate(source: &str) -> xezim_core::ElaboratedModule {
 
 fn spec_texts(e: &Expression, out: &mut Vec<String>) {
     match &e.kind {
-        ExprKind::Specialization {
-            base,
-            type_args_text,
-        } => {
-            out.push(type_args_text.clone());
-            spec_texts(base, out);
+        ExprKind::Specialization(sp) => {
+            out.push(sp.type_args_text.clone());
+            spec_texts(&sp.base, out);
         }
-        ExprKind::Call { func, args } => {
-            spec_texts(func, out);
-            args.iter().for_each(|a| spec_texts(a, out));
+        ExprKind::Call(cd) => {
+            spec_texts(&cd.func, out);
+            cd.args.iter().for_each(|a| spec_texts(a, out));
         }
-        ExprKind::MemberAccess { expr, .. } => spec_texts(expr, out),
+        ExprKind::MemberAccess(ma) => spec_texts(&ma.expr, out),
         _ => {}
     }
 }

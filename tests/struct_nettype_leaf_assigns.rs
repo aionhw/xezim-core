@@ -40,11 +40,11 @@ fn design() -> xezim_core::elaborate::ElaboratedModule {
 fn has_member_access(e: &xezim_core::ast::expr::Expression) -> bool {
     use xezim_core::ast::expr::{AssignmentPatternItem, ExprKind};
     match &e.kind {
-        ExprKind::MemberAccess { expr, .. } => {
+        ExprKind::MemberAccess(ma) => {
             // `res(...).V` is the resolved value's member: legitimate.
-            !matches!(expr.kind, ExprKind::Call { .. }) || has_member_access(expr)
+            !matches!(&ma.expr.kind, ExprKind::Call(_)) || has_member_access(&ma.expr)
         }
-        ExprKind::Call { args, .. } => args.iter().any(has_member_access),
+        ExprKind::Call(cd) => cd.args.iter().any(has_member_access),
         ExprKind::AssignmentPattern(items) => items.iter().any(|it| match it {
             AssignmentPatternItem::Ordered(x) => has_member_access(x),
             _ => false,
@@ -63,7 +63,7 @@ fn resolved_members_use_leaf_paths() {
             assert!(
                 !matches!(
                     lhs.kind,
-                    xezim_core::ast::expr::ExprKind::MemberAccess { .. }
+                    xezim_core::ast::expr::ExprKind::MemberAccess(_)
                 ),
                 "member-access target: {:?}",
                 lhs

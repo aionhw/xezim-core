@@ -54,7 +54,7 @@ impl Types {
 pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut Types) -> Type {
     // A bound name already carries its type. Reading it for type inference
     // must not clone its value or allocate a cache entry on each loop step.
-    if let ExprKind::Ident(h) = &expr.kind {
+    if let ExprKind::Ident(bx_ident) = &expr.kind { let h = &**bx_ident;
         if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
             let name = &h.path[0].name.name;
             if let Some(value) = params.get(name) {
@@ -70,18 +70,18 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
     }
     let mut cached = None;
     let ty = match &expr.kind {
-        ExprKind::Number(num @ NumberLiteral::Integer { signed, .. }) => {
+        ExprKind::Number(bx_number) if matches!(&**bx_number, NumberLiteral::Integer { signed: _, .. })  => { let num = &**bx_number; let NumberLiteral::Integer { signed, .. } = &**bx_number else { unreachable!() };
             // §5.7.1 — share the literals' width oracle (Part 3.2) rather
             // than re-inlining `unsized_integer_width`.
             Type::integer(number_literal_width(num), *signed)
         }
-        ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => Type::integer(1, false),
-        ExprKind::Number(NumberLiteral::Real(_)) => Type {
+        ExprKind::Number(bx_number1) if matches!(&**bx_number1, NumberLiteral::UnbasedUnsized(_))  => { let NumberLiteral::UnbasedUnsized(_) = &**bx_number1 else { unreachable!() }; Type::integer(1, false) },
+        ExprKind::Number(bx_number2) if matches!(&**bx_number2, NumberLiteral::Real(_))  => { let NumberLiteral::Real(_) = &**bx_number2 else { unreachable!() }; Type {
             width: 64,
             signed: false,
             integral: false,
             real: true,
-        },
+        } },
         ExprKind::StringLiteral(text) => Type {
             // An empty literal `""` is a single NUL byte, width 8 (§6.16 /
             // issue #2029 #2).
@@ -111,7 +111,7 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
             }
         }
         // §11.4.13: `inside` yields a 1-bit result.
-        ExprKind::Inside { .. } => Type::integer(1, false),
+        ExprKind::Inside(_bx_inside) => { Type::integer(1, false) },
         ExprKind::Binary { op, .. }
             if is_comparison(*op)
                 || matches!(
@@ -142,7 +142,7 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
             }
             ty
         }
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
             let count = eval_const_expr_val_inner(count, params, types)
                 .to_u64()
                 .unwrap_or(0);
@@ -155,10 +155,10 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
                 false,
             )
         }
-        ExprKind::SystemCall { name, .. }
-            if const_real_math_arity(name).is_some()
-                || matches!(name.as_str(), "$itor" | "$bitstoreal" | "$bitstoshortreal") =>
-        {
+        ExprKind::SystemCall(bx_system_call)
+            if const_real_math_arity(&bx_system_call.name).is_some()
+                || matches!(bx_system_call.name.as_str(), "$itor" | "$bitstoreal" | "$bitstoshortreal") =>
+        {let _name = &bx_system_call.name;
             Type {
                 width: 64,
                 signed: false,
@@ -166,7 +166,7 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
                 real: true,
             }
         }
-        ExprKind::Call { func, .. } => match function_type(func, params) {
+        ExprKind::Call(bx_call) => { let func = &bx_call.func; match function_type(func, params) {
             Some(ty) => ty,
             None => {
                 let value = eval_const_expr_val_inner(expr, params, types);
@@ -174,11 +174,11 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
                 cached = Some(value);
                 ty
             }
-        },
+        } },
         _ => {
             let value = eval_const_expr_val_inner(expr, params, types);
             let mut ty = Type::of(&value);
-            if let ExprKind::Ident(h) = &expr.kind {
+            if let ExprKind::Ident(bx_ident1) = &expr.kind { let h = &**bx_ident1;
                 ty.integral &= !h
                     .path
                     .last()

@@ -1324,9 +1324,9 @@ impl ContinuousAssignment {
     #[inline]
     pub fn plain_ident_name(expr: &Expression) -> Option<&str> {
         match &expr.kind {
-            ExprKind::Ident(h)
-                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
-            {
+            ExprKind::Ident(bx_ident)
+                if (&**bx_ident).root.is_none() && (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() =>
+            { let h = &**bx_ident;
                 Some(h.path[0].name.name.as_str())
             }
             _ => None,
@@ -2144,12 +2144,12 @@ fn callable_body_names_scopes(items: &[Statement]) -> bool {
         if !hit {
             for_each_stmt_expr(s, &mut |e| {
                 for_each_sub_expr(e, &mut |x| match &x.kind {
-                    ExprKind::Ident(h)
-                        if h.path.len() >= 2 || h.root.is_some() || h.bound.is_upward() =>
-                    {
+                    ExprKind::Ident(bx_ident1)
+                        if (&**bx_ident1).path.len() >= 2 || (&**bx_ident1).root.is_some() || (&**bx_ident1).bound.is_upward() =>
+                    { let _h = &**bx_ident1;
                         hit = true
                     }
-                    ExprKind::MemberAccess { .. } => hit = true,
+                    ExprKind::MemberAccess(_bx_member_access) => { hit = true },
                     _ => {}
                 })
             });
@@ -4461,7 +4461,7 @@ fn is_clock_passthrough_cell(def: &Definition) -> bool {
     // Every other driven net must be internal: an assignment to a port, or
     // to a part of `clk_out`, is observable outside the cell.
     let internal = |e: &Expression| match &e.kind {
-        ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+        ExprKind::Ident(bx_ident2) if (&**bx_ident2).root.is_none() && (&**bx_ident2).path.len() == 1 => { let h = &**bx_ident2;
             !dirs.contains_key(h.path[0].name.name.as_str())
         }
         _ => false,
