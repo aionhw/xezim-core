@@ -43,7 +43,7 @@ fn name_only_statements_parse_as_calls() {
             panic!("statement {i} is not an expression statement: {:?}", s.kind);
         };
         match &e.kind {
-            ExprKind::Call { args, .. } => assert!(args.is_empty(), "statement {i}"),
+            ExprKind::Call(__c) => assert!(__c.args.is_empty(), "statement {i}"),
             other => panic!("statement {i} is not a call: {other:?}"),
         }
     }

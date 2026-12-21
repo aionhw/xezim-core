@@ -424,7 +424,7 @@ pub(super) fn hoist_package_struct_params(
 pub(super) fn hoist_package_params(
     defs: &HashMap<String, Definition>,
     elab: &mut ElaboratedModule,
-) {
+) -> Result<(), String> {
     let mut pkgs: Vec<&crate::ast::module::PackageDeclaration> = defs
         .values()
         .filter_map(|d| match d {
@@ -630,6 +630,14 @@ pub(super) fn hoist_package_params(
                         }
                     }
                     let base_is_real = is_type_real_resolved(data_type, &elab.typedef_types);
+                    // §6.20 (issue #2029 #1): reject a package data parameter
+                    // initialized with a tagged-union value.
+                    if param_init_is_tagged_value(init) {
+                        return Err(format!(
+                            "Parameter value must be constant: parameter '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+                            assign.name.name
+                        ));
+                    }
                     let res = resolve_param_decl_value(
                         &mut *elab,
                         data_type,
@@ -756,4 +764,5 @@ pub(super) fn hoist_package_params(
         }
         restore_overlay(elab, pass_overlay);
     }
+    Ok(())
 }

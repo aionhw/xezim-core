@@ -23,8 +23,11 @@ module top; ifc i(); dut d(); assign i.arr = d.src; endmodule
 "#,
     );
     let element = |e: &xezim_core::ast::expr::Expression| match &e.kind {
-        ExprKind::Index { expr, index } => match (&expr.kind, &index.kind) {
-            (ExprKind::Ident(h), ExprKind::Number(NumberLiteral::Integer { value, .. })) => {
+        ExprKind::Index { expr, index } => {
+            if let (ExprKind::Ident(h), ExprKind::Number(__nb)) = (&expr.kind, &index.kind)
+                && matches!(&**__nb, NumberLiteral::Integer { .. })
+            {
+                let NumberLiteral::Integer { value, .. } = &**__nb else { unreachable!() };
                 Some(format!(
                     "{}[{}]",
                     h.path
@@ -34,8 +37,9 @@ module top; ifc i(); dut d(); assign i.arr = d.src; endmodule
                         .join("."),
                     value
                 ))
+            } else {
+                None
             }
-            _ => None,
         },
         _ => None,
     };

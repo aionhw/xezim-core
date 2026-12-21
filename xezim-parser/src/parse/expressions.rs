@@ -31,36 +31,36 @@ impl<'a> Parser<'a> {
                     let right = self.parse_expression();
                     self.expect(TokenKind::RBracket);
                     lval = Expression::new(
-                        ExprKind::RangeSelect {
+                        ExprKind::RangeSelect(Box::new(RangeSelectData {
                             expr: Box::new(lval),
                             kind: RangeKind::Constant,
                             left: Box::new(idx),
                             right: Box::new(right),
-                        },
+                        })),
                         self.span_from(s),
                     );
                 } else if self.eat(TokenKind::PlusColon).is_some() {
                     let width = self.parse_expression();
                     self.expect(TokenKind::RBracket);
                     lval = Expression::new(
-                        ExprKind::RangeSelect {
+                        ExprKind::RangeSelect(Box::new(RangeSelectData {
                             expr: Box::new(lval),
                             kind: RangeKind::IndexedUp,
                             left: Box::new(idx),
                             right: Box::new(width),
-                        },
+                        })),
                         self.span_from(s),
                     );
                 } else if self.eat(TokenKind::MinusColon).is_some() {
                     let width = self.parse_expression();
                     self.expect(TokenKind::RBracket);
                     lval = Expression::new(
-                        ExprKind::RangeSelect {
+                        ExprKind::RangeSelect(Box::new(RangeSelectData {
                             expr: Box::new(lval),
                             kind: RangeKind::IndexedDown,
                             left: Box::new(idx),
                             right: Box::new(width),
-                        },
+                        })),
                         self.span_from(s),
                     );
                 } else {
@@ -81,10 +81,10 @@ impl<'a> Parser<'a> {
                 let s = lval.span.start;
                 let args = self.parse_call_args();
                 lval = Expression::new(
-                    ExprKind::Call {
+                    ExprKind::Call(Box::new(CallData {
                         func: Box::new(lval),
                         args,
-                    },
+                    })),
                     self.span_from(s),
                 );
             } else if self.at(TokenKind::Dot) {
@@ -107,10 +107,10 @@ impl<'a> Parser<'a> {
                     self.parse_identifier()
                 };
                 lval = Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(lval),
                         member,
-                    },
+                    })),
                     self.span_from(s),
                 );
             } else if self.at(TokenKind::DoubleColon) {
@@ -126,10 +126,10 @@ impl<'a> Parser<'a> {
                     self.parse_identifier()
                 };
                 lval = Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(lval),
                         member,
-                    },
+                    })),
                     self.span_from(s),
                 );
             } else {
@@ -303,23 +303,23 @@ impl<'a> Parser<'a> {
             let bound = |upper: bool, span| {
                 let mode = 2 * u8::from(relative) + u8::from(upper);
                 Expression::new(
-                    ExprKind::SystemCall {
+                    ExprKind::SystemCall(Box::new(SystemCallData {
                         name: crate::ast::expr::TOLERANCE_BOUND_FN.to_string(),
                         args: vec![
                             center.clone(),
                             delta.clone(),
                             Expression::new(
-                                ExprKind::Number(NumberLiteral::Integer {
+                                ExprKind::Number(Box::new(NumberLiteral::Integer {
                                     signed: false,
                                     size: None,
                                     base: NumberBase::Decimal,
                                     value: mode.to_string().into(),
                                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                                }),
+                                })),
                                 span,
                             ),
                         ],
-                    },
+                    })),
                     span,
                 )
             };
@@ -449,10 +449,10 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(TokenKind::RBrace);
                 lhs = Expression::new(
-                    ExprKind::Inside {
+                    ExprKind::Inside(Box::new(InsideData {
                         expr: Box::new(lhs),
                         ranges,
-                    },
+                    })),
                     self.span_from(start),
                 );
                 continue;
@@ -480,10 +480,10 @@ impl<'a> Parser<'a> {
                     })
                     .collect();
                 lhs = Expression::new(
-                    ExprKind::Inside {
+                    ExprKind::Inside(Box::new(InsideData {
                         expr: Box::new(lhs),
                         ranges,
-                    },
+                    })),
                     self.span_from(start),
                 );
                 continue;
@@ -690,18 +690,18 @@ impl<'a> Parser<'a> {
                 // Method call: .method(args)
                 if self.at(TokenKind::LParen) {
                     let member_expr = Expression::new(
-                        ExprKind::MemberAccess {
+                        ExprKind::MemberAccess(Box::new(MemberAccessData {
                             expr: Box::new(lhs),
                             member,
-                        },
+                        })),
                         self.span_from(start),
                     );
                     let args = self.parse_call_args();
                     let mut call_expr = Expression::new(
-                        ExprKind::Call {
+                        ExprKind::Call(Box::new(CallData {
                             func: Box::new(member_expr),
                             args,
-                        },
+                        })),
                         self.span_from(start),
                     );
                     if self.eat(TokenKind::KwWith).is_some() {
@@ -734,10 +734,10 @@ impl<'a> Parser<'a> {
                                 }
                                 self.expect(TokenKind::RBrace);
                                 call_expr = Expression::new(
-                                    ExprKind::RandomizeWith {
+                                    ExprKind::RandomizeWith(Box::new(RandomizeWithData {
                                         call: Box::new(call_expr),
                                         constraints,
-                                    },
+                                    })),
                                     self.span_from(start),
                                 );
                             }
@@ -746,10 +746,10 @@ impl<'a> Parser<'a> {
                     lhs = call_expr;
                 } else {
                     lhs = Expression::new(
-                        ExprKind::MemberAccess {
+                        ExprKind::MemberAccess(Box::new(MemberAccessData {
                             expr: Box::new(lhs),
                             member,
-                        },
+                        })),
                         self.span_from(start),
                     );
                 }
@@ -778,10 +778,10 @@ impl<'a> Parser<'a> {
                 // a `Specialization` node can key per-specialization statics
                 // (PURE_SV_LRM); the simulator treats it as `base` otherwise.
                 let mut member_expr = Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(lhs),
                         member,
-                    },
+                    })),
                     self.span_from(start),
                 );
                 if self.at(TokenKind::Hash) && self.peek_kind() == TokenKind::LParen {
@@ -805,10 +805,10 @@ impl<'a> Parser<'a> {
                         self.bump();
                     }
                     member_expr = Expression::new(
-                        ExprKind::Specialization {
+                        ExprKind::Specialization(Box::new(SpecializationData {
                             base: Box::new(member_expr),
                             type_args_text: text,
-                        },
+                        })),
                         self.span_from(start),
                     );
                 }
@@ -820,10 +820,10 @@ impl<'a> Parser<'a> {
             if self.at(TokenKind::LParen) {
                 let args = self.parse_call_args();
                 let mut call_expr = Expression::new(
-                    ExprKind::Call {
+                    ExprKind::Call(Box::new(CallData {
                         func: Box::new(lhs),
                         args,
-                    },
+                    })),
                     self.span_from(start),
                 );
                 if self.eat(TokenKind::KwWith).is_some() {
@@ -849,10 +849,10 @@ impl<'a> Parser<'a> {
                         }
                         self.expect(TokenKind::RBrace);
                         call_expr = Expression::new(
-                            ExprKind::RandomizeWith {
+                            ExprKind::RandomizeWith(Box::new(RandomizeWithData {
                                 call: Box::new(call_expr),
                                 constraints,
-                            },
+                            })),
                             self.span_from(start),
                         );
                     }
@@ -895,13 +895,13 @@ impl<'a> Parser<'a> {
                     }
                     let mk_num = |this: &Self, v: &str| {
                         Expression::new(
-                            ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                 size: None,
                                 signed: false,
                                 base: crate::ast::expr::NumberBase::Decimal,
                                 value: v.to_string(),
                                 cached_val: crate::ast::cache::LiteralCache::new(None),
-                            }),
+                            })),
                             this.span_from(start),
                         )
                     };
@@ -945,46 +945,46 @@ impl<'a> Parser<'a> {
                 if is_new {
                     self.expect(TokenKind::RBracket);
                     lhs = Expression::new(
-                        ExprKind::Call {
+                        ExprKind::Call(Box::new(CallData {
                             func: Box::new(lhs),
                             args: vec![idx],
-                        },
+                        })),
                         self.span_from(start),
                     );
                 } else if self.eat(TokenKind::Colon).is_some() {
                     let right = self.parse_expression();
                     self.expect(TokenKind::RBracket);
                     lhs = Expression::new(
-                        ExprKind::RangeSelect {
+                        ExprKind::RangeSelect(Box::new(RangeSelectData {
                             expr: Box::new(lhs),
                             kind: RangeKind::Constant,
                             left: Box::new(idx),
                             right: Box::new(right),
-                        },
+                        })),
                         self.span_from(start),
                     );
                 } else if self.eat(TokenKind::PlusColon).is_some() {
                     let width = self.parse_expression();
                     self.expect(TokenKind::RBracket);
                     lhs = Expression::new(
-                        ExprKind::RangeSelect {
+                        ExprKind::RangeSelect(Box::new(RangeSelectData {
                             expr: Box::new(lhs),
                             kind: RangeKind::IndexedUp,
                             left: Box::new(idx),
                             right: Box::new(width),
-                        },
+                        })),
                         self.span_from(start),
                     );
                 } else if self.eat(TokenKind::MinusColon).is_some() {
                     let width = self.parse_expression();
                     self.expect(TokenKind::RBracket);
                     lhs = Expression::new(
-                        ExprKind::RangeSelect {
+                        ExprKind::RangeSelect(Box::new(RangeSelectData {
                             expr: Box::new(lhs),
                             kind: RangeKind::IndexedDown,
                             left: Box::new(idx),
                             right: Box::new(width),
-                        },
+                        })),
                         self.span_from(start),
                     );
                 } else {
@@ -1032,12 +1032,12 @@ impl<'a> Parser<'a> {
                     let hi = self.parse_expression();
                     self.expect(TokenKind::RBracket);
                     lhs = Expression::new(
-                        ExprKind::RangeSelect {
+                        ExprKind::RangeSelect(Box::new(RangeSelectData {
                             expr: Box::new(lhs),
                             kind,
                             left: Box::new(lo),
                             right: Box::new(hi),
-                        },
+                        })),
                         self.span_from(start),
                     );
                 } else {
@@ -1099,14 +1099,14 @@ impl<'a> Parser<'a> {
                         | ExprKind::Binary { .. }
                         | ExprKind::Unary { .. }
                         | ExprKind::Conditional { .. }
-                        | ExprKind::SystemCall { .. }
-                        | ExprKind::Call { .. }
+                        | ExprKind::SystemCall(_)
+                        | ExprKind::Call(_)
                 ) {
                     lhs = Expression::new(
-                        ExprKind::SystemCall {
+                        ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$__xz_size_cast".to_string(),
                             args: vec![lhs, inner],
-                        },
+                        })),
                         self.span_from(start),
                     );
                 } else if matches!(lhs.kind, ExprKind::TypeLiteral(_)) {
@@ -1115,10 +1115,10 @@ impl<'a> Parser<'a> {
                     // to be a pass-through, so the operand kept its own type
                     // and only an assignment to a typed target coerced it.
                     lhs = Expression::new(
-                        ExprKind::SystemCall {
+                        ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$__xz_type_cast".to_string(),
                             args: vec![lhs, inner],
-                        },
+                        })),
                         self.span_from(start),
                     );
                 } else if Self::scoped_name_expr(&lhs) {
@@ -1136,10 +1136,10 @@ impl<'a> Parser<'a> {
                     // through to the plain-paren branch below, silently
                     // dropping the cast.
                     lhs = Expression::new(
-                        ExprKind::SystemCall {
+                        ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$__xz_named_cast".to_string(),
                             args: vec![lhs, inner],
-                        },
+                        })),
                         self.span_from(start),
                     );
                 } else {
@@ -1153,7 +1153,7 @@ impl<'a> Parser<'a> {
             // in the primary; the scoped name only exists here, as a member
             // access chain.
             if self.at(TokenKind::ApostropheLBrace)
-                && ((matches!(lhs.kind, ExprKind::MemberAccess { .. })
+                && ((matches!(lhs.kind, ExprKind::MemberAccess(_))
                     && Self::scoped_name_expr(&lhs))
                     || Self::is_type_op_expr(&lhs))
             {
@@ -1179,8 +1179,8 @@ impl<'a> Parser<'a> {
     fn scoped_name_expr(e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Ident(h) => h.path.len() == 1 && h.path[0].selects.is_empty(),
-            ExprKind::MemberAccess { expr, .. } => Self::scoped_name_expr(expr),
-            ExprKind::Specialization { base, .. } => Self::scoped_name_expr(base),
+            ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; Self::scoped_name_expr(expr) },
+            ExprKind::Specialization(bx_specialization) => { let base = &bx_specialization.base; Self::scoped_name_expr(base) },
             _ => false,
         }
     }
@@ -1188,8 +1188,8 @@ impl<'a> Parser<'a> {
     fn is_type_op_expr(e: &Expression) -> bool {
         matches!(
             &e.kind,
-            ExprKind::SystemCall { name, args }
-                if name == "$__xz_type_op" && args.len() == 1
+            ExprKind::SystemCall(__d)
+                if __d.name.as_str() == "$__xz_type_op" && __d.args.len() == 1
         )
     }
 
@@ -1203,9 +1203,9 @@ impl<'a> Parser<'a> {
     ) -> Expression {
         use crate::ast::types::{DataType, TypeName, TypeScope};
         let pattern = Expression::new(ExprKind::AssignmentPattern(items), span);
-        if let ExprKind::SystemCall { name, args } = &ty_expr.kind
-            && name == "$__xz_type_op"
-            && args.len() == 1
+        if let ExprKind::SystemCall(__d) = &ty_expr.kind
+            && __d.name.as_str() == "$__xz_type_op"
+            && __d.args.len() == 1
         {
             let ty = DataType::TypeReference {
                 name: Box::new(TypeName {
@@ -1218,7 +1218,7 @@ impl<'a> Parser<'a> {
                     bound: Default::default(),
                 }),
                 dimensions: Vec::new(),
-                type_args: vec![args[0].clone()],
+                type_args: vec![__d.args[0].clone()],
                 span: ty_expr.span,
             };
             return Expression::new(
@@ -1233,7 +1233,7 @@ impl<'a> Parser<'a> {
         let mut cur = ty_expr;
         loop {
             match &cur.kind {
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                     links.push(member.clone());
                     cur = expr;
                 }
@@ -1358,7 +1358,7 @@ impl<'a> Parser<'a> {
                     // §9.4.2, §16.9.3: `@clk` without parentheses names the
                     // event, any change of it (#652).
                     let hier = self.parse_hierarchical_identifier();
-                    clk = Expression::new(ExprKind::Ident(hier), self.span_from(start));
+                    clk = Expression::new(ExprKind::Ident(Box::new(hier)), self.span_from(start));
                 } else if self.at(TokenKind::SystemIdentifier) {
                     // §16.9.4: `@$global_clock`.
                     clk = self.parse_prefix();
@@ -1379,20 +1379,20 @@ impl<'a> Parser<'a> {
                 };
                 let span = self.span_from(start);
                 let edge_lit = Expression::new(
-                    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                    ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                         size: None,
                         signed: false,
                         base: crate::ast::expr::NumberBase::Decimal,
                         value: edge_code.to_string(),
                         cached_val: crate::ast::cache::LiteralCache::new(None),
-                    }),
+                    })),
                     span,
                 );
                 return Expression::new(
-                    ExprKind::SystemCall {
+                    ExprKind::SystemCall(Box::new(SystemCallData {
                         name: "$__xz_clocking_arg".to_string(),
                         args: vec![edge_lit, clk],
-                    },
+                    })),
                     span,
                 );
             }
@@ -1410,7 +1410,7 @@ impl<'a> Parser<'a> {
                     let span = self.span_from(ev_start);
                     vec![crate::ast::stmt::EventExpr {
                         edge: None,
-                        expr: Expression::new(ExprKind::Ident(hier), span),
+                        expr: Expression::new(ExprKind::Ident(Box::new(hier)), span),
                         iff: None,
                         span,
                     }]
@@ -1419,10 +1419,10 @@ impl<'a> Parser<'a> {
                 };
                 let body = self.parse_expr_bp(0);
                 Expression::new(
-                    ExprKind::SvaClocked {
+                    ExprKind::SvaClocked(Box::new(SvaClockedData {
                         events,
                         body: Box::new(body),
-                    },
+                    })),
                     self.span_from(start),
                 )
             }
@@ -1598,10 +1598,10 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(TokenKind::RParen);
                     return Expression::new(
-                        ExprKind::SystemCall {
+                        ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$sva_match".to_string(),
                             args,
-                        },
+                        })),
                         self.span_from(start),
                     );
                 }
@@ -1624,10 +1624,10 @@ impl<'a> Parser<'a> {
                 if self.at(TokenKind::RParen) && self.diagnostics.len() == save_diags {
                     self.bump();
                     Expression::new(
-                        ExprKind::SystemCall {
+                        ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$__xz_type_op".to_string(),
                             args: vec![inner],
-                        },
+                        })),
                         self.span_from(start),
                     )
                 } else {
@@ -1637,13 +1637,13 @@ impl<'a> Parser<'a> {
                     if self.at(TokenKind::RParen) && self.diagnostics.len() == save_diags {
                         self.bump();
                         return Expression::new(
-                            ExprKind::SystemCall {
+                            ExprKind::SystemCall(Box::new(SystemCallData {
                                 name: "$__xz_type_op".to_string(),
                                 args: vec![Expression::new(
                                     ExprKind::TypeLiteral(Box::new(dt)),
                                     self.span_from(start),
                                 )],
-                            },
+                            })),
                             self.span_from(start),
                         );
                     }
@@ -1663,13 +1663,13 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(TokenKind::RParen);
                     Expression::new(
-                        ExprKind::Number(NumberLiteral::Integer {
+                        ExprKind::Number(Box::new(NumberLiteral::Integer {
                             size: Some(1),
                             signed: false,
                             base: NumberBase::Binary,
                             value: "0".to_string(),
                             cached_val: crate::ast::cache::LiteralCache::new(Some((0u64, 0u64, 1u32))),
-                        }),
+                        })),
                         self.span_from(start),
                     )
                 }
@@ -1713,7 +1713,7 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                Expression::new(ExprKind::Tagged { tag, inner }, self.span_from(start))
+                Expression::new(ExprKind::Tagged(Box::new(TaggedData { tag, inner })), self.span_from(start))
             }
 
             // Assignment pattern: '{ ... }
@@ -1750,7 +1750,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                let expr = Expression::new(ExprKind::Number(num), self.span_from(start));
+                let expr = Expression::new(ExprKind::Number(Box::new(num)), self.span_from(start));
                 if self.current_kind() == TokenKind::IntegerLiteral
                     && self.current_text() == "'"
                     && self.peek_kind() == TokenKind::LParen
@@ -1763,10 +1763,10 @@ impl<'a> Parser<'a> {
                     // lowered to an internal resize call (the width was
                     // dropped before, so `4'(8'hAB)` kept all 8 bits).
                     Expression::new(
-                        ExprKind::SystemCall {
+                        ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$__xz_size_cast".to_string(),
                             args: vec![expr, inner],
-                        },
+                        })),
                         self.span_from(start),
                     )
                 } else {
@@ -1777,7 +1777,7 @@ impl<'a> Parser<'a> {
                 let tok = self.bump();
                 let ch = self.token_text(tok).chars().last().unwrap_or('0');
                 Expression::new(
-                    ExprKind::Number(NumberLiteral::UnbasedUnsized(ch)),
+                    ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized(ch))),
                     self.span_from(start),
                 )
             }
@@ -1829,7 +1829,7 @@ impl<'a> Parser<'a> {
                 } else if let Some(seg) = hier.path.first_mut() {
                     seg.name.name = crate::unit_scope_name(&seg.name.name);
                 }
-                Expression::new(ExprKind::Ident(hier), self.span_from(start))
+                Expression::new(ExprKind::Ident(Box::new(hier)), self.span_from(start))
             }
 
             // System call: $display, etc.
@@ -1841,7 +1841,7 @@ impl<'a> Parser<'a> {
                 // parser, which accepts `$root` as an ordinary first segment.
                 if self.current_text() == "$root" && self.peek_kind() == TokenKind::Dot {
                     let hier = self.parse_hierarchical_identifier();
-                    return Expression::new(ExprKind::Ident(hier), self.span_from(start));
+                    return Expression::new(ExprKind::Ident(Box::new(hier)), self.span_from(start));
                 }
                 let tok = self.bump();
                 let mut name = self.token_text(tok).into_owned();
@@ -1869,7 +1869,7 @@ impl<'a> Parser<'a> {
                     Vec::new()
                 };
                 self.desugar_past_gclk(&mut name, &mut args, self.span_from(start));
-                Expression::new(ExprKind::SystemCall { name, args }, self.span_from(start))
+                Expression::new(ExprKind::SystemCall(Box::new(SystemCallData { name, args })), self.span_from(start))
             }
 
             // $
@@ -1915,7 +1915,7 @@ impl<'a> Parser<'a> {
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
                 };
-                Expression::new(ExprKind::Ident(hier), self.span_from(start))
+                Expression::new(ExprKind::Ident(Box::new(hier)), self.span_from(start))
             }
 
             // §18.7.1 local::name — inside `obj.randomize() with { ... }` the
@@ -1928,7 +1928,7 @@ impl<'a> Parser<'a> {
                 self.bump(); // ::
                 let mut hier = self.parse_hierarchical_identifier();
                 hier.root = Some(HierRoot::Local);
-                Expression::new(ExprKind::Ident(hier), self.span_from(start))
+                Expression::new(ExprKind::Ident(Box::new(hier)), self.span_from(start))
             }
 
             // Identifier (possibly followed by function call or class scope)
@@ -1990,13 +1990,13 @@ impl<'a> Parser<'a> {
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound,
                 };
-                let mut expr = Expression::new(ExprKind::Ident(hier), self.span_from(start));
+                let mut expr = Expression::new(ExprKind::Ident(Box::new(hier)), self.span_from(start));
                 if let Some(text) = spec_text {
                     expr = Expression::new(
-                        ExprKind::Specialization {
+                        ExprKind::Specialization(Box::new(SpecializationData {
                             base: Box::new(expr),
                             type_args_text: text,
-                        },
+                        })),
                         self.span_from(start),
                     );
                 }
@@ -2017,10 +2017,10 @@ impl<'a> Parser<'a> {
                         if h.path.len() == 1 && h.path[0].selects.is_empty())
                     {
                         return Expression::new(
-                            ExprKind::SystemCall {
+                            ExprKind::SystemCall(Box::new(SystemCallData {
                                 name: "$__xz_named_cast".to_string(),
                                 args: vec![expr, inner],
-                            },
+                            })),
                             self.span_from(start),
                         );
                     }
@@ -2045,10 +2045,10 @@ impl<'a> Parser<'a> {
                 if self.at(TokenKind::LParen) && !delay_count {
                     let args = self.parse_call_args();
                     let call = Expression::new(
-                        ExprKind::Call {
+                        ExprKind::Call(Box::new(CallData {
                             func: Box::new(expr),
                             args,
-                        },
+                        })),
                         self.span_from(start),
                     );
                     // §18.7: a receiver-less `randomize(…) with { … }` (inside
@@ -2064,10 +2064,10 @@ impl<'a> Parser<'a> {
                         }
                         self.expect(TokenKind::RBrace);
                         Expression::new(
-                            ExprKind::RandomizeWith {
+                            ExprKind::RandomizeWith(Box::new(RandomizeWithData {
                                 call: Box::new(call),
                                 constraints,
-                            },
+                            })),
                             self.span_from(start),
                         )
                     } else {
@@ -2132,17 +2132,17 @@ impl<'a> Parser<'a> {
                 // equivalent system functions rather than dropping them.
                 match cast_kw {
                     TokenKind::KwSigned => Expression::new(
-                        ExprKind::SystemCall {
+                        ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$signed".to_string(),
                             args: vec![inner],
-                        },
+                        })),
                         self.span_from(start),
                     ),
                     TokenKind::KwUnsigned => Expression::new(
-                        ExprKind::SystemCall {
+                        ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$unsigned".to_string(),
                             args: vec![inner],
-                        },
+                        })),
                         self.span_from(start),
                     ),
                     TokenKind::KwVoid => {
@@ -2161,7 +2161,7 @@ impl<'a> Parser<'a> {
                                     | ExprKind::Binary { .. }
                                     | ExprKind::Conditional { .. }
                                     | ExprKind::Concatenation(_)
-                                    | ExprKind::Replication { .. }
+                                    | ExprKind::Replication(_)
                             )
                         {
                             self.diagnostics.push(crate::diagnostics::Diagnostic::error(
@@ -2183,10 +2183,10 @@ impl<'a> Parser<'a> {
                             self.span_from(start),
                         );
                         Expression::new(
-                            ExprKind::SystemCall {
+                            ExprKind::SystemCall(Box::new(SystemCallData {
                                 name: "$__xz_type_cast".to_string(),
                                 args: vec![tl, inner],
-                            },
+                            })),
                             self.span_from(start),
                         )
                     }
@@ -2213,7 +2213,7 @@ impl<'a> Parser<'a> {
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
                 };
-                let new_expr = Expression::new(ExprKind::Ident(hier), self.span_from(start));
+                let new_expr = Expression::new(ExprKind::Ident(Box::new(hier)), self.span_from(start));
                 // `new <expr>` shallow-copy constructor (SV 8.8, Syntax 8-2):
                 // `obj = new src;` copies `src` into a fresh object (footnote 23
                 // — `<expr>` evaluates to an object handle). This PARENTHESELESS
@@ -2345,13 +2345,13 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::LParen).is_none() {
                     self.error("expected '(' after first_match".to_string());
                     return Expression::new(
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                             size: None,
                             signed: false,
                             base: crate::ast::expr::NumberBase::Decimal,
                             value: "1".to_string(),
                             cached_val: crate::ast::cache::LiteralCache::new(None),
-                        }),
+                        })),
                         self.span_from(start),
                     );
                 }
@@ -2376,10 +2376,10 @@ impl<'a> Parser<'a> {
                     let mut args = vec![first_match];
                     args.extend(items);
                     Expression::new(
-                        ExprKind::SystemCall {
+                        ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$sva_match".to_string(),
                             args,
-                        },
+                        })),
                         self.span_from(start),
                     )
                 }
@@ -2403,13 +2403,13 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::LParen).is_none() {
                     self.error("expected '(' after property if".to_string());
                     return Expression::new(
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                             size: None,
                             signed: false,
                             base: crate::ast::expr::NumberBase::Decimal,
                             value: "1".to_string(),
                             cached_val: crate::ast::cache::LiteralCache::new(None),
-                        }),
+                        })),
                         self.span_from(start),
                     );
                 }
@@ -2581,7 +2581,7 @@ impl<'a> Parser<'a> {
             matches!(
                 items.first(),
                 Some(AssignmentPatternItem::Ordered(e))
-                    if matches!(e.kind, ExprKind::Replication { .. })
+                    if matches!(e.kind, ExprKind::Replication(_))
             )
         };
         loop {
@@ -2690,10 +2690,10 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(TokenKind::RBrace);
                     items.push(AssignmentPatternItem::Ordered(Expression::new(
-                        ExprKind::Replication {
+                        ExprKind::Replication(Box::new(ReplicationData {
                             count: Box::new(count_expr),
                             exprs: rep_items,
-                        },
+                        })),
                         self.span_from(start),
                     )));
                 } else {
@@ -2710,7 +2710,7 @@ impl<'a> Parser<'a> {
                             "cannot mix positional and keyed items in an assignment pattern",
                         );
                     }
-                    let item_expr = if matches!(count_expr.kind, ExprKind::Replication { .. }) {
+                    let item_expr = if matches!(count_expr.kind, ExprKind::Replication(_)) {
                         Expression::new(
                             ExprKind::Paren(Box::new(count_expr)),
                             self.span_from(start),
@@ -2728,6 +2728,42 @@ impl<'a> Parser<'a> {
             }
         }
         items
+    }
+
+    /// §11.4.11: a concatenation element that is an UNSIZED integer constant
+    /// (e.g. `1`, `3`, with no width) is illegal; the reference treats it as
+    /// a 32-bit value and warns (vlog-2121 "Illegal concatenation of an
+    /// unsized constant"). Emit a matching non-fatal warning here — UNLESS we
+    /// are inside the initializer of an UNPACKED declarator (queue/array
+    /// literal `{a, b}`), where the braces are an element list, not a value
+    /// concatenation. A `(4)` wrapper is still the same literal.
+    fn concat_warn_unsized(&mut self, e: &Expression) {
+        if self.unsized_concat_suppress {
+            return;
+        }
+        let inner = match &e.kind {
+            ExprKind::Paren(x) => &x.kind,
+            k => k,
+        };
+        if let ExprKind::Number(bx_n) = inner
+            && matches!(**bx_n, NumberLiteral::Integer { size: None, .. })
+        {
+            self.diagnostics.push(crate::diagnostics::Diagnostic::warning(
+                "illegal concatenation of an unsized constant; treating it as a 32-bit value \
+                 (IEEE 1800-2023 §11.4.11)",
+                e.span,
+            ));
+        }
+    }
+
+    /// Parse a `{ ... }` as the VALUE of a declaration initializer, keeping
+    /// `unsized_concat_suppress` aligned with whether the declarator is
+    /// unpacked (`parse_expression` may itself nest other braces).
+    pub(super) fn parse_ctor_initializer(&mut self, suppress: bool) -> Expression {
+        let prev = std::mem::replace(&mut self.unsized_concat_suppress, suppress);
+        let e = self.parse_expression();
+        self.unsized_concat_suppress = prev;
+        e
     }
 
     fn parse_concatenation(&mut self) -> Expression {
@@ -2753,13 +2789,13 @@ impl<'a> Parser<'a> {
                     let start_s = self.current_span().start;
                     self.bump();
                     let lit = Expression::new(
-                        ExprKind::Number(NumberLiteral::Integer {
+                        ExprKind::Number(Box::new(NumberLiteral::Integer {
                             size: Some(32),
                             signed: false,
                             base: NumberBase::Decimal,
                             value: w.to_string(),
                             cached_val: crate::ast::cache::LiteralCache::new(None),
-                        }),
+                        })),
                         self.span_from(start_s),
                     );
                     Some(Box::new(lit))
@@ -2783,11 +2819,11 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::RBrace);
             self.expect(TokenKind::RBrace);
             return Expression::new(
-                ExprKind::StreamOp {
+                ExprKind::StreamOp(Box::new(StreamOpData {
                     left_to_right,
                     slice_size,
                     exprs,
-                },
+                })),
                 self.span_from(start),
             );
         }
@@ -2813,19 +2849,22 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::RBrace);
             self.expect(TokenKind::RBrace);
             return Expression::new(
-                ExprKind::Replication {
+                ExprKind::Replication(Box::new(ReplicationData {
                     count: Box::new(first),
                     exprs,
-                },
+                })),
                 self.span_from(start),
             );
         }
         let mut exprs = vec![first];
+        self.concat_warn_unsized(&exprs[0]);
         while self.eat(TokenKind::Comma).is_some() {
             if self.at(TokenKind::RBrace) || self.at(TokenKind::Eof) {
                 break;
             }
-            exprs.push(self.parse_expression());
+            let e = self.parse_expression();
+            self.concat_warn_unsized(&e);
+            exprs.push(e);
         }
         self.expect(TokenKind::RBrace);
         Expression::new(ExprKind::Concatenation(exprs), self.span_from(start))
@@ -2853,10 +2892,10 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::RBrace);
         Expression::new(
-            ExprKind::RandomizeWith {
+            ExprKind::RandomizeWith(Box::new(RandomizeWithData {
                 call: Box::new(call),
                 constraints,
-            },
+            })),
             self.span_from(start),
         )
     }
@@ -2923,7 +2962,7 @@ impl<'a> Parser<'a> {
                     bound: crate::ast::binding::Bound::UNSET,
                 };
                 args.push(Expression::new(
-                    ExprKind::Ident(ident),
+                    ExprKind::Ident(Box::new(ident)),
                     self.span_from(start),
                 ));
             } else if self.eat(TokenKind::Dot).is_some() {
@@ -2940,7 +2979,7 @@ impl<'a> Parser<'a> {
                     None
                 };
                 args.push(Expression::new(
-                    ExprKind::NamedArg { name, expr },
+                    ExprKind::NamedArg(Box::new(NamedArgData { name, expr })),
                     self.span_from(start),
                 ));
             } else {
@@ -3109,15 +3148,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// IEEE 1800-2023 §A.8.3 `mintypmax_expression`: `min:typ:max`. The
+    /// `+mindelays/+typdelays/+maxdelays` CLI selection (via `delay_select()`,
+    /// the same knob the specify-path parser uses) picks which element is
+    /// kept; default is `typ`. Without two colons (or outside a mintypmax
+    /// position) `first` is returned as-is.
     pub(super) fn parse_mintypmax_rest(&mut self, first: Expression) -> Expression {
         if self.in_constraint || !self.at(TokenKind::Colon) {
             return first;
         }
         self.bump();
         let typ = self.parse_expression();
-        self.expect(TokenKind::Colon);
-        let _max = self.parse_expression();
-        typ
+        if !self.at(TokenKind::Colon) {
+            return typ;
+        }
+        self.bump();
+        let max = self.parse_expression();
+        match crate::delay_select() {
+            0 => first, // +mindelays
+            2 => max,   // +maxdelays
+            _ => typ,   // +typdelays / default
+        }
     }
 
     pub(super) fn parse_hierarchical_identifier(&mut self) -> HierarchicalIdentifier {
@@ -3228,7 +3279,7 @@ impl<'a> Parser<'a> {
             TokenKind::IntegerLiteral | TokenKind::RealLiteral | TokenKind::TimeLiteral => {
                 let tok = self.bump();
                 let num = parse_number_literal(&self.token_text(tok));
-                Expression::new(ExprKind::Number(num), self.span_from(start))
+                Expression::new(ExprKind::Number(Box::new(num)), self.span_from(start))
             }
             TokenKind::Identifier
                 if !matches!(self.peek_kind(), TokenKind::DoubleColon | TokenKind::Dot) =>
@@ -3246,7 +3297,7 @@ impl<'a> Parser<'a> {
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
                 };
-                Expression::new(ExprKind::Ident(hier), self.span_from(start))
+                Expression::new(ExprKind::Ident(Box::new(hier)), self.span_from(start))
             }
             _ => self.parse_expr_bp(3),
         }
@@ -3268,27 +3319,27 @@ impl<'a> Parser<'a> {
             cached_resolved_name: crate::ast::cache::NameCache::new(),
             bound: crate::ast::binding::Bound::UNSET,
         };
-        let mut res = Expression::new(ExprKind::Ident(hier), self.span_from(start));
+        let mut res = Expression::new(ExprKind::Ident(Box::new(hier)), self.span_from(start));
 
         loop {
             if self.at(TokenKind::Dot) {
                 self.bump();
                 let member = self.parse_identifier();
                 res = Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(res),
                         member,
-                    },
+                    })),
                     self.span_from(start),
                 );
             } else if self.at(TokenKind::DoubleColon) {
                 self.bump();
                 let member = self.parse_identifier();
                 res = Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(res),
                         member,
-                    },
+                    })),
                     self.span_from(start),
                 );
             } else if self.at(TokenKind::LBracket) {
@@ -3321,7 +3372,7 @@ impl<'a> Parser<'a> {
         let mut count = self.parse_prefix();
         while matches!(
             count.kind,
-            ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
+            ExprKind::Ident(_) | ExprKind::MemberAccess(_)
         ) && self.at(TokenKind::DoubleColon)
             && matches!(
                 self.peek_kind(),
@@ -3331,10 +3382,10 @@ impl<'a> Parser<'a> {
             self.bump(); // ::
             let member = self.parse_identifier();
             count = Expression::new(
-                ExprKind::MemberAccess {
+                ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(count),
                     member,
-                },
+                })),
                 self.span_from(start),
             );
         }
@@ -3344,13 +3395,13 @@ impl<'a> Parser<'a> {
     fn parse_sva_delay_range(&mut self, start: u32) -> Expression {
         let mk_num = |this: &Self, v: &str| {
             Expression::new(
-                ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                     size: None,
                     signed: false,
                     base: crate::ast::expr::NumberBase::Decimal,
                     value: v.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                }),
+                })),
                 this.span_from(start),
             )
         };
@@ -3408,13 +3459,13 @@ impl<'a> Parser<'a> {
     /// A decimal integer literal for a lowered SVA form.
     fn sva_int(v: &str, span: Span) -> Expression {
         Expression::new(
-            ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                 size: None,
                 signed: false,
                 base: crate::ast::expr::NumberBase::Decimal,
                 value: v.to_string(),
                 cached_val: crate::ast::cache::LiteralCache::new(None),
-            }),
+            })),
             span,
         )
     }
@@ -3647,7 +3698,7 @@ impl<'a> Parser<'a> {
                     || (matches!(op, UnaryOp::LogNot) && Self::sva_temporal_ast(operand))
                     || Self::sva_property_ast(operand)
             }
-            ExprKind::SystemCall { name, .. } => matches!(
+            ExprKind::SystemCall(bx_system_call) => { let name = &bx_system_call.name; matches!(
                 name.as_str(),
                 "$sva_follow_overlap"
                     | "$sva_follow_nonoverlap"
@@ -3659,7 +3710,7 @@ impl<'a> Parser<'a> {
                     | "$sva_reject_on"
                     | "$sva_sync_accept_on"
                     | "$sva_sync_reject_on"
-            ),
+            ) },
             _ => false,
         }
     }
@@ -3689,10 +3740,10 @@ impl<'a> Parser<'a> {
     /// (`$sva_rep_consec(s, lo, hi)`, `$sva_first_match(s)`, ...).
     fn sva_marker(name: &str, args: Vec<Expression>, span: Span) -> Expression {
         Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: name.to_string(),
                 args,
-            },
+            })),
             span,
         )
     }
@@ -3725,7 +3776,7 @@ impl<'a> Parser<'a> {
                 ) || Self::sva_temporal_ast(operand)
             }
             ExprKind::Paren(x) => Self::sva_temporal_ast(x),
-            ExprKind::SystemCall { name, .. } => name.starts_with("$sva_"),
+            ExprKind::SystemCall(bx_system_call1) => { let name = &bx_system_call1.name; name.starts_with("$sva_") },
             _ => false,
         }
     }
@@ -3928,7 +3979,14 @@ fn postfix_bp() -> (u8, ()) {
 const REPETITION_BP: u8 = 8;
 
 fn ternary_bp() -> (u8, u8) {
-    (1, 1)
+    // Higher than `->`/`<->` (which sit at (2, 1)) so `a ? b : c -> d` reads
+    // `(a ? b : c) -> d` and `a ? b : c <-> d` reads `(a ? b : c) <-> d`,
+    // per Table 11-2 where `?:` binds tighter than logical implication/
+    // equivalence. The else branch is parsed at this same `l_bp`, so nested
+    // ternaries still chain right-associatively (`a ? b : c ? d : e`), and
+    // `a -> (b ? c : d)` still nests the ternary in the RHS (`->`'s RHS
+    // parses at r_bp=1 <= 3) (issue #2026 #1).
+    (3, 1)
 }
 
 /// Parse a number literal string into our AST representation.
@@ -4262,7 +4320,7 @@ fn decode_string_escapes_inner(raw: &str, diags: &mut Vec<(bool, String)>) -> St
 /// already wrapped in a call when the arguments were given.
 fn is_randomize_receiver(expr: &Expression) -> bool {
     let target = match &expr.kind {
-        ExprKind::Call { func, .. } => func.as_ref(),
+        ExprKind::Call(bx_call) => { let func = &bx_call.func; func.as_ref() },
         _ => expr,
     };
     match &target.kind {
@@ -4270,7 +4328,7 @@ fn is_randomize_receiver(expr: &Expression) -> bool {
             .path
             .last()
             .is_some_and(|segment| segment.name.name == "randomize"),
-        ExprKind::MemberAccess { member, .. } => member.name == "randomize",
+        ExprKind::MemberAccess(bx_member_access2) => { let member = &bx_member_access2.member; member.name == "randomize" },
         _ => false,
     }
 }

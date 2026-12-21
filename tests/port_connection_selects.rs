@@ -10,10 +10,13 @@ fn text(e: &Expression) -> String {
             names.join(".")
         }
         ExprKind::Index { expr, index } => format!("{}[{}]", text(expr), text(index)),
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => format!("{}[{}:{}]", text(expr), text(left), text(right)),
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.clone(),
+        ExprKind::RangeSelect(r) => {
+            format!("{}[{}:{}]", text(&r.expr), text(&r.left), text(&r.right))
+        }
+        ExprKind::Number(n) => match &**n {
+            NumberLiteral::Integer { value, .. } => value.clone(),
+            _ => "?".to_string(),
+        },
         ExprKind::Paren(inner) => text(inner),
         _ => "?".to_string(),
     }
