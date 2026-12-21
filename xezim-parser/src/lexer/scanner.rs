@@ -181,15 +181,22 @@ impl<'a> Lexer<'a> {
                 }
                 if self.input[self.pos + 1] == b'*' {
                     self.pos += 2;
+                    let mut closed = false;
                     while self.pos + 1 < self.input.len() {
                         if self.input[self.pos] == b'*' && self.input[self.pos + 1] == b'/' {
                             self.pos += 2;
+                            closed = true;
                             break;
                         }
                         self.pos += 1;
                     }
-                    if self.pos >= self.input.len() {
-                        // Unclosed block comment - just stop
+                    if !closed {
+                        // Unclosed block comment: the rest of the input is
+                        // comment text. Consume it whole — stopping one
+                        // byte short would leave `pos` inside a multi-byte
+                        // character the comment ends with (`/* é`), and
+                        // the next token scan would slice there.
+                        self.pos = self.input.len();
                     }
                     continue;
                 }
@@ -215,6 +222,18 @@ impl<'a> Lexer<'a> {
             let ch = self.input[self.pos];
             if ch.is_ascii_whitespace() {
                 self.pos += 1;
+                continue;
+            }
+            // A no-break space (U+00A0) pasted from a document is read as
+            // white space too, although §5.2 lists only the ASCII set: it
+            // is invisible in an editor, so rejecting it — or, as before,
+            // minting one Unknown token per byte of it — helps nobody.
+            // Only this one code point: the other Unicode spaces stay
+            // Unknown, so genuinely stray invisible text still errors.
+            // String literals and comments never reach here, so their
+            // bytes stay exact.
+            if ch == 0xC2 && self.input.get(self.pos + 1) == Some(&0xA0) {
+                self.pos += 2;
                 continue;
             }
             // Handle line continuation: \ followed by optional spaces and then newline
@@ -592,7 +611,20 @@ impl<'a> Lexer<'a> {
                     _ => TokenKind::Colon,
                 }
             }
-            _ => self.make_token(TokenKind::Unknown),
+            // Anything else — a stray non-ASCII character such as a smart
+            // quote pasted into code — is one Unknown token for the whole
+            // character. Consuming a single byte would leave the token's
+            // span ending inside the character, and every later slice of
+            // the source by that span (diagnostic rendering first) would
+            // panic on the char boundary instead of reporting the error.
+            _ => {
+                self.pos += self
+                    .source
+                    .get(self.pos..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(1, char::len_utf8);
+                TokenKind::Unknown
+            }
         }
     }
 
@@ -706,7 +738,13 @@ impl<'a> Lexer<'a> {
 
     fn scan_escaped_id(&mut self) -> TokenKind {
         self.pos += 1; // skip backslash
-        while self.pos < self.input.len() && !self.input[self.pos].is_ascii_whitespace() {
+        // §5.6.1: the name runs to the first white space. A no-break
+        // space ends it as it does between tokens (see skip_whitespace),
+        // rather than gluing what follows onto the name.
+        while self.pos < self.input.len()
+            && !self.input[self.pos].is_ascii_whitespace()
+            && !(self.input[self.pos] == 0xC2 && self.input.get(self.pos + 1) == Some(&0xA0))
+        {
             self.pos += 1;
         }
         TokenKind::EscapedIdentifier

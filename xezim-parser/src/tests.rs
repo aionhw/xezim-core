@@ -1354,3 +1354,112 @@ fn ansi_port_inherits_only_when_it_omits_direction_kind_and_type() {
     assert_eq!(p[1].direction, Some(PortDirection::Input));
     assert!(p[1].net_type.is_none());
 }
+
+/// §5.2 lists only ASCII white space, but a no-break space pasted from a
+/// document is invisible in an editor: it is read as white space between
+/// tokens (and ends an escaped identifier, §5.6.1), while staying exact
+/// inside a string literal. A byte-order mark at the head of the file is
+/// an encoding signature, read the same way.
+#[test]
+fn no_break_space_and_bom_are_white_space() {
+    let nbsp = parse(
+        "module m;\n\u{a0} initial begin\n\u{a0}\u{a0} $display(\"hi\");\n\u{a0} end\nendmodule\n",
+    );
+    assert!(nbsp.errors.is_empty(), "{:?}", nbsp.errors);
+    let escaped = parse("module m; logic \\foo\u{a0}; initial \\foo\u{a0}= 1; endmodule");
+    assert!(escaped.errors.is_empty(), "{:?}", escaped.errors);
+    let in_string = parse("module m; initial $display(\"a\u{a0}b\"); endmodule");
+    assert!(in_string.errors.is_empty(), "{:?}", in_string.errors);
+    // A string is a byte string (§5.9): the NBSP's two source bytes are
+    // kept as the two Latin-1 chars of the internal byte form, not
+    // collapsed to a space or one char.
+    assert!(
+        format!("{:?}", in_string.source).contains(&format!("a{}\\u{{a0}}b", '\u{c2}')),
+        "string bytes changed: {:?}",
+        in_string.source
+    );
+    let bom = parse("\u{feff}module m; endmodule");
+    assert!(bom.errors.is_empty(), "{:?}", bom.errors);
+    // A BOM before a directive is the same signature, not text.
+    let bom_directive = parse("\u{feff}`define W 8\nmodule m; logic [`W-1:0] x; endmodule");
+    assert!(bom_directive.errors.is_empty(), "{:?}", bom_directive.errors);
+    // Mid-file, a BOM is stray non-ASCII text and errors like any other.
+    let mid = parse("module m;\u{feff} endmodule");
+    assert!(!mid.errors.is_empty(), "mid-file BOM accepted");
+    // The BOM is stripped, not blanked: line-1 columns count from the
+    // first real character, so the smart quote below is in column 36,
+    // exactly where it sits without a BOM.
+    let bom_col = parse("\u{feff}module m; initial begin int x; x = \u{201c}hi\u{201d}; end endmodule");
+    assert!(!bom_col.errors.is_empty(), "smart quotes accepted");
+    let rendered = crate::diagnostics::render_diagnostic(
+        &bom_col.errors[0],
+        &bom_col.source_text,
+        bom_col.line_map.as_ref(),
+        "top.sv",
+    );
+    assert!(rendered.contains(":1:36:"), "{rendered}");
+}
+
+/// An unclosed block comment is comment text to end of input, even when
+/// it ends inside the bytes of a multi-byte character (`/* é`): neither
+/// the preprocessor's comment blanking nor the lexer may resume scanning
+/// one byte short of the end and slice the source mid-character.
+#[test]
+fn unclosed_block_comment_ending_in_utf8_does_not_panic() {
+    for src in [
+        "module m; endmodule\n/* \u{e9}",
+        "module m; /* \u{e9}",
+        "/* \u{201c}",
+        "module m; endmodule /*",
+        "module m; endmodule /*\n",
+    ] {
+        let result = parse(src);
+        let _ = crate::lexer::Lexer::new(src).tokenize();
+        for diag in &result.errors {
+            let rendered = crate::diagnostics::render_diagnostic(
+                diag,
+                &result.source_text,
+                result.line_map.as_ref(),
+                "top.sv",
+            );
+            assert!(rendered.contains("error:"), "{src:?}: {rendered}");
+        }
+    }
+}
+
+/// Stray non-ASCII text in code (smart quotes pasted from a document) is
+/// a clean parse error pointing at the character — one Unknown token per
+/// character, and diagnostic rendering that never panics on a char
+/// boundary, even for a synthetic span landing inside a character.
+#[test]
+fn stray_non_ascii_is_a_clean_parse_error() {
+    let result = parse("module m; initial begin int x; x = \u{201c}hi\u{201d}; end endmodule");
+    assert!(!result.errors.is_empty(), "smart quotes accepted");
+    for diag in &result.errors {
+        let mapped = crate::diagnostics::render_diagnostic(
+            diag,
+            &result.source_text,
+            result.line_map.as_ref(),
+            "top.sv",
+        );
+        assert!(mapped.contains("error:"), "{mapped}");
+        let plain =
+            crate::diagnostics::render_diagnostic(diag, &result.source_text, None, "top.sv");
+        assert!(plain.contains("error:"), "{plain}");
+    }
+    // A span starting and ending inside multi-byte characters renders at
+    // those characters (floored start, ceiled end), in both locate paths.
+    let text = "ab \u{201c}cd\u{201d} ef\n";
+    let open = text.find('\u{201c}').unwrap();
+    let close = text.find('\u{201d}').unwrap();
+    let span = crate::ast::Span::from_usize(open + 1, close + 2);
+    let loc = crate::diagnostics::locate(text, None, "top.sv", span);
+    assert_eq!((loc.line, loc.col, loc.len), (1, 4, 4), "{loc:?}");
+    let rendered = crate::diagnostics::render(
+        "error",
+        "probe",
+        &crate::diagnostics::locate(text, result.line_map.as_ref(), "top.sv", span),
+    );
+    assert!(rendered.contains("error: probe"), "{rendered}");
+}
+

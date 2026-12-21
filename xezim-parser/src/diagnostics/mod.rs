@@ -169,6 +169,31 @@ pub fn render_diagnostic(
     render(diag.severity.as_str(), &diag.message, &loc)
 }
 
+/// The greatest char boundary at or before byte offset `at` of `text`
+/// (`at` itself clamped to the text). Diagnostic spans are byte ranges
+/// minted by several passes; one that lands inside a multi-byte
+/// character — a synthetic span beside a smart quote, say — must still
+/// render, pointing at that character, never panic the renderer.
+pub(crate) fn floor_char_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// The least char boundary at or after byte offset `at` of `text`
+/// (`at` itself clamped to the text): the end counterpart of
+/// [`floor_char_boundary`], so a span ending inside a character
+/// underlines the whole character.
+pub(crate) fn ceil_char_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    at
+}
+
 /// Resolve `span` (a byte range of `text`) to a [`Location`] — through
 /// `map` when there is one, else against `text` itself under the name `file`.
 pub fn locate(
@@ -180,7 +205,7 @@ pub fn locate(
     if let Some(loc) = map.and_then(|m| m.locate(text, span)) {
         return loc;
     }
-    let start = (span.start as usize).min(text.len());
+    let start = floor_char_boundary(text, span.start as usize);
     let line_start = text[..start].rfind('\n').map_or(0, |p| p + 1);
     let line_end = text[start..].find('\n').map_or(text.len(), |p| start + p);
     let line = 1 + text.as_bytes()[..start]
@@ -188,7 +213,7 @@ pub fn locate(
         .filter(|&&b| b == b'\n')
         .count() as u32;
     let col = 1 + text[line_start..start].chars().count() as u32;
-    let end = (span.end as usize).clamp(start, line_end);
+    let end = ceil_char_boundary(text, (span.end as usize).clamp(start, line_end));
     Location {
         file: if file.is_empty() {
             "<input>".to_string()
@@ -243,5 +268,14 @@ fn source_line(file: &str, line: u32) -> Option<String> {
         c.insert(file.to_string(), (stamp, lines.clone()));
         Some(lines)
     })?;
-    lines.get(line as usize - 1).cloned()
+    let text = lines.get(line as usize - 1)?;
+    // A leading byte-order mark is stripped before parsing, so line 1
+    // columns count from the first real character; drop it here too or
+    // the caret sits one column right of the token it points at.
+    if line == 1 {
+        if let Some(rest) = text.strip_prefix('\u{feff}') {
+            return Some(rest.to_string());
+        }
+    }
+    Some(text.clone())
 }

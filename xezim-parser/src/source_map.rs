@@ -143,12 +143,19 @@ impl std::fmt::Debug for LineStarts {
 /// 0-based line of `text` holding byte `start`, and the byte range of that
 /// line without its newline, found by scanning the text.
 fn line_at_by_scan(text: &str, start: usize) -> (usize, usize, usize) {
-    let line = text.as_bytes()[..start]
+    // Byte scans only: `\n` cannot occur inside a multi-byte character,
+    // so this stays correct (and panic-free) even for a `start` inside
+    // one, and every offset it returns is a char boundary.
+    let bytes = text.as_bytes();
+    let line = bytes[..start].iter().filter(|&&b| b == b'\n').count();
+    let line_start = bytes[..start]
         .iter()
-        .filter(|&&b| b == b'\n')
-        .count();
-    let line_start = text[..start].rfind('\n').map_or(0, |p| p + 1);
-    let line_end = text[start..].find('\n').map_or(text.len(), |p| start + p);
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |p| p + 1);
+    let line_end = bytes[start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(text.len(), |p| start + p);
     (line, line_start, line_end)
 }
 
@@ -247,12 +254,18 @@ impl LineMap {
     /// Resolve `span` (a byte range of the preprocessed `text` this map was
     /// built for) to the original source position.
     pub fn locate(&self, text: &str, span: Span) -> Option<Location> {
-        let start = (span.start as usize).min(text.len());
+        // A span landing inside a multi-byte character renders at that
+        // character (start floored, end ceiled) instead of panicking
+        // the slice below; see diagnostics::floor_char_boundary.
+        let start = crate::diagnostics::floor_char_boundary(text, span.start as usize);
         let (out_line, line_start, line_end) = self.line_at(text, start);
         let o = self.origin(out_line)?;
         let file = self.files.get(o.file as usize)?;
         let out_col = text[line_start..start].chars().count() as u32;
-        let end = (span.end as usize).clamp(start, line_end);
+        let end = crate::diagnostics::ceil_char_boundary(
+            text,
+            (span.end as usize).clamp(start, line_end),
+        );
         let len = text[start..end].chars().count().max(1) as u32;
         let mut loc = Location {
             file: file.path.clone(),

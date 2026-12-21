@@ -1116,6 +1116,14 @@ impl Preprocessor {
                 path = if path.is_empty() { "<input>" } else { path }
             );
         };
+        // A byte-order mark at the head of a file (the top file or an
+        // `include`d one — this runs per file) is an encoding signature,
+        // not source text: strip it, so the first token of line 1 sits
+        // in column 1 and diagnostics point where the editor does.
+        // (Replacing it with a space shifted every line-1 column by
+        // one.) Mid-file it stays, and the lexer reports it as an
+        // unknown character like any other stray non-ASCII text.
+        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let nuls = if crate::RELAX_NUL_BYTES.get() {
             source.bytes().filter(|&b| b == 0).count()
         } else {
@@ -1241,6 +1249,7 @@ impl Preprocessor {
                     result.push(' ');
                     result.push(' ');
                     i += 2;
+                    let mut closed = false;
                     while i + 1 < n {
                         // One space per byte that is none of the three below.
                         let run = find_byte(&bytes[i..n - 1], b"*\n\\").unwrap_or(n - 1 - i);
@@ -1253,6 +1262,7 @@ impl Preprocessor {
                             result.push(' ');
                             result.push(' ');
                             i += 2;
+                            closed = true;
                             break;
                         }
                         if bytes[i] == b'\n' {
@@ -1263,6 +1273,17 @@ impl Preprocessor {
                             result.push(' ');
                         }
                         i += 1;
+                    }
+                    if !closed {
+                        // Unclosed block comment: blank the rest of the
+                        // input (keeping newlines). Stopping at `n - 1`
+                        // would resume the outer scan inside a multi-byte
+                        // character the comment ends with (`/* é`) and
+                        // slice the source there.
+                        while i < n {
+                            result.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                            i += 1;
+                        }
                     }
                     continue;
                 }
