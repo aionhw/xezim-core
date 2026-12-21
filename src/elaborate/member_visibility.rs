@@ -16,16 +16,16 @@ fn static_base_class(
 ) -> Option<String> {
     match &e.kind {
         ExprKind::This => current_class.map(|c| c.to_string()),
-        ExprKind::Specialization { base, .. } => {
+        ExprKind::Specialization(bx_specialization) => {let base = &bx_specialization.base;
             static_base_class(base, current_class, locals, elab)
         }
-        ExprKind::Ident(h) if h.path.len() == 1 => {
+        ExprKind::Ident(bx_ident) if (&**bx_ident).path.len() == 1 => { let h = &**bx_ident;
             let name = crate::sv_parser::strip_unit_scope_name(&h.path[0].name.name)
                 .unwrap_or(&h.path[0].name.name);
             resolve_name_class(name, current_class, locals, elab)
                 .or_else(|| resolve_known_class(elab, name))
         }
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess(bx_member_access) => {let (base, member) = (&bx_member_access.expr, &bx_member_access.member);
             let base_cls = static_base_class(base, current_class, locals, elab)?;
             let nested = format!("{}::{}", base_cls, member.name);
             if elab.classes.contains_key(&nested) {
@@ -591,13 +591,13 @@ fn check_bare_new_rhs(
         return;
     }
     let is_bare_new = match &rvalue.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident1) => { let h = &**bx_ident1;
             h.path.len() == 1 && h.root.is_none() && h.path[0].name.name == "new"
         }
-        ExprKind::Call { func, .. } => matches!(
+        ExprKind::Call(bx_call) => { let func = &bx_call.func; matches!(
             &func.kind,
             ExprKind::Ident(h) if h.path.len() == 1 && h.root.is_none() && h.path[0].name.name == "new"
-        ),
+        ) },
         _ => false,
     };
     if is_bare_new {
@@ -623,9 +623,9 @@ fn check_const_write(
         return;
     }
     let resolved: Option<(String, String, bool)> = match &lvalue.kind {
-        ExprKind::Ident(h)
-            if h.path.len() == 1 && h.root.is_none() && h.path[0].selects.is_empty() =>
-        {
+        ExprKind::Ident(bx_ident2)
+            if (&**bx_ident2).path.len() == 1 && (&**bx_ident2).root.is_none() && (&**bx_ident2).path[0].selects.is_empty() =>
+        { let h = &**bx_ident2;
             let name = &h.path[0].name.name;
             if let Some(cc) = access_scope {
                 if !locals.contains_key(name) {
@@ -637,7 +637,7 @@ fn check_const_write(
                 None
             }
         }
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess(bx_member_access1) => {let (base, member) = (&bx_member_access1.expr, &bx_member_access1.member);
             static_base_class(base, access_scope, locals, elab).map(|bc| {
                 let is_this = matches!(base.kind, ExprKind::This)
                     || matches!(
@@ -650,11 +650,11 @@ fn check_const_write(
                 (bc, member.name.clone(), is_this)
             })
         }
-        ExprKind::Ident(h)
-            if h.path.len() >= 2
-                && h.root.is_none()
-                && h.path.last().is_some_and(|s| s.selects.is_empty()) =>
-        {
+        ExprKind::Ident(bx_ident3)
+            if (&**bx_ident3).path.len() >= 2
+                && (&**bx_ident3).root.is_none()
+                && (&**bx_ident3).path.last().is_some_and(|s| s.selects.is_empty()) =>
+        { let h = &**bx_ident3;
             let mut obj_class =
                 resolve_name_class(&h.path[0].name.name, access_scope, locals, elab)
                     .or_else(|| resolve_known_class(elab, &h.path[0].name.name));
@@ -936,7 +936,7 @@ fn check_expr_member_access(
 ) {
     use crate::ast::expr::UnaryOp;
     match &x.kind {
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess(bx_member_access2) => {let (base, member) = (&bx_member_access2.expr, &bx_member_access2.member);
             let bc = static_base_class(base, access_scope, locals, elab);
             if err.is_none() {
                 if let Err(m) =
@@ -946,7 +946,7 @@ fn check_expr_member_access(
                 }
             }
         }
-        ExprKind::Ident(h) if h.path.len() == 1 && h.root.is_none() => {
+        ExprKind::Ident(bx_ident4) if (&**bx_ident4).path.len() == 1 && (&**bx_ident4).root.is_none() => { let h = &**bx_ident4;
             check_nested_outer_nonstatic_access(
                 &h.path[0].name.name,
                 x.span,
@@ -957,7 +957,7 @@ fn check_expr_member_access(
                 err,
             );
         }
-        ExprKind::Ident(h) if h.path.len() >= 2 => {
+        ExprKind::Ident(bx_ident5) if (&**bx_ident5).path.len() >= 2 => { let h = &**bx_ident5;
             // `a.b.c` — resolve each segment's object class, checking every
             // intermediate member too (`a.b` first, then `b.c`).
             let mut obj_class =
@@ -1163,15 +1163,15 @@ impl HeadRoles {
 
     pub(super) fn note(&mut self, x: &Expression) {
         match &x.kind {
-            ExprKind::Call { func, .. } => self.callee = &**func,
-            ExprKind::MemberAccess { expr, .. } => {
+            ExprKind::Call(bx_call1) => { let func = &bx_call1.func; self.callee = &**func },
+            ExprKind::MemberAccess(bx_member_access3) => {let expr = &bx_member_access3.expr;
                 let mut b = &**expr;
                 while let ExprKind::Index { expr, .. } = &b.kind {
                     b = expr;
                 }
                 self.base = b;
             }
-            ExprKind::SystemCall { name, args } if system_task_takes_scope_args(name) => {
+            ExprKind::SystemCall(bx_system_call) if system_task_takes_scope_args(&bx_system_call.name) => {let (_name, args) = (&bx_system_call.name, &bx_system_call.args);
                 self.scope_args.clear();
                 self.scope_args.extend(args.iter().map(|a| a as *const Expression));
             }

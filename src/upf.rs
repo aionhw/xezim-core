@@ -2253,14 +2253,14 @@ impl<'a> Design<'a> {
                     let (name, suffix) = output_net(expr, params)?;
                     Some((name, format!("{suffix}[{}]", evaluate(index)?)))
                 }
-                ExprKind::RangeSelect { expr, kind, left, right } => {
-                    let (name, suffix) = output_net(expr, params)?;
-                    let op = match kind {
+                ExprKind::RangeSelect(sel) => {
+                    let (name, suffix) = output_net(&sel.expr, params)?;
+                    let op = match &sel.kind {
                         RangeKind::Constant => ":",
                         RangeKind::IndexedUp => " +: ",
                         RangeKind::IndexedDown => " -: ",
                     };
-                    Some((name, format!("{suffix}[{}{op}{}]", evaluate(left)?, evaluate(right)?)))
+                    Some((name, format!("{suffix}[{}{op}{}]", evaluate(&sel.left)?, evaluate(&sel.right)?)))
                 }
                 _ => None,
             }

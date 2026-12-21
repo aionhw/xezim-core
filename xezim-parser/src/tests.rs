@@ -34,7 +34,12 @@ fn nonblocking_assignment_through_returned_receiver() {
         assert!(result.errors.is_empty(), "{target}: {:?}", result.errors);
         let ast = format!("{:?}", result.source);
         assert!(ast.contains("NonblockingAssign"), "{target}: {ast}");
-        assert!(ast.contains("Call {"), "{target}: receiver call missing");
+        assert!(
+            ast.contains("Call(CallData")
+                || ast.contains("Call {")
+                || ast.contains("Call("),
+            "{target}: receiver call missing"
+        );
     }
     let result = parse("module m; initial use_value(get_v().data <= 1); endmodule");
     assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -638,10 +643,10 @@ fn multiclock_cover_body(src: &str) -> crate::ast::expr::Expression {
             _ => None,
         })
         .unwrap();
-    let ExprKind::SvaClocked { body, .. } = &a.expr.kind else {
+    let ExprKind::SvaClocked(bx_sva_clocked) = &a.expr.kind else {
         panic!("{:?}", a.expr)
     };
-    (**body).clone()
+    (*bx_sva_clocked.body).clone()
 }
 
 /// The clocked operand right of the `##1` in `a ##1 <operand>`.
@@ -674,19 +679,19 @@ fn multiclock_sequence_keeps_its_second_clock() {
     let body = multiclock_cover_body(
         "module m; bit c1,c2,a,b,c; cover property (@(posedge c1) a ##1 @(posedge c2) b ##1 c); endmodule",
     );
-    let ExprKind::SvaClocked { events, body } = &clocked_after_delay(&body).kind else {
+    let ExprKind::SvaClocked(bx_sva_clocked1) = &clocked_after_delay(&body).kind else {
         panic!("{body:?}")
     };
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].edge, Some(Edge::Posedge));
+    assert_eq!(bx_sva_clocked1.events.len(), 1);
+    assert_eq!(bx_sva_clocked1.events[0].edge, Some(Edge::Posedge));
     assert!(
-        matches!(&events[0].expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "c2"),
+        matches!(&bx_sva_clocked1.events[0].expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "c2"),
         "{:?}",
-        events[0].expr
+        bx_sva_clocked1.events[0].expr
     );
     assert!(
         matches!(
-            body.kind,
+            &bx_sva_clocked1.body.kind,
             ExprKind::Binary {
                 op: crate::ast::expr::BinaryOp::SeqAnd,
                 ..
@@ -703,18 +708,18 @@ fn multiclock_sequence_keeps_a_named_event_clock() {
     let body = multiclock_cover_body(
         "module m; bit c1,a,b; event e; cover property (@(posedge c1) a ##1 @e b); endmodule",
     );
-    let ExprKind::SvaClocked { events, body } = &clocked_after_delay(&body).kind else {
+    let ExprKind::SvaClocked(bx_sva_clocked2) = &clocked_after_delay(&body).kind else {
         panic!("{body:?}")
     };
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].edge, None);
+    assert_eq!(bx_sva_clocked2.events.len(), 1);
+    assert_eq!(bx_sva_clocked2.events[0].edge, None);
     assert!(
-        matches!(&events[0].expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "e"),
+        matches!(&bx_sva_clocked2.events[0].expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "e"),
         "{:?}",
-        events[0].expr
+        bx_sva_clocked2.events[0].expr
     );
     assert!(
-        matches!(&body.kind, ExprKind::Ident(h) if h.path[0].name.name == "b"),
+        matches!(&bx_sva_clocked2.body.kind, ExprKind::Ident(h) if h.path[0].name.name == "b"),
         "{body:?}"
     );
 }
@@ -740,23 +745,23 @@ fn followed_by_keeps_right_associated_property() {
             }
         })
         .unwrap();
-    let ExprKind::SvaClocked { body, .. } = &a.expr.kind else {
+    let ExprKind::SvaClocked(bx_sva_clocked3) = &a.expr.kind else {
         panic!("{:?}", a.expr)
     };
-    let ExprKind::SystemCall { name, args } = &body.kind else {
-        panic!("{body:?}")
+    let ExprKind::SystemCall(bx_system_call) = &bx_sva_clocked3.body.kind else {
+        panic!("{:?}", bx_sva_clocked3.body)
     };
-    assert_eq!(name, "$sva_follow_overlap");
+    assert_eq!(bx_system_call.name, "$sva_follow_overlap");
     assert!(
         matches!(
-            args[1].kind,
+            &bx_system_call.args[1].kind,
             ExprKind::Binary {
                 op: BinaryOp::OrMinusArrow,
                 ..
             }
         ),
         "{:?}",
-        args[1]
+        bx_system_call.args[1]
     );
 }
 
@@ -925,7 +930,7 @@ fn constraint_block_item_lbrace_is_concatenation() {
         other => panic!("{other:?}"),
     };
     let inner = match &expr.kind {
-        crate::ast::expr::ExprKind::Inside { expr, .. } => expr,
+        crate::ast::expr::ExprKind::Inside(bx_inside) => { let expr = &bx_inside.expr; expr },
         other => panic!("{other:?}"),
     };
     assert!(
@@ -1112,14 +1117,15 @@ fn randomize_with_bare_constraint_block() {
          function void f(); this.randomize with { x > 0; }; endfunction endclass",
     );
     assert!(result.errors.is_empty(), "{:?}", result.errors);
-    let ExprKind::RandomizeWith { call, constraints } = &class_method_expr(&result).kind else {
+    let ExprKind::RandomizeWith(bx_randomize_with) = &class_method_expr(&result).kind else {
         panic!("{:?}", class_method_expr(&result))
     };
     assert!(
-        matches!(call.kind, ExprKind::MemberAccess { .. }),
-        "{call:?}"
+        matches!(&bx_randomize_with.call.kind, ExprKind::MemberAccess(_)),
+        "{:?}",
+        bx_randomize_with.call
     );
-    assert_eq!(constraints.len(), 1);
+    assert_eq!(bx_randomize_with.constraints.len(), 1);
 }
 
 /// §18.8: `[ ( [ identifier_list ] ) ] constraint_block` — the parenthesized
@@ -1136,10 +1142,10 @@ fn randomize_with_identifier_list_and_block() {
     let text = format!("{:?}", result.source.descriptions);
     assert!(text.contains("RandomizeWith"), "{text}");
     let statement = class_method_expr(&result);
-    let ExprKind::RandomizeWith { constraints, .. } = &statement.kind else {
+    let ExprKind::RandomizeWith(bx_randomize_with1) = &statement.kind else {
         panic!("{statement:?}")
     };
-    assert_eq!(constraints.len(), 1);
+    assert_eq!(bx_randomize_with1.constraints.len(), 1);
 }
 
 /// §18.8 requires the constraint block: the identifier list does not replace

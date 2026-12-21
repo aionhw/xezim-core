@@ -2108,7 +2108,7 @@ impl<'a> Binder<'a> {
             tail: &mut Vec<Result<&'a Identifier, &'a Expression>>,
         ) -> Option<&'a HierarchicalIdentifier> {
             match &e.kind {
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                     tail.push(Ok(member));
                     collect(expr, tail)
                 }
@@ -2116,7 +2116,7 @@ impl<'a> Binder<'a> {
                     tail.push(Err(index));
                     collect(expr, tail)
                 }
-                ExprKind::Ident(h) => Some(h),
+                ExprKind::Ident(bx_ident) => { let h = &**bx_ident; Some(h) },
                 _ => None,
             }
         }
@@ -2168,10 +2168,14 @@ impl<'a> Binder<'a> {
     fn procedural_target(&mut self, e: &mut Expression) {
         fn normalize(this: &Binder<'_>, e: &mut Expression) {
             match &mut e.kind {
-                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                ExprKind::Index { expr, .. } => {
                     normalize(this, expr);
                     return;
-                }
+                 },
+            ExprKind::RangeSelect(bx_range_select) => {let expr = &mut bx_range_select.expr;
+                    normalize(this, expr);
+                    return;
+                 }
                 ExprKind::Concatenation(parts) => {
                     for part in parts {
                         normalize(this, part);
@@ -2182,7 +2186,8 @@ impl<'a> Binder<'a> {
                     normalize(this, inner);
                     return;
                 }
-                ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {}
+                ExprKind::Ident(_) => { },
+            ExprKind::MemberAccess(_bx_member_access1) => { }
                 _ => return,
             }
             let Some(mut path) = this.top_member_path(e) else { return };
@@ -2224,7 +2229,7 @@ impl<'a> Binder<'a> {
             } else {
                 Vec::new()
             };
-            let mut target = Expression::new(ExprKind::Ident(path), e.span);
+            let mut target = Expression::new(ExprKind::Ident(Box::new(path)), e.span);
             for index in selections {
                 target = Expression::new(ExprKind::Index {
                     expr: Box::new(target),
@@ -2246,7 +2251,7 @@ impl<'a> Binder<'a> {
             | ExprKind::This
             | ExprKind::Empty => {}
             ExprKind::TypeLiteral(t) => self.data_type(t),
-            ExprKind::Ident(h) => {
+            ExprKind::Ident(bx_ident1) => { let h = &mut **bx_ident1;
                 self.head(h);
                 for seg in &mut h.path {
                     seg.selects.iter_mut().for_each(|s| self.expr(s));
@@ -2270,7 +2275,7 @@ impl<'a> Binder<'a> {
                 self.expr(else_expr);
             }
             ExprKind::Concatenation(parts) => parts.iter_mut().for_each(|p| self.expr(p)),
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication) => {let (count, exprs) = (&mut bx_replication.count, &mut bx_replication.exprs);
                 self.expr(count);
                 exprs.iter_mut().for_each(|p| self.expr(p));
             }
@@ -2297,7 +2302,7 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call) => {let (func, args) = (&mut bx_call.func, &mut bx_call.args);
                 self.callee = matches!(func.kind, ExprKind::Ident(_));
                 self.expr(func);
                 self.callee = false;
@@ -2313,17 +2318,14 @@ impl<'a> Binder<'a> {
             }
             // §16.10: `$sva_locals(<locals>..., body)` carries an assertion's
             // local variables, each visible after its declaration.
-            ExprKind::SystemCall { name, args } => {
+            ExprKind::SystemCall(bx_system_call) => {let (name, args) = (&mut bx_system_call.name, &mut bx_system_call.args);
                 let mark = self.hidden.len();
                 for a in args.iter_mut() {
-                    if let ExprKind::SystemCall {
-                        name: n,
-                        args: decl,
-                    } = &a.kind
-                        && n == "$sva_local"
+                    if let ExprKind::SystemCall(bx_system_call1) = &a.kind
+                        && bx_system_call1.name == "$sva_local"
                         && name == "$sva_locals"
-                        && let Some(ExprKind::Ident(h)) = decl.get(1).map(|d| &d.kind)
-                    {
+                        && let Some(ExprKind::Ident(bx_ident2)) = bx_system_call1.args.get(1).map(|d| &d.kind)
+                    { let h = &**bx_ident2; let (_n, _decl) = (&bx_system_call1.name, &bx_system_call1.args);
                         let local = h.path[0].name.name.clone();
                         self.hide(&local, Hide::Local);
                     }
@@ -2331,12 +2333,12 @@ impl<'a> Binder<'a> {
                 }
                 self.hidden.truncate(mark);
             }
-            ExprKind::NamedArg { expr, .. } => {
+            ExprKind::NamedArg(bx_named_arg) => {let expr = &mut bx_named_arg.expr;
                 if let Some(v) = expr {
                     self.expr(v);
                 }
             }
-            ExprKind::Inside { expr, ranges } => {
+            ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&mut bx_inside.expr, &mut bx_inside.ranges);
                 self.expr(expr);
                 ranges.iter_mut().for_each(|r| self.expr(r));
             }
@@ -2344,15 +2346,13 @@ impl<'a> Binder<'a> {
                 self.expr(expr);
                 self.pattern_exprs(pattern);
             }
-            ExprKind::MemberAccess { expr, .. } => self.expr(expr),
-            ExprKind::Specialization { base, .. } => self.expr(base),
+            ExprKind::MemberAccess(bx_member_access2) => { let expr = &mut bx_member_access2.expr; self.expr(expr) },
+            ExprKind::Specialization(bx_specialization) => { let base = &mut bx_specialization.base; self.expr(base) },
             ExprKind::Index { expr, index } => {
                 self.expr(expr);
                 self.expr(index);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&mut bx_range_select1.expr, &mut bx_range_select1.left, &mut bx_range_select1.right);
                 self.expr(expr);
                 self.expr(left);
                 self.expr(right);
@@ -2367,9 +2367,9 @@ impl<'a> Binder<'a> {
                 let mark = self.hidden.len();
                 self.hide("item", Hide::Iterator);
                 self.hide("index", Hide::Iterator);
-                if let ExprKind::Call { args, .. } = &expr.kind {
+                if let ExprKind::Call(bx_call1) = &expr.kind {let args = &bx_call1.args;
                     for a in args {
-                        if let ExprKind::Ident(h) = &a.kind {
+                        if let ExprKind::Ident(bx_ident3) = &a.kind { let h = &**bx_ident3;
                             if h.path.len() == 1 {
                                 self.hide(&h.path[0].name.name, Hide::Iterator);
                             }
@@ -2382,7 +2382,7 @@ impl<'a> Binder<'a> {
             }
             // §18.7: an object's class comes first. Where the class is not
             // found, any name a class declares stays unbound.
-            ExprKind::RandomizeWith { call, constraints } => {
+            ExprKind::RandomizeWith(bx_randomize_with) => {let (call, constraints) = (&mut bx_randomize_with.call, &mut bx_randomize_with.constraints);
                 self.expr(call);
                 let mark = self.hidden.len();
                 let unknown = self.unknown_members;
@@ -2395,20 +2395,18 @@ impl<'a> Binder<'a> {
                 self.expr(lvalue);
                 self.expr(rvalue);
             }
-            ExprKind::StreamOp {
-                slice_size, exprs, ..
-            } => {
+            ExprKind::StreamOp(bx_stream_op) => {let (slice_size, exprs) = (&mut bx_stream_op.slice_size, &mut bx_stream_op.exprs);
                 if let Some(s) = slice_size {
                     self.expr(s);
                 }
                 exprs.iter_mut().for_each(|x| self.expr(x));
             }
-            ExprKind::Tagged { inner, .. } => {
+            ExprKind::Tagged(bx_tagged) => {let inner = &mut bx_tagged.inner;
                 if let Some(i) = inner {
                     self.with_pos("tagged", |b| b.expr(i));
                 }
             }
-            ExprKind::SvaClocked { events, body } => {
+            ExprKind::SvaClocked(bx_sva_clocked) => {let (events, body) = (&mut bx_sva_clocked.events, &mut bx_sva_clocked.body);
                 events.iter_mut().for_each(|ev| self.event_expr(ev));
                 self.expr(body);
             }
@@ -2477,15 +2475,15 @@ fn is_keyword_name(name: &str) -> bool {
 /// The method a `randomize` call or a bare `obj.randomize` names.
 fn randomize_target(call: &Expression) -> &Expression {
     match &call.kind {
-        ExprKind::Call { func, .. } => func,
+        ExprKind::Call(bx_call2) => { let func = &bx_call2.func; func },
         _ => call,
     }
 }
 
 fn is_randomize(target: &Expression) -> bool {
     match &target.kind {
-        ExprKind::Ident(h) => h.path.last().is_some_and(|s| s.name.name == "randomize"),
-        ExprKind::MemberAccess { member, .. } => member.name == "randomize",
+        ExprKind::Ident(bx_ident4) => { let h = &**bx_ident4; h.path.last().is_some_and(|s| s.name.name == "randomize") },
+        ExprKind::MemberAccess(bx_member_access3) => { let member = &bx_member_access3.member; member.name == "randomize" },
         _ => false,
     }
 }
@@ -2493,8 +2491,8 @@ fn is_randomize(target: &Expression) -> bool {
 /// Whether a `randomize` method is on an object, not `std::randomize` or bare.
 fn has_receiver(target: &Expression) -> bool {
     match &target.kind {
-        ExprKind::Ident(h) => h.path.len() > 1 && h.path[0].name.name != "std",
-        ExprKind::MemberAccess { expr, .. } => {
+        ExprKind::Ident(bx_ident5) => { let h = &**bx_ident5; h.path.len() > 1 && h.path[0].name.name != "std" },
+        ExprKind::MemberAccess(bx_member_access4) => {let expr = &bx_member_access4.expr;
             !matches!(&expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "std")
         }
         _ => false,
@@ -2505,15 +2503,15 @@ fn has_receiver(target: &Expression) -> bool {
 fn receiver_name(target: &Expression) -> Option<&str> {
     let head = |h: &'_ HierarchicalIdentifier| h.root.is_none() && h.path[0].selects.is_empty();
     match &target.kind {
-        ExprKind::Ident(h)
-            if h.path.len() == 2 && h.path[1].name.name == "randomize" && head(h) =>
-        {
+        ExprKind::Ident(bx_ident6)
+            if (&**bx_ident6).path.len() == 2 && (&**bx_ident6).path[1].name.name == "randomize" && head(&**bx_ident6) =>
+        { let h = &**bx_ident6;
             Some(&h.path[0].name.name)
         }
-        ExprKind::MemberAccess { expr, member } if member.name == "randomize" => match &expr.kind {
-            ExprKind::Ident(h) if h.path.len() == 1 && head(h) => Some(&h.path[0].name.name),
+        ExprKind::MemberAccess(bx_member_access5) if bx_member_access5.member.name == "randomize" => { let (expr, _member) = (&bx_member_access5.expr, &bx_member_access5.member); match &expr.kind {
+            ExprKind::Ident(bx_ident7) if (&**bx_ident7).path.len() == 1 && head(&**bx_ident7) => { let h = &**bx_ident7; Some(&h.path[0].name.name) },
             _ => None,
-        },
+        } },
         _ => None,
     }
 }
@@ -2669,12 +2667,13 @@ fn path_task(
 /// An unsized decimal literal.
 fn literal_index(e: &Expression) -> Option<i64> {
     match &e.kind {
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(bx_number)
+            if matches!(&**bx_number, NumberLiteral::Integer { size: None, base: NumberBase::Decimal, .. }) => { let NumberLiteral::Integer {
             size: None,
             base: NumberBase::Decimal,
             value,
             ..
-        }) => value.replace('_', "").parse().ok(),
+         } = &**bx_number else { unreachable!() }; value.replace('_', "").parse().ok() },
         _ => None,
     }
 }

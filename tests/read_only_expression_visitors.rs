@@ -1,4 +1,4 @@
-use xezim_core::ast::{Description, decl::ModuleItem, expr::ExprKind};
+use xezim_core::ast::{Description, decl::ModuleItem, expr::{ExprKind, StreamOpData, TaggedData}};
 use xezim_core::elaborate::{for_each_stmt_expr, for_each_sub_expr};
 use xezim_core::hasher::HashSet;
 
@@ -78,11 +78,11 @@ fn expression_visits_include_runtime_payloads() {
     let expr = |kind| Expression::new(kind, Span::dummy());
     let leaf = |name: &str| expr(ExprKind::StringLiteral(name.into()));
     let root = expr(ExprKind::Concatenation(vec![
-        expr(ExprKind::StreamOp {
+        expr(ExprKind::StreamOp(Box::new(StreamOpData {
             left_to_right: true,
             slice_size: Some(Box::new(leaf("slice"))),
             exprs: vec![leaf("stream")],
-        }),
+        }))),
         expr(ExprKind::Matches {
             expr: Box::new(leaf("subject")),
             pattern: Box::new(Pattern::Binding(Identifier {
@@ -90,13 +90,13 @@ fn expression_visits_include_runtime_payloads() {
                 span: Span::dummy(),
             })),
         }),
-        expr(ExprKind::Tagged {
+        expr(ExprKind::Tagged(Box::new(TaggedData {
             tag: Identifier {
                 name: "tag".into(),
                 span: Span::dummy(),
             },
             inner: Some(Box::new(leaf("tagged"))),
-        }),
+        }))),
         expr(ExprKind::AssignmentPattern(vec![
             AssignmentPatternItem::Keyed(leaf("key"), leaf("value")),
         ])),

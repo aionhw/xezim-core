@@ -4,7 +4,7 @@
 use crate::ast::{
     Description,
     decl::*,
-    expr::{ExprKind, Expression},
+    expr::{ExprKind, Expression, SystemCallData},
     stmt::{Statement, StatementKind},
     types::{DataType, IntegerVectorType},
 };
@@ -127,7 +127,10 @@ fn converted(value: Expression, dt: &DataType) -> Expression {
     let target = Expression::new(ExprKind::TypeLiteral(Box::new(dt)), span);
     let name = "$__xz_type_cast".to_string();
     let args = vec![target, value];
-    Expression::new(ExprKind::SystemCall { name, args }, span)
+    Expression::new(
+        ExprKind::SystemCall(Box::new(SystemCallData { name, args })),
+        span,
+    )
 }
 
 fn statement(s: &mut Statement, params: &mut Params) {

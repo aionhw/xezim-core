@@ -42,7 +42,7 @@ fn name_after_double_hash_is_the_delay_count() {
              bit clk, go, x, y;\n assert property (@(posedge clk) {p});\nendmodule\n"
         );
         let ast = parse_clean(&src);
-        assert!(!ast.contains("Call {"), "{p}: {ast}");
+        assert!(!ast.contains("Call(CallData"), "{p}: {ast}");
         assert!(ast.contains("op: HashHash"), "{p}: {ast}");
     }
     // A parenthesized count still parses as an expression.
@@ -50,7 +50,7 @@ fn name_after_double_hash_is_the_delay_count() {
         "module m; bit clk, a, b; function int f(int v); return v; endfunction\n \
          assert property (@(posedge clk) a ##(f(1)) b);\nendmodule\n",
     );
-    assert!(ast.contains("Call {"), "{ast}");
+    assert!(ast.contains("Call(CallData"), "{ast}");
 }
 
 /// §26.2, §6.6: a package net keeps its net kind on the data declaration;
@@ -70,7 +70,10 @@ fn package_nets_keep_their_net_kind() {
         if let PackageItem::Data(d) = item {
             for decl in &d.declarators {
                 let fill = match decl.init.as_ref().map(|e| &e.kind) {
-                    Some(ExprKind::Number(NumberLiteral::UnbasedUnsized(c))) => Some(*c),
+                    Some(ExprKind::Number(__b)) => match &**__b {
+                        NumberLiteral::UnbasedUnsized(c) => Some(*c),
+                        _ => None,
+                    },
                     _ => None,
                 };
                 seen.push((decl.name.name.clone(), d.net_type, fill));
