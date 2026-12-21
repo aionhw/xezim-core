@@ -381,6 +381,13 @@ struct Pst {
     states: Vec<(String, Vec<String>)>,
 }
 
+#[derive(Debug, Clone)]
+struct Association {
+    supply_set: String,
+    object: String,
+    slot: String,
+}
+
 #[derive(Default, Debug)]
 struct Model {
     design_top: Option<String>,
@@ -403,6 +410,7 @@ struct Model {
     level_shifters: Vec<(String, String)>,
     port_states: Vec<(String, Vec<(String, String)>)>,
     psts: Vec<Pst>,
+    associations: Vec<Association>,
     warnings: Vec<String>,
 }
 
@@ -519,6 +527,36 @@ impl Model {
                 self.warnings.push(format!(
                     "supply set '{}' referenced by domain '{}' is not created",
                     set, domain.name
+                ));
+            }
+        }
+        for assoc in &self.associations {
+            if !set_known(&assoc.supply_set) {
+                self.warnings.push(format!(
+                    "supply set '{}' referenced by associate_supply_set is not created",
+                    assoc.supply_set
+                ));
+            }
+            let object_known = self
+                .domains
+                .iter()
+                .any(|d| same_name(&d.name, &assoc.object))
+                || self
+                    .isolations
+                    .iter()
+                    .any(|i| same_name(&i.name, &assoc.object))
+                || self
+                    .retentions
+                    .iter()
+                    .any(|r| same_name(&r.name, &assoc.object))
+                || self
+                    .level_shifters
+                    .iter()
+                    .any(|(name, _)| same_name(name, &assoc.object));
+            if !object_known {
+                self.warnings.push(format!(
+                    "associate_supply_set: unknown supply-intent object '{}' in handle '{}.{}'",
+                    assoc.object, assoc.object, assoc.slot
                 ));
             }
         }
@@ -821,6 +859,11 @@ fn parse_upf_file(
                 {
                     let ss_key = model.scoped(&name);
                     let dom_key = model.scoped(dom_name);
+                    model.associations.push(Association {
+                        supply_set: ss_key.clone(),
+                        object: dom_key.clone(),
+                        slot: slot.to_string(),
+                    });
                     if let Some(d) = model.domains.iter_mut().find(|d| d.name == dom_key) {
                         d.primary_supply_set = Some(ss_key);
                     }
@@ -3543,10 +3586,13 @@ set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
     fn pst_and_supply_set_references_are_validated() {
         let valid = "
 set_design_top top
+create_power_domain PD_OK -elements {.}
 create_supply_net VDD
 create_supply_net VSS
 add_port_state VDD -state {MainVolt 1.0}
 add_port_state VSS -state {ZeroVolt 0.0}
+create_supply_set SS_OK -function {power VDD}
+associate_supply_set SS_OK -handle {PD_OK.primary}
 create_pst ok_pst -supplies {VDD VSS}
 add_pst_state ON -pst ok_pst -state {MainVolt ZeroVolt}
 ";
@@ -3559,8 +3605,9 @@ add_pst_state ON -pst ok_pst -state {MainVolt ZeroVolt}
 
         let invalid = format!(
             "{valid}
-create_supply_set SS_OK -function {{power VDD}}
 create_power_domain PD_MISSING -elements {{.}} -supply {{primary SS_MISSING}}
+associate_supply_set SS_MISSING -handle {{PD_MISSING.primary}}
+associate_supply_set SS_OK -handle {{PD_UNKNOWN.primary}}
 create_pst bad_pst -supplies {{NO_SUPPLY VSS}}
 add_pst_state BAD -pst bad_pst -state {{MainVolt}}
 "
@@ -3586,6 +3633,18 @@ add_pst_state BAD -pst bad_pst -state {{MainVolt}}
                 "supply set 'SS_MISSING' referenced by domain 'PD_MISSING' is not created"
             ),
             "missing supply-set warning:\n{report}"
+        );
+        assert!(
+            report.contains(
+                "supply set 'SS_MISSING' referenced by associate_supply_set is not created"
+            ),
+            "associate missing supply-set warning:\n{report}"
+        );
+        assert!(
+            report.contains(
+                "associate_supply_set: unknown supply-intent object 'PD_UNKNOWN' in handle 'PD_UNKNOWN.primary'"
+            ),
+            "associate unknown-domain warning:\n{report}"
         );
     }
 
