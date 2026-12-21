@@ -702,19 +702,26 @@ pub(super) fn lower_udp_instances(
             continue;
         }
 
-        // Instance array `u[hi:lo]` — expand to one UdpInstance per element,
-        // bit-selecting the matching wire bit of every terminal.
-        let arr_range = hi.dimensions.iter().rev().find_map(|d| match d {
-            crate::ast::types::UnpackedDimension::Range { left, right, .. } => {
-                let l = const_eval_i64_with_params(left, Some(&elab.parameters))?;
-                let r = const_eval_i64_with_params(right, Some(&elab.parameters))?;
-                Some((l, r))
-            }
-            _ => None,
-        });
-
-        match arr_range {
-            None => {
+        // Instance array `u[...]` — expand to one UdpInstance per element,
+        // bit-selecting the matching wire bit of every terminal. In normal
+        // flows the module-array pass (`ai_expand_instances`) has already
+        // expanded sized `[N]`, range `[hi:lo]`, parameter and
+        // multi-dimensional UDP arrays, so `hi.dimensions` is empty here and
+        // this resolves to a single per-element instance below. This fallback
+        // only engages when a caller leaves dimensions attached — the
+        // sized / expression-dimensional array forms the audit flagged — and
+        // uses the same robust dimension enumeration as that pass
+        // (`declared_unpacked_dims`) so a single scalar range is no longer the
+        // only shape that expands.
+        if let Some(dims) = declared_unpacked_dims(&hi.dimensions, &elab.parameters) {
+            let normalized: Vec<(i64, i64)> =
+                dims.iter().map(|&(l, r)| (l.min(r), l.max(r))).collect();
+            let ok = dims.iter().try_fold(1u32, |count, &(l, r)| {
+                count.checked_mul(u32::try_from(l.abs_diff(r) + 1).ok()?)
+            }).filter(|n| *n <= 1 << 20).is_some();
+            if !ok {
+                // Oversized or non-enumerable array: fall through to a single
+                // instance, exactly like `ai_expand_instances`'s bail.
                 elab.udp_instances.push(UdpInstance {
                     strength: inst.strength,
                     udp_name: udp.name.name.clone(),
@@ -728,34 +735,57 @@ pub(super) fn lower_udp_instances(
                     delay_fall,
                     span: udp.span,
                 });
+                continue;
             }
-            Some((l, r)) => {
-                let (lo, hi_b) = if l <= r { (l, r) } else { (r, l) };
-                for idx in lo..=hi_b {
-                    let sel = |e: &Expression| {
+            for indices in shape_index_tuples(&normalized) {
+                let selects = indices
+                    .iter()
+                    .map(|&idx| make_udp_int_expr(idx))
+                    .collect::<Vec<_>>();
+                let sel = |e: &Expression| {
+                    selects.iter().fold(e.clone(), |acc, index| {
                         Expression::new(
                             ExprKind::Index {
-                                expr: Box::new(e.clone()),
-                                index: Box::new(make_udp_int_expr(idx)),
+                                expr: Box::new(acc),
+                                index: Box::new(index.clone()),
                             },
                             Span::dummy(),
                         )
-                    };
-                    elab.udp_instances.push(UdpInstance {
-                        strength: inst.strength,
-                        udp_name: udp.name.name.clone(),
-                        inst_path: format!("{}[{}]", inst_path, idx),
-                        output: sel(&terms[0]),
-                        inputs: terms[1..].iter().map(sel).collect(),
-                        is_sequential: udp.is_sequential,
-                        init: udp.init,
-                        rows: udp.rows.clone(),
-                        delay,
-                        delay_fall,
-                        span: udp.span,
-                    });
-                }
+                    })
+                };
+                let tag = indices
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join("][");
+                elab.udp_instances.push(UdpInstance {
+                    strength: inst.strength,
+                    udp_name: udp.name.name.clone(),
+                    inst_path: format!("{}[{tag}]", inst_path),
+                    output: sel(&terms[0]),
+                    inputs: terms[1..].iter().map(sel).collect(),
+                    is_sequential: udp.is_sequential,
+                    init: udp.init,
+                    rows: udp.rows.clone(),
+                    delay,
+                    delay_fall,
+                    span: udp.span,
+                });
             }
+        } else {
+            elab.udp_instances.push(UdpInstance {
+                strength: inst.strength,
+                udp_name: udp.name.name.clone(),
+                inst_path,
+                output: terms[0].clone(),
+                inputs: terms[1..].to_vec(),
+                is_sequential: udp.is_sequential,
+                init: udp.init,
+                rows: udp.rows.clone(),
+                delay,
+                delay_fall,
+                span: udp.span,
+            });
         }
     }
     Ok(())
