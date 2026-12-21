@@ -843,7 +843,7 @@ impl ElaboratedModule {
             return None;
         };
         let target = match &lhs.kind {
-            ExprKind::RangeSelect { expr, .. } => expr,
+            ExprKind::RangeSelect(sel) => &*sel.expr,
             _ => lhs,
         };
         let name = whole_net_ident_name(target)?;

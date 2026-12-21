@@ -9,7 +9,10 @@ fn text(e: &Expression) -> String {
         ExprKind::Ident(h) => h.path.iter().map(|s| s.name.name.as_str()).collect(),
         ExprKind::Paren(x) => text(x),
         ExprKind::Index { expr, index } => format!("{}[{}]", text(expr), text(index)),
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.to_string(),
+        ExprKind::Number(n) => match &**n {
+            NumberLiteral::Integer { value, .. } => value.to_string(),
+            other => panic!("unexpected {other:?}"),
+        },
         ExprKind::Conditional {
             condition,
             then_expr,
