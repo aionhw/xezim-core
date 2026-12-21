@@ -1378,7 +1378,11 @@ pub(super) fn inline_instantiation_items(
                                 &|n| elab.typedefs.get(n).copied(),
                             )
                             .unwrap_or(resolved);
-                        let (shape, dims) = type_param_shape(&dt, resolved, scoped_eval_params);
+                        let (mut shape, mut dims) =
+                            type_param_shape(&dt, resolved, scoped_eval_params);
+                        // §6.20.3: its declaration queries name this scope's
+                        // declarations; fold them before the child sees them.
+                        fold_actual_decl_queries(&mut shape, &mut dims, scoped_eval_params);
                         let width = resolve_type_width(
                             &shape,
                             Some(scoped_eval_params),

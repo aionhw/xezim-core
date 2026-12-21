@@ -679,6 +679,72 @@ pub(super) fn lsdd_expr(e: &mut Expression, env: &HashMap<String, Value>) {
     e.kind = lsdd_literal(v);
 }
 
+/// §6.20.3, §23.10: a type parameter's actual is a type of the instantiating
+/// scope, and a declaration query in its dimensions (`logic [$bits(v)-1:0]`,
+/// `$size(a)`) names that scope's variables and types. `lsdd_data_type`
+/// leaves such a query for the run time, so the child received the query
+/// itself: passing the type on (`.dtype(dtype)`) evaluated it again in the
+/// child's scope, where `v` is not declared, and the grandchild's type came
+/// out one bit wide. Fold each query endpoint here, in the scope that wrote
+/// it, so every level below reads the same constant.
+pub(super) fn fold_actual_decl_queries(
+    dt: &mut DataType,
+    unpacked: &mut [UnpackedDimension],
+    env: &HashMap<String, Value>,
+) {
+    fn endpoint(e: &mut Expression, env: &HashMap<String, Value>) {
+        if matches!(e.kind, ExprKind::Number(_)) || !lsdd_queries_a_declaration(e, env) {
+            return;
+        }
+        if let Some(v) = const_eval_i64_with_params(e, Some(env)) {
+            e.kind = lsdd_literal(v);
+        }
+    }
+    fn unpacked_dims(dims: &mut [UnpackedDimension], env: &HashMap<String, Value>) {
+        for d in dims.iter_mut() {
+            match d {
+                UnpackedDimension::Range { left, right, .. } => {
+                    endpoint(left, env);
+                    endpoint(right, env);
+                }
+                UnpackedDimension::Expression { expr, .. } => endpoint(expr, env),
+                _ => {}
+            }
+        }
+    }
+    fn data_type(dt: &mut DataType, env: &HashMap<String, Value>) {
+        if let DataType::Struct(su) = dt {
+            for m in su.members.iter_mut() {
+                data_type(&mut m.data_type, env);
+                for d in m.declarators.iter_mut() {
+                    unpacked_dims(&mut d.dimensions, env);
+                }
+            }
+        }
+        if let DataType::Enum(et) = dt
+            && let Some(bt) = et.base_type.as_mut()
+        {
+            data_type(bt, env);
+        }
+        let dims = match dt {
+            DataType::IntegerVector { dimensions, .. }
+            | DataType::Implicit { dimensions, .. }
+            | DataType::TypeReference { dimensions, .. }
+            | DataType::Struct(StructUnionType { dimensions, .. })
+            | DataType::Enum(EnumType { dimensions, .. }) => dimensions,
+            _ => return,
+        };
+        for dim in dims.iter_mut() {
+            if let PackedDimension::Range { left, right, .. } = dim {
+                endpoint(left, env);
+                endpoint(right, env);
+            }
+        }
+    }
+    data_type(dt, env);
+    unpacked_dims(unpacked, env);
+}
+
 #[cfg(test)]
 mod prepared_callable_ownership_tests {
     use super::*;
