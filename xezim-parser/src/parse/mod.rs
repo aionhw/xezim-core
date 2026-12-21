@@ -1032,7 +1032,8 @@ impl<'a> Parser<'a> {
                     }
                     if crate::strict_checks()
                         && !ports.is_empty()
-                        && let Some(msg) = Self::udp_row_shape_error(&self.tokens, slice, n_inputs)
+                        && let Some(msg) =
+                            Self::udp_row_static_errors(&self.tokens, slice, n_inputs, is_sequential)
                     {
                         let span = Span::new(
                             self.tokens.span(slice[0]).start,
@@ -1122,17 +1123,36 @@ impl<'a> Parser<'a> {
 
     /// Consume tokens up to and including the next `;` (UDP body decls).
     /// The start state an initial value `1'b0`, `1`, `1'bx` gives a UDP
-    /// output (§29.3.3): 0, 1, or x for anything else.
+    /// output (§29.3.3): 0, 1, or x for anything else. §29.3.3 allows a
+    /// constant-expression initial value; strip enclosing parentheses and
+    /// a leading complement so `(1'b0)` and `~1'b1` give the right state too.
     fn udp_init_symbol(val: &str) -> char {
-        let low = val.to_ascii_lowercase();
-        if low.contains('x') || low.contains('z') {
+        // Joining the emitted token text may carry whitespace/spaces between
+        // `(` and the literal; strip it, then peel balanced parens `( … )`.
+        let mut s: String = val.chars().filter(|c| !c.is_whitespace()).collect();
+        while s.starts_with('(') && s.ends_with(')') {
+            s = s[1..s.len() - 1].to_string();
+        }
+        let low = s.to_ascii_lowercase();
+        let negated = low.starts_with('~');
+        let body = if negated { &low[1..] } else { low.as_str() };
+        let sym = if body.contains('x') || body.contains('z') {
             'x'
-        } else if low.ends_with('1') {
+        } else if body.ends_with('1') {
             '1'
-        } else if low.ends_with('0') {
+        } else if body.ends_with('0') {
             '0'
         } else {
             'x'
+        };
+        if negated {
+            match sym {
+                '0' => '1',
+                '1' => '0',
+                _ => 'x',
+            }
+        } else {
+            sym
         }
     }
 
@@ -1151,44 +1171,154 @@ impl<'a> Parser<'a> {
     /// one `inputs : state : output`, with one symbol per input and a single
     /// state and output symbol. Symbols are counted per character (the lexer
     /// may join adjacent ones into one token) and a parenthesized edge counts
-    /// once.
-    fn udp_row_shape_error(
+    /// once. Beyond the raw shape this also applies the clause 29
+    /// parser/static-check rules: reject `z` table symbols (§29.3.5), reject
+    /// an edge symbol in a combinational input or in the sequential
+    /// current-state field (§29.3.6), reject a `-` no-change output in a
+    /// combinational UDP (§29.3.6), and reject more than one edge per row
+    /// (§29.3.4).
+    fn udp_row_static_errors(
         stream: &TokenStream<'a>,
         slice: &[Token],
         n_inputs: usize,
+        is_sequential: bool,
     ) -> Option<String> {
-        let mut fields: Vec<usize> = vec![0];
+        // Split into fields on top-level `:`. Each field collects one
+        // placeholder symbol per input symbol (a parenthesized edge `(01)` is
+        // ONE symbol — the two level chars are its transition, not two
+        // separate inputs), plus a per-field edge count and a row-wide
+        // `z`-seen flag for the §29.3.5 rejection.
+        let mut fields: Vec<Vec<char>> = Vec::new();
+        let mut cur: Vec<char> = Vec::new();
         let mut in_edge = false;
+        let mut edge_has_z = false;
+        let mut z_seen = false;
+        // Per-field edge count; entry [0] is the input field's running count
+        // (a new field is pushed on each top-level `:`), so edge-looking
+        // symbols in the very first field are counted before any colon.
+        let mut field_edges: Vec<usize> = vec![0];
         for &t in slice {
             match t.kind {
-                TokenKind::Colon if !in_edge => fields.push(0),
+                TokenKind::Colon if !in_edge => {
+                    fields.push(std::mem::take(&mut cur));
+                    field_edges.push(0);
+                }
                 TokenKind::LParen => {
                     in_edge = true;
-                    *fields.last_mut().unwrap() += 1;
+                    edge_has_z = false;
+                    // One symbol for the whole coordinated edge group.
+                    *field_edges.last_mut().unwrap() += 1;
+                    cur.push('(');
                 }
-                TokenKind::RParen => in_edge = false,
-                _ if !in_edge => *fields.last_mut().unwrap() += stream.text(t).chars().count(),
-                _ => {}
+                TokenKind::RParen => {
+                    in_edge = false;
+                    if edge_has_z {
+                        z_seen = true;
+                    }
+                }
+                TokenKind::Semicolon => {}
+                _ => {
+                    let txt = stream.text(t);
+                    for c in txt.chars().filter(|c| !c.is_whitespace()) {
+                        if c == 'z' || c == 'Z' {
+                            if in_edge {
+                                edge_has_z = true;
+                            } else {
+                                z_seen = true;
+                            }
+                        }
+                        if in_edge {
+                            // Inside `(…)` the level chars are part of the one
+                            // edge and do not add symbol width.
+                        } else {
+                            if matches!(
+                                c, 'r' | 'R' | 'f' | 'F' | 'p' | 'P' | 'n' | 'N' | '*'
+                            ) {
+                                *field_edges.last_mut().unwrap() += 1;
+                            }
+                            cur.push(c);
+                        }
+                    }
+                }
             }
         }
-        if !(2..=3).contains(&fields.len()) {
+        if !cur.is_empty() {
+            fields.push(std::mem::take(&mut cur));
+        }
+        let nf = fields.len();
+        // Field-count rule: exactly 2 (combinational) or exactly 3
+        // (sequential) `:`-separated fields, and a combinational UDP cannot use
+        // the 3-field sequential form (and vice versa).
+        let expected = if is_sequential { 3 } else { 2 };
+        if nf != expected {
             return Some(format!(
-                "a UDP table entry has two or three ':'-separated fields, found {} \
-                 (IEEE 1800-2017 §29.3.6)",
-                fields.len()
+                "a {} UDP table entry must have {expected} ':'-separated fields \
+                 (inputs{} output), found {nf} (IEEE 1800-2017 §29.3.6)",
+                if is_sequential { "sequential" } else { "combinational" },
+                if is_sequential { ": current-state :" } else { ":" },
             ));
         }
-        if fields[0] != n_inputs {
+        let inputs = &fields[0];
+        let state = if nf == 3 { Some(&fields[1]) } else { None };
+        let output = &fields[nf - 1];
+        // Input-count rule.
+        if inputs.len() != n_inputs {
             return Some(format!(
                 "UDP table entry has {} input symbol(s) but the primitive has {n_inputs} \
                  input(s) (IEEE 1800-2017 §29.3.6)",
-                fields[0]
+                inputs.len()
             ));
         }
-        if fields[1..].iter().any(|&n| n != 1) {
+        if output.len() != 1 || state.map_or(false, |s| s.len() != 1) {
             return Some(
                 "the current-state and output fields of a UDP table entry take a single \
                  symbol (IEEE 1800-2017 §29.3.6)"
+                    .to_string(),
+            );
+        }
+        // §29.3.5: no `z` symbol is legal in any UDP table entry (z is not a
+        // defined level for a table symbol; an input wire carrying z is still
+        // normalized to x at run time, which is a separate concern).
+        if z_seen {
+            return Some(
+                "the `z` symbol is not allowed in a UDP table entry; inputs must be \
+                 0/1/x (an input carrying z at run time is normalized to x) \
+                 (IEEE 1800-2017 §29.3.5)"
+                    .to_string(),
+            );
+        }
+        // §29.3.6: an edge symbol in a combinational input field is illegal;
+        // the sequential current-state field must be a level symbol.
+        if !is_sequential && field_edges[0] > 0 {
+            return Some(format!(
+                "edge symbol(s) in a combinational UDP input field are not allowed; \
+                 combinational entries use only level symbols (IEEE 1800-2017 §29.3.6) \
+                 (found {} edge(s))",
+                field_edges[0]
+            ));
+        }
+        if state.is_some() && field_edges[1] > 0 {
+            return Some(
+                "edge symbol(s) are not allowed in the current-state field of a sequential \
+                 UDP table entry (IEEE 1800-2017 §29.3.6)"
+                    .to_string(),
+            );
+        }
+        // §29.3.4: at most one edge per row (a row may rely on at most one
+        // input changing).
+        if is_sequential && field_edges[0] > 1 {
+            return Some(format!(
+                "more than one edge per UDP table row is not allowed (the row may depend on \
+                 a transition of only one input) (IEEE 1800-2017 §29.3.4) (found {} edges)",
+                field_edges[0]
+            ));
+        }
+        // §29.3.6: a `-` no-change output is only meaningful in a sequential
+        // UDP; combinational outputs must be 0/1/x.
+        if !is_sequential && output.len() == 1 && output[0] == '-' {
+            return Some(
+                "the no-change `-` output is only allowed in a sequential UDP; a \
+                 combinational output must be 0, 1, or x (IEEE 1800-2017 §29.3.6)"
                     .to_string(),
             );
         }

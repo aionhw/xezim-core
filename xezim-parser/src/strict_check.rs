@@ -14,7 +14,8 @@
 use crate::ast::Description;
 use crate::ast::decl::{
     ClassItem, ClassMethodKind, FunctionDeclaration, FunctionPort, ModuleItem, PackageItem,
-    ParamConnection, ParamValue, ParameterDeclaration, ParameterKind, TaskDeclaration,
+    ParamConnection, ParamValue, ParameterDeclaration, ParameterKind, TaskDeclaration, UdpDecl,
+    UdpOut, UdpTableRow,
 };
 use crate::ast::expr::{ExprKind, Expression};
 use crate::ast::stmt::{Statement, StatementKind};
@@ -45,6 +46,7 @@ pub fn strict_diagnostics(descriptions: &[Description]) -> Vec<Diagnostic> {
             Description::Package(p) => walk_package_items(&p.items, &mut out),
             Description::Class(c) => walk_class_items(&c.items, &mut out),
             Description::PackageItem(pi) => walk_package_item(pi, &mut out),
+            Description::Udp(u) => check_udp_conflicts(u, &mut out),
             _ => {}
         }
     }
@@ -62,6 +64,40 @@ pub fn strict_diagnostics(descriptions: &[Description]) -> Vec<Diagnostic> {
         }
     }
     out
+}
+
+/// §29.6: two UDP table rows that match the *same* input combination and the
+/// *same* current state but drive *different* output values are a conflict. We
+/// report only the unambiguous subset — rows whose input and current-state
+/// patterns are *identical* (not merely overlapping) and whose outputs are
+/// both explicit levels that differ — so there is no false positive. A
+/// `-` (NoChange) row never conflicts: it leaves the output unchanged. Only
+/// well-formed tables reach here (a `UdpDecl` is only built when every row
+/// parsed), so this walks already-validated rows.
+fn check_udp_conflicts(udp: &UdpDecl, out: &mut Vec<Diagnostic>) {
+    let rows: &[UdpTableRow] = &udp.rows;
+    for i in 0..rows.len() {
+        for j in i + 1..rows.len() {
+            let a = &rows[i];
+            let b = &rows[j];
+            if a.inputs != b.inputs || a.state != b.state {
+                continue;
+            }
+            if let (UdpOut::Level(va), UdpOut::Level(vb)) = (a.output, b.output) {
+                if va != vb {
+                    let suffix = if a.state.is_some() { " and current state" } else { "" };
+                    out.push(Diagnostic::error(
+                        format!(
+                            "in primitive '{}': table rows {} and {} match the same input{suffix} \
+                             but drive different outputs ({} vs {}) (IEEE 1800-2017 §29.6)",
+                            udp.name.name, i + 1, j + 1, va, vb,
+                        ),
+                        a.span,
+                    ));
+                }
+            }
+        }
+    }
 }
 
 /// §23.10: a defparam naming a parameter of this module (`defparam foo = 3;`)
