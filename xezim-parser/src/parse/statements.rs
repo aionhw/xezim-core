@@ -1,7 +1,7 @@
 //! Statement parsing (IEEE 1800-2017 §A.6)
 
 use super::{Parser, compact_syntax_list};
-use crate::ast::expr::{BinaryOp, ExprKind, Expression, NumberBase, NumberLiteral};
+use crate::ast::expr::{BinaryOp, CallData, ExprKind, Expression, NumberBase, NumberLiteral, SvaClockedData, SystemCallData};
 use crate::ast::stmt::*;
 use crate::ast::types::{DataType, Lifetime, SimpleType};
 use crate::lexer::token::TokenKind;
@@ -483,12 +483,15 @@ impl<'a> Parser<'a> {
                             None
                         };
                         let idx =
-                            if let ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
-                                value,
-                                ..
-                            }) = &index.kind
+                            if let ExprKind::Number(bx_number) = &index.kind
                             {
-                                Some(value.clone())
+                                if let crate::ast::expr::NumberLiteral::Integer { value, .. } =
+                                    &**bx_number
+                                {
+                                    Some(value.clone())
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             };
@@ -517,11 +520,14 @@ impl<'a> Parser<'a> {
                                 // fired, not the base name.
                                 let mut nm = seg.name.name.clone();
                                 for sel in &seg.selects {
-                                    if let ExprKind::Number(
-                                        crate::ast::expr::NumberLiteral::Integer { value, .. },
-                                    ) = &sel.kind
-                                    {
-                                        nm = format!("{}[{}]", nm, value);
+                                    if let ExprKind::Number(bx_number1) = &sel.kind {
+                                        if let crate::ast::expr::NumberLiteral::Integer {
+                                            value,
+                                            ..
+                                        } = &**bx_number1
+                                        {
+                                            nm = format!("{}[{}]", nm, value);
+                                        }
                                     }
                                 }
                                 crate::ast::Identifier {
@@ -541,10 +547,10 @@ impl<'a> Parser<'a> {
                     // nonexistent event and the real one never fired. Flatten
                     // the chain to a dotted name; the simulator resolves the
                     // receiver to a heap handle.
-                    ExprKind::MemberAccess { .. } => {
+                    ExprKind::MemberAccess(_) => {
                         fn flatten(e: &Expression, out: &mut Vec<String>) -> bool {
                             match &e.kind {
-                                ExprKind::MemberAccess { expr, member } => {
+                                ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                                     if !flatten(expr, out) {
                                         return false;
                                     }
@@ -575,11 +581,15 @@ impl<'a> Parser<'a> {
                                         {
                                             h.path[0].name.name.clone()
                                         }
-                                        ExprKind::Number(
-                                            crate::ast::expr::NumberLiteral::Integer {
-                                                value, ..
-                                            },
-                                        ) => value.clone(),
+                                        ExprKind::Number(bx_number2) => {
+                                            match &**bx_number2 {
+                                                crate::ast::expr::NumberLiteral::Integer {
+                                                    value,
+                                                    ..
+                                                } => value.clone(),
+                                                _ => return false,
+                                            }
+                                        }
                                         _ => return false,
                                     };
                                     if let Some(last) = out.last_mut() {
@@ -632,15 +642,23 @@ impl<'a> Parser<'a> {
             TokenKind::Hash => {
                 self.bump();
                 // §11.11: a delay value may be a `(min:typ:max)` triple —
-                // `#(100:200:300)`. Use the typical (middle) value.
+                // `#(100:200:300)`; `+mindelays/+typdelays/+maxdelays` picks
+                // which element is used (default `typ`).
                 let delay = if self.at(TokenKind::LParen) {
                     self.bump();
                     let first = self.parse_expression();
                     let chosen = if self.eat(TokenKind::Colon).is_some() {
                         let typ = self.parse_expression();
-                        self.expect(TokenKind::Colon);
-                        let _max = self.parse_expression();
-                        typ
+                        let mut chosen = typ;
+                        if self.eat(TokenKind::Colon).is_some() {
+                            let max = self.parse_expression();
+                            chosen = match crate::delay_select() {
+                                0 => first, // +mindelays
+                                2 => max,   // +maxdelays
+                                _ => chosen, // +typdelays / default
+                            };
+                        }
+                        chosen
                     } else {
                         first
                     };
@@ -711,8 +729,11 @@ impl<'a> Parser<'a> {
                 // (and thus waits a cycle) — a known simplification.
                 let is_lit_zero = matches!(
                     &count.kind,
-                    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer { value, .. })
-                        if value.trim_start_matches('0').is_empty()
+                    ExprKind::Number(bx_number3) if matches!(
+                        &**bx_number3,
+                        crate::ast::expr::NumberLiteral::Integer { value, .. }
+                            if value.trim_start_matches('0').is_empty()
+                    )
                 );
                 let wait_stmt = if is_lit_zero {
                     mk_wait("__xz_default_clocking0")
@@ -767,7 +788,7 @@ impl<'a> Parser<'a> {
                     let name = self.parse_identifier();
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
-                        Some(self.parse_expression())
+                        Some(self.parse_ctor_initializer(!dimensions.is_empty()))
                     } else {
                         None
                     };
@@ -810,7 +831,7 @@ impl<'a> Parser<'a> {
                     let name = self.parse_identifier();
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
-                        Some(self.parse_expression())
+                        Some(self.parse_ctor_initializer(!dimensions.is_empty()))
                     } else {
                         None
                     };
@@ -852,7 +873,7 @@ impl<'a> Parser<'a> {
                     let name = self.parse_identifier();
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
-                        Some(self.parse_expression())
+                        Some(self.parse_ctor_initializer(!dimensions.is_empty()))
                     } else {
                         None
                     };
@@ -906,7 +927,7 @@ impl<'a> Parser<'a> {
                     // initializers all parse like any variable declarator.
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
-                        Some(self.parse_expression())
+                        Some(self.parse_ctor_initializer(!dimensions.is_empty()))
                     } else {
                         None
                     };
@@ -954,7 +975,7 @@ impl<'a> Parser<'a> {
                     let name = self.parse_identifier();
                     let dimensions = self.parse_unpacked_dimensions();
                     let init = if self.eat(TokenKind::Assign).is_some() {
-                        Some(self.parse_expression())
+                        Some(self.parse_ctor_initializer(!dimensions.is_empty()))
                     } else {
                         None
                     };
@@ -1137,10 +1158,10 @@ impl<'a> Parser<'a> {
                     let mut rvalue = self.parse_expression();
                     if let Some(delay) = delay {
                         rvalue = Expression::new(
-                            ExprKind::SystemCall {
+                            ExprKind::SystemCall(Box::new(SystemCallData {
                                 name: "$__xz_intra_delay".to_string(),
                                 args: vec![delay, rvalue],
-                            },
+                            })),
                             self.span_from(start),
                         );
                     }
@@ -1162,13 +1183,13 @@ impl<'a> Parser<'a> {
                     // later stage (blocking analysis, inlining, lint) sees a
                     // call instead of a bare read that does nothing.
                     let expr = match &expr.kind {
-                        ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+                        ExprKind::Ident(_) | ExprKind::MemberAccess(_) => {
                             let span = expr.span;
                             Expression::new(
-                                ExprKind::Call {
+                                ExprKind::Call(Box::new(CallData {
                                     func: Box::new(expr),
                                     args: Vec::new(),
-                                },
+                                })),
                                 span,
                             )
                         }
@@ -1846,7 +1867,7 @@ impl<'a> Parser<'a> {
 
         // Array name: can be hierarchical, but NO indices yet.
         let array_hier = self.parse_hierarchical_identifier();
-        let array_expr = Expression::new(ExprKind::Ident(array_hier), self.span_from(start));
+        let array_expr = Expression::new(ExprKind::Ident(Box::new(array_hier)), self.span_from(start));
         // Actually, parse_expression_prefix might be too limited.
         // Let's just parse a HierarchicalIdentifier manually or via a new helper.
         // For UVM, most are simple or pkg::name.
@@ -2134,10 +2155,10 @@ impl<'a> Parser<'a> {
                 }
                 matches!(
                     e.kind,
-                    ExprKind::Call { .. }
-                        | ExprKind::SystemCall { .. }
+                    ExprKind::Call(_)
+                        | ExprKind::SystemCall(_)
                         | ExprKind::Ident(_)
-                        | ExprKind::MemberAccess { .. }
+                        | ExprKind::MemberAccess(_)
                 )
             }
             _ => false,
@@ -2253,10 +2274,10 @@ impl<'a> Parser<'a> {
         self.eat(TokenKind::Semicolon);
         let expr = if let Some(events) = clk_event {
             Expression::new(
-                ExprKind::SvaClocked {
+                ExprKind::SvaClocked(Box::new(SvaClockedData {
                     events,
                     body: Box::new(body),
-                },
+                })),
                 self.span_from(start),
             )
         } else {
@@ -2285,9 +2306,10 @@ impl<'a> Parser<'a> {
     /// explicit clock, `disable iff`, ranges, repetition, sampled-value
     /// functions, implication) returns `None` and keeps the assertion form.
     fn lower_expect(a: &AssertionStatement, span: crate::ast::Span) -> Option<Statement> {
-        let ExprKind::SvaClocked { events, body } = &a.expr.kind else {
+        let ExprKind::SvaClocked(bx_sva_clocked) = &a.expr.kind else {
             return None;
         };
+        let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body);
         let mut steps: Vec<(u64, Expression)> = Vec::new();
         let mut pending = 0u64;
         if !Self::expect_steps(body, &mut steps, &mut pending) || pending != 0 || steps.is_empty() {
@@ -2306,13 +2328,13 @@ impl<'a> Parser<'a> {
         // §16.17: with no else clause a failure calls `$error`.
         let fail = a.else_action.as_deref().cloned().unwrap_or_else(|| {
             stmt(StatementKind::Expr(Expression::new(
-                ExprKind::SystemCall {
+                ExprKind::SystemCall(Box::new(SystemCallData {
                     name: "$error".to_string(),
                     args: vec![Expression::new(
                         ExprKind::StringLiteral("expect property failed".to_string()),
                         span,
                     )],
-                },
+                })),
                 span,
             )))
         });
@@ -2326,13 +2348,13 @@ impl<'a> Parser<'a> {
             });
             if delay > 0 {
                 let count = Expression::new(
-                    ExprKind::Number(NumberLiteral::Integer {
+                    ExprKind::Number(Box::new(NumberLiteral::Integer {
                         size: None,
                         signed: false,
                         base: NumberBase::Decimal,
                         value: delay.to_string(),
                         cached_val: crate::ast::cache::LiteralCache::new(None),
-                    }),
+                    })),
                     span,
                 );
                 let cycles = stmt(StatementKind::Repeat {
@@ -2366,7 +2388,10 @@ impl<'a> Parser<'a> {
                 left,
                 right,
             } => {
-                let ExprKind::Number(NumberLiteral::Integer { value, .. }) = &left.kind else {
+                let ExprKind::Number(bx_number4) = &left.kind else {
+                    return false;
+                };
+                let crate::ast::expr::NumberLiteral::Integer { value, .. } = &**bx_number4 else {
                     return false;
                 };
                 let Ok(n) = value.replace('_', "").parse::<u64>() else {
@@ -2429,12 +2454,10 @@ impl<'a> Parser<'a> {
                     && Self::expect_bool(else_expr)
             }
             ExprKind::Index { expr, index } => Self::expect_bool(expr) && Self::expect_bool(index),
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => Self::expect_bool(expr) && Self::expect_bool(left) && Self::expect_bool(right),
-            ExprKind::MemberAccess { expr, .. } => Self::expect_bool(expr),
+            ExprKind::RangeSelect(bx_range_select) => { let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right); Self::expect_bool(expr) && Self::expect_bool(left) && Self::expect_bool(right) },
+            ExprKind::MemberAccess(bx_member_access1) => { let expr = &bx_member_access1.expr; Self::expect_bool(expr) },
             ExprKind::Concatenation(xs) => xs.iter().all(Self::expect_bool),
-            ExprKind::SystemCall { name, args } => {
+            ExprKind::SystemCall(bx_system_call) => {let (name, args) = (&bx_system_call.name, &bx_system_call.args);
                 !matches!(
                     name.as_str(),
                     "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled"
@@ -2561,13 +2584,13 @@ impl<'a> Parser<'a> {
         // Wrap in `repeat (1) ...` so a `break` inside a production aborts the
         // sequence without leaking the break_flag out to enclosing code.
         let one = Expression::new(
-            ExprKind::Number(NumberLiteral::Integer {
+            ExprKind::Number(Box::new(NumberLiteral::Integer {
                 size: None,
                 signed: true,
                 base: NumberBase::Decimal,
                 value: "1".into(),
                 cached_val: crate::ast::cache::LiteralCache::new(None),
-            }),
+            })),
             span,
         );
         Statement::new(
@@ -2854,17 +2877,17 @@ fn rs_local(data_type: DataType, name: String, dimensions: Vec<crate::ast::types
 }
 
 fn rs_integer(value: usize, span: crate::ast::Span) -> Expression {
-    Expression::new(ExprKind::Number(NumberLiteral::Integer {
+    Expression::new(ExprKind::Number(Box::new(NumberLiteral::Integer {
         size: None,
         signed: true,
         base: NumberBase::Decimal,
         value: value.to_string(),
         cached_val: crate::ast::cache::LiteralCache::new(None),
-    }), span)
+    })), span)
 }
 
 fn rs_name(name: &str, span: crate::ast::Span) -> Expression {
-    Expression::new(ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+    Expression::new(ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
         root: None,
         module_scoped: false,
         path: vec![crate::ast::expr::HierPathSegment {
@@ -2875,7 +2898,7 @@ fn rs_name(name: &str, span: crate::ast::Span) -> Expression {
         cached_signal_id: crate::ast::cache::SignalCache::new(None),
         cached_resolved_name: crate::ast::cache::NameCache::new(),
         bound: crate::ast::binding::Bound::UNSET,
-    }), span)
+    })), span)
 }
 
 fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut u32, span: crate::ast::Span, result: Option<&Expression>) -> Statement {
@@ -2887,13 +2910,13 @@ fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut u32, span: crate::ast::S
     }
     let one = |sp| {
         Expression::new(
-            ExprKind::Number(NumberLiteral::Integer {
+            ExprKind::Number(Box::new(NumberLiteral::Integer {
                 size: None,
                 signed: true,
                 base: NumberBase::Decimal,
                 value: "1".into(),
                 cached_val: crate::ast::cache::LiteralCache::new(None),
-            }),
+            })),
             sp,
         )
     };

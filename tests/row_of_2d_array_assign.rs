@@ -18,7 +18,8 @@ fn element(e: &Expression) -> Option<String> {
     match &e.kind {
         ExprKind::Ident(h) => Some(h.path.iter().map(|s| s.name.name.as_str()).collect()),
         ExprKind::Index { expr, index } => match &index.kind {
-            ExprKind::Number(NumberLiteral::Integer { value, .. }) => {
+            ExprKind::Number(__nb) if matches!(&**__nb, NumberLiteral::Integer { .. }) => {
+                let NumberLiteral::Integer { value, .. } = &**__nb else { unreachable!() };
                 Some(format!("{}[{value}]", element(expr)?))
             }
             _ => None,

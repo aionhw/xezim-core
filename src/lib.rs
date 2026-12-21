@@ -75,10 +75,10 @@ pub(crate) fn elab_phase(label: &str, since: &mut std::time::Instant) {
 mod ast_intern;
 pub mod alloc_trace;
 pub mod oom_trace;
+pub mod packed_value;
 pub mod bits2;
 pub mod decl_types;
 pub mod elaborate;
-pub mod packed_value;
 mod body_type_params;
 mod duplicate_definitions;
 mod param_override_lists;
@@ -437,7 +437,8 @@ pub use value::Value;
 ///         v0x9b: nested interfaces inside modules (§23.4, §25.3), resistive bidirectional
 ///         switches (§28.8), exported/`extern forkjoin` interface tasks (§25.7, §25.7.4),
 ///         and UPF array power-down updates.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9b";
+///         v0x9c: boxed expression payloads and corrected constant evaluation.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9c";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -4009,12 +4010,12 @@ fn parse_and_elaborate(
                 use ast::expr::ExprKind;
                 let mut bound = true;
                 elaborate::for_each_sub_expr(expr, &mut |node| match &node.kind {
-                    ExprKind::Ident(h) => {
+                    ExprKind::Ident(bx_ident) => { let h = &**bx_ident;
                         bound &= h.root.is_none()
                             && matches!(h.path.as_slice(), [seg]
                                 if seg.selects.is_empty() && table.contains_key(&seg.name.name));
                     }
-                    ExprKind::MemberAccess { .. } => bound = false,
+                    ExprKind::MemberAccess(_bx_member_access) => { bound = false },
                     _ => {}
                 });
                 if bound {
@@ -4035,13 +4036,13 @@ fn parse_and_elaborate(
                         // UNSIZED literal — a sized one would trip the
                         // §6.19 enum-member width check against narrow
                         // base types.
-                        ast::expr::ExprKind::Number(ast::expr::NumberLiteral::Integer {
+                        ast::expr::ExprKind::Number(Box::new(ast::expr::NumberLiteral::Integer {
                             size: None,
                             signed: true,
                             base: ast::expr::NumberBase::Decimal,
                             value: v.to_string(),
                             cached_val: crate::ast::cache::LiteralCache::new(None),
-                        }),
+                        })),
                         e.span,
                     );
                     return;
@@ -4087,13 +4088,13 @@ fn parse_and_elaborate(
                         bound: crate::ast::binding::Bound::UNSET,
                     };
                     *x = ast::expr::Expression::new(
-                        ast::expr::ExprKind::MemberAccess {
+                        ast::expr::ExprKind::MemberAccess(Box::new(ast::expr::MemberAccessData {
                             expr: Box::new(ast::expr::Expression::new(
-                                ast::expr::ExprKind::Ident(pkg),
+                                ast::expr::ExprKind::Ident(Box::new(pkg)),
                                 span,
                             )),
                             member,
-                        },
+                        })),
                         span,
                     );
                 });
@@ -4128,15 +4129,13 @@ fn parse_and_elaborate(
                                 if let Some(n) = v.to_u64() {
                                     *d = ast::types::UnpackedDimension::Expression {
                                         expr: Box::new(ast::expr::Expression::new(
-                                            ast::expr::ExprKind::Number(
-                                                ast::expr::NumberLiteral::Integer {
+                                            ast::expr::ExprKind::Number(Box::new(ast::expr::NumberLiteral::Integer {
                                                     size: None,
                                                     signed: true,
                                                     base: ast::expr::NumberBase::Decimal,
                                                     value: n.to_string(),
                                                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                                                },
-                                            ),
+                                                })),
                                             *span,
                                         )),
                                         span: *span,

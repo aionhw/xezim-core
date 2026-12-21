@@ -55,9 +55,9 @@ fn assert_base_span(source: &str, expression: &Expression, target: &str) {
     loop {
         assert_eq!(node.span.start as usize, start, "{target}: {node:?}");
         node = match &node.kind {
-            ExprKind::MemberAccess { expr, .. }
-            | ExprKind::Index { expr, .. }
-            | ExprKind::RangeSelect { expr, .. } => expr,
+            ExprKind::MemberAccess(__m) => &__m.expr,
+            ExprKind::Index { expr, .. } => expr,
+            ExprKind::RangeSelect(__r) => &__r.expr,
             _ => break,
         };
     }

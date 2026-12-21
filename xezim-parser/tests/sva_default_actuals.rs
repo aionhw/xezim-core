@@ -42,9 +42,9 @@ fn is_name(e: &Option<Expression>, name: &str) -> bool {
 }
 
 fn is_self_determined(e: &Option<Expression>) -> bool {
-    matches!(e.as_ref().map(|e| &e.kind), Some(ExprKind::SystemCall { name, args })
-        if name == "$__xz_size_cast"
-            && matches!(&args[0].kind, ExprKind::SystemCall { name, .. } if name == "$bits"))
+    matches!(e.as_ref().map(|e| &e.kind), Some(ExprKind::SystemCall(__d1))
+        if __d1.name.as_str() == "$__xz_size_cast"
+            && matches!(&__d1.args[0].kind, ExprKind::SystemCall(__d2) if __d2.name.as_str() == "$bits"))
 }
 
 #[test]

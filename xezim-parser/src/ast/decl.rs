@@ -215,14 +215,14 @@ impl LetDeclaration {
     /// part in the context-determined width of the expression around the
     /// instance (a let instance is a primary). `span` is the instance's.
     pub fn expand(&self, args: &[Expression], span: Span) -> Result<Expression, String> {
-        use super::expr::ExprKind;
+        use super::expr::{ExprKind, SystemCallData};
         let formals = self.formals();
         let lname = &self.name.name;
         let mut bound: Vec<Option<Expression>> = vec![None; formals.len()];
         let mut pos = 0usize;
         for a in args {
             match &a.kind {
-                ExprKind::NamedArg { name, expr } => {
+                ExprKind::NamedArg(bx_named_arg) => {let (name, expr) = (&bx_named_arg.name, &bx_named_arg.expr);
                     let Some(i) = formals.iter().position(|f| f.0.name == name.name) else {
                         return Err(format!(
                             "let '{}' has no formal argument '{}'",
@@ -260,13 +260,13 @@ impl LetDeclaration {
             let mut actual = Expression::new(ExprKind::Paren(Box::new(actual)), aspan);
             if let Some(dt) = ty {
                 actual = Expression::new(
-                    ExprKind::SystemCall {
+                    ExprKind::SystemCall(Box::new(SystemCallData {
                         name: "$__xz_type_cast".to_string(),
                         args: vec![
                             Expression::new(ExprKind::TypeLiteral(Box::new((*dt).clone())), aspan),
                             actual,
                         ],
-                    },
+                    })),
                     aspan,
                 );
             }
@@ -284,7 +284,7 @@ impl LetDeclaration {
 /// A formal used with selects or member names (`a[3]`, `a.f`) keeps them,
 /// applied to the actual.
 fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Expression>) {
-    use super::expr::{AssignmentPatternItem, ExprKind};
+    use super::expr::{AssignmentPatternItem, ExprKind, MemberAccessData, RangeSelectData};
     let span = e.span;
     match &mut e.kind {
         ExprKind::Ident(h) => {
@@ -304,10 +304,10 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
                     let mut cur = match out {
                         None => map[&seg.name.name].clone(),
                         Some(base) => Expression::new(
-                            ExprKind::MemberAccess {
+                            ExprKind::MemberAccess(Box::new(MemberAccessData {
                                 expr: Box::new(base),
                                 member: seg.name,
-                            },
+                            })),
                             span,
                         ),
                     };
@@ -315,12 +315,12 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
                         let_subst(&mut sel, map);
                         cur = match sel.kind {
                             ExprKind::Range(l, r) => Expression::new(
-                                ExprKind::RangeSelect {
+                                ExprKind::RangeSelect(Box::new(RangeSelectData {
                                     expr: Box::new(cur),
                                     kind: super::expr::RangeKind::Constant,
                                     left: l,
                                     right: r,
-                                },
+                                })),
                                 span,
                             ),
                             _ => Expression::new(
@@ -360,7 +360,7 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
             let_subst(else_expr, map);
         }
         ExprKind::Concatenation(parts) => parts.iter_mut().for_each(|p| let_subst(p, map)),
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&mut bx_replication.count, &mut bx_replication.exprs);
             let_subst(count, map);
             exprs.iter_mut().for_each(|p| let_subst(p, map));
         }
@@ -378,33 +378,31 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
                 }
             }
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(bx_call) => {let (func, args) = (&mut bx_call.func, &mut bx_call.args);
             // A plain callee name is a subroutine, not a formal.
             if !matches!(&func.kind, ExprKind::Ident(h) if h.path.len() == 1) {
                 let_subst(func, map);
             }
             args.iter_mut().for_each(|a| let_subst(a, map));
         }
-        ExprKind::SystemCall { args, .. } => args.iter_mut().for_each(|a| let_subst(a, map)),
-        ExprKind::NamedArg { expr, .. } => {
+        ExprKind::SystemCall(bx_system_call) => { let args = &mut bx_system_call.args; args.iter_mut().for_each(|a| let_subst(a, map)) },
+        ExprKind::NamedArg(bx_named_arg1) => {let expr = &mut bx_named_arg1.expr;
             if let Some(x) = expr {
                 let_subst(x, map);
             }
         }
-        ExprKind::Inside { expr, ranges } => {
+        ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&mut bx_inside.expr, &mut bx_inside.ranges);
             let_subst(expr, map);
             ranges.iter_mut().for_each(|r| let_subst(r, map));
         }
         ExprKind::Matches { expr, .. } => let_subst(expr, map),
-        ExprKind::MemberAccess { expr, .. } => let_subst(expr, map),
-        ExprKind::Specialization { base, .. } => let_subst(base, map),
+        ExprKind::MemberAccess(bx_member_access) => { let expr = &mut bx_member_access.expr; let_subst(expr, map) },
+        ExprKind::Specialization(bx_specialization) => { let base = &mut bx_specialization.base; let_subst(base, map) },
         ExprKind::Index { expr, index } => {
             let_subst(expr, map);
             let_subst(index, map);
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&mut bx_range_select.expr, &mut bx_range_select.left, &mut bx_range_select.right);
             let_subst(expr, map);
             let_subst(left, map);
             let_subst(right, map);
@@ -418,25 +416,23 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
             let_subst(expr, map);
             let_subst(filter, map);
         }
-        ExprKind::RandomizeWith { call, .. } => let_subst(call, map),
+        ExprKind::RandomizeWith(bx_randomize_with) => { let call = &mut bx_randomize_with.call; let_subst(call, map) },
         ExprKind::AssignExpr { lvalue, rvalue } => {
             let_subst(lvalue, map);
             let_subst(rvalue, map);
         }
-        ExprKind::StreamOp {
-            slice_size, exprs, ..
-        } => {
+        ExprKind::StreamOp(bx_stream_op) => {let (slice_size, exprs) = (&mut bx_stream_op.slice_size, &mut bx_stream_op.exprs);
             if let Some(s) = slice_size {
                 let_subst(s, map);
             }
             exprs.iter_mut().for_each(|x| let_subst(x, map));
         }
-        ExprKind::Tagged { inner, .. } => {
+        ExprKind::Tagged(bx_tagged) => {let inner = &mut bx_tagged.inner;
             if let Some(x) = inner {
                 let_subst(x, map);
             }
         }
-        ExprKind::SvaClocked { events, body } => {
+        ExprKind::SvaClocked(bx_sva_clocked) => {let (events, body) = (&mut bx_sva_clocked.events, &mut bx_sva_clocked.body);
             for event in events {
                 let_subst(&mut event.expr, map);
                 if let Some(guard) = &mut event.iff {
@@ -1481,7 +1477,7 @@ impl PortConnection {
     /// Materialize a `NamedIdent`'s bare actual identifier as an `Expression`.
     pub fn ident_expr(actual: &Identifier, bound: super::binding::Bound) -> Expression {
         Expression::new(
-            super::expr::ExprKind::Ident(super::expr::HierarchicalIdentifier {
+            super::expr::ExprKind::Ident(Box::new(super::expr::HierarchicalIdentifier {
                 root: None,
                 module_scoped: false,
                 path: vec![super::expr::HierPathSegment {
@@ -1492,7 +1488,7 @@ impl PortConnection {
                 cached_signal_id: Default::default(),
                 cached_resolved_name: Default::default(),
                 bound,
-            }),
+            })),
             actual.span,
         )
     }

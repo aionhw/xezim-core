@@ -64,8 +64,11 @@ fn matching_cases_keep_tag_bindings_and_guard_operands() {
         panic!("guard binding reference expected");
     };
     assert_eq!(name.path[0].name.name, "n");
-    let ExprKind::Number(NumberLiteral::Integer { value, .. }) = &right.kind else {
-        panic!("guard bound expected");
+    let ExprKind::Number(__b) = &right.kind else {
+        panic!("guard bound expected")
+    };
+    let NumberLiteral::Integer { value, .. } = &**__b else {
+        panic!("guard bound expected")
     };
     assert_eq!(value, "100");
     assert!(items[1].guard.is_none());

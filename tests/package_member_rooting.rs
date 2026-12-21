@@ -37,8 +37,8 @@ fn names(e: &Expression) -> Vec<(bool, String)> {
             }
             out
         }
-        ExprKind::MemberAccess { expr, member } => match names(expr).as_slice() {
-            [(rooted, base)] => vec![(*rooted, format!("{base}.{}", member.name))],
+        ExprKind::MemberAccess(ma) => match names(&ma.expr).as_slice() {
+            [(rooted, base)] => vec![(*rooted, format!("{base}.{}", ma.member.name))],
             other => other.to_vec(),
         },
         ExprKind::Index { expr, index } => [names(expr), names(index)].concat(),

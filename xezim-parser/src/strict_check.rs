@@ -158,7 +158,7 @@ fn check_local_defparams(items: &[ModuleItem], own: &ModuleParams, out: &mut Vec
                         ));
                     }
                 }
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                     let scope = match &expr.kind {
                         ExprKind::Index { expr, .. } => bare(expr),
                         _ => bare(expr),
@@ -296,8 +296,8 @@ fn check_param_overrides(
     for it in items {
         if let ModuleItem::Defparam(list) = it {
             for (target, _) in list {
-                if let ExprKind::MemberAccess { expr, member } = &target.kind
-                    && let ExprKind::Ident(h) = &expr.kind
+                if let ExprKind::MemberAccess(__d) = &target.kind
+                    && let ExprKind::Ident(h) = &__d.expr.kind
                     && h.root.is_none()
                     && h.path.len() == 1
                     && h.path[0].selects.is_empty()
@@ -305,7 +305,7 @@ fn check_param_overrides(
                     defparams
                         .entry(h.path[0].name.name.as_str())
                         .or_default()
-                        .push((member.name.as_str(), target));
+                        .push((__d.member.name.as_str(), target));
                 }
             }
         }

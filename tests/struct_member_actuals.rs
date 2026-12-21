@@ -83,19 +83,19 @@ endmodule
         .collect();
     assert_eq!(connections.len(), 1);
     let lhs0 = connections[0].lhs_expr();
-    let ExprKind::MemberAccess { expr, member } = &lhs0.kind else {
+    let ExprKind::MemberAccess(ma) = &lhs0.kind else {
         panic!("runtime member select was lost: {:?}", lhs0);
     };
-    assert_eq!(member.name, "in");
-    let ExprKind::Index { expr: base, index } = &expr.kind else {
-        panic!("runtime array select was lost: {expr:?}");
+    assert_eq!(ma.member.name, "in");
+    let ExprKind::Index { expr: base, index } = &ma.expr.kind else {
+        panic!("runtime array select was lost: {:?}", ma.expr);
     };
     assert_eq!(name(base).as_deref(), Some("arr"));
-    let ExprKind::Call { func, args } = &index.kind else {
+    let ExprKind::Call(cd) = &index.kind else {
         panic!("selector call was lost: {index:?}");
     };
-    assert_eq!(name(func).as_deref(), Some("next_index"));
-    assert!(args.is_empty());
+    assert_eq!(name(&cd.func).as_deref(), Some("next_index"));
+    assert!(cd.args.is_empty());
     assert!(
         !model
             .continuous_assigns
