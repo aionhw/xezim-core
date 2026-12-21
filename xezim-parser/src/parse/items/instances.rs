@@ -29,10 +29,10 @@ impl<'a> Parser<'a> {
                 let v = self.param_value_to_type_arg(pv)?;
                 let span = v.span;
                 Some(crate::ast::expr::Expression::new(
-                    crate::ast::expr::ExprKind::NamedArg {
+                    crate::ast::expr::ExprKind::NamedArg(Box::new(NamedArgData {
                         name: name.clone(),
                         expr: Some(Box::new(v)),
-                    },
+                    })),
                     span,
                 ))
             }
@@ -147,7 +147,7 @@ impl<'a> Parser<'a> {
             cached_resolved_name: crate::ast::cache::NameCache::new(),
             bound: crate::ast::binding::Bound::UNSET,
         };
-        Some(Expression::new(ExprKind::Ident(hier), span))
+        Some(Expression::new(ExprKind::Ident(Box::new(hier)), span))
     }
 
     /// The optional `#(...)` parameter value assignment of an instantiation
@@ -600,10 +600,10 @@ impl<'a> Parser<'a> {
         self.bump();
         let e = self.parse_expression();
         Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: name.to_string(),
                 args: vec![e],
-            },
+            })),
             self.span_from(start),
         )
     }

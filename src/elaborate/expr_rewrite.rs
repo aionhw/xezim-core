@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 /// Internal key prefix for split parameter member paths. A dotted escaped
 /// identifier is a single name and retains its ordinary key in the map.
@@ -16,11 +17,6 @@ fn param_member_replacement<'a>(
         key.push_str(part.as_ref());
     }
     port_map.get(&key)
-}
-
-/// Key of the table `inout_concat_bits` builds for the port `name`.
-pub(super) fn port_bits_key(name: &str) -> String {
-    format!("{PARAM_MEMBER_KEY_PREFIX}bits{PARAM_MEMBER_KEY_PREFIX}{name}")
 }
 
 /// §23.3.3.3, §11.5.1: the single-bit nets behind an INOUT port connected to a
@@ -92,12 +88,12 @@ pub(super) fn inout_concat_bits(
                 const_eval_i64_with_params(index, Some(&elab.parameters))?;
                 out.push(e.clone());
             }
-            ExprKind::RangeSelect {
-                expr: base,
-                kind: RangeKind::Constant,
-                left,
-                right,
-            } => {
+            ExprKind::RangeSelect(bx_range_select) => {
+                let (base, kind, left, right) =
+                    (&bx_range_select.expr, &bx_range_select.kind, &bx_range_select.left, &bx_range_select.right);
+                if *kind != RangeKind::Constant {
+                    return None;
+                }
                 bounds(&whole_net_ident_name(base)?, elab)?;
                 let l = const_eval_i64_with_params(left, Some(&elab.parameters))?;
                 let r = const_eval_i64_with_params(right, Some(&elab.parameters))?;
@@ -122,14 +118,19 @@ pub(super) fn inout_concat_bits(
     }
     let span = actual.span;
     Some(Expression::new(
-        ExprKind::RangeSelect {
+        ExprKind::RangeSelect(Box::new(RangeSelectData {
             expr: Box::new(Expression::new(ExprKind::Concatenation(bits), span)),
             kind: RangeKind::Constant,
             left: Box::new(make_i64_literal(l, span)),
             right: Box::new(make_i64_literal(r, span)),
-        },
+        })),
         span,
     ))
+}
+
+/// Key of the `inout_concat_bits` table entry for the port `name`.
+pub(super) fn port_bits_key(name: &str) -> String {
+    format!("{PARAM_MEMBER_KEY_PREFIX}bits{PARAM_MEMBER_KEY_PREFIX}{name}")
 }
 
 /// Key of the value of the instance's parameter `name` (`u1.P`), recorded
@@ -185,15 +186,11 @@ fn select_inout_concat_bits(
     {
         return None;
     }
-    let ExprKind::RangeSelect {
-        expr,
-        left: pl,
-        right: pr,
-        ..
-    } = &port_map.get(&port_bits_key(name))?.kind
+    let ExprKind::RangeSelect(bx_range_select1) = &port_map.get(&port_bits_key(name))?.kind
     else {
         return None;
     };
+    let (expr, pl, pr) = (&bx_range_select1.expr, &bx_range_select1.left, &bx_range_select1.right);
     let ExprKind::Concatenation(bits) = &expr.kind else {
         return None;
     };
@@ -214,20 +211,29 @@ fn select_inout_concat_bits(
     })
 }
 
-pub(super) fn rewrite_expr_impl(
-    expr: &Expression,
+/// Rewrite `expr` for an instance/generate/port substitution. Ordinararily
+/// returns `Cow::Owned` with the rebuilt expression; when the whole subtree is
+/// provably unchanged by this substitution it returns `Cow::Borrowed(expr)` so
+/// callers reuse the original instead of deep-cloning it (item 4.2: unchanged
+/// AST subtrees are not cloned across every instance/generate/port
+/// substitution). `Cow::Borrowed(expr)` is ONLY ever returned when the result
+/// would equal `&*expr` exactly (same shape, spans, selects and members), which
+/// the structural arms establish by returning `Cow::Borrowed` for every child.
+pub(super) fn rewrite_expr_impl<'a>(
+    expr: &'a Expression,
     prefix: &str,
     port_map: &HashMap<String, Expression>,
     local_names: &std::collections::HashSet<String>,
     interface_map: &HashMap<String, String>,
-) -> Expression {
+) -> Cow<'a, Expression> {
     let new_kind = match &expr.kind {
-        ExprKind::Ident(hier) => {
+        ExprKind::Ident(bx_ident) => {
+            let hier = &**bx_ident;
             if hier.root.is_some() {
-                return expr.clone();
+                return Cow::Borrowed(expr);
             }
             if hier.path.is_empty() {
-                return expr.clone();
+                return Cow::Borrowed(expr);
             }
             // §3.12.1: `$unit::x` carries the qualifier as the reserved name
             // `$unit::x`, which only EXISTS in a scope that shadows `x` with a
@@ -241,32 +247,35 @@ pub(super) fn rewrite_expr_impl(
             if let Some(bare) = crate::sv_parser::strip_unit_scope_name(&hier.path[0].name.name) {
                 // §3.12.1: the unit's one storage, held by the hierarchy root.
                 if let Some(e) = unit_storage::qualified(hier, bare, prefix, expr.span, &|s| {
-                    rewrite_expr_impl(s, prefix, port_map, local_names, interface_map)
+                    rewrite_expr_impl(s, prefix, port_map, local_names, interface_map).into_owned()
                 }) {
-                    return e;
+                    return Cow::Owned(e);
                 }
                 if gen_rename_declares(bare) {
                     let mut rooted = hier.clone();
                     rooted.root = Some(crate::ast::expr::HierRoot::Root);
-                    return Expression::new(ExprKind::Ident(rooted), expr.span);
+                    return Cow::Owned(Expression::new(
+                        ExprKind::Ident(Box::new(rooted)),
+                        expr.span,
+                    ));
                 }
                 if !local_names.contains(hier.path[0].name.name.as_str()) {
                     let mut new_hier = hier.clone();
                     new_hier.path[0].name.name = bare.to_string();
                     new_hier.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                     new_hier.cached_resolved_name = crate::ast::cache::NameCache::new();
-                    let bare_expr = Expression::new(ExprKind::Ident(new_hier), expr.span);
-                    return rewrite_expr_impl(
-                        &bare_expr,
-                        prefix,
-                        port_map,
-                        local_names,
-                        interface_map,
+                    let bare_expr = Expression::new(ExprKind::Ident(Box::new(new_hier)), expr.span);
+                    return Cow::Owned(
+                        rewrite_expr_impl(&bare_expr, prefix, port_map, local_names, interface_map)
+                            .into_owned(),
                     );
                 }
             }
             let name = &hier.path[0].name.name;
-            if let Some(if_prefix) = interface_map.get(name).filter(|_| hier.bound != Bound::NO_TARGET) {
+            if let Some(if_prefix) = interface_map
+                .get(name)
+                .filter(|_| hier.bound != Bound::NO_TARGET)
+            {
                 if let Some(view) = interface_arrays::view(interface_map, name) {
                     let mut selected = hier.clone();
                     for segment in &mut selected.path {
@@ -277,10 +286,11 @@ pub(super) fn rewrite_expr_impl(
                                 port_map,
                                 local_names,
                                 interface_map,
-                            );
+                            )
+                            .into_owned();
                         }
                     }
-                    return view.rewrite_hier(&selected, expr.span);
+                    return Cow::Owned(view.rewrite_hier(&selected, expr.span));
                 }
                 // §25.5.4: a modport EXPRESSION member (`.b(word[7:0])`)
                 // stands for an expression over the interface instance's
@@ -295,24 +305,30 @@ pub(super) fn rewrite_expr_impl(
                             e = Expression::new(
                                 ExprKind::Index {
                                     expr: Box::new(e),
-                                    index: Box::new(rewrite_expr_impl(
-                                        sel,
-                                        prefix,
-                                        port_map,
-                                        local_names,
-                                        interface_map,
-                                    )),
+                                    index: Box::new(
+                                        rewrite_expr_impl(
+                                            sel,
+                                            prefix,
+                                            port_map,
+                                            local_names,
+                                            interface_map,
+                                        )
+                                        .into_owned(),
+                                    ),
                                 },
                                 expr.span,
                             );
                         }
                         MODPORT_SUBST_FLAG.with(|f| f.set(true));
-                        return e;
+                        return Cow::Owned(e);
                     }
                 }
                 let mut new_hier = hier.clone();
                 new_hier.path[0].name.name = if_prefix.clone();
-                return Expression::new(ExprKind::Ident(new_hier), expr.span);
+                return Cow::Owned(Expression::new(
+                    ExprKind::Ident(Box::new(new_hier)),
+                    expr.span,
+                ));
             }
             // §6.20.2: `Cfg.VLEN` names a MEMBER of a packed-struct
             // parameter, mapped under its dotted spelling. Substitute the
@@ -327,7 +343,7 @@ pub(super) fn rewrite_expr_impl(
                     hier.path.iter().map(|s| s.name.name.as_str()),
                 )
             {
-                return mapped.clone();
+                return Cow::Owned(mapped.clone());
             }
             // §23.9, §27.6: a name bound to a declaration of the generate
             // block being renamed takes the declaration's key. A whole name
@@ -344,237 +360,256 @@ pub(super) fn rewrite_expr_impl(
                 h.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 h.cached_resolved_name = crate::ast::cache::NameCache::new();
                 if h.path.len() > 1 || !h.path[0].selects.is_empty() {
-                    return Expression::new(ExprKind::Ident(h), expr.span);
+                    return Cow::Owned(Expression::new(ExprKind::Ident(Box::new(h)), expr.span));
                 }
                 h.span = Span::dummy();
-                return Expression::new(ExprKind::Ident(h), Span::dummy());
+                return Cow::Owned(Expression::new(ExprKind::Ident(Box::new(h)), Span::dummy()));
             }
             if let Some(mapped) = port_map.get(name).filter(|_| !genvar_hidden(hier.bound)) {
                 // §11.13: a free identifier of a design-element `let` body
                 // binds in its declaring scope — the caller's shadow-renamed
                 // local of the same bare name must NOT substitute it.
                 if !hier.module_scoped {
-                // §25.5.4: `p.b` through a modport-typed port whose actual is
-                // an interface instance — a modport EXPRESSION member
-                // substitutes its registered expression (see
-                // `register_modport_expressions`).
-                if hier.path.len() == 2 && hier.path[0].selects.is_empty() {
-                    if let Some(inst) = whole_net_ident_name(mapped) {
-                        let key = format!("{}.{}", inst, hier.path[1].name.name);
-                        let hit = MODPORT_EXPR_TLS.with(|m| m.borrow().get(&key).cloned());
-                        if let Some(mut e) = hit {
-                            for sel in &hier.path[1].selects {
-                                e = Expression::new(
-                                    ExprKind::Index {
-                                        expr: Box::new(e),
-                                        index: Box::new(rewrite_expr_impl(
+                    // §25.5.4: `p.b` through a modport-typed port whose actual is
+                    // an interface instance — a modport EXPRESSION member
+                    // substitutes its registered expression (see
+                    // `register_modport_expressions`).
+                    if hier.path.len() == 2 && hier.path[0].selects.is_empty() {
+                        if let Some(inst) = whole_net_ident_name(mapped) {
+                            let key = format!("{}.{}", inst, hier.path[1].name.name);
+                            let hit = MODPORT_EXPR_TLS.with(|m| m.borrow().get(&key).cloned());
+                            if let Some(mut e) = hit {
+                                for sel in &hier.path[1].selects {
+                                    e = Expression::new(
+                                        ExprKind::Index {
+                                            expr: Box::new(e),
+                                            index: Box::new(
+                                                rewrite_expr_impl(
+                                                    sel,
+                                                    prefix,
+                                                    port_map,
+                                                    local_names,
+                                                    interface_map,
+                                                )
+                                                .into_owned(),
+                                            ),
+                                        },
+                                        expr.span,
+                                    );
+                                }
+                                MODPORT_SUBST_FLAG.with(|f| f.set(true));
+                                return Cow::Owned(e);
+                            }
+                        }
+                    }
+                    // Preserve any trailing path segments and first-segment selects:
+                    // `a.b.c` parsed as one ident with path=[a,b,c] where `a` is the
+                    // port-mapped name must become `<mapped>.b.c`, not just
+                    // `<mapped>`. Dropping the tail silently mis-resolved black-parrot
+                    // coherence-NoC multi-segment port references (the 6th write /
+                    // header-length field).
+                    let has_tail = hier.path.len() > 1 || !hier.path[0].selects.is_empty();
+                    // §23.3.3 (issue #128): the substituted actual's bare name may
+                    // ALSO be declared by this child (`.v_node(out_val)` into a
+                    // module whose own output port is `out_val`). Pasted un-rooted
+                    // into the child's body, the name re-resolves child-first
+                    // under the child's scope hint, so the block reads its own
+                    // output and the parent feedback path is silently severed.
+                    // Root exactly the colliding whole-net substitutions — the
+                    // rewritten actual is already the absolute parent name — and
+                    // leave every other actual on the plain machinery
+                    // (`whole_net_ident_name` is root-tolerant, so port_aliases
+                    // and interface path collapsing still see these).
+                    // Gate on the mapped LEAF differing from the key's leaf: a
+                    // generate-scope RENAME map (`vec` → `gen_arbiter.vec`, and
+                    // from a nested scope `g.u` → `g.inner.u`) flows through this
+                    // same function, its values are not yet instance-prefixed,
+                    // and rooting them freezes the un-prefixed name (every genfor
+                    // CA write vanished). A rename keeps the leaf; a genuine
+                    // port-actual collision (`v_node` → `out_val`) changes it.
+                    // A dotted key is a nested rename only when the mapped name
+                    // also keeps its first segment; an escaped port name such as
+                    // `\foo.bar ` bound to the parent's `bar` keeps only the leaf.
+                    let collides = whole_net_ident_name(mapped).is_some_and(|an| {
+                        let leaf = an.rsplit('.').next().unwrap_or(an.as_str());
+                        let key_leaf = match name.split_once('.') {
+                            Some((head, _)) if an.split('.').next() == Some(head) => {
+                                name.rsplit('.').next().unwrap_or(name.as_str())
+                            }
+                            _ => name.as_str(),
+                        };
+                        leaf != key_leaf
+                            && (local_names.contains(leaf) || port_map.contains_key(leaf))
+                            && !an
+                                .split_once('.')
+                                .is_some_and(|(head, _)| design_package(head))
+                    });
+                    if !has_tail {
+                        let mut m = mapped.clone();
+                        if collides {
+                            mark_actual_rooted(&mut m, &|_| false);
+                        }
+                        return Cow::Owned(m);
+                    }
+                    // Graft only when the mapped target's last segment carries NO
+                    // selects of its own: stacking the port reference's select
+                    // after a part-select connection (`.p(arr[15:0])` used as
+                    // `p[11]`) makes `arr[15:0][11]` read as bit-11-of-a-16-bit-
+                    // slice instead of ELEMENT 11 (§11.5.1 keeps element labels).
+                    // Selected connections fall through to the Index-node path
+                    // below, which the evaluator normalizes correctly.
+                    if let ExprKind::Ident(bx_ident1) = mapped.kind.clone() {
+                        let mut mhier = *bx_ident1;
+                        // Colliding actual under a member/select tail: root the
+                        // grafted head too — the appended segments name FIELDS of
+                        // the actual's net, so the whole path stays absolute.
+                        if collides && mhier.root.is_none() {
+                            mhier.root = Some(crate::ast::expr::HierRoot::Root);
+                        }
+                        // Graft seg0's selects onto the mapped target's last
+                        // segment, then append the trailing segments verbatim
+                        // (each keeps its own selects).
+                        if !hier.path[0].selects.is_empty() {
+                            if let Some(last) = mhier.path.last_mut() {
+                                // §11.5.1: a constant part-select keeps the
+                                // original labels, so indexing THROUGH a ranged
+                                // connection selects the same element of the
+                                // underlying signal: `p[11]` over `.p(arr[15:0])`
+                                // is `arr[11]`. Stacking the selects instead
+                                // (`arr[15:0][11]`) read bit 11 of a 16-bit
+                                // slice — a one-hot arbiter granted element 0
+                                // forever. Drop the redundant range before
+                                // grafting an index select.
+                                if last.selects.len() == 1
+                                    && matches!(last.selects[0].kind, ExprKind::Range(..))
+                                    && !hier.path[0]
+                                        .selects
+                                        .iter()
+                                        .any(|s| matches!(s.kind, ExprKind::Range(..)))
+                                {
+                                    last.selects.clear();
+                                } else if last.selects.len() == 1
+                                    && hier.path[0].selects.len() == 1
+                                    && same_const_range(&last.selects[0], &hier.path[0].selects[0])
+                                {
+                                    // §11.5.1: an IDENTICAL constant part-select
+                                    // over a part-select connection selects the
+                                    // very same bits, so it is a no-op. Stacking
+                                    // it built `net[7:0][7:0]`, which resolves to
+                                    // nothing — with a part-select actual at TWO
+                                    // nested levels a `.*`-bound interface output
+                                    // stopped aliasing the port net and every
+                                    // reader below read z instead of the driven
+                                    // value. One level was fine (a single select);
+                                    // it took two to stack. Drop the redundant
+                                    // repeat and keep a single select.
+                                    last.selects.clear();
+                                }
+                                last.selects.extend(hier.path[0].selects.iter().cloned());
+                            }
+                        }
+                        for seg in &hier.path[1..] {
+                            mhier.path.push(seg.clone());
+                        }
+                        // The grafted path is this reference, not the mapped
+                        // target: give it the reference's span. With the
+                        // target's, every `p.<member>` of a renamed local shared
+                        // one span, and a cache keyed by it answered `p.b.size()`
+                        // with `p.a`'s queue (§6.21).
+                        mhier.span = hier.span;
+                        return Cow::Owned(Expression::new(
+                            ExprKind::Ident(Box::new(mhier)),
+                            expr.span,
+                        ));
+                    }
+                    // Non-ident mapped target (e.g. an Index/part-select/concat
+                    // connection): rebuild the reference over the mapped
+                    // expression. Every segment's SELECTS must be preserved as
+                    // Index nodes — dropping them turned `p[11]` through a
+                    // `.p(arr[15:0])` connection into plain `arr[15:0]`, which
+                    // reads ELEMENT 0 instead of element 11 (a one-hot arbiter
+                    // granted bank 0 forever).
+                    // §23.3.3.3: a single-bit select of an INOUT port whose
+                    // actual is a concatenation must name the net behind that
+                    // bit, not a select of the concatenation (which is not an
+                    // lvalue).
+                    if let [sel] = hier.path[0].selects.as_slice()
+                        && hier.path.len() == 1
+                    {
+                        let sel = rewrite_expr_impl(sel, prefix, port_map, local_names, interface_map);
+                        let (l, r) = match &sel.kind {
+                            ExprKind::Range(l, r) => (&**l, &**r),
+                            _ => (&*sel, &*sel),
+                        };
+                        if let Some(e) = select_inout_concat_bits(hier, l, r, port_map, expr.span) {
+                            return Cow::Owned(e);
+                        }
+                    }
+                    let mut acc = mapped.clone();
+                    for sel in &hier.path[0].selects {
+                        acc = Expression::new(
+                            ExprKind::Index {
+                                expr: Box::new(acc),
+                                index: Box::new(
+                                    rewrite_expr_impl(
+                                        sel,
+                                        prefix,
+                                        port_map,
+                                        local_names,
+                                        interface_map,
+                                    )
+                                    .into_owned(),
+                                ),
+                            },
+                            expr.span,
+                        );
+                    }
+                    for seg in &hier.path[1..] {
+                        acc = Expression::new(
+                            ExprKind::MemberAccess(Box::new(MemberAccessData {
+                                expr: Box::new(acc),
+                                member: seg.name.clone(),
+                            })),
+                            expr.span,
+                        );
+                        for sel in &seg.selects {
+                            acc = Expression::new(
+                                ExprKind::Index {
+                                    expr: Box::new(acc),
+                                    index: Box::new(
+                                        rewrite_expr_impl(
                                             sel,
                                             prefix,
                                             port_map,
                                             local_names,
                                             interface_map,
-                                        )),
-                                    },
-                                    expr.span,
-                                );
-                            }
-                            MODPORT_SUBST_FLAG.with(|f| f.set(true));
-                            return e;
+                                        )
+                                        .into_owned(),
+                                    ),
+                                },
+                                expr.span,
+                            );
                         }
                     }
-                }
-                // Preserve any trailing path segments and first-segment selects:
-                // `a.b.c` parsed as one ident with path=[a,b,c] where `a` is the
-                // port-mapped name must become `<mapped>.b.c`, not just
-                // `<mapped>`. Dropping the tail silently mis-resolved black-parrot
-                // coherence-NoC multi-segment port references (the 6th write /
-                // header-length field).
-                let has_tail = hier.path.len() > 1 || !hier.path[0].selects.is_empty();
-                // §23.3.3 (issue #128): the substituted actual's bare name may
-                // ALSO be declared by this child (`.v_node(out_val)` into a
-                // module whose own output port is `out_val`). Pasted un-rooted
-                // into the child's body, the name re-resolves child-first
-                // under the child's scope hint, so the block reads its own
-                // output and the parent feedback path is silently severed.
-                // Root exactly the colliding whole-net substitutions — the
-                // rewritten actual is already the absolute parent name — and
-                // leave every other actual on the plain machinery
-                // (`whole_net_ident_name` is root-tolerant, so port_aliases
-                // and interface path collapsing still see these).
-                // Gate on the mapped LEAF differing from the key's leaf: a
-                // generate-scope RENAME map (`vec` → `gen_arbiter.vec`, and
-                // from a nested scope `g.u` → `g.inner.u`) flows through this
-                // same function, its values are not yet instance-prefixed,
-                // and rooting them freezes the un-prefixed name (every genfor
-                // CA write vanished). A rename keeps the leaf; a genuine
-                // port-actual collision (`v_node` → `out_val`) changes it.
-                // A dotted key is a nested rename only when the mapped name
-                // also keeps its first segment; an escaped port name such as
-                // `\foo.bar ` bound to the parent's `bar` keeps only the leaf.
-                let collides = whole_net_ident_name(mapped).is_some_and(|an| {
-                    let leaf = an.rsplit('.').next().unwrap_or(an.as_str());
-                    let key_leaf = match name.split_once('.') {
-                        Some((head, _)) if an.split('.').next() == Some(head) => {
-                            name.rsplit('.').next().unwrap_or(name.as_str())
-                        }
-                        _ => name.as_str(),
-                    };
-                    leaf != key_leaf
-                        && (local_names.contains(leaf) || port_map.contains_key(leaf))
-                        && !an.split_once('.').is_some_and(|(head, _)| design_package(head))
-                });
-                if !has_tail {
-                    let mut m = mapped.clone();
-                    if collides {
-                        mark_actual_rooted(&mut m, &|_| false);
-                    }
-                    return m;
-                }
-                // Graft only when the mapped target's last segment carries NO
-                // selects of its own: stacking the port reference's select
-                // after a part-select connection (`.p(arr[15:0])` used as
-                // `p[11]`) makes `arr[15:0][11]` read as bit-11-of-a-16-bit-
-                // slice instead of ELEMENT 11 (§11.5.1 keeps element labels).
-                // Selected connections fall through to the Index-node path
-                // below, which the evaluator normalizes correctly.
-                if let ExprKind::Ident(mut mhier) = mapped.kind.clone() {
-                    // Colliding actual under a member/select tail: root the
-                    // grafted head too — the appended segments name FIELDS of
-                    // the actual's net, so the whole path stays absolute.
-                    if collides && mhier.root.is_none() {
-                        mhier.root = Some(crate::ast::expr::HierRoot::Root);
-                    }
-                    // Graft seg0's selects onto the mapped target's last
-                    // segment, then append the trailing segments verbatim
-                    // (each keeps its own selects).
-                    if !hier.path[0].selects.is_empty() {
-                        if let Some(last) = mhier.path.last_mut() {
-                            // §11.5.1: a constant part-select keeps the
-                            // original labels, so indexing THROUGH a ranged
-                            // connection selects the same element of the
-                            // underlying signal: `p[11]` over `.p(arr[15:0])`
-                            // is `arr[11]`. Stacking the selects instead
-                            // (`arr[15:0][11]`) read bit 11 of a 16-bit
-                            // slice — a one-hot arbiter granted element 0
-                            // forever. Drop the redundant range before
-                            // grafting an index select.
-                            if last.selects.len() == 1
-                                && matches!(last.selects[0].kind, ExprKind::Range(..))
-                                && !hier.path[0]
-                                    .selects
-                                    .iter()
-                                    .any(|s| matches!(s.kind, ExprKind::Range(..)))
-                            {
-                                last.selects.clear();
-                            } else if last.selects.len() == 1
-                                && hier.path[0].selects.len() == 1
-                                && same_const_range(&last.selects[0], &hier.path[0].selects[0])
-                            {
-                                // §11.5.1: an IDENTICAL constant part-select
-                                // over a part-select connection selects the
-                                // very same bits, so it is a no-op. Stacking
-                                // it built `net[7:0][7:0]`, which resolves to
-                                // nothing — with a part-select actual at TWO
-                                // nested levels a `.*`-bound interface output
-                                // stopped aliasing the port net and every
-                                // reader below read z instead of the driven
-                                // value. One level was fine (a single select);
-                                // it took two to stack. Drop the redundant
-                                // repeat and keep a single select.
-                                last.selects.clear();
-                            }
-                            last.selects.extend(hier.path[0].selects.iter().cloned());
-                        }
-                    }
-                    for seg in &hier.path[1..] {
-                        mhier.path.push(seg.clone());
-                    }
-                    // The grafted path is this reference, not the mapped
-                    // target: give it the reference's span. With the
-                    // target's, every `p.<member>` of a renamed local shared
-                    // one span, and a cache keyed by it answered `p.b.size()`
-                    // with `p.a`'s queue (§6.21).
-                    mhier.span = hier.span;
-                    return Expression::new(ExprKind::Ident(mhier), expr.span);
-                }
-                // Non-ident mapped target (e.g. an Index/part-select/concat
-                // connection): rebuild the reference over the mapped
-                // expression. Every segment's SELECTS must be preserved as
-                // Index nodes — dropping them turned `p[11]` through a
-                // `.p(arr[15:0])` connection into plain `arr[15:0]`, which
-                // reads ELEMENT 0 instead of element 11 (a one-hot arbiter
-                // granted bank 0 forever).
-                if let [sel] = hier.path[0].selects.as_slice()
-                    && hier.path.len() == 1
-                {
-                    let sel = rewrite_expr_impl(sel, prefix, port_map, local_names, interface_map);
-                    let (l, r) = match &sel.kind {
-                        ExprKind::Range(l, r) => (&**l, &**r),
-                        _ => (&sel, &sel),
-                    };
-                    if let Some(e) = select_inout_concat_bits(hier, l, r, port_map, expr.span) {
-                        return e;
-                    }
-                }
-                let mut acc = mapped.clone();
-                for sel in &hier.path[0].selects {
-                    acc = Expression::new(
-                        ExprKind::Index {
-                            expr: Box::new(acc),
-                            index: Box::new(rewrite_expr_impl(
-                                sel,
-                                prefix,
-                                port_map,
-                                local_names,
-                                interface_map,
-                            )),
-                        },
-                        expr.span,
-                    );
-                }
-                for seg in &hier.path[1..] {
-                    acc = Expression::new(
-                        ExprKind::MemberAccess {
-                            expr: Box::new(acc),
-                            member: seg.name.clone(),
-                        },
-                        expr.span,
-                    );
-                    for sel in &seg.selects {
-                        acc = Expression::new(
-                            ExprKind::Index {
-                                expr: Box::new(acc),
-                                index: Box::new(rewrite_expr_impl(
-                                    sel,
-                                    prefix,
-                                    port_map,
-                                    local_names,
-                                    interface_map,
-                                )),
-                            },
-                            expr.span,
-                        );
-                    }
-                }
-                return acc;
+                    return Cow::Owned(acc);
                 }
             }
             if local_names.contains(name) {
                 let mut new_hier = hier.clone();
                 new_hier.path[0].name.name = cat2(&prefix, &name);
-                ExprKind::Ident(new_hier)
+                ExprKind::Ident(Box::new(new_hier))
             } else if let Some(e) = unit_storage::bare(hier, prefix, expr.span, &|s| {
-                rewrite_expr_impl(s, prefix, port_map, local_names, interface_map)
+                rewrite_expr_impl(s, prefix, port_map, local_names, interface_map).into_owned()
             }) {
                 // §3.12.1: a compilation-unit variable or net is declared
                 // once, in the hierarchy root.
-                return e;
+                return Cow::Owned(e);
             } else if let Some(key) = upward_subroutine_key(hier, prefix) {
                 let mut new_hier = hier.clone();
                 new_hier.path[0].name.name = key;
                 new_hier.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 new_hier.cached_resolved_name = crate::ast::cache::NameCache::new();
-                ExprKind::Ident(new_hier)
+                ExprKind::Ident(Box::new(new_hier))
             } else if let Some(upward) = upward_scope_rewrite(hier, prefix) {
                 // §23.8: a name headed by an enclosing scope (the bind
                 // target's module name, a sibling instance, ...) resolves
@@ -584,126 +619,120 @@ pub(super) fn rewrite_expr_impl(
                 expr.kind.clone()
             }
         }
-        ExprKind::Unary { op, operand } => ExprKind::Unary {
-            op: *op,
-            operand: Box::new(rewrite_expr_impl(
-                operand,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-        },
-        ExprKind::Binary { op, left, right } => ExprKind::Binary {
-            op: *op,
-            left: Box::new(rewrite_expr_impl(
-                left,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-            right: Box::new(rewrite_expr_impl(
-                right,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-        },
+        ExprKind::Unary { op, operand } => {
+            match rewrite_expr_impl(operand, prefix, port_map, local_names, interface_map) {
+                Cow::Borrowed(_) => return Cow::Borrowed(expr),
+                Cow::Owned(o) => ExprKind::Unary {
+                    op: *op,
+                    operand: Box::new(o),
+                },
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let l = rewrite_expr_impl(left, prefix, port_map, local_names, interface_map);
+            let r = rewrite_expr_impl(right, prefix, port_map, local_names, interface_map);
+            if matches!(&l, Cow::Borrowed(_)) && matches!(&r, Cow::Borrowed(_)) {
+                return Cow::Borrowed(expr);
+            }
+            ExprKind::Binary {
+                op: *op,
+                left: Box::new(l.into_owned()),
+                right: Box::new(r.into_owned()),
+            }
+        }
         ExprKind::Conditional {
             condition,
             then_expr,
             else_expr,
-        } => ExprKind::Conditional {
-            condition: Box::new(rewrite_expr_impl(
-                condition,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-            then_expr: Box::new(rewrite_expr_impl(
-                then_expr,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-            else_expr: Box::new(rewrite_expr_impl(
-                else_expr,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-        },
-        ExprKind::Concatenation(parts) => ExprKind::Concatenation(
-            parts
+        } => {
+            let c = rewrite_expr_impl(condition, prefix, port_map, local_names, interface_map);
+            let t = rewrite_expr_impl(then_expr, prefix, port_map, local_names, interface_map);
+            let e = rewrite_expr_impl(else_expr, prefix, port_map, local_names, interface_map);
+            if matches!(&c, Cow::Borrowed(_))
+                && matches!(&t, Cow::Borrowed(_))
+                && matches!(&e, Cow::Borrowed(_))
+            {
+                return Cow::Borrowed(expr);
+            }
+            ExprKind::Conditional {
+                condition: Box::new(c.into_owned()),
+                then_expr: Box::new(t.into_owned()),
+                else_expr: Box::new(e.into_owned()),
+            }
+        }
+        ExprKind::Concatenation(parts) => {
+            let parts: Vec<Cow<'_, Expression>> = parts
                 .iter()
                 .map(|p| rewrite_expr_impl(p, prefix, port_map, local_names, interface_map))
-                .collect(),
-        ),
+                .collect();
+            if parts.iter().all(|c| matches!(c, Cow::Borrowed(_))) {
+                return Cow::Borrowed(expr);
+            }
+            ExprKind::Concatenation(parts.into_iter().map(|c| c.into_owned()).collect())
+        }
         // §11.4.13: the tested operand and the set members are references
         // like any other — `bus.addr inside {[LO:HI]}` over an interface
         // port kept the port name and read x, so the test was always false.
-        ExprKind::Inside { expr: e, ranges } => ExprKind::Inside {
-            expr: Box::new(rewrite_expr_impl(
-                e,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-            ranges: ranges
+        ExprKind::Inside(bx_inside) => {
+            let (e, ranges) = (&bx_inside.expr, &bx_inside.ranges);
+            let in_expr = rewrite_expr_impl(e, prefix, port_map, local_names, interface_map);
+            let ranges: Vec<Cow<'_, Expression>> = ranges
                 .iter()
                 .map(|r| rewrite_expr_impl(r, prefix, port_map, local_names, interface_map))
-                .collect(),
-        },
-        ExprKind::Range(lo, hi) => ExprKind::Range(
-            Box::new(rewrite_expr_impl(
-                lo,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-            Box::new(rewrite_expr_impl(
-                hi,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-        ),
-        ExprKind::Replication { count, exprs } => ExprKind::Replication {
-            count: Box::new(rewrite_expr_impl(
-                count,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-            exprs: exprs
+                .collect();
+            if matches!(in_expr, Cow::Borrowed(_))
+                && ranges.iter().all(|c| matches!(c, Cow::Borrowed(_)))
+            {
+                return Cow::Borrowed(expr);
+            }
+            ExprKind::Inside(Box::new(InsideData {
+                expr: Box::new(in_expr.into_owned()),
+                ranges: ranges.into_iter().map(|c| c.into_owned()).collect(),
+            }))
+        }
+        ExprKind::Range(lo, hi) => {
+            let l = rewrite_expr_impl(lo, prefix, port_map, local_names, interface_map);
+            let h = rewrite_expr_impl(hi, prefix, port_map, local_names, interface_map);
+            if matches!(&l, Cow::Borrowed(_)) && matches!(&h, Cow::Borrowed(_)) {
+                return Cow::Borrowed(expr);
+            }
+            ExprKind::Range(Box::new(l.into_owned()), Box::new(h.into_owned()))
+        }
+        ExprKind::Replication(bx_replication) => {
+            let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
+            let count_c = rewrite_expr_impl(count, prefix, port_map, local_names, interface_map);
+            let exprs: Vec<Cow<'_, Expression>> = exprs
                 .iter()
                 .map(|e| rewrite_expr_impl(e, prefix, port_map, local_names, interface_map))
-                .collect(),
-        },
+                .collect();
+            if matches!(count_c, Cow::Borrowed(_))
+                && exprs.iter().all(|c| matches!(c, Cow::Borrowed(_)))
+            {
+                return Cow::Borrowed(expr);
+            }
+            ExprKind::Replication(Box::new(ReplicationData {
+                count: Box::new(count_c.into_owned()),
+                exprs: exprs.into_iter().map(|c| c.into_owned()).collect(),
+            }))
+        }
         ExprKind::Index { expr: base, index } => {
             if let Some(view) = interface_arrays::bare_view(interface_map, base) {
                 let index = rewrite_expr_impl(index, prefix, port_map, local_names, interface_map);
-                return view.element(index, expr.span);
+                return Cow::Owned(view.element(index.into_owned(), expr.span));
             }
             MODPORT_SUBST_FLAG.with(|f| f.set(false));
             let nb = rewrite_expr_impl(base, prefix, port_map, local_names, interface_map);
             let from_modport = MODPORT_SUBST_FLAG.with(|f| f.replace(false));
             let ni = rewrite_expr_impl(index, prefix, port_map, local_names, interface_map);
+            // §23.3.3.3: a bit-select of an INOUT port whose actual is a
+            // concatenation must name the net behind that bit, not a select of
+            // the concatenation (which is not an lvalue).
             if let ExprKind::Ident(h) = &base.kind
                 && h.path.len() == 1
                 && h.path[0].selects.is_empty()
-                && let Some(e) = select_inout_concat_bits(h, &ni, &ni, port_map, expr.span)
+                && let Some(e) = select_inout_concat_bits(h, &*ni, &*ni, port_map, expr.span)
             {
-                return e;
+                return Cow::Owned(e);
             }
             // §11.5.1: a bit-select of a CONSTANT part-select (`word[7:0][k]`,
             // which is what a modport-expression member `.b(word[7:0])`
@@ -711,69 +740,75 @@ pub(super) fn rewrite_expr_impl(
             // base — fold it so the select stays a plain, assignable
             // bit-select instead of an index over a part-select value.
             if from_modport
-                && let ExprKind::RangeSelect {
-                    expr: inner,
-                    kind: RangeKind::Constant,
-                    left,
-                    right,
-                } = &nb.kind
+                && let ExprKind::RangeSelect(rs) = &nb.kind
+                && matches!(
+                    &**rs,
+                    RangeSelectData {
+                        kind: RangeKind::Constant,
+                        ..
+                    }
+                )
             {
                 let lit = |e: &Expression| match &e.kind {
-                    ExprKind::Number(NumberLiteral::Integer { value, .. }) => {
+                    ExprKind::Number(bx_number)
+                        if matches!(&**bx_number, NumberLiteral::Integer { .. }) =>
+                    {
+                        let NumberLiteral::Integer { value, .. } = &**bx_number else {
+                            unreachable!()
+                        };
                         value.parse::<i64>().ok()
                     }
                     _ => None,
                 };
-                if let (Some(l), Some(r)) = (lit(left), lit(right)) {
+                if let (Some(l), Some(r)) = (lit(&rs.left), lit(&rs.right)) {
                     let lo = l.min(r);
-                    let idx = match lit(&ni) {
+                    let idx = match lit(ni.as_ref()) {
                         Some(k) => make_i64_literal(lo + k, ni.span),
                         None => Expression::new(
                             ExprKind::Binary {
                                 op: BinaryOp::Add,
                                 left: Box::new(make_i64_literal(lo, ni.span)),
-                                right: Box::new(ni.clone()),
+                                right: Box::new(ni.clone().into_owned()),
                             },
                             ni.span,
                         ),
                     };
-                    return Expression::new(
+                    return Cow::Owned(Expression::new(
                         ExprKind::Index {
-                            expr: inner.clone(),
+                            expr: Box::new(rs.expr.as_ref().clone()),
                             index: Box::new(idx),
                         },
                         expr.span,
-                    );
+                    ));
                 }
             }
             ExprKind::Index {
-                expr: Box::new(nb),
-                index: Box::new(ni),
+                expr: Box::new(nb.into_owned()),
+                index: Box::new(ni.into_owned()),
             }
         }
-        ExprKind::RangeSelect {
-            expr: base,
-            kind,
-            left,
-            right,
-        } => {
+        ExprKind::RangeSelect(bx_range_select2) => {
+            let (base, kind, left, right) = (&bx_range_select2.expr, &bx_range_select2.kind, &bx_range_select2.left, &bx_range_select2.right);
             if *kind == RangeKind::Constant
                 && let Some(view) = interface_arrays::bare_view(interface_map, base)
             {
                 let left = rewrite_expr_impl(left, prefix, port_map, local_names, interface_map);
                 let right = rewrite_expr_impl(right, prefix, port_map, local_names, interface_map);
-                return view.range(left, right, expr.span);
+                return Cow::Owned(view.range(left.into_owned(), right.into_owned(), expr.span));
             }
             let nb = rewrite_expr_impl(base, prefix, port_map, local_names, interface_map);
             let nl = rewrite_expr_impl(left, prefix, port_map, local_names, interface_map);
             let nr = rewrite_expr_impl(right, prefix, port_map, local_names, interface_map);
+            // §23.3.3.3: a constant select of an INOUT port whose actual is a
+            // concatenation must name the nets behind those bits, not a select
+            // of the concatenation (which is not an lvalue).
             if *kind == RangeKind::Constant
                 && let ExprKind::Ident(h) = &base.kind
                 && h.path.len() == 1
                 && h.path[0].selects.is_empty()
-                && let Some(e) = select_inout_concat_bits(h, &nl, &nr, port_map, expr.span)
+                && let Some(e) = select_inout_concat_bits(h, &*nl, &*nr, port_map, expr.span)
             {
-                return e;
+                return Cow::Owned(e);
             }
             // §11.5.1: substituting a part-select actual THROUGH another
             // part-select connection stacks the two selects. When the inner
@@ -784,53 +819,60 @@ pub(super) fn rewrite_expr_impl(
             // below read z instead of the driven value. ONE level was fine —
             // it takes two to stack. Differently-bounded ranges are left
             // alone; they genuinely re-select.
-            if let ExprKind::RangeSelect {
-                kind: ik,
-                left: il,
-                right: ir,
-                ..
-            } = &nb.kind
-            {
-                if ik == kind && same_const_expr(il, &nl) && same_const_expr(ir, &nr) {
+            if let ExprKind::RangeSelect(bx_range_select3) = &nb.kind {
+                let (ik, il, ir) = (&bx_range_select3.kind, &bx_range_select3.left, &bx_range_select3.right);
+                if ik == kind
+                    && same_const_expr(il, nl.as_ref())
+                    && same_const_expr(ir, nr.as_ref())
+                {
                     return nb;
                 }
             }
-            ExprKind::RangeSelect {
-                expr: Box::new(nb),
+            ExprKind::RangeSelect(Box::new(RangeSelectData {
+                expr: Box::new(nb.into_owned()),
                 kind: *kind,
-                left: Box::new(nl),
-                right: Box::new(nr),
-            }
+                left: Box::new(nl.into_owned()),
+                right: Box::new(nr.into_owned()),
+            }))
         }
-        ExprKind::Specialization {
-            base,
-            type_args_text,
-        } => ExprKind::Specialization {
-            base: Box::new(module_class_scope::specialized_receiver(
-                base,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-            type_args_text: module_class_scope::spec_args_text(type_args_text, prefix, local_names),
-        },
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::Specialization(bx_specialization) => {
+            let (base, type_args_text) = (&bx_specialization.base, &bx_specialization.type_args_text);
+            ExprKind::Specialization(Box::new(SpecializationData {
+                base: Box::new(module_class_scope::specialized_receiver(
+                    base,
+                    prefix,
+                    port_map,
+                    local_names,
+                    interface_map,
+                )),
+                type_args_text: module_class_scope::spec_args_text(
+                    type_args_text,
+                    prefix,
+                    local_names,
+                ),
+            }))
+        }
+        ExprKind::MemberAccess(bx_member_access) => {
+            let (base, member) = (&bx_member_access.expr, &bx_member_access.member);
             // §6.20.2: `Cfg.VLEN` as member access on a packed-struct
             // parameter — the member is mapped under its dotted spelling
             // (see the Ident arm); take it whole.
             if prefix.is_empty()
                 && !port_map.is_empty()
-                && let ExprKind::Ident(h) = &base.kind
-                && h.root.is_none()
-                && h.path.iter().all(|s| s.selects.is_empty())
+                && let ExprKind::Ident(bx_ident2) = &base.kind
+                && (&**bx_ident2).root.is_none()
+                && (&**bx_ident2).path.iter().all(|s| s.selects.is_empty())
                 && let Some(mapped) = param_member_replacement(
                     port_map,
-                    h.path.iter().map(|s| s.name.name.as_str())
+                    (&**bx_ident2)
+                        .path
+                        .iter()
+                        .map(|s| s.name.name.as_str())
                         .chain(std::iter::once(member.name.as_str())),
                 )
             {
-                return mapped.clone();
+                let _h = &**bx_ident2;
+                return Cow::Owned(mapped.clone());
             }
             let rewritten_base =
                 rewrite_expr_impl(base, prefix, port_map, local_names, interface_map);
@@ -846,78 +888,92 @@ pub(super) fn rewrite_expr_impl(
                     })
                 });
             if keep {
-                return Expression::new(
-                    ExprKind::MemberAccess {
-                        expr: Box::new(rewritten_base),
+                return Cow::Owned(Expression::new(
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
+                        expr: Box::new(rewritten_base.into_owned()),
                         member: member.clone(),
-                    },
+                    })),
                     expr.span,
-                );
+                ));
             }
-            if let ExprKind::Ident(mut hier) = rewritten_base.kind {
-                // §25.5.4: `p.b` where `p` rewrote to an interface instance
-                // and `b` is a modport EXPRESSION member — substitute the
-                // registered expression (see `register_modport_expressions`).
-                if hier.path.len() == 1 && hier.path[0].selects.is_empty() {
-                    let key = format!("{}.{}", hier.path[0].name.name, member.name);
-                    let hit = MODPORT_EXPR_TLS.with(|m| m.borrow().get(&key).cloned());
-                    if let Some(e) = hit {
-                        MODPORT_SUBST_FLAG.with(|f| f.set(true));
-                        return e;
+            match &rewritten_base.kind {
+                // §25.5.4 / §23.8: fold `base.member` into the dotted
+                // identifier path, doing the modport-member substitution or
+                // upward-scope rewrite the head needs.
+                ExprKind::Ident(b2) => {
+                    let mut hier = (**b2).clone();
+                    // §25.5.4: `p.b` where `p` rewrote to an interface
+                    // instance and `b` is a modport EXPRESSION member —
+                    // substitute the registered expression.
+                    if hier.path.len() == 1 && hier.path[0].selects.is_empty() {
+                        let key = format!("{}.{}", hier.path[0].name.name, member.name);
+                        let hit = MODPORT_EXPR_TLS.with(|m| m.borrow().get(&key).cloned());
+                        if let Some(e) = hit {
+                            MODPORT_SUBST_FLAG.with(|f| f.set(true));
+                            return Cow::Owned(e);
+                        }
+                    }
+                    hier.path.push(HierPathSegment {
+                        name: member.clone(),
+                        selects: Vec::new(),
+                    });
+                    // §23.8: `node1.req1` parses as a member access on the
+                    // bare `node1`; folded into one path, its head may name
+                    // an enclosing scope (see `upward_scope_rewrite`). A
+                    // head the body declares was prefixed above and is
+                    // skipped there.
+                    match upward_scope_rewrite(&hier, prefix) {
+                        Some(upward) => upward,
+                        None => ExprKind::Ident(Box::new(hier)),
                     }
                 }
-                hier.path.push(HierPathSegment {
-                    name: member.clone(),
-                    selects: Vec::new(),
-                });
-                // §23.8: `node1.req1` parses as a member access on the bare
-                // `node1`; folded into one path, its head may name an
-                // enclosing scope (see `upward_scope_rewrite`). A head the
-                // body declares was prefixed above and is skipped there.
-                match upward_scope_rewrite(&hier, prefix) {
-                    Some(upward) => upward,
-                    None => ExprKind::Ident(hier),
-                }
-            } else {
-                ExprKind::MemberAccess {
-                    expr: Box::new(rewritten_base),
+                _ => ExprKind::MemberAccess(Box::new(MemberAccessData {
+                    expr: Box::new(rewritten_base.into_owned()),
                     member: member.clone(),
-                }
+                })),
             }
         }
-        ExprKind::Paren(inner) => ExprKind::Paren(Box::new(rewrite_expr_impl(
-            inner,
-            prefix,
-            port_map,
-            local_names,
-            interface_map,
-        ))),
-        ExprKind::Call { func, args } => ExprKind::Call {
-            func: Box::new(rewrite_expr_impl(
-                func,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-            args: args
+        ExprKind::Paren(inner) => {
+            match rewrite_expr_impl(inner, prefix, port_map, local_names, interface_map) {
+                Cow::Borrowed(_) => return Cow::Borrowed(expr),
+                Cow::Owned(o) => ExprKind::Paren(Box::new(o)),
+            }
+        }
+        ExprKind::Call(bx_call) => {
+            let (func, args) = (&bx_call.func, &bx_call.args);
+            let func_c = rewrite_expr_impl(func, prefix, port_map, local_names, interface_map);
+            let args: Vec<Cow<'_, Expression>> = args
                 .iter()
                 .map(|a| rewrite_expr_impl(a, prefix, port_map, local_names, interface_map))
-                .collect(),
-        },
-        ExprKind::SystemCall { name, args } => {
+                .collect();
+            if matches!(func_c, Cow::Borrowed(_))
+                && args.iter().all(|c| matches!(c, Cow::Borrowed(_)))
+            {
+                return Cow::Borrowed(expr);
+            }
+            ExprKind::Call(Box::new(CallData {
+                func: Box::new(func_c.into_owned()),
+                args: args.into_iter().map(|c| c.into_owned()).collect(),
+            }))
+        }
+        ExprKind::SystemCall(bx_system_call) => {
+            let (name, args) = (&bx_system_call.name, &bx_system_call.args);
             // `$bits(T)` / `$left(T)` / … on a bound type parameter fold here,
             // before the ident could be prefixed into a nonexistent signal.
             if let Some(v) = query_of_bound_type_param(name, args) {
-                return make_i64_literal(v, expr.span);
+                return Cow::Owned(make_i64_literal(v, expr.span));
             }
-            ExprKind::SystemCall {
+            let args: Vec<Cow<'_, Expression>> = args
+                .iter()
+                .map(|a| rewrite_expr_impl(a, prefix, port_map, local_names, interface_map))
+                .collect();
+            if args.iter().all(|c| matches!(c, Cow::Borrowed(_))) {
+                return Cow::Borrowed(expr);
+            }
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|a| rewrite_expr_impl(a, prefix, port_map, local_names, interface_map))
-                    .collect(),
-            }
+                args: args.into_iter().map(|c| c.into_owned()).collect(),
+            }))
         }
         // LRM §16.5 SVA property body — substitute formal-arg
         // references in both the clock signal and the body. Without
@@ -926,7 +982,8 @@ pub(super) fn rewrite_expr_impl(
         // would keep references to formal `in_a`/`in_b` after the
         // port-substitution pass, causing the sva site to read
         // non-existent signals.
-        ExprKind::SvaClocked { events, body } => {
+        ExprKind::SvaClocked(bx_sva_clocked) => {
+            let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body);
             let events = events
                 .iter()
                 .map(|event| {
@@ -941,7 +998,8 @@ pub(super) fn rewrite_expr_impl(
                     // §17.2: a checker event formal carries its actual edge as
                     // a marker call; retain that edge on every event-list term.
                     if edge.is_none() {
-                        if let ExprKind::SystemCall { name, args } = &expr.kind {
+                        if let ExprKind::SystemCall(bx_system_call1) = &expr.kind {
+                            let (name, args) = (&bx_system_call1.name, &bx_system_call1.args);
                             if args.len() == 1 {
                                 let actual = match name.as_str() {
                                     "$__posedge" => Some(Edge::Posedge),
@@ -951,31 +1009,29 @@ pub(super) fn rewrite_expr_impl(
                                 };
                                 if actual.is_some() {
                                     edge = actual;
-                                    expr = args[0].clone();
+                                    expr = Cow::Owned(args[0].clone());
                                 }
                             }
                         }
                     }
                     EventExpr {
-                        expr,
+                        expr: expr.into_owned(),
                         edge,
                         iff: event.iff.as_ref().map(|g| {
                             rewrite_expr_impl(g, prefix, port_map, local_names, interface_map)
+                                .into_owned()
                         }),
                         span: event.span,
                     }
                 })
                 .collect();
-            ExprKind::SvaClocked {
+            ExprKind::SvaClocked(Box::new(SvaClockedData {
                 events,
-                body: Box::new(rewrite_expr_impl(
-                    body,
-                    prefix,
-                    port_map,
-                    local_names,
-                    interface_map,
-                )),
-            }
+                body: Box::new(
+                    rewrite_expr_impl(body, prefix, port_map, local_names, interface_map)
+                        .into_owned(),
+                ),
+            }))
         }
         // §10.9.2: an assignment pattern is an EXPRESSION, and its items name
         // parameters and signals of the module it was written in. Falling
@@ -998,6 +1054,7 @@ pub(super) fn rewrite_expr_impl(
                     use crate::ast::expr::AssignmentPatternItem as Api;
                     let rw = |e: &Expression| {
                         rewrite_expr_impl(e, prefix, port_map, local_names, interface_map)
+                            .into_owned()
                     };
                     match it {
                         Api::Ordered(e) => {
@@ -1006,19 +1063,21 @@ pub(super) fn rewrite_expr_impl(
                             // type query must not admit a nonliteral count to
                             // literal-only structure expansion. Parentheses
                             // retain its value for the existing handling.
-                            if let ExprKind::Replication { count, .. } = &e.kind
+                            if let ExprKind::Replication(bx_replication1) = &e.kind
                                 && !matches!(
-                                    count.kind,
-                                    ExprKind::Number(NumberLiteral::Integer { .. })
+                                    &bx_replication1.count.kind,
+                                    ExprKind::Number(__ni)
+                                        if matches!(&**__ni, NumberLiteral::Integer { .. })
                                 )
-                                && let ExprKind::Replication {
-                                    count: new_count, ..
-                                } = &mut rewritten.kind
+                                && let ExprKind::Replication(bx_replication2) = &mut rewritten.kind
                                 && matches!(
-                                    new_count.kind,
-                                    ExprKind::Number(NumberLiteral::Integer { .. })
+                                    &bx_replication2.count.kind,
+                                    ExprKind::Number(__ni)
+                                        if matches!(&**__ni, NumberLiteral::Integer { .. })
                                 )
                             {
+                                let count = &bx_replication1.count;
+                                let new_count = &mut bx_replication2.count;
                                 **new_count =
                                     Expression::new(ExprKind::Paren(new_count.clone()), count.span);
                             }
@@ -1071,36 +1130,40 @@ pub(super) fn rewrite_expr_impl(
                 port_map,
             )))
         }
-        ExprKind::TypedPattern { ty, pattern } => ExprKind::TypedPattern {
-            ty: Box::new(rewrite_typed_pattern_type(
-                ty,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-            pattern: Box::new(rewrite_expr_impl(
-                pattern,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
-        },
-        // A named class-parameter value `#(.W(N))`: `N` is scoped like any
-        // positional value.
-        ExprKind::NamedArg { name, expr: inner } => ExprKind::NamedArg {
-            name: name.clone(),
-            expr: inner.as_ref().map(|x| {
-                Box::new(rewrite_expr_impl(
-                    x,
+        ExprKind::TypedPattern { ty, pattern } => {
+            // Always rebuild: `rewrite_typed_pattern_type` may replace the
+            // type even when the pattern is unchanged, so the node cannot be
+            // borrowed solely from the pattern's result.
+            ExprKind::TypedPattern {
+                ty: Box::new(rewrite_typed_pattern_type(
+                    ty,
                     prefix,
                     port_map,
                     local_names,
                     interface_map,
-                ))
-            }),
-        },
+                )),
+                pattern: Box::new(
+                    rewrite_expr_impl(pattern, prefix, port_map, local_names, interface_map)
+                        .into_owned(),
+                ),
+            }
+        }
+        // A named class-parameter value `#(.W(N))`: `N` is scoped like any
+        // positional value.
+        ExprKind::NamedArg(bx_named_arg) => {
+            let (name, inner) = (&bx_named_arg.name, &bx_named_arg.expr);
+            match inner {
+                None => return Cow::Borrowed(expr),
+                Some(x) => match rewrite_expr_impl(x, prefix, port_map, local_names, interface_map)
+                {
+                    Cow::Borrowed(_) => return Cow::Borrowed(expr),
+                    Cow::Owned(o) => ExprKind::NamedArg(Box::new(NamedArgData {
+                        name: name.clone(),
+                        expr: Some(Box::new(o)),
+                    })),
+                },
+            }
+        }
         // §7.12 / §18.7 / §18.12: an array method's `with (expr)` clause and
         // a `randomize(...) with { ... }` call name the instance's own objects
         // like any other operand, so they take the instance prefix (see
@@ -1109,21 +1172,32 @@ pub(super) fn rewrite_expr_impl(
         // solved the top module's same-named `arr`, or no array at all, and
         // the constraints and `arr.sum() with (...)` read the wrong storage.
         ExprKind::WithClause { .. } => {
-            return rescope_expr(expr, prefix, port_map, local_names, interface_map);
-        }
-        ExprKind::RandomizeWith { call, constraints } => ExprKind::RandomizeWith {
-            call: Box::new(rescope_expr(
-                call,
+            return Cow::Owned(rescope_expr(
+                expr,
                 prefix,
                 port_map,
                 local_names,
                 interface_map,
-            )),
-            constraints: constraints
-                .iter()
-                .map(|c| rewrite_constraint_item(c, prefix, port_map, local_names, interface_map))
-                .collect(),
-        },
+            ));
+        }
+        ExprKind::RandomizeWith(bx_randomize_with) => {
+            let (call, constraints) = (&bx_randomize_with.call, &bx_randomize_with.constraints);
+            ExprKind::RandomizeWith(Box::new(RandomizeWithData {
+                call: Box::new(rescope_expr(
+                    call,
+                    prefix,
+                    port_map,
+                    local_names,
+                    interface_map,
+                )),
+                constraints: constraints
+                    .iter()
+                    .map(|c| {
+                        rewrite_constraint_item(c, prefix, port_map, local_names, interface_map)
+                    })
+                    .collect(),
+            }))
+        }
         // §11.3.6: an assignment used as an expression (`i = i + 1` as a
         // `for` step, `(a += 1)`) names its target and operand like the
         // assignment statement does. Cloned verbatim, a renamed block local
@@ -1147,13 +1221,9 @@ pub(super) fn rewrite_expr_impl(
         },
         // §12.6: `expr matches pattern` names the instance's objects too.
         ExprKind::Matches { expr: e, pattern } => ExprKind::Matches {
-            expr: Box::new(rewrite_expr_impl(
-                e,
-                prefix,
-                port_map,
-                local_names,
-                interface_map,
-            )),
+            expr: Box::new(
+                rewrite_expr_impl(e, prefix, port_map, local_names, interface_map).into_owned(),
+            ),
             pattern: Box::new(rewrite_pattern(
                 pattern,
                 prefix,
@@ -1165,26 +1235,26 @@ pub(super) fn rewrite_expr_impl(
         // §11.4.14: a streaming concatenation's operands (and slice size)
         // name variables like any operand. Cloned verbatim, a renamed block
         // local (§6.21) inside `{<<{a}}` kept its old name.
-        ExprKind::StreamOp {
-            left_to_right,
-            slice_size,
-            exprs,
-        } => ExprKind::StreamOp {
-            left_to_right: *left_to_right,
-            slice_size: slice_size.as_ref().map(|e| {
-                Box::new(rewrite_expr(
-                    e,
-                    prefix,
-                    port_map,
-                    local_names,
-                    interface_map,
-                ))
-            }),
-            exprs: exprs
-                .iter()
-                .map(|e| rewrite_expr(e, prefix, port_map, local_names, interface_map))
-                .collect(),
-        },
+        ExprKind::StreamOp(bx_stream_op) => {
+            let (left_to_right, slice_size, exprs) =
+                (&bx_stream_op.left_to_right, &bx_stream_op.slice_size, &bx_stream_op.exprs);
+            ExprKind::StreamOp(Box::new(StreamOpData {
+                left_to_right: *left_to_right,
+                slice_size: slice_size.as_ref().map(|e| {
+                    Box::new(rewrite_expr(
+                        e,
+                        prefix,
+                        port_map,
+                        local_names,
+                        interface_map,
+                    ))
+                }),
+                exprs: exprs
+                    .iter()
+                    .map(|e| rewrite_expr(e, prefix, port_map, local_names, interface_map))
+                    .collect(),
+            }))
+        }
         // §8.12: so does the object a shallow copy (`new a`) copies.
         ExprKind::ShallowCopy { source } => ExprKind::ShallowCopy {
             source: Box::new(rewrite_expr(
@@ -1196,9 +1266,9 @@ pub(super) fn rewrite_expr_impl(
             )),
         },
         // §11.9: and a tagged union expression's member value.
-        ExprKind::Tagged { tag, inner } => ExprKind::Tagged {
-            tag: tag.clone(),
-            inner: inner.as_ref().map(|e| {
+        ExprKind::Tagged(tagged) => ExprKind::Tagged(Box::new(TaggedData {
+            tag: tagged.tag.clone(),
+            inner: tagged.inner.as_ref().map(|e| {
                 Box::new(rewrite_expr(
                     e,
                     prefix,
@@ -1207,10 +1277,10 @@ pub(super) fn rewrite_expr_impl(
                     interface_map,
                 ))
             }),
-        },
+        })),
         other => other.clone(),
     };
-    Expression::new(new_kind, expr.span)
+    Cow::Owned(Expression::new(new_kind, expr.span))
 }
 
 /// Instance rewrite of an operand of a `with` clause or an inline-constraint
@@ -1230,7 +1300,8 @@ fn rescope_expr(
     let rx = |x: &Expression| rescope_expr(x, prefix, port_map, local_names, interface_map);
     let bx = |x: &Expression| Box::new(rx(x));
     let kind = match &e.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident3) => {
+            let h = &**bx_ident3;
             let mut h = h.clone();
             // The selects held on the path name instance objects too; a
             // port-mapped head is substituted whole below instead, which
@@ -1254,41 +1325,49 @@ fn rescope_expr(
                         seg.name.name = cat2(prefix, &seg.name.name);
                     }
                 }
-                return Expression::new(ExprKind::Ident(h), e.span);
+                return Expression::new(ExprKind::Ident(Box::new(h)), e.span);
             }
-            let renamed = Expression::new(ExprKind::Ident(h), e.span);
-            return rewrite_expr_impl(&renamed, prefix, port_map, local_names, interface_map);
+            let renamed = Expression::new(ExprKind::Ident(Box::new(h)), e.span);
+            return rewrite_expr_impl(&renamed, prefix, port_map, local_names, interface_map)
+                .into_owned();
         }
-        ExprKind::MemberAccess { expr: base, member } => ExprKind::MemberAccess {
-            expr: bx(base),
-            member: member.clone(),
-        },
+        ExprKind::MemberAccess(bx_member_access1) => {
+            let (base, member) = (&bx_member_access1.expr, &bx_member_access1.member);
+            ExprKind::MemberAccess(Box::new(MemberAccessData {
+                expr: bx(base),
+                member: member.clone(),
+            }))
+        }
         ExprKind::WithClause { expr: base, filter } => {
             // The iterator (`item`, or the method's single identifier
             // argument) is a declaration bound by the clause: it is left as
             // written and shadows a same-named instance object in the filter.
             let iter_arg = match &base.kind {
-                ExprKind::Call { args, .. } => match args.as_slice() {
-                    [a] => match &a.kind {
-                        ExprKind::Ident(h)
-                            if h.root.is_none()
-                                && h.path.len() == 1
-                                && h.path[0].selects.is_empty() =>
-                        {
-                            Some(h.path[0].name.name.clone())
-                        }
+                ExprKind::Call(bx_call1) => {
+                    let args = &bx_call1.args;
+                    match args.as_slice() {
+                        [a] => match &a.kind {
+                            ExprKind::Ident(bx_ident4)
+                                if (&**bx_ident4).root.is_none()
+                                    && (&**bx_ident4).path.len() == 1
+                                    && (&**bx_ident4).path[0].selects.is_empty() =>
+                            {
+                                let h = &**bx_ident4;
+                                Some(h.path[0].name.name.clone())
+                            }
+                            _ => None,
+                        },
                         _ => None,
-                    },
-                    _ => None,
-                },
+                    }
+                }
                 _ => None,
             };
             let base_out = match (&base.kind, &iter_arg) {
-                (ExprKind::Call { func, args }, Some(_)) => Expression::new(
-                    ExprKind::Call {
-                        func: bx(func),
-                        args: args.clone(),
-                    },
+                (ExprKind::Call(cd), Some(_)) => Expression::new(
+                    ExprKind::Call(Box::new(CallData {
+                        func: bx(cd.func.as_ref()),
+                        args: cd.args.clone(),
+                    })),
                     base.span,
                 ),
                 _ => rx(base),
@@ -1302,10 +1381,13 @@ fn rescope_expr(
                 filter: Box::new(filter_out),
             }
         }
-        ExprKind::Call { func, args } => ExprKind::Call {
-            func: bx(func),
-            args: args.iter().map(rx).collect(),
-        },
+        ExprKind::Call(bx_call2) => {
+            let (func, args) = (&bx_call2.func, &bx_call2.args);
+            ExprKind::Call(Box::new(CallData {
+                func: bx(func),
+                args: args.iter().map(rx).collect(),
+            }))
+        }
         ExprKind::Unary { op, operand } => ExprKind::Unary {
             op: *op,
             operand: bx(operand),
@@ -1325,14 +1407,20 @@ fn rescope_expr(
             else_expr: bx(else_expr),
         },
         ExprKind::Concatenation(parts) => ExprKind::Concatenation(parts.iter().map(rx).collect()),
-        ExprKind::Replication { count, exprs } => ExprKind::Replication {
-            count: bx(count),
-            exprs: exprs.iter().map(rx).collect(),
-        },
-        ExprKind::Inside { expr: x, ranges } => ExprKind::Inside {
-            expr: bx(x),
-            ranges: ranges.iter().map(rx).collect(),
-        },
+        ExprKind::Replication(bx_replication3) => {
+            let (count, exprs) = (&bx_replication3.count, &bx_replication3.exprs);
+            ExprKind::Replication(Box::new(ReplicationData {
+                count: bx(count),
+                exprs: exprs.iter().map(rx).collect(),
+            }))
+        }
+        ExprKind::Inside(bx_inside1) => {
+            let (x, ranges) = (&bx_inside1.expr, &bx_inside1.ranges);
+            ExprKind::Inside(Box::new(InsideData {
+                expr: bx(x),
+                ranges: ranges.iter().map(rx).collect(),
+            }))
+        }
         ExprKind::Range(lo, hi) => ExprKind::Range(bx(lo), bx(hi)),
         // §23.3.3.5: select in the formal's index space before rebuilding
         // a method receiver. Rewriting the base alone creates a whole-array
@@ -1341,24 +1429,38 @@ fn rescope_expr(
             if let Some(view) = interface_arrays::bare_view(interface_map, x) {
                 return view.element(rx(index), e.span);
             }
-            ExprKind::Index { expr: bx(x), index: bx(index) }
+            ExprKind::Index {
+                expr: bx(x),
+                index: bx(index),
+            }
         }
-        ExprKind::RangeSelect { expr: x, kind, left, right } => {
+        ExprKind::RangeSelect(bx_range_select4) => {
+            let (x, kind, left, right) = (&bx_range_select4.expr, &bx_range_select4.kind, &bx_range_select4.left, &bx_range_select4.right);
             if *kind == RangeKind::Constant
                 && let Some(view) = interface_arrays::bare_view(interface_map, x)
             {
                 return view.range(rx(left), rx(right), e.span);
             }
-            ExprKind::RangeSelect { expr: bx(x), kind: *kind, left: bx(left), right: bx(right) }
+            ExprKind::RangeSelect(Box::new(RangeSelectData {
+                expr: bx(x),
+                kind: *kind,
+                left: bx(left),
+                right: bx(right),
+            }))
         }
         ExprKind::Paren(x) => ExprKind::Paren(bx(x)),
-        ExprKind::SystemCall { name, args } if query_of_bound_type_param(name, args).is_none() => {
-            ExprKind::SystemCall {
+        ExprKind::SystemCall(bx_system_call2)
+            if query_of_bound_type_param(&bx_system_call2.name, &bx_system_call2.args).is_none() =>
+        {
+            let (name, args) = (&bx_system_call2.name, &bx_system_call2.args);
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: name.clone(),
                 args: args.iter().map(rx).collect(),
-            }
+            }))
         }
-        _ => return rewrite_expr_impl(e, prefix, port_map, local_names, interface_map),
+        _ => {
+            return rewrite_expr_impl(e, prefix, port_map, local_names, interface_map).into_owned();
+        }
     };
     Expression::new(kind, e.span)
 }

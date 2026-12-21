@@ -232,13 +232,13 @@ impl<'a> Parser<'a> {
         let span = e.span;
         let num = |v: i64| {
             Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: None,
                     signed: true,
                     base: NumberBase::Decimal,
                     value: v.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                }),
+                })),
                 span,
             )
         };
@@ -290,12 +290,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 ExprKind::Index { expr, .. } => out.push((base(expr)?, None, true)),
-                ExprKind::RangeSelect {
-                    expr,
-                    kind,
-                    left,
-                    right,
-                } => out.push((base(expr)?, Some((left, right, *kind)), false)),
+                ExprKind::RangeSelect(bx_range_select) => { let (expr, kind, left, right) = (&bx_range_select.expr, &bx_range_select.kind, &bx_range_select.left, &bx_range_select.right); out.push((base(expr)?, Some((left, right, *kind)), false)) },
                 _ => out.push((base(e)?, None, false)),
             }
             Ok(())
@@ -469,7 +464,7 @@ impl<'a> Parser<'a> {
         };
         let at = items.iter().rposition(joined).map_or(0, |i| i + 1);
         let port_ref = Expression::new(
-            ExprKind::Ident(HierarchicalIdentifier {
+            ExprKind::Ident(Box::new(HierarchicalIdentifier {
                 root: None,
                 module_scoped: false,
                 path: vec![HierPathSegment {
@@ -480,7 +475,7 @@ impl<'a> Parser<'a> {
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                 bound: crate::ast::binding::Bound::UNSET,
-            }),
+            })),
             span,
         );
         items.insert(

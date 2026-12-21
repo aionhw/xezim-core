@@ -13,7 +13,10 @@ fn text(e: &Expression) -> String {
             .collect::<Vec<_>>()
             .join("."),
         ExprKind::Index { expr, index } => format!("{}[{}]", text(expr), text(index)),
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.clone(),
+        ExprKind::Number(__nb) => {
+            let NumberLiteral::Integer { value, .. } = &**__nb else { panic!() };
+            value.clone()
+        },
         ExprKind::Paren(inner) => text(inner),
         _ => "?".to_string(),
     }

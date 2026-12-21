@@ -69,6 +69,12 @@ pub struct Parser<'a> {
     /// Parsing a function or task prototype's ports, where a formal's name
     /// may be omitted (A.2.7 footnote 28).
     prototype_ports: bool,
+    /// True while parsing the initializer of an UNPACKED declarator (a queue
+    /// or unpacked-array literal `{a, b}`), so a `{ ... }` there is treated as
+    /// an unpacked element list, not a value concatenation (IEEE 1800-2023
+    /// §11.4.11: only a PACKED concatenation that names an unsized constant
+    /// warns).
+    unsized_concat_suppress: bool,
     /// The items of the cross whose bin selects are being parsed, so
     /// `binsof` can name a hierarchical item (XEZIM_RELAX_CROSS_HIER_ITEM).
     cross_items: Vec<String>,
@@ -276,6 +282,7 @@ impl<'a> Parser<'a> {
             in_call_argument: false,
             sva_delay_count: false,
             prototype_ports: false,
+            unsized_concat_suppress: false,
             cross_items: Vec::new(),
             class_infos: Vec::new(),
             pure_constraints: Vec::new(),

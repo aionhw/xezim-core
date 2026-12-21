@@ -10,6 +10,28 @@ pub(super) fn is_string_data_type(dt: &DataType) -> bool {
     )
 }
 
+/// §6.20.1 / §11.9 (issue #2029 #1): a data `localparam`/`parameter` whose
+/// initializer is a tagged-union value — `localparam u_t P = tagged V 3;` —
+/// is not a legal constant. The reference rejects it with "Parameter value
+/// must be constant.", because a tagged union value is materialized only when
+/// its type is known from a runtime context (assignment/cast) and has no
+/// constant folding. xezim otherwise folds the `tagged` constructor to 0 and
+/// silently accepts invalid code. Walk through parens and a typed/unpacked
+/// pattern so `maybe_b'(tagged V 3)` is caught too; a tagged value nested
+/// inside a packed assignment pattern is not a parameter's own value and is
+/// left to its containing structure.
+pub(super) fn param_init_is_tagged_value(init: &Expression) -> bool {
+    let mut e = init;
+    loop {
+        match &e.kind {
+            ExprKind::Paren(inner) => e = inner,
+            ExprKind::TypedPattern { pattern, .. } => e = pattern,
+            _ => break,
+        }
+    }
+    matches!(e.kind, ExprKind::Tagged(_))
+}
+
 /// §6.16: a `string` parameter holds its text at the text's own length. A
 /// string has no declared width, and fitting the value to the 1024-bit
 /// placeholder made `%s` print it behind 125 leading spaces.
@@ -653,7 +675,7 @@ pub(super) fn pack_packed_dt_pattern(
         }
         match it {
             AssignmentPatternItem::Ordered(v) => {
-                if let ExprKind::Replication { count, exprs } = &v.kind {
+                if let ExprKind::Replication(bx_replication) = &v.kind {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                     let reps = const_eval_i64_with_params_env(count, Some(&params))?;
                     if reps < 0 {
                         return None;
@@ -756,9 +778,9 @@ fn pack_param_pattern(
             pack_typed_pattern(dt, init, params, typedefs, typedef_types)
         }
         ExprKind::Paren(inner) => pack_param_pattern(dt, inner, params, typedefs, typedef_types),
-        ExprKind::SystemCall { name, args }
-            if args.len() == 2 && (name == "$__xz_type_cast" || name == "$__xz_named_cast") =>
-        {
+        ExprKind::SystemCall(bx_system_call)
+            if bx_system_call.args.len() == 2 && (bx_system_call.name == "$__xz_type_cast" || bx_system_call.name == "$__xz_named_cast") =>
+        {let (_name, args) = (&bx_system_call.name, &bx_system_call.args);
             let cast_dt = match &args[0].kind {
                 ExprKind::TypeLiteral(ty) => ty.as_ref(),
                 _ => {
@@ -821,8 +843,8 @@ pub(crate) fn eval_param_init(
     let typed = !matches!(dt, DataType::Implicit { dimensions, .. } if dimensions.is_empty());
     let mut v = if typed
         && !matches!(
-            init.kind,
-            ExprKind::Number(NumberLiteral::UnbasedUnsized(_))
+            &init.kind,
+            ExprKind::Number(__nb) if matches!(&**__nb, NumberLiteral::UnbasedUnsized(_))
         ) {
         eval_const_expr_val_ctx(init, params, width).resize_for_assign(width)
     } else {

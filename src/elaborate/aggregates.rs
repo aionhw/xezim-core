@@ -190,13 +190,13 @@ pub(super) fn index_expr_of(base: Expression, idx: i64) -> Expression {
         ExprKind::Index {
             expr: Box::new(base),
             index: Box::new(Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: None,
                     signed: true,
                     base: crate::ast::expr::NumberBase::Decimal,
                     value: idx.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                }),
+                })),
                 span,
             )),
         },
@@ -273,7 +273,7 @@ pub(super) fn expand_struct_driver(
                 leaf_name(expr, elab)?,
                 const_eval_i64_with_params(index, Some(&elab.parameters))?
             )),
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                 Some(format!("{}.{}", leaf_name(expr, elab)?, member.name))
             }
             _ => ident_flat_name(e),
@@ -348,12 +348,12 @@ pub(super) fn expand_struct_driver(
     for (leaf, initial) in out[start..].iter_mut().zip(defaults) {
         let lo = hi - initial.width;
         let slice = Expression::new(
-            ExprKind::RangeSelect {
+            ExprKind::RangeSelect(Box::new(RangeSelectData {
                 expr: Box::new(make_ident_expr(&stage)),
                 kind: crate::ast::expr::RangeKind::Constant,
                 left: Box::new(int_literal(i64::from(hi - 1), span)),
                 right: Box::new(int_literal(i64::from(lo), span)),
-            },
+            })),
             span,
         );
         hi = lo;
@@ -1352,12 +1352,12 @@ pub(super) fn pack_struct_const_value_with_outer(
             continue;
         }
         if let AssignmentPatternItem::Keyed(k, v) = it
-            && let ExprKind::Ident(h) = &k.kind
-            && h.root.is_none()
-            && h.path.len() == 1
-            && h.path[0].selects.is_empty()
-            && is_member(&h.path[0].name.name)
-        {
+            && let ExprKind::Ident(bx_ident) = &k.kind
+            && (&**bx_ident).root.is_none()
+            && (&**bx_ident).path.len() == 1
+            && (&**bx_ident).path[0].selects.is_empty()
+            && is_member(&(&**bx_ident).path[0].name.name)
+        { let h = &**bx_ident;
             named.insert(h.path[0].name.name.clone(), v);
             continue;
         }
@@ -1369,9 +1369,9 @@ pub(super) fn pack_struct_const_value_with_outer(
             AssignmentPatternItem::Ordered(v) => ordered.push(v),
             AssignmentPatternItem::Default(v) => default_expr = Some(v),
             AssignmentPatternItem::Keyed(k, v) => {
-                if let ExprKind::Ident(h) = &k.kind
-                    && let Some(last) = h.path.last()
-                {
+                if let ExprKind::Ident(bx_ident1) = &k.kind
+                    && let Some(last) = (&**bx_ident1).path.last()
+                { let _h = &**bx_ident1;
                     named.insert(last.name.name.clone(), v);
                 }
             }

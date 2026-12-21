@@ -127,9 +127,10 @@ fn root_same_range_select_still_collapses() {
     else {
         panic!("assignment expected");
     };
-    let ExprKind::RangeSelect { expr: base, .. } = &rvalue.kind else {
+    let ExprKind::RangeSelect(rs) = &rvalue.kind else {
         panic!("part-select expected");
     };
+    let base = &rs.expr;
     let ExprKind::Ident(name) = &base.kind else {
         panic!("the repeated part-select must collapse");
     };

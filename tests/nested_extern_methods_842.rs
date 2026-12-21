@@ -29,7 +29,10 @@ fn returned_number(elab: &ElaboratedModule, class: &str, method: &str) -> String
     let StatementKind::Return(Some(e)) = &f.items[0].kind else {
         panic!("{class}::{method} has no return body");
     };
-    let ExprKind::Number(NumberLiteral::Integer { value, .. }) = &e.kind else {
+    let ExprKind::Number(__nb) = &e.kind else {
+        panic!("{class}::{method} does not return a number");
+    };
+    let NumberLiteral::Integer { value, .. } = &**__nb else {
         panic!("{class}::{method} does not return a number");
     };
     value.clone()

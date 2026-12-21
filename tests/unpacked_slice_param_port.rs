@@ -30,10 +30,16 @@ fn text(e: &Expression) -> String {
             .collect::<Vec<_>>()
             .join("."),
         ExprKind::Index { expr, index } => format!("{}[{}]", text(expr), text(index)),
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => format!("{}[{}:{}]", text(expr), text(left), text(right)),
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.clone(),
+        ExprKind::RangeSelect(rs) => format!(
+            "{}[{}:{}]",
+            text(&rs.expr),
+            text(&rs.left),
+            text(&rs.right)
+        ),
+        ExprKind::Number(__nb) => {
+            let NumberLiteral::Integer { value, .. } = &**__nb else { panic!() };
+            value.clone()
+        }
         ExprKind::Paren(inner) => text(inner),
         _ => "?".to_string(),
     }

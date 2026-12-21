@@ -39,7 +39,7 @@ fn empty_input_terminal_keeps_the_instance() {
         .expect("u2 must not be skipped");
     assert_eq!(u2.inputs.len(), 3);
     assert!(
-        matches!(u2.inputs[2].kind, ExprKind::Number(NumberLiteral::UnbasedUnsized('z'))),
+        matches!(&u2.inputs[2].kind, ExprKind::Number(__z) if matches!(&**__z, NumberLiteral::UnbasedUnsized('z'))),
         "empty terminal reads z: {:?}",
         u2.inputs[2].kind
     );
