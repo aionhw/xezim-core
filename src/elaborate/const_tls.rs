@@ -537,13 +537,13 @@ fn cast_select_layout(
     depth: usize,
     params: &dyn ParamLookup,
 ) -> Option<(u32, bool, i64)> {
-    let ExprKind::SystemCall { name, args } = &root.kind else {
+    let ExprKind::SystemCall(call) = &root.kind else {
         return None;
     };
-    let ExprKind::TypeLiteral(dt) = &args.first()?.kind else {
+    let ExprKind::TypeLiteral(dt) = &call.args.first()?.kind else {
         return None;
     };
-    if name != "$__xz_type_cast" {
+    if call.name != "$__xz_type_cast" {
         return None;
     }
     let types = TYPEDEF_TYPES_TLS.with(|c| c.borrow().clone());
