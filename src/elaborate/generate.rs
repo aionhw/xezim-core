@@ -1,5 +1,24 @@
 use super::*;
 
+/// §18.3/§23.9: elaborate one generate scope with its direct declarations
+/// (and, for a generate-for, its genvar) on the constraint-scope stack, so
+/// a class in a nested block sees this block's names and no sibling's.
+fn with_constraint_scope<R>(
+    elab: &mut ElaboratedModule,
+    items: &[ModuleItem],
+    extra: Option<&str>,
+    f: impl FnOnce(&mut ElaboratedModule) -> R,
+) -> R {
+    let mut names = direct_item_constraint_names(items);
+    if let Some(n) = extra {
+        names.insert(n.to_string());
+    }
+    elab.constraint_scope_stack.push(names);
+    let r = f(elab);
+    elab.constraint_scope_stack.pop();
+    r
+}
+
 /// §27.4: a generate-for genvar's start value. The initializer is a constant
 /// expression — a parameter, a negative number, `$low(a)` — folded against
 /// the enclosing parameters (outer genvars included); the parser could only
@@ -59,13 +78,17 @@ pub(super) fn elaborate_generate_if(
     // construct carries this construct's implicit name.
     let take_branch = |bi: usize, items: &Vec<ModuleItem>, elab: &mut ElaboratedModule| {
         if gi.branch_direct.get(bi) == Some(&true) {
-            return elaborate_items(items, elab, all_defs);
+            return with_constraint_scope(elab, items, None, |elab| {
+                elaborate_items(items, elab, all_defs)
+            });
         }
         let label = gi.branch_labels.get(bi).and_then(|l| l.as_ref());
         let scope = gen_scope_name(label, &gi.implicit_name);
         let mut renamed = rename_decls_in_iter(items, &scope);
         stamp_gen_scope(&mut renamed, &scope);
-        elaborate_block_items(&renamed, elab, all_defs)
+        with_constraint_scope(elab, &renamed, None, |elab| {
+            elaborate_block_items(&renamed, elab, all_defs)
+        })
     };
     for (bi, (cond, items)) in gi.branches.iter().enumerate() {
         match cond {
@@ -135,12 +158,16 @@ fn elaborate_generate_case_arm(
 ) -> Result<(), String> {
     // §27.5: a directly nested arm is not a scope.
     if arm.direct {
-        return elaborate_items(&arm.items, elab, all_defs);
+        return with_constraint_scope(elab, &arm.items, None, |elab| {
+            elaborate_items(&arm.items, elab, all_defs)
+        });
     }
     let scope = gen_scope_name(arm.label.as_ref(), &gc.implicit_name);
     let mut renamed = rename_decls_in_iter(&arm.items, &scope);
     stamp_gen_scope(&mut renamed, &scope);
-    elaborate_block_items(&renamed, elab, all_defs)
+    with_constraint_scope(elab, &renamed, None, |elab| {
+        elaborate_block_items(&renamed, elab, all_defs)
+    })
 }
 
 /// §21.2.1.7: the processes of a generate block of the ROOT module run in
@@ -213,7 +240,9 @@ pub(super) fn elaborate_generate_for(
         );
         let mut renamed = rename_decls_in_iter(&subst, &scope);
         stamp_gen_scope(&mut renamed, &scope);
-        elaborate_block_items(&renamed, elab, all_defs)?;
+        with_constraint_scope(elab, &renamed, Some(var), |elab| {
+            elaborate_block_items(&renamed, elab, all_defs)
+        })?;
         if trace && (iter_count % 8) == 0 {
             let rss = std::fs::read_to_string("/proc/self/statm")
                 .ok()

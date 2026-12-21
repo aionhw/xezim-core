@@ -3098,9 +3098,10 @@ fn parse_and_elaborate(
     // overridden default too.
     let mut param_override_hits = apply_param_overrides(&mut definitions, None)?;
 
-    // §3.12.1/§6.5: source modules still have their own lexical items here.
-    // Check before unit declarations are copied into their storage; source
-    // spans are file-local and cannot identify that provenance after merging.
+    // §3.12.1/§23.11.1: source modules still have their own lexical items
+    // here. Check let forward references before unit declarations are copied
+    // into their storage; source spans are file-local and cannot identify
+    // that provenance after merging.
     elaborate::declaration_order_unit_types(&top_level_vars);
     {
         let mut defs: crate::hasher::HashMap<_, _> = definitions
@@ -3130,7 +3131,7 @@ fn parse_and_elaborate(
             .or(top_module.as_deref())
             .and_then(|name| defs.get(name))
             .copied();
-        elaborate::validate_module_data_declarations(first, Some(&defs), &top_level_imports)?;
+        elaborate::validate_let_forward_references(first, Some(&defs), &top_level_imports)?;
     }
 
     // §13.4.3/§6.24.1: constant folding distinguishes a retained `$unit`
@@ -4680,6 +4681,7 @@ fn parse_and_elaborate(
         }
     }
     elaborate::validate_inlined_procedural_drivers(&elab)?;
+    elaborate::validate_pending_cont_assigns(&elab)?;
     elab_phase("inline instantiations", &mut phase_t);
     // §26.3: a bare `$unit` enum member that a package also declares reads
     // the `$unit` value at run time, not the last package registered.

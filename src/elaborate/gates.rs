@@ -344,9 +344,72 @@ pub(super) fn rewrite_module_item_subst(
             }
             ModuleItem::AssertionItem(new_a)
         }
+        // §17.2/§18.3: a class in the checker body reads the formals from
+        // its constraints, property initializers and method bodies; without
+        // substitution the constraint named the formal itself, which no
+        // enclosing scope declares.
+        ModuleItem::ClassDeclaration(cd) => {
+            let mut new_cd = cd.as_ref().clone();
+            subst_checker_class(&mut new_cd, subst);
+            ModuleItem::ClassDeclaration(Box::new(new_cd))
+        }
         // Other item kinds are passed through unchanged — extending
         // this map is straightforward when a real testbench needs it.
         other => other.clone(),
+    }
+}
+
+/// Checker-formal substitution inside a class declaration (see
+/// `rewrite_module_item_subst`).
+fn subst_checker_class(
+    c: &mut crate::ast::decl::ClassDeclaration,
+    subst: &HashMap<String, Expression>,
+) {
+    use crate::ast::decl::{ClassItem, ClassMethodKind};
+    let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let empty_iface: HashMap<String, String> = HashMap::default();
+    for item in &mut c.items {
+        match item {
+            ClassItem::Constraint(k) => {
+                let k = std::sync::Arc::make_mut(k);
+                k.items = k
+                    .items
+                    .iter()
+                    .map(|i| rewrite_constraint_item(i, "", subst, &empty, &empty_iface))
+                    .collect();
+            }
+            ClassItem::Property(pr) => {
+                for d in &mut pr.declarators {
+                    if let Some(init) = &d.init {
+                        d.init = Some(Box::new(rewrite_expr(
+                            init,
+                            "",
+                            subst,
+                            &empty,
+                            &empty_iface,
+                        )));
+                    }
+                }
+            }
+            ClassItem::Method(m) => {
+                let (ports, items) = match &mut m.kind {
+                    ClassMethodKind::Function(f)
+                    | ClassMethodKind::Extern(f)
+                    | ClassMethodKind::PureVirtual(f) => (&f.ports, &mut f.items),
+                    ClassMethodKind::Task(t) => (&t.ports, &mut t.items),
+                };
+                // A formal or local of the method hides the checker's.
+                let locals: std::collections::HashSet<String> =
+                    ports.iter().map(|p| p.name.name.clone()).collect();
+                *items = items
+                    .iter()
+                    .map(|st| rewrite_stmt(st, "", subst, &locals, &empty_iface))
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+            ClassItem::Class(inner) => subst_checker_class(inner, subst),
+            _ => {}
+        }
     }
 }
 
@@ -367,6 +430,37 @@ pub(super) fn ident_flat_name(e: &Expression) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// §10.3: every net/variable a continuous-assign LHS drives, as flat
+/// names — through a concatenation and through bit/part selects, so the
+/// §10.3.3/§10.3.4 legality checks see `assign (strong0, weak1) {a, b} = …`
+/// and `assign (strong0, weak1) a[0] = …`, not only a plain identifier.
+pub(super) fn cont_assign_lhs_names(e: &Expression) -> Vec<String> {
+    fn walk(e: &Expression, out: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Concatenation(parts) => {
+                for part in parts {
+                    walk(part, out);
+                }
+            }
+            ExprKind::Replication { exprs, .. } => {
+                for part in exprs {
+                    walk(part, out);
+                }
+            }
+            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => walk(expr, out),
+            ExprKind::Paren(inner) => walk(inner, out),
+            _ => {
+                if let Some(n) = ident_flat_name(e) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(e, &mut out);
+    out
 }
 
 /// True when a continuous-assign drive strength is entirely WEAK (pull/weak/

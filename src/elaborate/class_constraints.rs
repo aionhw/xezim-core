@@ -310,6 +310,222 @@ fn collect_enum_member_names(td: &TypedefDeclaration, allowed: &mut HashSet<Stri
     }
 }
 
+/// Collect the names the DIRECT items of one lexical scope declare, in any
+/// order: a class declared in that scope may read them from a constraint
+/// even when the declaration follows the class (§18.3, §23.9). A generate
+/// region is not a scope (§27.3), so its items count as direct; a generate
+/// if/for/case block IS a child scope, so its declarations stay out — a
+/// class outside the block cannot name them unqualified, and collecting
+/// them leaked every module's private signals into every class constraint
+/// in the design. Declaration names inside a generate block arrive renamed
+/// (`g.bound`); the constraint spells the leaf, so record that.
+fn collect_direct_item_constraint_names(items: &[ModuleItem], allowed: &mut HashSet<String>) {
+    fn leaf(name: &str) -> &str {
+        name.rsplit('.').next().unwrap_or(name)
+    }
+    fn enum_members(dt: &DataType, allowed: &mut HashSet<String>) {
+        if let DataType::Enum(et) = dt {
+            for m in &et.members {
+                allowed.insert(m.name.name.clone());
+            }
+        }
+    }
+    for item in items {
+        match item {
+            ModuleItem::DataDeclaration(d) => {
+                allowed.extend(d.declarators.iter().map(|v| leaf(&v.name.name).to_string()));
+                enum_members(&d.data_type, allowed);
+            }
+            ModuleItem::NetDeclaration(d) => {
+                allowed.extend(d.declarators.iter().map(|v| leaf(&v.name.name).to_string()));
+                enum_members(&d.data_type, allowed);
+            }
+            ModuleItem::PortDeclaration(d) => {
+                allowed.extend(d.declarators.iter().map(|v| leaf(&v.name.name).to_string()));
+                enum_members(&d.data_type, allowed);
+            }
+            ModuleItem::ParameterDeclaration(pd) | ModuleItem::LocalparamDeclaration(pd) => {
+                match &pd.kind {
+                    ParameterKind::Data {
+                        assignments,
+                        data_type,
+                    } => {
+                        allowed.extend(
+                            assignments.iter().map(|a| leaf(&a.name.name).to_string()),
+                        );
+                        enum_members(data_type, allowed);
+                    }
+                    ParameterKind::Type { assignments } => {
+                        allowed.extend(
+                            assignments.iter().map(|a| leaf(&a.name.name).to_string()),
+                        );
+                    }
+                }
+            }
+            ModuleItem::TypedefDeclaration(td) => {
+                allowed.insert(leaf(&td.name.name).to_string());
+                collect_enum_member_names(td, allowed);
+            }
+            ModuleItem::ClassDeclaration(c) => {
+                allowed.insert(leaf(&c.name.name).to_string());
+            }
+            ModuleItem::FunctionDeclaration(f) => {
+                allowed.insert(leaf(&f.name.name.name).to_string());
+            }
+            ModuleItem::TaskDeclaration(t) => {
+                allowed.insert(leaf(&t.name.name.name).to_string());
+            }
+            ModuleItem::LetDeclaration(l) => {
+                allowed.insert(leaf(&l.name.name).to_string());
+            }
+            ModuleItem::NettypeDeclaration(n) => {
+                allowed.insert(leaf(&n.name.name).to_string());
+            }
+            ModuleItem::CovergroupDeclaration(c) => {
+                allowed.insert(leaf(&c.name.name).to_string());
+            }
+            ModuleItem::SequenceDeclaration(q) => {
+                allowed.insert(leaf(&q.name.name).to_string());
+            }
+            ModuleItem::PropertyDeclaration(q) => {
+                allowed.insert(leaf(&q.name.name).to_string());
+            }
+            ModuleItem::CheckerDeclaration(c) => {
+                allowed.insert(leaf(&c.name.name).to_string());
+            }
+            ModuleItem::ClockingDeclaration(c) => {
+                allowed.insert(leaf(&c.name.name).to_string());
+            }
+            ModuleItem::GenerateRegion(g) => {
+                collect_direct_item_constraint_names(&g.items, allowed)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// §18.3/§23.9: the names a class declared directly in `def` (a module,
+/// interface or program) may read from a constraint: the definition's own
+/// direct items, its ANSI/non-ANSI ports and its header parameters — and
+/// nothing from any other definition or from a child generate scope.
+/// Classes in a package or at $unit scope get no such names; their caller
+/// passes an empty set.
+pub(super) fn enclosing_constraint_names(def: &Definition) -> HashSet<String> {
+    let mut allowed = HashSet::default();
+    collect_direct_item_constraint_names(def.items(), &mut allowed);
+    collect_port_constraint_names(def.ports(), &mut allowed);
+    for pd in def.params() {
+        collect_param_constraint_names(pd, &mut allowed);
+    }
+    allowed
+}
+
+/// The formal-port names of one port list (a definition's or a checker's
+/// §17.2 formals), with the enum constants an ANSI port's type declares.
+pub(super) fn collect_port_constraint_names(ports: &PortList, allowed: &mut HashSet<String>) {
+    match ports {
+        PortList::Ansi(ports) => {
+            for p in ports {
+                allowed.insert(p.name.name.clone());
+                if let Some(dt) = &p.data_type
+                    && let DataType::Enum(et) = dt
+                {
+                    allowed.extend(et.members.iter().map(|m| m.name.name.clone()));
+                }
+            }
+        }
+        PortList::NonAnsi(names) => {
+            allowed.extend(names.iter().map(|n| n.name.clone()));
+        }
+        PortList::Empty => {}
+    }
+}
+
+fn collect_param_constraint_names(pd: &ParameterDeclaration, allowed: &mut HashSet<String>) {
+    match &pd.kind {
+        ParameterKind::Data {
+            assignments,
+            data_type,
+        } => {
+            allowed.extend(assignments.iter().map(|a| a.name.name.clone()));
+            if let DataType::Enum(et) = data_type {
+                allowed.extend(et.members.iter().map(|m| m.name.name.clone()));
+            }
+        }
+        ParameterKind::Type { assignments } => {
+            allowed.extend(assignments.iter().map(|a| a.name.name.clone()));
+        }
+    }
+}
+
+/// The direct-item names of one item slice (a generate block or checker
+/// body a class is declared in), as leaf spellings.
+pub(super) fn direct_item_constraint_names(items: &[ModuleItem]) -> HashSet<String> {
+    let mut allowed = HashSet::default();
+    collect_direct_item_constraint_names(items, &mut allowed);
+    allowed
+}
+
+/// §18.3/§23.9/§27: the enclosing-scope names of every class declared in
+/// `def`, keyed by the class declaration's span: the definition's own
+/// names plus each enclosing generate block's direct declarations, each
+/// enclosing generate-for's genvar (§27.4), and each enclosing checker's
+/// formals (§17.2). An instantiated definition's items reach the inliner
+/// flattened (`collect_effective_items`), so the lexical chain a class sat
+/// in is recovered from the source definition here; a sibling generate
+/// block's or sibling instance's declarations never enter the set.
+pub(super) fn class_constraint_scopes(def: &Definition) -> HashMap<(u32, u32), HashSet<String>> {
+    fn walk(
+        items: &[ModuleItem],
+        chain: &HashSet<String>,
+        out: &mut HashMap<(u32, u32), HashSet<String>>,
+    ) {
+        // This slice's own direct declarations are visible to every class
+        // in it and below, whatever order they are written in.
+        let mut here = chain.clone();
+        collect_direct_item_constraint_names(items, &mut here);
+        for item in items {
+            match item {
+                ModuleItem::ClassDeclaration(c) => {
+                    out.insert((c.span.start, c.span.end), here.clone());
+                }
+                // A generate region is not a scope (§27.3); its items were
+                // already counted as direct above.
+                ModuleItem::GenerateRegion(g) => walk(&g.items, &here, out),
+                ModuleItem::GenerateIf(g) => {
+                    for (_, branch) in &g.branches {
+                        walk(branch, &here, out);
+                    }
+                }
+                ModuleItem::GenerateCase(g) => {
+                    for arm in &g.arms {
+                        walk(&arm.items, &here, out);
+                    }
+                }
+                ModuleItem::GenerateFor(g) => {
+                    let mut inner = here.clone();
+                    inner.insert(g.var.clone());
+                    walk(&g.items, &inner, out);
+                }
+                ModuleItem::CheckerDeclaration(c) => {
+                    let mut inner = here.clone();
+                    collect_port_constraint_names(&c.ports, &mut inner);
+                    walk(&c.items, &inner, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut chain = HashSet::default();
+    collect_port_constraint_names(def.ports(), &mut chain);
+    for pd in def.params() {
+        collect_param_constraint_names(pd, &mut chain);
+    }
+    let mut out = HashMap::default();
+    walk(def.items(), &chain, &mut out);
+    out
+}
+
 /// Collect identifier names that are legal to reference from any class
 /// constraint regardless of class membership: package- and top-level enum
 /// constants, class names, parameters/localparams, and `const` data declarations.
@@ -354,6 +570,9 @@ fn collect_global_constraint_names(
                     }
                 }
             }
+            // A module/interface/program's own declarations are NOT global:
+            // only a class lexically inside it may name them, through the
+            // enclosing-scope set its caller passes (§18.3, §23.9).
             _ => {}
         }
     }
@@ -391,11 +610,9 @@ pub(super) fn defs_with_local_classes<'a>(
 pub(super) fn validate_class_constraints(
     c: &ClassDeclaration,
     all_defs: Option<&HashMap<String, Definition>>,
-    module_enums: Option<&HashMap<String, Vec<(String, u64)>>>,
-    scope: Option<&ElaboratedModule>,
-    inst_prefix: Option<&str>,
 ) -> Result<(), String> {
-    validate_class_constraints_in_body(c, all_defs, &[], module_enums, scope, inst_prefix)
+    // A package or $unit class has no enclosing module scope (§23.9).
+    validate_class_constraints_in_body(c, all_defs, &[], &HashSet::default())
 }
 
 /// §8.3/§18.5: an instantiated module's own classes participate in base
@@ -405,9 +622,7 @@ pub(super) fn validate_class_constraints_in_body(
     c: &ClassDeclaration,
     all_defs: Option<&HashMap<String, Definition>>,
     body_classes: &[&ClassDeclaration],
-    module_enums: Option<&HashMap<String, Vec<(String, u64)>>>,
-    scope: Option<&ElaboratedModule>,
-    inst_prefix: Option<&str>,
+    enclosing_names: &HashSet<String>,
 ) -> Result<(), String> {
     // A class without a constraint has nothing to check (aionhw/xezim#871).
     if !c
@@ -421,28 +636,11 @@ pub(super) fn validate_class_constraints_in_body(
     let mut seen = HashSet::default();
     collect_class_member_names(c, all_defs, body_classes, &mut allowed, &mut seen);
     allowed.extend(body_classes.iter().map(|c| c.name.name.clone()));
+    allowed.extend(enclosing_names.iter().cloned());
     if let Some(defs) = all_defs {
         collect_global_constraint_names(defs, &mut allowed);
     }
-    // Enum typedefs declared at MODULE scope (before the class) are legal
-    // constraint references too — `constraint c { m != R0; }` where `reg_t`
-    // is a module-local typedef. `collect_global_constraint_names` only sees
-    // top-level/package typedefs, so fold in the elaborating module's
-    // already-registered enum types and member names.
-    if let Some(ems) = module_enums {
-        for (tname, members) in ems {
-            allowed.insert(tname.clone());
-            for (mname, _) in members {
-                allowed.insert(mname.clone());
-            }
-        }
-    }
-    let names = ConstraintNames {
-        own: allowed,
-        scope,
-        inst_prefix,
-        leaves: std::cell::OnceCell::new(),
-    };
+    let names = ConstraintNames { own: allowed };
     for item in &c.items {
         if let ClassItem::Constraint(con) = item {
             for it in &con.items {
@@ -454,58 +652,21 @@ pub(super) fn validate_class_constraints_in_body(
 }
 
 /// The names a class constraint may read (§18.3): the class's own members,
-/// the global names and the enum names in `own`, and the variables and
-/// parameters of the scope the class is declared in, looked up in the
-/// elaborated design as a constraint reads them. For a class inlined from an
-/// instance the instance's signals are registered under prefixed names while
-/// the constraint says the bare one, so the leaf spelling of any signal is
-/// accepted too. Copying every signal and parameter name of the design
-/// inlined so far into a set for every class made elaboration grow with the
-/// square of the instances (aionhw/xezim#871); the accepted names are the
-/// same.
-struct ConstraintNames<'a> {
+/// the global (package/$unit) names, and the declarations of the lexical
+/// scope the class is declared in — all folded into `own` by the caller.
+/// Nothing is looked up in the elaborated design: a bare signal/parameter
+/// table hit, or the leaf of a prefixed signal key, accepted a sibling
+/// instance's or parent module's declaration depending on inlining order,
+/// which is the silent-wrong class §23.9 forbids.
+struct ConstraintNames {
     own: HashSet<String>,
-    scope: Option<&'a ElaboratedModule>,
-    /// The prefix of the instance the class was inlined from (`g[0].u.`).
-    inst_prefix: Option<&'a str>,
-    /// The last segment of every dotted signal key, built on first use.
-    leaves: std::cell::OnceCell<HashSet<String>>,
 }
 
-impl ConstraintNames<'_> {
+impl ConstraintNames {
     /// Whether `n` is a name a constraint may read; `locals` are the loop
     /// variables of the enclosing `foreach` constraints (§18.5.8.1).
     fn contains(&self, n: &str, locals: &[&str]) -> bool {
-        if locals.contains(&n) || self.own.contains(n) {
-            return true;
-        }
-        let Some(elab) = self.scope else {
-            return false;
-        };
-        if elab.signals.contains_key(n) || elab.parameters.contains_key(n) {
-            return true;
-        }
-        // The instance prefix carries its trailing dot (`g[0].u.`).
-        if !n.contains('.')
-            && self.inst_prefix.is_some_and(|p| {
-                let key = if p.ends_with('.') {
-                    format!("{p}{n}")
-                } else {
-                    format!("{p}.{n}")
-                };
-                elab.signals.contains_key(&key)
-            })
-        {
-            return true;
-        }
-        self.leaves
-            .get_or_init(|| {
-                elab.signals
-                    .keys()
-                    .filter_map(|k| k.rsplit_once('.').map(|(_, leaf)| leaf.to_string()))
-                    .collect()
-            })
-            .contains(n)
+        locals.contains(&n) || self.own.contains(n)
     }
 }
 

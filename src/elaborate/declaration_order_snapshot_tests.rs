@@ -1,15 +1,17 @@
-//! IEEE 1800-2023 §6.5, §6.21: declaration-order snapshots share storage
-//! while procedural shadows and generated declarations retain lexical scope.
+//! IEEE 1800-2023 §23.11.1: declaration-order snapshots share storage while
+//! procedural shadows and generated declarations retain lexical scope for
+//! the let forward-reference check. References to later-declared module
+//! data are not forward references: they bind to that declaration.
 
 use super::*;
 
-fn early(source: &str) -> Vec<String> {
+fn let_fwd(source: &str) -> Vec<String> {
     let parsed = crate::parse(source);
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
     let crate::ast::Description::Module(module) = &parsed.source.descriptions[0] else {
         panic!("module expected");
     };
-    check_module_use_before_decl(&Definition::Module(module), None, &[], false).0
+    check_let_forward_references(&Definition::Module(module), None, &[], false)
 }
 
 #[test]
@@ -44,18 +46,35 @@ fn inserting_a_declaration_keeps_an_earlier_snapshot_unchanged() {
 }
 
 #[test]
-fn function_formals_and_locals_shadow_later_module_data() {
+fn later_declared_module_data_is_not_a_forward_reference() {
     assert!(
-        early(
+        let_fwd(
+            r#"
+        module top;
+          initial begin err_count = err_count + 1; end
+          function automatic int f(); return later; endfunction
+          int err_count;
+          int later;
+        endmodule
+    "#
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn function_formals_and_locals_shadow_a_later_let() {
+    assert!(
+        let_fwd(
             r#"
         module top;
           int earlier;
-          function automatic int f(input int later);
+          function automatic int f(input int myl);
             int shadow;
-            shadow = later;
+            shadow = myl;
             return shadow + earlier;
           endfunction
-          int later;
+          let myl = 1;
           int shadow;
         endmodule
     "#
@@ -67,19 +86,19 @@ fn function_formals_and_locals_shadow_later_module_data() {
 #[test]
 fn each_function_observes_its_declaration_order_snapshot() {
     assert_eq!(
-        early(
+        let_fwd(
             r#"
         module top;
-          function automatic int before_decl(); return later; endfunction
-          int later;
-          function automatic int after_decl(); return later; endfunction
+          function automatic int before_decl(); return myl; endfunction
+          let myl = 1;
+          function automatic int after_decl(); return myl; endfunction
         endmodule
     "#
         ),
-        ["later"]
+        ["myl"]
     );
     assert!(
-        early(
+        let_fwd(
             r#"
         module top;
           int earlier;
@@ -96,40 +115,40 @@ fn each_function_observes_its_declaration_order_snapshot() {
 #[test]
 fn a_nested_block_shadow_does_not_escape_its_scope() {
     assert_eq!(
-        early(
+        let_fwd(
             r#"
         module top;
           function automatic int f();
             begin : inner
-              int later;
-              later = 1;
+              int myl;
+              myl = 1;
             end
-            return later;
+            return myl;
           endfunction
-          int later;
+          let myl = 1;
         endmodule
     "#
         ),
-        ["later"]
+        ["myl"]
     );
 }
 
 #[test]
 fn a_generated_declaration_does_not_leak_into_the_module_snapshot() {
     assert_eq!(
-        early(
+        let_fwd(
             r#"
         module top;
           int earlier;
           if (1) begin : generated
-            int later;
-            initial later = earlier;
+            int myl;
+            initial myl = earlier;
           end
-          initial later = 1;
-          int later;
+          initial myl = 1;
+          let myl = 1;
         endmodule
     "#
         ),
-        ["later"]
+        ["myl"]
     );
 }
