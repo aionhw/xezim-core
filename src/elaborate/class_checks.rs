@@ -89,9 +89,9 @@ pub(super) fn validate_method_override_markers(elab: &ElaboratedModule) -> Resul
 
 fn expr_is_new(expr: &Expression) -> bool {
     match &expr.kind {
-        ExprKind::Ident(hier) => hier.path.len() == 1 && hier.path[0].name.name == "new",
-        ExprKind::Call { func, .. } => {
-            if let ExprKind::Ident(hier) = &func.kind {
+        ExprKind::Ident(bx_ident) => { let hier = &**bx_ident; hier.path.len() == 1 && hier.path[0].name.name == "new" },
+        ExprKind::Call(bx_call) => {let func = &bx_call.func; 
+            if let ExprKind::Ident(bx_ident1) = &func.kind { let hier = &**bx_ident1; 
                 return hier.path.len() == 1 && hier.path[0].name.name == "new";
             }
             false
@@ -102,19 +102,19 @@ fn expr_is_new(expr: &Expression) -> bool {
 
 fn expr_explicit_new_class(expr: &Expression) -> Option<String> {
     match &expr.kind {
-        ExprKind::MemberAccess { expr: base, member } if member.name == "new" => {
+        ExprKind::MemberAccess(bx_member_access) if bx_member_access.member.name == "new" => {let (base, _member) = (&bx_member_access.expr, &bx_member_access.member); 
             let mut b = base.as_ref();
-            while let ExprKind::Specialization { base: inner, .. } = &b.kind {
+            while let ExprKind::Specialization(bx_specialization) = &b.kind {let inner = &bx_specialization.base; 
                 b = inner.as_ref();
             }
-            if let ExprKind::Ident(h) = &b.kind {
+            if let ExprKind::Ident(bx_ident2) = &b.kind { let h = &**bx_ident2; 
                 if h.path.len() == 1 {
                     return Some(h.path[0].name.name.clone());
                 }
             }
             None
         }
-        ExprKind::Call { func, .. } => expr_explicit_new_class(func),
+        ExprKind::Call(bx_call1) => { let func = &bx_call1.func; expr_explicit_new_class(func) },
         _ => None,
     }
 }
@@ -394,19 +394,21 @@ fn const_packed_dim_width(dim: &crate::ast::types::PackedDimension) -> Option<i6
         _ => return None,
     };
     let li = match &l.kind {
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(bx_number)
+            if matches!(&**bx_number, NumberLiteral::Integer { base: NumberBase::Decimal, .. }) => { let NumberLiteral::Integer { 
             base: NumberBase::Decimal,
             value,
             ..
-        }) => value.parse::<i64>().ok()?,
+         } = &**bx_number else { unreachable!() }; value.parse::<i64>().ok()? },
         _ => return None,
     };
     let ri = match &r.kind {
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(bx_number1)
+            if matches!(&**bx_number1, NumberLiteral::Integer { base: NumberBase::Decimal, .. }) => { let NumberLiteral::Integer { 
             base: NumberBase::Decimal,
             value,
             ..
-        }) => value.parse::<i64>().ok()?,
+         } = &**bx_number1 else { unreachable!() }; value.parse::<i64>().ok()? },
         _ => return None,
     };
     Some((li - ri).abs() + 1)
@@ -1360,7 +1362,7 @@ fn collect_constraint_idents(item: &ConstraintItem, out: &mut HashSet<String>) {
 pub(super) fn collect_expr_idents(expr: &Expression, out: &mut HashSet<String>) {
     use crate::ast::expr::ExprKind;
     match &expr.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident3) => { let h = &**bx_ident3; 
             if let Some(s) = h.path.first() {
                 out.insert(s.name.name.clone());
             }
@@ -1387,7 +1389,7 @@ pub(super) fn collect_expr_idents(expr: &Expression, out: &mut HashSet<String>) 
 fn simple_expr_name(expr: &Expression) -> Option<String> {
     use crate::ast::expr::ExprKind;
     match &expr.kind {
-        ExprKind::Ident(h) if h.path.len() == 1 => Some(h.path[0].name.name.clone()),
+        ExprKind::Ident(bx_ident4) if (&**bx_ident4).path.len() == 1 => { let h = &**bx_ident4; Some(h.path[0].name.name.clone()) },
         ExprKind::Paren(e) => simple_expr_name(e),
         _ => None,
     }

@@ -353,7 +353,7 @@ fn lsdd_names_value(expr: &Expression) -> bool {
 fn lsdd_all_names(expr: &Expression, names: &mut Vec<String>) {
     collect_ident_names(expr, names);
     for_each_sub_expr(expr, &mut |e| {
-        if let ExprKind::SystemCall { args, .. } = &e.kind {
+        if let ExprKind::SystemCall(bx_system_call) = &e.kind {let args = &bx_system_call.args; 
             for a in args {
                 collect_ident_names(a, names);
             }
@@ -368,9 +368,9 @@ fn lsdd_all_names(expr: &Expression, names: &mut Vec<String>) {
 fn lsdd_queries_a_declaration(expr: &Expression, env: &HashMap<String, Value>) -> bool {
     let mut found = false;
     for_each_sub_expr(expr, &mut |e| {
-        if let ExprKind::SystemCall { name, args } = &e.kind
-            && lsdd_is_decl_query(name)
-        {
+        if let ExprKind::SystemCall(bx_system_call1) = &e.kind
+            && lsdd_is_decl_query(&bx_system_call1.name)
+        {let (_name, args) = (&bx_system_call1.name, &bx_system_call1.args); 
             let mut names = Vec::new();
             for a in args {
                 lsdd_all_names(a, &mut names);
@@ -386,7 +386,7 @@ fn lsdd_queries_a_declaration(expr: &Expression, env: &HashMap<String, Value>) -
 /// parameter's original width and sign for enclosing casts and operations.
 fn lsdd_bind_query_operands(e: &mut Expression, env: &HashMap<String, Value>) {
     match &mut e.kind {
-        ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() => {
+        ExprKind::Ident(bx_ident) if (&**bx_ident).root.is_none() && (&**bx_ident).path.len() == 1 && (&**bx_ident).path[0].selects.is_empty() => { let h = &mut **bx_ident; 
             if let Some(bound) = env.get(&h.path[0].name.name).and_then(|v| const_value_literal(v, e.span)) {
                 *e = bound;
             }
@@ -401,7 +401,7 @@ fn lsdd_bind_query_operands(e: &mut Expression, env: &HashMap<String, Value>) {
                 lsdd_bind_query_operands(part, env);
             }
         }
-        ExprKind::SystemCall { name, args } if !lsdd_is_decl_query(name) => {
+        ExprKind::SystemCall(bx_system_call2) if !lsdd_is_decl_query(&bx_system_call2.name) => {let (_name, args) = (&mut bx_system_call2.name, &mut bx_system_call2.args); 
             for arg in args {
                 lsdd_bind_query_operands(arg, env);
             }
@@ -431,13 +431,13 @@ fn lsdd_is_decl_query(name: &str) -> bool {
 
 /// A decimal literal the i64 dimension evaluators read back as `v`.
 fn lsdd_literal(v: i64) -> ExprKind {
-    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+    ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
         size: None,
         signed: true,
         base: crate::ast::expr::NumberBase::Decimal,
         value: v.to_string(),
         cached_val: crate::ast::cache::LiteralCache::new(None),
-    })
+    }))
 }
 
 /// Const-evaluate a dimension endpoint in this scope. §11.7: `$signed(x)`
@@ -450,9 +450,9 @@ fn lsdd_eval(e: &Expression, env: &HashMap<String, Value>) -> Option<i64> {
     let mut sized = false;
     let mut call = false;
     for_each_sub_expr(e, &mut |x| {
-        sized |= matches!(&x.kind, ExprKind::SystemCall { name, .. }
-            if name == "$signed" || name == "$unsigned" || lsdd_is_decl_query(name));
-        call |= matches!(x.kind, ExprKind::Call { .. });
+        sized |= matches!(&x.kind, ExprKind::SystemCall(sc)
+            if sc.name == "$signed" || sc.name == "$unsigned" || lsdd_is_decl_query(sc.name.as_str()));
+        call |= matches!(x.kind, ExprKind::Call(_));
     });
     // The plain reading must resolve too: the sized evaluator reads what it
     // does not model as a known 0. With a constant function call in it, a
@@ -894,7 +894,7 @@ mod prepared_callable_ownership_tests {
             assert_eq!(folded(8), None);
             let mut remaining = Vec::new();
             for_each_sub_expr(&left(8), &mut |x| {
-                if let ExprKind::Ident(h) = &x.kind {
+                if let ExprKind::Ident(bx_ident1) = &x.kind { let h = &**bx_ident1; 
                     remaining.push(h.path[0].name.name.clone());
                 }
             });

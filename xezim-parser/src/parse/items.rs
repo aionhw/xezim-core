@@ -88,7 +88,7 @@ impl<'a> Parser<'a> {
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
                 };
-                return Some(Expression::new(ExprKind::Ident(hier), sp));
+                return Some(Expression::new(ExprKind::Ident(Box::new(hier)), sp));
             }
         }
         if self.at(TokenKind::LParen) {
@@ -118,7 +118,7 @@ impl<'a> Parser<'a> {
                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                 bound: crate::ast::binding::Bound::UNSET,
             };
-            return Some(Expression::new(ExprKind::Ident(hier), sp));
+            return Some(Expression::new(ExprKind::Ident(Box::new(hier)), sp));
         }
         self.bump();
         None

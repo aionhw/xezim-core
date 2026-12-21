@@ -11,7 +11,7 @@ use super::{TYPEDEF_SHAPES_TLS, member_access_chain_as_scopes, parse_spec_args};
 use crate::ast::Description;
 use crate::ast::Identifier;
 use crate::ast::decl::{ClassDeclaration, ClassItem, ModuleItem, PackageItem, ParameterKind};
-use crate::ast::expr::{ExprKind, Expression};
+use crate::ast::expr::{ExprKind, Expression, NamedArgData};
 use crate::ast::types::{DataType, TypeName, TypeScope};
 use crate::hasher::HashMap;
 use std::cell::RefCell;
@@ -252,14 +252,14 @@ fn bind_type_param(
     }
     let position = class.param_order.iter().position(|p| p == param)?;
     let named = args.iter().find_map(|a| match &a.kind {
-        ExprKind::NamedArg { name, expr } if name.name == param => Some(expr.as_deref()),
+        ExprKind::NamedArg(bx_named_arg) if bx_named_arg.name.name == param => { let (_name, expr) = (&bx_named_arg.name, &bx_named_arg.expr); Some(expr.as_deref()) },
         _ => None,
     });
     let explicit = match named {
         Some(e) => e,
         None => args
             .iter()
-            .filter(|a| !matches!(a.kind, ExprKind::NamedArg { .. }))
+            .filter(|a| !matches!(a.kind, ExprKind::NamedArg(_)))
             .nth(position),
     };
     if let Some(e) = explicit {
@@ -345,12 +345,12 @@ fn arg_type_name(e: &Expression) -> Option<(TypeName, Vec<Expression>)> {
             _ => None,
         },
         // A built-in type keyword argument (`#(byte)`) is no type name.
-        ExprKind::Ident(h)
-            if h.root.is_none()
-                && h.path.len() == 1
-                && h.path[0].selects.is_empty()
-                && !BUILTIN_TYPE_KEYWORDS.contains(&h.path[0].name.name.as_str()) =>
-        {
+        ExprKind::Ident(bx_ident)
+            if (&**bx_ident).root.is_none()
+                && (&**bx_ident).path.len() == 1
+                && (&**bx_ident).path[0].selects.is_empty()
+                && !BUILTIN_TYPE_KEYWORDS.contains(&(&**bx_ident).path[0].name.name.as_str()) =>
+        { let h = &**bx_ident; 
             Some((
                 TypeName {
                     scopes: Vec::new(),
@@ -366,10 +366,7 @@ fn arg_type_name(e: &Expression) -> Option<(TypeName, Vec<Expression>)> {
         }
         // A specialization of a class written as the argument
         // (`E#(cfgw#(8))::hw_t`): the class with its own arguments.
-        ExprKind::Specialization {
-            base,
-            type_args_text,
-        } => {
+        ExprKind::Specialization(bx_specialization) => {let (base, type_args_text) = (&bx_specialization.base, &bx_specialization.type_args_text); 
             let (name, args) = arg_type_name(base)?;
             if !args.is_empty() {
                 return None;
@@ -378,13 +375,13 @@ fn arg_type_name(e: &Expression) -> Option<(TypeName, Vec<Expression>)> {
                 .into_iter()
                 .map(|(n, v)| match n {
                     Some(n) => Some(Expression::new(
-                        ExprKind::NamedArg {
+                        ExprKind::NamedArg(Box::new(NamedArgData {
                             name: Identifier {
                                 name: n,
                                 span: e.span,
                             },
                             expr: v.map(Box::new),
-                        },
+                        })),
                         e.span,
                     )),
                     None => v,
@@ -392,7 +389,7 @@ fn arg_type_name(e: &Expression) -> Option<(TypeName, Vec<Expression>)> {
                 .collect::<Option<Vec<_>>>()?;
             Some((name, args))
         }
-        ExprKind::MemberAccess { .. } => {
+        ExprKind::MemberAccess(_bx_member_access) => {
             let (scopes, leaf) = member_access_chain_as_scopes(e)?;
             Some((
                 TypeName {

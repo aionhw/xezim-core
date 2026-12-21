@@ -38,17 +38,17 @@ impl<'a> Parser<'a> {
             // The expression parser folds a trailing `v [-> n]` into its SVA
             // repetition marker; unwrap it into the step's repetition.
             if let Some(crate::ast::decl::ConstraintRange::Value(e)) = values.last_mut() {
-                if let crate::ast::expr::ExprKind::SystemCall { name, args } = &mut e.kind {
-                    let kind = match name.as_str() {
+                if let crate::ast::expr::ExprKind::SystemCall(__d) = &mut e.kind {
+                    let kind = match __d.name.as_str() {
                         "$sva_rep_consec" => Some(TransRepeatKind::Consecutive),
                         "$sva_rep_goto" => Some(TransRepeatKind::Goto),
                         "$sva_rep_noncon" => Some(TransRepeatKind::NonConsecutive),
                         _ => None,
                     };
-                    if let (Some(kind), 3) = (kind, args.len()) {
-                        let hi = args.pop();
-                        let lo = args.pop().unwrap();
-                        let operand = args.pop().unwrap();
+                    if let (Some(kind), 3) = (kind, __d.args.len()) {
+                        let hi = __d.args.pop();
+                        let lo = __d.args.pop().unwrap();
+                        let operand = __d.args.pop().unwrap();
                         *e = operand;
                         repeat = Some(TransRepeat { kind, lo, hi });
                     }

@@ -63,8 +63,8 @@ fn package_nets_are_package_data() {
                 let init = decl.init.as_ref().expect("an undriven net starts at z");
                 assert!(
                     matches!(
-                        init.kind,
-                        ExprKind::Number(NumberLiteral::UnbasedUnsized('z'))
+                        &init.kind,
+                        ExprKind::Number(__b) if matches!(&**__b, NumberLiteral::UnbasedUnsized('z'))
                     ),
                     "{}: {:?}",
                     decl.name.name,

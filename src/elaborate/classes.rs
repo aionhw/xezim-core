@@ -169,18 +169,15 @@ pub(super) fn class_spec_typedef_bits<P: ParamLookup>(
     leaf: &str,
     params: Option<&P>,
 ) -> Option<i64> {
-    let ExprKind::Specialization {
-        base: inner,
-        type_args_text,
-    } = &base.kind
+    let ExprKind::Specialization(bx_specialization) = &base.kind
     else {
         return None;
-    };
+    };let (inner, type_args_text) = (&bx_specialization.base, &bx_specialization.type_args_text); 
     let cls = match &inner.kind {
-        ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+        ExprKind::Ident(bx_ident) if (&**bx_ident).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident; 
             h.path.last()?.name.name.as_str()
         }
-        ExprKind::MemberAccess { member, .. } => member.name.as_str(),
+        ExprKind::MemberAccess(bx_member_access) => { let member = &bx_member_access.member; member.name.as_str() },
         _ => return None,
     };
     let decl = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(cls).cloned())?;
@@ -537,11 +534,11 @@ pub(super) fn class_scoped_const<P: ParamLookup>(
 ) -> Option<Value> {
     fn walk<'a>(e: &'a Expression, segs: &mut Vec<&'a str>) -> bool {
         match &e.kind {
-            ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident1; 
                 segs.extend(h.path.iter().map(|s| s.name.name.as_str()));
                 true
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member); 
                 walk(expr, segs) && {
                     segs.push(member.name.as_str());
                     true
@@ -551,11 +548,8 @@ pub(super) fn class_scoped_const<P: ParamLookup>(
         }
     }
     let mut segs: Vec<&str> = Vec::new();
-    if let ExprKind::Specialization {
-        base: inner,
-        type_args_text,
-    } = &base.kind
-    {
+    if let ExprKind::Specialization(bx_specialization1) = &base.kind
+    {let (inner, type_args_text) = (&bx_specialization1.base, &bx_specialization1.type_args_text); 
         if !walk(inner, &mut segs) {
             return None;
         }
@@ -597,7 +591,7 @@ fn scoped_type_name_const(name: &TypeName, params: &dyn ParamLookup) -> Option<V
             .type_args
             .iter()
             .map(|e| match &e.kind {
-                ExprKind::NamedArg { name, expr } => {
+                ExprKind::NamedArg(bx_named_arg) => {let (name, expr) = (&bx_named_arg.name, &bx_named_arg.expr); 
                     (Some(name.name.clone()), expr.as_deref().cloned())
                 }
                 _ => (None, Some(e.clone())),
@@ -646,13 +640,13 @@ pub(super) fn scoped_const_dim(
 /// A decimal integer literal expression for a folded constant.
 pub(super) fn int_literal(n: i64, span: Span) -> Expression {
     Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: None,
             signed: true,
             base: NumberBase::Decimal,
             value: n.to_string(),
             cached_val: Default::default(),
-        }),
+        })),
         span,
     )
 }

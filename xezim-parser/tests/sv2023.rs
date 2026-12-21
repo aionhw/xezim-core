@@ -395,13 +395,13 @@ fn coverpoint_real_cast_is_an_expression() {
             assert!(!cp.is_real);
             assert!(cp.iff_guard.is_some());
             assert_eq!(cp.bins.len(), 1);
-            let ExprKind::SystemCall { name, args } = cp.expr.kind else {
+            let ExprKind::SystemCall(__d) = cp.expr.kind else {
                 panic!("missing cast in {cast}");
             };
-            assert_eq!(name, "$__xz_type_cast");
-            assert!(matches!(&args[0].kind, ExprKind::TypeLiteral(dt)
+            assert_eq!(__d.name, "$__xz_type_cast");
+            assert!(matches!(&__d.args[0].kind, ExprKind::TypeLiteral(dt)
                 if matches!(&**dt, DataType::Real { .. })));
-            assert!(matches!(&args[1].kind, ExprKind::Ident(_)));
+            assert!(matches!(&__d.args[1].kind, ExprKind::Ident(_)));
         }
     }
 }

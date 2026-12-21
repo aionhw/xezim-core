@@ -3,6 +3,7 @@
 use super::{Parser, compact_syntax_list};
 use crate::ast::Identifier;
 use crate::ast::decl::*;
+use crate::ast::expr::NamedArgData;
 use crate::ast::stmt::VarDeclarator;
 use crate::ast::types::*;
 use crate::lexer::token::TokenKind;
@@ -158,7 +159,11 @@ impl<'a> Parser<'a> {
             let name = self.parse_identifier();
             let dimensions = self.parse_unpacked_dimensions();
             let init = if self.eat(TokenKind::Assign).is_some() {
-                Some(self.parse_expression())
+                // §A.2.4: a constant parameter initializer may be a
+                // `constant_mintypmax_expression` (`localparam int P = 1:2:3;`),
+                // with `+mindelays/+typdelays/+maxdelays` selecting the element.
+                let first = self.parse_ctor_initializer(!dimensions.is_empty());
+                Some(self.parse_mintypmax_rest(first))
             } else {
                 None
             };
@@ -581,7 +586,10 @@ impl<'a> Parser<'a> {
             let name = self.parse_identifier();
             let dimensions = self.parse_unpacked_dimensions();
             let init = if self.eat(TokenKind::Assign).is_some() {
-                Some(self.parse_expression())
+                // An unpacked declarator (queue/array) is an element list —
+                // never a value concatenation — so unsized members inside it
+                // must not warn.
+                Some(self.parse_ctor_initializer(!dimensions.is_empty()))
             } else {
                 None
             };
@@ -1251,10 +1259,10 @@ impl<'a> Parser<'a> {
                         ),
                     };
                     args.push(ParamValue::Expr(crate::ast::expr::Expression::new(
-                        crate::ast::expr::ExprKind::NamedArg {
+                        crate::ast::expr::ExprKind::NamedArg(Box::new(NamedArgData {
                             name,
                             expr: Some(Box::new(value)),
-                        },
+                        })),
                         self.span_from(start),
                     )));
                     self.expect(TokenKind::RParen);
@@ -1758,9 +1766,7 @@ impl<'a> Parser<'a> {
                                     _ => 'z',
                                 };
                                 Box::new(crate::ast::expr::Expression::new(
-                                    crate::ast::expr::ExprKind::Number(
-                                        crate::ast::expr::NumberLiteral::UnbasedUnsized(fill),
-                                    ),
+                                    crate::ast::expr::ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::UnbasedUnsized(fill))),
                                     d.span,
                                 ))
                             })),

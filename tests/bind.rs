@@ -1122,7 +1122,7 @@ fn the_binding_is_written_on_the_identifier_of_the_ast() {
     };
     let h = match &e.kind {
         ExprKind::Ident(h) => h,
-        ExprKind::Call { func, .. } => match &func.kind {
+        ExprKind::Call(cd) => match &cd.func.kind {
             ExprKind::Ident(h) => h,
             k => panic!("{k:?}"),
         },
@@ -1378,11 +1378,11 @@ fn a_subroutine_declaration_carries_the_id_its_references_bind_to() {
     let StatementKind::Expr(e) = &ic.stmt.kind else {
         panic!("the enable: {:?}", ic.stmt.kind)
     };
-    let ExprKind::Call { func, .. } = &e.kind else {
+    let ExprKind::Call(cd) = &e.kind else {
         panic!("the call: {:?}", e.kind)
     };
-    let ExprKind::Ident(h) = &func.kind else {
-        panic!("the callee: {:?}", func.kind)
+    let ExprKind::Ident(h) = &cd.func.kind else {
+        panic!("the callee: {:?}", cd.func.kind)
     };
     assert_eq!(h.bound, f.decl);
     let tree = tree_of("top").expect("the tree of top");

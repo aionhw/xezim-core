@@ -36,9 +36,12 @@ fn bound_ops(range: &Expression) -> (String, String) {
         panic!("expected a range");
     };
     let mode = |e: &Expression| match &e.kind {
-        ExprKind::SystemCall { name, args } if name == TOLERANCE_BOUND_FN && args.len() == 3 => {
-            match &args[2].kind {
-                ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.to_string(),
+        ExprKind::SystemCall(__d) if __d.name.as_str() == TOLERANCE_BOUND_FN && __d.args.len() == 3 => {
+            match &__d.args[2].kind {
+                ExprKind::Number(__b) => match &**__b {
+                    NumberLiteral::Integer { value, .. } => value.to_string(),
+                    _ => panic!("expected a literal mode"),
+                },
                 _ => panic!("expected a literal mode"),
             }
         }
@@ -75,16 +78,16 @@ fn tolerance_case_items_share_inside_range_lowering() {
     let StatementKind::If { condition, .. } = &stmts[1].kind else {
         panic!("expected an if statement");
     };
-    let ExprKind::Inside { ranges, .. } = &condition.kind else {
+    let ExprKind::Inside(__d) = &condition.kind else {
         panic!("expected an inside expression");
     };
     let patterns = &items[0].patterns;
     assert_eq!(patterns.len(), 3);
-    assert_eq!(ranges.len(), 2);
+    assert_eq!(__d.ranges.len(), 2);
     assert!(items[1].is_default);
     assert_eq!(bound_ops(&patterns[0]), ("0".into(), "1".into()));
     assert_eq!(bound_ops(&patterns[1]), ("2".into(), "3".into()));
-    for (pattern, range) in patterns.iter().zip(ranges) {
+    for (pattern, range) in patterns.iter().zip(__d.ranges.iter()) {
         assert_eq!(bound_ops(pattern), bound_ops(range));
     }
     let ExprKind::Range(lo, _) = &patterns[2].kind else {

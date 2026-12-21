@@ -37,10 +37,14 @@ fn element_values(m: &xezim_core::ElaboratedModule, port: &str) -> Vec<String> {
                 return None;
             }
             match &ca.rhs_expr().kind {
-                ExprKind::Number(NumberLiteral::Integer { value, base, .. }) => Some(match base {
-                    NumberBase::Binary => u64::from_str_radix(value, 2).ok()?.to_string(),
-                    _ => value.clone(),
-                }),
+                ExprKind::Number(__b0)
+                    if let NumberLiteral::Integer { value, base, .. } = &**__b0 =>
+                {
+                    Some(match base {
+                        NumberBase::Binary => u64::from_str_radix(value, 2).ok()?.to_string(),
+                        _ => value.clone(),
+                    })
+                }
                 _ => Some("<expr>".to_string()),
             }
         })
