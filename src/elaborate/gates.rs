@@ -599,9 +599,23 @@ pub(super) fn lower_udp_instances(
     // The fall delay: a 1->0 output change waited the rise delay instead.
     let delay_fall: Option<u64> = delay_at(1);
 
+    // Diagnostic-only instance path. A NAMED UDP instance's name has already
+    // been scope-prefixed by the generate pass (`cells[0].u`); a NAMELESS one
+    // (per §29.8 a primitive instance may omit its identifier) keeps an empty
+    // name so the §23.3.2 reject-a-nameless-MODULE-instance check still fires,
+    // and so it introduces no identifier into the scope. The generate-block
+    // scope is carried only through that name rewrite, which a nameless
+    // instance deliberately does not get, so synthesize a unique, dot-clean
+    // path from the primitive's name + a module-local ordinal instead.
+    // The module-wide base is the number of UDP instances lowered so far, and
+    // the per-call counter rides on top, so nameless instances stay unique
+    // even though each generate iteration lowers through a separate
+    // `ModuleInstantiation` item (and thus a fresh `lower_udp_instances` call).
+    let mut anon = elab.udp_instances.len();
     for hi in &inst.instances {
         // Positional terminals only (§29.7).
         let mut terms: Vec<Expression> = Vec::with_capacity(n_ports);
+        anon += 1;
         let mut bad = false;
         for (index, conn) in hi.connections.iter().enumerate() {
             match conn {
@@ -621,7 +635,14 @@ pub(super) fn lower_udp_instances(
                 }
             }
         }
-        let inst_path = cat2(&prefix, &hi.name.name);
+        let inst_path = if hi.name.name.is_empty() {
+            // Nameless UDP instance (e.g. `maj3 (z, a, b);`): synthesise a
+            // discriminating name for diagnostics/verbose so instances are
+            // distinguishable instead of all printing as an empty path.
+            format!("{}#{}", udp.name.name, anon)
+        } else {
+            cat2(&prefix, &hi.name.name)
+        };
         // §6.10: an undeclared identifier used in a PRIMITIVE TERMINAL gets an
         // implicit 1-bit net, exactly like one in a continuous assign. The
         // cont-assign pass never sees a net that only wires two UDPs together
