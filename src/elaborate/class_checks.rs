@@ -723,35 +723,171 @@ pub(super) fn validate_class_usage(
             }
         }
     }
-    // §8.26.6.1: multiple interface-class implementations that declare the same
+    // §8.26.6.1: multiple interface-class bases that declare the same
     // method name with conflicting return types cannot be satisfied by a
-    // single concrete method.
+    // single concrete method. The bases of an interface class are its whole
+    // `extends` list — the parser folds every base after the first into
+    // `implements`, so guarding on `implements.len() >= 2` skipped
+    // `interface class I3 extends I1, I2;` entirely. A method the class
+    // itself redeclares resolves the conflict.
     for cls in elab.classes.values() {
-        if cls.implements.len() < 2 {
+        let mut bases: Vec<&str> = Vec::new();
+        if cls.is_interface
+            && let Some(ext) = &cls.extends
+        {
+            bases.push(ext.split('#').next().unwrap_or(ext));
+        }
+        bases.extend(cls.implements.iter().map(|i| i.as_str()));
+        if bases.len() < 2 {
             continue;
         }
-        let mut seen: HashMap<String, String> = HashMap::default();
-        for iname in &cls.implements {
-            let iface = match elab.classes.get(iname) {
-                Some(c) => c,
-                None => continue,
+        // Return type per method name, gathered through each base's own
+        // extends chain (a base's redeclaration hides its ancestors').
+        fn gather_methods(
+            elab: &ElaboratedModule,
+            name: &str,
+            seen: &mut HashSet<String>,
+            out: &mut HashMap<String, String>,
+        ) -> Result<(), String> {
+            if !seen.insert(name.to_string()) {
+                return Ok(());
+            }
+            let Some(iface) = elab.classes.get(name) else {
+                return Ok(());
             };
             for (mname, m) in iface.methods.iter() {
                 let ret = match &m.kind {
                     ClassMethodKind::Function(f)
                     | ClassMethodKind::PureVirtual(f)
-                    | ClassMethodKind::Extern(f) => data_type_kind_name(&f.return_type),
+                    | ClassMethodKind::Extern(f) => {
+                        let r = data_type_kind_name(&f.return_type);
+                        // A return type naming the base's own type parameter
+                        // is resolved by the specialization the subclass
+                        // extends (`ic1#(int)` makes `T get()` an `int
+                        // get()`), which the bare base name no longer
+                        // records; it conflicts with nothing here.
+                        if iface.type_param_names.iter().any(|t| r == format!("tref:{t}")) {
+                            "*".to_string()
+                        } else {
+                            r
+                        }
+                    }
                     ClassMethodKind::Task(_) => "task".to_string(),
                 };
-                match seen.get(mname) {
-                    Some(prev) if prev != &ret => {
+                match out.get(mname) {
+                    Some(prev) if prev != &ret && prev != "*" && ret != "*" => {
+                        return Err(mname.clone());
+                    }
+                    None => {
+                        out.insert(mname.clone(), ret);
+                    }
+                    Some(prev) if prev == "*" && ret != "*" => {
+                        out.insert(mname.clone(), ret);
+                    }
+                    _ => {}
+                }
+            }
+            let mut sub: Vec<&str> = Vec::new();
+            if iface.is_interface
+                && let Some(ext) = &iface.extends
+            {
+                sub.push(ext.split('#').next().unwrap_or(ext));
+            }
+            sub.extend(iface.implements.iter().map(|i| i.as_str()));
+            for b in sub {
+                gather_methods(elab, b, seen, out)?;
+            }
+            Ok(())
+        }
+        let mut seen_methods: HashMap<String, String> = HashMap::default();
+        for base in bases {
+            let mut seen_classes = HashSet::default();
+            if let Err(mname) = gather_methods(elab, base, &mut seen_classes, &mut seen_methods)
+                && !(cls.is_interface && cls.methods.contains_key(&mname))
+            {
+                return Err(format!(
+                    "Class '{}' has conflicting return types for inherited method '{}' (IEEE 1800-2023 §8.26.6.1)",
+                    cls.name, mname
+                ));
+            }
+        }
+    }
+    // §8.26.6.2: an interface class that inherits one typedef or parameter
+    // name from two different base classes must declare that name itself.
+    // The parser checks the same-file, strict-mode form; this elaboration
+    // check covers bases from packages and other files too. A name reaching
+    // the class through one common ancestor (a diamond) has one origin and
+    // is legal; the nearest declaration in each base chain is the origin.
+    for cls in elab.classes.values() {
+        if !cls.is_interface {
+            continue;
+        }
+        let mut bases: Vec<&str> = Vec::new();
+        if let Some(ext) = &cls.extends {
+            bases.push(ext.split('#').next().unwrap_or(ext));
+        }
+        bases.extend(cls.implements.iter().map(|i| i.as_str()));
+        if bases.len() < 2 {
+            continue;
+        }
+        fn own_names(cls: &ElaboratedClass) -> Vec<&str> {
+            // A module-nested class's typedefs are recorded qualified
+            // (`ic3::T`); the inherited name is the leaf.
+            fn leaf(n: &str) -> &str {
+                n.rsplit("::").next().unwrap_or(n)
+            }
+            cls.typedef_names
+                .iter()
+                .map(|n| leaf(n))
+                .chain(cls.typedef_targets.keys().map(|n| leaf(n)))
+                .chain(cls.param_defaults.iter().map(|(n, _)| leaf(n)))
+                .chain(cls.type_param_names.iter().map(|n| leaf(n)))
+                .collect()
+        }
+        fn inherited_names(
+            elab: &ElaboratedModule,
+            name: &str,
+            seen: &mut HashSet<String>,
+            out: &mut HashMap<String, String>,
+        ) {
+            if !seen.insert(name.to_string()) {
+                return;
+            }
+            let Some(iface) = elab.classes.get(name) else {
+                return;
+            };
+            for n in own_names(iface) {
+                out.entry(n.to_string())
+                    .or_insert_with(|| iface.name.clone());
+            }
+            let mut sub: Vec<&str> = Vec::new();
+            if let Some(ext) = &iface.extends {
+                sub.push(ext.split('#').next().unwrap_or(ext));
+            }
+            sub.extend(iface.implements.iter().map(|i| i.as_str()));
+            for b in sub {
+                inherited_names(elab, b, seen, out);
+            }
+        }
+        let own: HashSet<&str> = own_names(cls).into_iter().collect();
+        let mut origin: HashMap<String, String> = HashMap::default();
+        for base in bases {
+            let mut per_base: HashMap<String, String> = HashMap::default();
+            let mut seen_classes = HashSet::default();
+            inherited_names(elab, base, &mut seen_classes, &mut per_base);
+            for (n, from) in per_base {
+                if own.contains(n.as_str()) {
+                    continue;
+                }
+                match origin.get(&n) {
+                    Some(prev) if prev != &from => {
                         return Err(format!(
-                            "Class '{}' has conflicting return types for inherited method '{}'",
-                            cls.name, mname
+                            "Interface class '{}' inherits '{}' from '{}' and '{}' and must declare it itself (IEEE 1800-2023 §8.26.6.2)",
+                            cls.name, n, prev, from
                         ));
                     }
                     None => {
-                        seen.insert(mname.clone(), ret);
+                        origin.insert(n, from);
                     }
                     _ => {}
                 }
@@ -1111,7 +1247,11 @@ pub(super) fn validate_class_usage(
     // classes that implement it. Flag a method signature that references a
     // bare typedef that only exists inside an implemented interface class.
     for cls in elab.classes.values() {
-        if cls.implements.is_empty() {
+        // §8.26.2/§8.26.3: an interface class INHERITS its extended bases'
+        // typedefs (the parser folds bases after the first into
+        // `implements`); only a concrete class's implemented-interface
+        // typedefs stay out of scope.
+        if cls.is_interface || cls.implements.is_empty() {
             continue;
         }
         // Gather typedef names contributed only by implemented interfaces.
