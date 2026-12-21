@@ -30,8 +30,8 @@ fn elaborate(src: &str) -> Result<xezim_core::ElaboratedModule, String> {
 
 fn calls(e: &Expression, name: &str) -> bool {
     match &e.kind {
-        ExprKind::Call { func, .. } => {
-            matches!(&func.kind, ExprKind::Ident(h) if h.path.last().is_some_and(|s| s.name.name == name))
+        ExprKind::Call(cd) => {
+            matches!(&cd.func.kind, ExprKind::Ident(h) if h.path.last().is_some_and(|s| s.name.name == name))
         }
         _ => false,
     }

@@ -454,7 +454,7 @@ fn pattern_items(
                             if l > r { Box::new((r..=l).rev()) } else { Box::new(l..=r) };
                         for idx in direction {
                             let index = Expression::new(
-                                ExprKind::Number(NumberLiteral::Integer {
+                                ExprKind::Number(Box::new(NumberLiteral::Integer {
                                     size: None,
                                     signed: true,
                                     base: crate::ast::expr::NumberBase::Decimal,
@@ -462,7 +462,7 @@ fn pattern_items(
                                     cached_val: crate::ast::cache::LiteralCache::new(
                                         None,
                                     ),
-                                }),
+                                })),
                                 x.span,
                             );
                             out.push((
@@ -498,8 +498,8 @@ fn pattern_items(
             .all(|it| matches!(it, AssignmentPatternItem::Ordered(_)))
     {
         if let [AssignmentPatternItem::Ordered(only)] = items.as_slice()
-            && let ExprKind::Replication { count, exprs } = &only.kind
-        {
+            && let ExprKind::Replication(bx_replication) = &only.kind
+        {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
             let reps = usize::try_from(const_eval_i64_with_params_env(count, Some(&params))?).ok()?;
             if reps.checked_mul(exprs.len())? > outer.len() {
                 return None;

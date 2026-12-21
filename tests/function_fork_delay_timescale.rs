@@ -43,8 +43,8 @@ fn delays(stmts: &[Statement], out: &mut Vec<Expression>) {
 
 fn ticks(e: &Expression) -> f64 {
     match &e.kind {
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.replace('_', "").parse().expect("decimal delay"),
-        ExprKind::Number(NumberLiteral::Real(r)) => *r,
+        ExprKind::Number(__b0) if let NumberLiteral::Integer { value, .. } = &**__b0 => value.replace('_', "").parse().expect("decimal delay"),
+        ExprKind::Number(__b1) if let NumberLiteral::Real(r) = &**__b1 => *r,
         ExprKind::Paren(inner) => ticks(inner),
         // The pre-scaled delay is `value * ticks_per_unit`.
         ExprKind::Binary { op: BinaryOp::Mul, left, right, .. } => ticks(left) * ticks(right),

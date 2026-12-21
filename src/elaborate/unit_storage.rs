@@ -67,7 +67,7 @@ fn reference(
     }
     h.cached_signal_id = crate::ast::cache::SignalCache::new(None);
     h.cached_resolved_name = crate::ast::cache::NameCache::new();
-    Expression::new(ExprKind::Ident(h), span)
+    Expression::new(ExprKind::Ident(Box::new(h)), span)
 }
 
 /// `$unit::name` in an instance body: the unit's storage, whatever the
@@ -82,7 +82,7 @@ pub(crate) fn qualified(
     // A pass over a body before its instance is known keeps the qualifier
     // for the pass that knows it.
     if prefix.is_empty() && declares(plain) {
-        return Some(Expression::new(ExprKind::Ident(hier.clone()), span));
+        return Some(Expression::new(ExprKind::Ident(Box::new(hier.clone())), span));
     }
     let mut t = target(plain, prefix)?;
     // The qualified name passes every local declaration of the plain one.

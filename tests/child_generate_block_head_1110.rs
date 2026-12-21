@@ -32,7 +32,11 @@ fn names(e: &Expression, out: &mut Vec<String>) {
                     let mut n = s.name.name.clone();
                     for sel in &s.selects {
                         match &sel.kind {
-                            ExprKind::Number(NumberLiteral::Integer { value, .. }) => {
+                            ExprKind::Number(__nb)
+                                if matches!(&**__nb, NumberLiteral::Integer { .. }) =>
+                            {
+                                let NumberLiteral::Integer { value, .. } = &**__nb
+                                    else { unreachable!() };
                                 n.push_str(&format!("[{value}]"))
                             }
                             _ => n.push_str("[?]"),
@@ -53,21 +57,25 @@ fn names(e: &Expression, out: &mut Vec<String>) {
             let mut base = Vec::new();
             names(expr, &mut base);
             match (base.as_slice(), &index.kind) {
-                ([b], ExprKind::Number(NumberLiteral::Integer { value, .. })) => {
+                ([b], ExprKind::Number(__nb))
+                    if matches!(&**__nb, NumberLiteral::Integer { .. }) =>
+                {
+                    let NumberLiteral::Integer { value, .. } = &**__nb
+                        else { unreachable!() };
                     out.push(format!("{b}[{value}]"))
                 }
                 _ => out.extend(base),
             }
         }
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess(ma) => {
             let mut base = Vec::new();
-            names(expr, &mut base);
+            names(&ma.expr, &mut base);
             match base.as_slice() {
-                [b] => out.push(format!("{b}.{}", member.name)),
+                [b] => out.push(format!("{b}.{}", ma.member.name)),
                 _ => out.extend(base),
             }
         }
-        ExprKind::RangeSelect { expr, .. } => names(expr, out),
+        ExprKind::RangeSelect(rs) => names(&rs.expr, out),
         ExprKind::Paren(e) => names(e, out),
         ExprKind::Concatenation(parts) => parts.iter().for_each(|p| names(p, out)),
         _ => {}
