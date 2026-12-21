@@ -144,6 +144,11 @@ pub fn elaborate_module_with_defs(
                         c.name.name.clone(),
                         std::sync::Arc::new(elaborate_class_with_params(c, Some(&elab.parameters))),
                     );
+                    // Nested classes under their scoped keys too, so a
+                    // check that walks every class body (abstract `new`,
+                    // §8.21) reaches `Outer::Inner`'s methods even when
+                    // nothing instantiates the outer class.
+                    register_nested_classes(c, &c.name.name, &mut elab)?;
                     // §18.5.1: a `constraint Class::name {...}` written at
                     // $unit scope fills this class's extern prototype.
                     for (cn, nn, items) in seed_ooc_constraints {
@@ -217,13 +222,26 @@ pub fn elaborate_module_with_defs(
                                 );
                                 // Compute the elaborated class before taking
                                 // `&mut elab.classes`, so no parameter-snapshot
-                                // clone is needed.
-                                if !elab.classes.contains_key(&c.name.name) {
-                                    let cls = std::sync::Arc::new(elaborate_class_with_params(
-                                        c,
-                                        Some(&elab.parameters),
-                                    ));
-                                    elab.classes.insert(c.name.name.clone(), cls);
+                                // clone is needed. Always register the
+                                // qualified `pkg::Class` key — it is the
+                                // class's identity when another package (or
+                                // the compilation unit) declares a same-named
+                                // class, and checks keyed by it (abstract
+                                // `new`, §8.21) must not fall back to whichever
+                                // same-named class took the bare key. The bare
+                                // key keeps its first registration.
+                                let cls = std::sync::Arc::new(elaborate_class_with_params(
+                                    c,
+                                    Some(&elab.parameters),
+                                ));
+                                elab.classes
+                                    .insert(format!("{}::{}", p.name.name, c.name.name), cls.clone());
+                                elab.classes.entry(c.name.name.clone()).or_insert(cls);
+                                for key in register_nested_classes(c, &c.name.name, &mut elab)? {
+                                    let qualified = format!("{}::{}", p.name.name, key);
+                                    if let Some(existing) = elab.classes.get(&key).cloned() {
+                                        elab.classes.insert(qualified, existing);
+                                    }
                                 }
                             }
                             // Hoist package typedefs (loads enum members + typedef
