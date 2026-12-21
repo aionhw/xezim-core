@@ -169,18 +169,15 @@ pub(super) fn class_spec_typedef_bits<P: ParamLookup>(
     leaf: &str,
     params: Option<&P>,
 ) -> Option<i64> {
-    let ExprKind::Specialization {
-        base: inner,
-        type_args_text,
-    } = &base.kind
+    let ExprKind::Specialization(bx_specialization) = &base.kind
     else {
         return None;
-    };
+    };let (inner, type_args_text) = (&bx_specialization.base, &bx_specialization.type_args_text);
     let cls = match &inner.kind {
-        ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+        ExprKind::Ident(bx_ident) if (&**bx_ident).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident;
             h.path.last()?.name.name.as_str()
         }
-        ExprKind::MemberAccess { member, .. } => member.name.as_str(),
+        ExprKind::MemberAccess(bx_member_access) => { let member = &bx_member_access.member; member.name.as_str() },
         _ => return None,
     };
     let decl = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(cls).cloned())?;
@@ -305,6 +302,15 @@ pub(super) fn register_class_consts(
         }
     }
     let decl = class_const_decl(c);
+    // §6.20.1 / §11.9 (issue #2029 #1): a class value localparam/parameter
+    // initialized with a tagged-union value is not a legal constant; the
+    // reference rejects it instead of folding the constructor to 0.
+    if let Some(name) = class_const_init_tagged(c) {
+        record_class_const_error(&format!(
+            "Parameter value must be constant: class localparam '{}' is initialized with a tagged union value, which cannot be a parameter (IEEE 1800-2023 §6.20)",
+            name
+        ));
+    }
     // §8.13: a base class's constants are reachable through the derived
     // class's scope (`der_c::B`); §8.26.5: so are every extended/implemented
     // interface class's.
@@ -528,11 +534,11 @@ pub(super) fn class_scoped_const<P: ParamLookup>(
 ) -> Option<Value> {
     fn walk<'a>(e: &'a Expression, segs: &mut Vec<&'a str>) -> bool {
         match &e.kind {
-            ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.iter().all(|s| s.selects.is_empty()) => { let h = &**bx_ident1;
                 segs.extend(h.path.iter().map(|s| s.name.name.as_str()));
                 true
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                 walk(expr, segs) && {
                     segs.push(member.name.as_str());
                     true
@@ -542,11 +548,8 @@ pub(super) fn class_scoped_const<P: ParamLookup>(
         }
     }
     let mut segs: Vec<&str> = Vec::new();
-    if let ExprKind::Specialization {
-        base: inner,
-        type_args_text,
-    } = &base.kind
-    {
+    if let ExprKind::Specialization(bx_specialization1) = &base.kind
+    {let (inner, type_args_text) = (&bx_specialization1.base, &bx_specialization1.type_args_text);
         if !walk(inner, &mut segs) {
             return None;
         }
@@ -588,7 +591,7 @@ fn scoped_type_name_const(name: &TypeName, params: &dyn ParamLookup) -> Option<V
             .type_args
             .iter()
             .map(|e| match &e.kind {
-                ExprKind::NamedArg { name, expr } => {
+                ExprKind::NamedArg(bx_named_arg) => {let (name, expr) = (&bx_named_arg.name, &bx_named_arg.expr);
                     (Some(name.name.clone()), expr.as_deref().cloned())
                 }
                 _ => (None, Some(e.clone())),
@@ -637,13 +640,13 @@ pub(super) fn scoped_const_dim(
 /// A decimal integer literal expression for a folded constant.
 pub(super) fn int_literal(n: i64, span: Span) -> Expression {
     Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: None,
             signed: true,
             base: NumberBase::Decimal,
             value: n.to_string(),
             cached_val: Default::default(),
-        }),
+        })),
         span,
     )
 }
@@ -894,6 +897,72 @@ pub(super) fn class_enclosing_scope(
         reads.contains(name.as_str())
             || name.split(['.', ':', '[', ']']).any(|part| reads.contains(part))
     }).map(|(name, value)| (name.clone(), value.clone())).collect()
+}
+
+thread_local! {
+    /// §6.20.1 (issue #2029 #1): the first class-constant legality error
+    /// (e.g. a tagged-union initializer) encountered while registering class
+    /// constants. Filled speculatively by the hoist/typedef-alias passes;
+    /// `elaborate_module_with_defs` rejects after the hoists settle. Mirrors
+    /// the `PACKED_WIDTH_ERROR` first-error slot.
+    static CLASS_CONST_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn record_class_const_error(msg: &str) {
+    CLASS_CONST_ERROR.with(|slot| {
+        let mut e = slot.borrow_mut();
+        if e.is_none() {
+            *e = Some(msg.to_string());
+        }
+    });
+}
+
+pub(super) fn clear_class_const_error() {
+    CLASS_CONST_ERROR.with(|slot| slot.take());
+}
+
+pub(crate) fn check_class_const_error() -> Result<(), String> {
+    CLASS_CONST_ERROR.with(|slot| match slot.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    })
+}
+
+/// §6.20.1 / §11.9 (issue #2029 #1): return the name of the first class value
+/// parameter or body `localparam`/`parameter` whose initializer is a
+/// tagged-union value, if any. Such a constant is not legal — a tagged value
+/// is materialized only when its type comes from a runtime context — and the
+/// reference rejects it with "Parameter value must be constant." instead of
+/// folding the constructor to 0.
+fn class_const_init_tagged(c: &ClassDeclaration) -> Option<String> {
+    let check = |assigns: &[ParamAssignment]| {
+        assigns.iter().find_map(|a| {
+            a.init
+                .as_ref()
+                .filter(|init| param_init_is_tagged_value(init))
+                .map(|_| a.name.name.clone())
+        })
+    };
+    if let Some(n) = c
+        .params
+        .iter()
+        .filter_map(|p| match &p.kind {
+            ParameterKind::Data { assignments, .. } => check(assignments),
+            _ => None,
+        })
+        .next()
+    {
+        return Some(n);
+    }
+    c.items.iter().find_map(|item| {
+        if let ClassItem::Parameter(pd) = item
+            && let ParameterKind::Data { assignments, .. } = &pd.kind
+        {
+            check(assignments)
+        } else {
+            None
+        }
+    })
 }
 
 pub(super) fn class_const_scope(

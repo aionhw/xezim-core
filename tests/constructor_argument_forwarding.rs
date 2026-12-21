@@ -44,19 +44,19 @@ fn ctor_shape(elab: &xezim_core::elaborate::ElaboratedModule, class: &str) -> (V
     let formals = f.ports.iter().map(|p| p.name.name.clone()).collect();
     let first = f.items.first().and_then(|s| match &s.kind {
         StatementKind::Expr(e) => match &e.kind {
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(cd) => {
                 // `super.new(...)` parses as a two-segment identifier or as
                 // a member access on `super`.
-                let is_super_new = match &func.kind {
+                let is_super_new = match &cd.func.kind {
                     ExprKind::Ident(h) => h.path.len() == 2 && h.path[0].name.name == "super",
-                    ExprKind::MemberAccess { expr, member } => {
-                        member.name == "new"
-                            && matches!(&expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "super")
+                    ExprKind::MemberAccess(ma) => {
+                        ma.member.name == "new"
+                            && matches!(&ma.expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "super")
                     }
                     _ => false,
                 };
                 is_super_new.then(|| {
-                    args.iter()
+                    cd.args.iter()
                         .map(|a| match &a.kind {
                             ExprKind::Ident(h) => h.path[0].name.name.clone(),
                             other => format!("{other:?}"),

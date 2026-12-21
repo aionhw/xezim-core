@@ -559,7 +559,7 @@ fn bare_ident_map(
             cached_resolved_name: crate::ast::cache::NameCache::new(),
             bound: crate::ast::binding::Bound::UNSET,
         };
-        port_map.insert(from.clone(), Expression::new(ExprKind::Ident(hier), span));
+        port_map.insert(from.clone(), Expression::new(ExprKind::Ident(Box::new(hier)), span));
     }
     port_map
 }

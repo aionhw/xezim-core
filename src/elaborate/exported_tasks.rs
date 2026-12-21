@@ -9,6 +9,7 @@
 
 use super::*;
 use super::hier_names::make_ident_expr;
+use crate::ast::expr::CallData;
 use crate::ast::stmt::JoinType;
 
 pub fn resolve_exported_tasks(elab: &mut ElaboratedModule) -> Result<(), String> {
@@ -45,10 +46,10 @@ fn fork_join_calls(owners: &[String], ports: &[FunctionPort]) -> Statement {
         .iter()
         .map(|owner| {
             let call = Expression::new(
-                ExprKind::Call {
+                ExprKind::Call(Box::new(CallData {
                     func: Box::new(make_ident_expr(owner)),
                     args: ports.iter().map(|p| make_ident_expr(&p.name.name)).collect(),
-                },
+                })),
                 Span::dummy(),
             );
             Statement::new(StatementKind::Expr(call), Span::dummy())

@@ -403,45 +403,45 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
             && elab.packages.contains(pkg)
         {
             Expression::new(
-                ExprKind::MemberAccess {
+                ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(make_ident_expr(pkg)),
                     member: Identifier {
                         name: cls.to_string(),
                         span,
                     },
-                },
+                })),
                 span,
             )
         } else {
             make_ident_expr(cls_part)
         };
         let spec_expr = Expression::new(
-            ExprKind::Specialization {
+            ExprKind::Specialization(Box::new(SpecializationData {
                 base: Box::new(base_expr),
                 type_args_text,
-            },
+            })),
             span,
         );
         return Expression::new(
-            ExprKind::MemberAccess {
+            ExprKind::MemberAccess(Box::new(MemberAccessData {
                 expr: Box::new(spec_expr),
                 member: Identifier {
                     name: method.to_string(),
                     span,
                 },
-            },
+            })),
             span,
         );
     }
     if elab.classes.contains_key(scope) || elab.typedef_types.contains_key(scope) {
         return Expression::new(
-            ExprKind::MemberAccess {
+            ExprKind::MemberAccess(Box::new(MemberAccessData {
                 expr: Box::new(make_ident_expr(scope)),
                 member: Identifier {
                     name: method.to_string(),
                     span,
                 },
-            },
+            })),
             span,
         );
     }
@@ -464,7 +464,7 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
             selects: Vec::new(),
         });
         return Expression::new(
-            ExprKind::Ident(HierarchicalIdentifier {
+            ExprKind::Ident(Box::new(HierarchicalIdentifier {
                 root: None,
                 module_scoped: false,
                 path,
@@ -472,18 +472,18 @@ fn make_resolver_call_func(resolver: &str, elab: &ElaboratedModule, span: Span) 
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                 bound: Bound::UNSET,
-            }),
+            })),
             span,
         );
     }
     Expression::new(
-        ExprKind::MemberAccess {
+        ExprKind::MemberAccess(Box::new(MemberAccessData {
             expr: Box::new(make_ident_expr(scope)),
             member: Identifier {
                 name: method.to_string(),
                 span,
             },
-        },
+        })),
         span,
     )
 }
@@ -970,7 +970,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
             }
             return Some(name);
         }
-        if !matches!(e.kind, ExprKind::MemberAccess { .. } | ExprKind::Ident(_)) {
+        if !matches!(e.kind, ExprKind::MemberAccess(_) | ExprKind::Ident(_)) {
             return None;
         }
         let prefix = scope.trim_end_matches('.');
@@ -1798,10 +1798,10 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                 );
             }
             Expression::new(
-                ExprKind::Call {
+                ExprKind::Call(Box::new(CallData {
                     func: Box::new(make_resolver_call_func(&resolver, elab, span)),
                     args: vec![Expression::new(ExprKind::AssignmentPattern(items), span)],
-                },
+                })),
                 span,
             )
         };
@@ -1928,7 +1928,7 @@ pub(super) fn lvalue_nets(
     out: &mut Vec<(String, bool)>,
 ) {
     match &e.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident) => { let h = &**bx_ident;
             let Some((last, init)) = h.path.split_last() else {
                 return;
             };
@@ -1943,7 +1943,7 @@ pub(super) fn lvalue_nets(
                 .join(".");
             out.push((name, last.selects.is_empty()));
         }
-        ExprKind::MemberAccess { expr, .. } => match ident_flat_name(e) {
+        ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; match ident_flat_name(e) {
             Some(n) if is_net(&n) => out.push((n, true)),
             _ => {
                 let at = out.len();
@@ -1952,14 +1952,21 @@ pub(super) fn lvalue_nets(
                     t.1 = false;
                 }
             }
-        },
-        ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+        } },
+        ExprKind::Index { expr, .. } => {
             let at = out.len();
             lvalue_nets(expr, is_net, out);
             for t in &mut out[at..] {
                 t.1 = false;
             }
-        }
+         },
+            ExprKind::RangeSelect(bx_range_select) => {let expr = &bx_range_select.expr;
+            let at = out.len();
+            lvalue_nets(expr, is_net, out);
+            for t in &mut out[at..] {
+                t.1 = false;
+            }
+         }
         ExprKind::Concatenation(parts) => {
             for p in parts {
                 lvalue_nets(p, is_net, out);
@@ -1977,9 +1984,9 @@ pub(super) fn is_net_lvalue(e: &Expression, is_net: &dyn Fn(&str) -> bool) -> bo
         ExprKind::Concatenation(parts) => {
             !parts.is_empty() && parts.iter().all(|p| is_net_lvalue(p, is_net))
         }
-        ExprKind::Paren(inner)
-        | ExprKind::Index { expr: inner, .. }
-        | ExprKind::RangeSelect { expr: inner, .. } => is_net_lvalue(inner, is_net),
+        ExprKind::Paren(inner) => { is_net_lvalue(inner, is_net) },
+            ExprKind::Index { expr: inner, .. } => { is_net_lvalue(inner, is_net) },
+            ExprKind::RangeSelect(bx_range_select1) => { let inner = &bx_range_select1.expr; is_net_lvalue(inner, is_net) },
         ExprKind::Ident(_) => {
             let mut v = Vec::new();
             lvalue_nets(e, is_net, &mut v);
@@ -1997,7 +2004,7 @@ pub(super) fn retarget_lvalue_net(e: &mut Expression, from: &str, to: &str) {
         return;
     }
     match &mut e.kind {
-        ExprKind::Ident(h) => {
+        ExprKind::Ident(bx_ident1) => { let h = &mut **bx_ident1;
             let Some((last, init)) = h.path.split_last() else {
                 return;
             };
@@ -2024,10 +2031,10 @@ pub(super) fn retarget_lvalue_net(e: &mut Expression, from: &str, to: &str) {
                 h.cached_resolved_name = crate::ast::cache::NameCache::new();
             }
         }
-        ExprKind::MemberAccess { expr, .. }
-        | ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::Paren(expr) => retarget_lvalue_net(expr, from, to),
+        ExprKind::MemberAccess(bx_member_access1) => { let expr = &mut bx_member_access1.expr; retarget_lvalue_net(expr, from, to) },
+            ExprKind::Index { expr, .. } => { retarget_lvalue_net(expr, from, to) },
+            ExprKind::RangeSelect(bx_range_select2) => { let expr = &mut bx_range_select2.expr; retarget_lvalue_net(expr, from, to) },
+            ExprKind::Paren(expr) => { retarget_lvalue_net(expr, from, to) },
         ExprKind::Concatenation(parts) => {
             for p in parts {
                 retarget_lvalue_net(p, from, to);
@@ -2105,7 +2112,7 @@ fn is_concat_lvalue(lhs: &Expression) -> bool {
 /// The value of a driver without its drive-strength marker.
 fn unmarked_driver(rhs: &Expression) -> Option<&Expression> {
     match &rhs.kind {
-        ExprKind::SystemCall { name, args } if is_strength_marker(name) => args.first(),
+        ExprKind::SystemCall(bx_system_call) if is_strength_marker(&bx_system_call.name) => bx_system_call.args.first(),
         _ => Some(rhs),
     }
 }
@@ -2156,8 +2163,8 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
         // A stage takes the bare value, and a strength stays on the assignment
         // from the stage to the net. A select left in the target would lose
         // its strength, so leave such a target whole.
-        if let ExprKind::SystemCall { name, .. } = &f.rhs.kind
-            && is_strength_marker(name)
+        if let ExprKind::SystemCall(bx_system_call1) = &f.rhs.kind
+            && is_strength_marker(&bx_system_call1.name)
         {
             let mut all = 0;
             count_concat_leaves(&f.lhs, &mut all);
@@ -2269,8 +2276,8 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
             // Keep strength on the contribution consumed by the resolver.
             let mut contribution = rhs.clone();
             match &mut contribution.kind {
-                ExprKind::SystemCall { name, args } if is_strength_marker(name) => {
-                    args[0] = make_ident_expr(stage);
+                ExprKind::SystemCall(bx_system_call2) if is_strength_marker(&bx_system_call2.name) => {
+                    bx_system_call2.args[0] = make_ident_expr(stage);
                 }
                 _ => contribution = make_ident_expr(stage),
             }
@@ -2360,13 +2367,13 @@ where
             .iter()
             .zip([&a, &b].into_iter().chain(ctl.iter()))
         {
-            if let ExprKind::Ident(h) = &original.kind
-                && h.root.is_none()
-                && h.path.len() == 1
-                && h.path[0].selects.is_empty()
-                && h.bound != Bound::NO_TARGET
+            if let ExprKind::Ident(bx_ident2) = &original.kind
+                && (&**bx_ident2).root.is_none()
+                && (&**bx_ident2).path.len() == 1
+                && (&**bx_ident2).path[0].selects.is_empty()
+                && (&**bx_ident2).bound != Bound::NO_TARGET
                 && let Some(name) = ident_flat_name(mapped)
-            {
+            { let _h = &**bx_ident2;
                 elab.pending_switch_implicit_nets
                     .push((name, default_net_type));
             }

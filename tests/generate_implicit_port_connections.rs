@@ -32,8 +32,8 @@ fn text(e: &Expression) -> String {
             .join("."),
         ExprKind::Paren(inner) => text(inner),
         // A net with several drivers reads their resolution (§6.6.1).
-        ExprKind::SystemCall { name, args } if name == "$__wres" => {
-            let mut drivers: Vec<_> = args.iter().map(text).collect();
+        ExprKind::SystemCall(sc) if &sc.name == "$__wres" => {
+            let mut drivers: Vec<_> = sc.args.iter().map(text).collect();
             drivers.sort();
             drivers.join("|")
         }

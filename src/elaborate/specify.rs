@@ -99,13 +99,13 @@ pub(super) fn elaborate_module_paths(
 ) {
     let flat = |id: &Identifier| -> Option<String> {
         match rewrite(&make_ident_expr(&id.name)).kind {
-            ExprKind::Ident(h) => Some(
+            ExprKind::Ident(bx_ident) => { let h = &*bx_ident; Some(
                 h.path
                     .iter()
                     .map(|s| s.name.name.as_str())
                     .collect::<Vec<_>>()
                     .join("."),
-            ),
+            ) },
             _ => None,
         }
     };

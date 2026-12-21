@@ -38,13 +38,13 @@ endmodule
         for ca in &model.continuous_assigns {
             fn check_rhs(e: &Expression, calls: &mut usize) {
                 match &e.kind {
-                    ExprKind::Call { .. } => *calls += 1,
-                    ExprKind::MemberAccess { expr, .. } => {
+                    ExprKind::Call(_) => *calls += 1,
+                    ExprKind::MemberAccess(ma) => {
                         assert!(
-                            !matches!(expr.kind, ExprKind::AssignmentPattern(_)),
+                            !matches!(&ma.expr.kind, ExprKind::AssignmentPattern(_)),
                             "member select of a pattern: {e:?}"
                         );
-                        check_rhs(expr, calls);
+                        check_rhs(&ma.expr, calls);
                     }
                     _ => {}
                 }

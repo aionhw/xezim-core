@@ -46,13 +46,13 @@ pub const TOLERANCE_BOUND_FN: &str = "$__xz_tolerance";
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExprKind {
-    Number(NumberLiteral),
+    Number(Box<NumberLiteral>),
     StringLiteral(String),
     /// A DATA TYPE used as an expression operand — `$bits(logic [7:0])`,
     /// `$size(byte)` (§20.6). Previously parsed and discarded (as `Empty`),
     /// so any ranged type collapsed to width 1.
     TypeLiteral(Box<crate::ast::types::DataType>),
-    Ident(HierarchicalIdentifier),
+    Ident(Box<HierarchicalIdentifier>),
     Unary {
         op: UnaryOp,
         operand: Box<Expression>,
@@ -68,27 +68,17 @@ pub enum ExprKind {
         else_expr: Box<Expression>,
     },
     Concatenation(Vec<Expression>),
-    Replication {
-        count: Box<Expression>,
-        exprs: Vec<Expression>,
-    },
+    /// `{n{expr}}=**` shaped replication payload.
+    Replication(Box<ReplicationData>),
     AssignmentPattern(Vec<AssignmentPatternItem>),
-    Call {
-        func: Box<Expression>,
-        args: Vec<Expression>,
-    },
-    SystemCall {
-        name: String,
-        args: Vec<Expression>,
-    },
-    NamedArg {
-        name: Identifier,
-        expr: Option<Box<Expression>>,
-    },
-    Inside {
-        expr: Box<Expression>,
-        ranges: Vec<Expression>,
-    },
+    /// `func(args)` call payload.
+    Call(Box<CallData>),
+    /// `$sys(...)` system call payload.
+    SystemCall(Box<SystemCallData>),
+    /// `name: expr` named assignment-pattern item payload.
+    NamedArg(Box<NamedArgData>),
+    /// `expr inside { ranges }` payload.
+    Inside(Box<InsideData>),
     /// §12.6 `expr matches pattern` — a boolean conditional-pattern match.
     /// Any `.name` bindings in the pattern are visible in the enclosing `if`'s
     /// then-branch.
@@ -96,30 +86,21 @@ pub enum ExprKind {
         expr: Box<Expression>,
         pattern: Box<crate::ast::stmt::Pattern>,
     },
-    MemberAccess {
-        expr: Box<Expression>,
-        member: Identifier,
-    },
+    /// `expr.member` payload (identifier stored here so the struct nodes stay
+    /// small).
+    MemberAccess(Box<MemberAccessData>),
     /// §8.25 parameterized-class specialization in a scoped reference, e.g. the
     /// `C#(int,"a")` in `C#(int,"a")::member`. `base` is the (unparameterized)
     /// class reference; `type_args_text` is the canonical raw text of the
     /// `#(...)` parameter list (used to key per-specialization statics under
     /// PURE_SV_LRM). Default mode treats this transparently as `base` — the
     /// simulator's `eval_expr` unwraps it — so behavior is unchanged there.
-    Specialization {
-        base: Box<Expression>,
-        type_args_text: String,
-    },
+    Specialization(Box<SpecializationData>),
     Index {
         expr: Box<Expression>,
         index: Box<Expression>,
     },
-    RangeSelect {
-        expr: Box<Expression>,
-        kind: RangeKind,
-        left: Box<Expression>,
-        right: Box<Expression>,
-    },
+    RangeSelect(Box<RangeSelectData>),
     Range(Box<Expression>, Box<Expression>),
     Paren(Box<Expression>),
     Dollar,
@@ -133,10 +114,7 @@ pub enum ExprKind {
     },
     /// `<call> with { constraints }` — randomize (incl. `std::randomize`) with
     /// an inline constraint block. `call` is the underlying randomize call.
-    RandomizeWith {
-        call: Box<Expression>,
-        constraints: Vec<super::decl::ConstraintItem>,
-    },
+    RandomizeWith(Box<RandomizeWithData>),
     /// Assignment as an expression: `(a = b)` or `(a += 1)`. Returns the
     /// assigned value (after any compound-op evaluation).
     AssignExpr {
@@ -145,22 +123,12 @@ pub enum ExprKind {
     },
     /// Streaming concat: `{<<slice {exprs}}` (left_to_right=true) or `{>>slice {...}}`.
     /// slice_size is None when no slice expression was given (defaults to 1).
-    StreamOp {
-        left_to_right: bool,
-        slice_size: Option<Box<Expression>>,
-        exprs: Vec<Expression>,
-    },
+    StreamOp(Box<StreamOpData>),
     /// Tagged union constructor: `tagged Name` or `tagged Name (expr)`.
-    Tagged {
-        tag: Identifier,
-        inner: Option<Box<Expression>>,
-    },
+    Tagged(Box<TaggedData>),
     /// §16.5 / §9.4.2: a property sampled on the union of its clocking
     /// event terms. Each term keeps its own edge and optional iff guard.
-    SvaClocked {
-        events: Vec<super::stmt::EventExpr>,
-        body: Box<Expression>,
-    },
+    SvaClocked(Box<SvaClockedData>),
     /// LRM §8.8: the shallow-copy constructor `new <handle>` (parentheseless
     /// `new <expr>` where `<expr>` is an object handle, footnote 23) — a
     /// shallow copy, NOT a constructor call. `new(args)` stays an ordinary
@@ -175,6 +143,105 @@ pub enum ExprKind {
         ty: Box<crate::ast::types::DataType>,
         pattern: Box<Expression>,
     },
+}
+
+/// Payload of `ExprKind::Replication` (`{n{expr...}}`).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReplicationData {
+    pub count: Box<Expression>,
+    pub exprs: Vec<Expression>,
+}
+
+/// Payload of `ExprKind::Call` (`func(args)`).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CallData {
+    pub func: Box<Expression>,
+    pub args: Vec<Expression>,
+}
+
+/// Payload of `ExprKind::SystemCall` (`$sys(...)`).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SystemCallData {
+    pub name: String,
+    pub args: Vec<Expression>,
+}
+
+/// Payload of `ExprKind::NamedArg` (`name: expr` named assignment item).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NamedArgData {
+    pub name: Identifier,
+    pub expr: Option<Box<Expression>>,
+}
+
+/// Payload of `ExprKind::Inside` (`expr inside { ranges }`).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InsideData {
+    pub expr: Box<Expression>,
+    pub ranges: Vec<Expression>,
+}
+
+/// Payload of `ExprKind::MemberAccess` (`expr.member`).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MemberAccessData {
+    pub expr: Box<Expression>,
+    pub member: Identifier,
+}
+
+/// Payload of `ExprKind::Specialization` (`C#(..)::member`).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SpecializationData {
+    pub base: Box<Expression>,
+    pub type_args_text: String,
+}
+
+/// Payload of `ExprKind::RangeSelect` (`base[left:right]`).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RangeSelectData {
+    pub expr: Box<Expression>,
+    pub kind: RangeKind,
+    pub left: Box<Expression>,
+    pub right: Box<Expression>,
+}
+
+/// Payload of `ExprKind::RandomizeWith` (`<call> with {constraints}`).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RandomizeWithData {
+    pub call: Box<Expression>,
+    pub constraints: Vec<super::decl::ConstraintItem>,
+}
+
+/// Payload of `ExprKind::StreamOp` (`{<<slice {...}}` / `{>>slice {...}}`).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StreamOpData {
+    pub left_to_right: bool,
+    pub slice_size: Option<Box<Expression>>,
+    pub exprs: Vec<Expression>,
+}
+
+/// Payload of `ExprKind::Tagged` (`tagged Name (expr)`).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TaggedData {
+    pub tag: Identifier,
+    pub inner: Option<Box<Expression>>,
+}
+
+/// Payload of `ExprKind::SvaClocked` (clocking-event property union).
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SvaClockedData {
+    pub events: Vec<super::stmt::EventExpr>,
+    pub body: Box<Expression>,
 }
 
 /// The key of a bare `name: expr` assignment pattern item (§10.9.1, §10.9.2).
