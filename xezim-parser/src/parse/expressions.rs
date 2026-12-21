@@ -90,22 +90,7 @@ impl<'a> Parser<'a> {
             } else if self.at(TokenKind::Dot) {
                 let s = lval.span.start; // base
                 self.bump();
-                let member = if matches!(
-                    self.current_kind(),
-                    TokenKind::KwNew
-                        | TokenKind::KwAnd
-                        | TokenKind::KwOr
-                        | TokenKind::KwXor
-                        | TokenKind::KwUnique
-                ) {
-                    let tok = self.bump();
-                    Identifier {
-                        name: self.token_text(tok).into_owned(),
-                        span: self.token_span(tok),
-                    }
-                } else {
-                    self.parse_identifier()
-                };
+                let member = self.parse_binding_name();
                 lval = Expression::new(
                     ExprKind::MemberAccess {
                         expr: Box::new(lval),
@@ -667,26 +652,11 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            // Member access: .ident or .new
+            // Member access: .ident, a keyword member (arr.and,
+            // arr.unique), or a legacy-named member (u.int).
             if self.at(TokenKind::Dot) {
                 self.bump();
-                // Allow 'new'/'and'/'or'/'xor'/'unique' as member names (e.g. arr.and, arr.unique)
-                let member = if matches!(
-                    self.current_kind(),
-                    TokenKind::KwNew
-                        | TokenKind::KwAnd
-                        | TokenKind::KwOr
-                        | TokenKind::KwXor
-                        | TokenKind::KwUnique
-                ) {
-                    let tok = self.bump();
-                    Identifier {
-                        name: self.token_text(tok).into_owned(),
-                        span: self.token_span(tok),
-                    }
-                } else {
-                    self.parse_identifier()
-                };
+                let member = self.parse_binding_name();
                 // Method call: .method(args)
                 if self.at(TokenKind::LParen) {
                     let member_expr = Expression::new(
@@ -2927,7 +2897,7 @@ impl<'a> Parser<'a> {
                     self.span_from(start),
                 ));
             } else if self.eat(TokenKind::Dot).is_some() {
-                let name = self.parse_identifier();
+                let name = self.parse_binding_name();
                 let expr = if self.eat(TokenKind::LParen).is_some() {
                     let e = if !self.at(TokenKind::RParen) {
                         Some(Box::new(self.parse_expression()))
@@ -3153,7 +3123,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.at(TokenKind::Dot) {
                 self.bump();
-                let member = self.parse_identifier();
+                let member = self.parse_binding_name();
                 path.push(HierPathSegment {
                     name: member,
                     selects: Vec::new(),
@@ -3273,7 +3243,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.at(TokenKind::Dot) {
                 self.bump();
-                let member = self.parse_identifier();
+                let member = self.parse_binding_name();
                 res = Expression::new(
                     ExprKind::MemberAccess {
                         expr: Box::new(res),

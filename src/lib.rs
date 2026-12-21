@@ -1386,8 +1386,10 @@ impl SourceDefinition {
 }
 
 /// Tokenize a source string.
-pub fn tokenize_file(source: &str, _path: Option<&std::path::Path>) -> Vec<lexer::OwnedToken> {
-    lexer::Lexer::new(source).tokenize().to_owned_tokens()
+pub fn tokenize_file(source: &str, path: Option<&std::path::Path>) -> Vec<lexer::OwnedToken> {
+    lexer::Lexer::new_for_file(source, path.and_then(|p| p.to_str()))
+        .tokenize()
+        .to_owned_tokens()
 }
 
 /// Parse a source string into an AST.
@@ -1841,7 +1843,14 @@ fn parse_and_elaborate_multi_traced(
                 ("preprocessed_bytes", preprocessed.len()),
             ],
         );
-        let tokens = lexer::Lexer::new(&preprocessed).tokenize();
+        // Per-file language mode: a `.v` file is read with the
+        // Verilog-2005 keyword set, a `.sv` file as SystemVerilog (see
+        // `lexer::LanguageMode`); `-sv`/`--v2001` force one mode.
+        let tokens = lexer::Lexer::new_for_file(
+            &preprocessed,
+            source_files.get(i).map(String::as_str),
+        )
+        .tokenize();
         oom_trace::checkpoint(
             "parse",
             &[
@@ -1866,12 +1875,29 @@ fn parse_and_elaborate_multi_traced(
                 line_map.as_ref(),
                 label,
             );
+            // A SystemVerilog construct in a `.v` file now fails here
+            // (its keywords are identifiers); name the way back. An
+            // explicit `--keywords` choice gets no hint: `-sv` does not
+            // override it, and the user named the set themselves.
+            let hint = match lexer::scanner::keywords_version_for_file(Some(label)) {
+                Some(version)
+                    if version.starts_with("1364")
+                        && !lexer::scanner::explicit_keywords() =>
+                {
+                    format!(
+                        "\nnote: this file is read with the {version} keyword set \
+                         (IEEE 1800-2023 §22.14); pass -sv if it is SystemVerilog"
+                    )
+                }
+                _ => String::new(),
+            };
             return Err(format!(
-                "Parse errors in '{}' (file {} of {}):\n{}",
+                "Parse errors in '{}' (file {} of {}):\n{}{}",
                 label,
                 i + 1,
                 file_count,
-                errs.join("\n")
+                errs.join("\n"),
+                hint
             ));
         }
         // Parser warnings (an unsupported UDP table, a nonstandard
@@ -2034,7 +2060,7 @@ fn parse_and_elaborate_multi_traced(
                 pkg_macros = lpp.snapshot_defines();
             }
             let line_map = lpp.take_line_map();
-            let result = sv_parser::parse(&preprocessed);
+            let result = sv_parser::parse_for_file(&preprocessed, Some(&path));
             let line_map = line_map.filter(|_| result.source_text == preprocessed);
             let packages: Vec<ast::Description> = result
                 .source
@@ -5805,7 +5831,7 @@ fn resolve_library_modules(
             }
         }
         let preprocessed_cleanly = pp.errors().is_empty();
-        let mut result = sv_parser::parse(&preprocessed);
+        let mut result = sv_parser::parse_for_file(&preprocessed, Some(&path));
         // Spans index the re-parsed text; it is the preprocessed text again
         // (nothing is left to expand), so the map applies to it.
         let line_map = line_map.filter(|_| result.source_text == preprocessed);

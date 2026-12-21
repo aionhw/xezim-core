@@ -164,7 +164,7 @@ impl<'a> Parser<'a> {
             while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
                 if self.at(TokenKind::Dot) {
                     self.bump();
-                    let pn = self.parse_identifier();
+                    let pn = self.parse_binding_name();
                     self.expect(TokenKind::LParen);
                     let pv = if !self.at(TokenKind::RParen) {
                         Some(self.parse_param_value())
@@ -632,7 +632,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                     conns.push(PortConnection::Wildcard);
                 } else {
-                    let nm = self.parse_identifier();
+                    let nm = self.parse_binding_name();
                     if self.eat(TokenKind::LParen).is_some() {
                         if self.let_live == 0
                             && self.rs_values.is_empty()
