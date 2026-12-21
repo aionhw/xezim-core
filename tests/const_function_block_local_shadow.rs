@@ -9,7 +9,7 @@ fn param(src: &str, name: &str) -> Option<u64> {
         &[src.to_string()],
         Some("r"),
         &[],
-        &["r.v".to_string()],
+        &["r.sv".to_string()],
         &[],
     )
     .expect("elaborate");

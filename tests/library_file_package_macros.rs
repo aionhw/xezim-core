@@ -18,7 +18,7 @@ fn library_file_macros_reach_the_package_pass() {
     // A library file with no package defines the macro.
     let feature = dir.join("feature.v");
     std::fs::write(&feature, "`define FEATURE\nmodule unused_cell; endmodule\n").unwrap();
-    let leaf = dir.join("leaf.v");
+    let leaf = dir.join("leaf.sv");
     std::fs::write(
         &leaf,
         "`ifdef FEATURE\n\
