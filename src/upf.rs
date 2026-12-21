@@ -393,7 +393,8 @@ struct Model {
     low_supply_connections: HashMap<String, String>,
     high_supply_connections: HashMap<String, String>,
     logic_connections: HashMap<String, String>,
-    partial_on_is_full: bool,
+    /// IEEE 1801 §6.47: `None` means no translation was requested.
+    partial_on_translation: Option<bool>,
     switches: Vec<Switch>,
     isolations: Vec<Isolation>,
     retentions: Vec<Retention>,
@@ -712,7 +713,25 @@ fn parse_upf_file(
                 }
             }
             "set_partial_on_translation" => {
-                model.partial_on_is_full = name == "FULL_ON";
+                // IEEE 1801 §6.47: only OFF and FULL_ON are legal, and a
+                // description that asks for both is an error.
+                let translation = match name.to_ascii_uppercase().as_str() {
+                    "OFF" => false,
+                    "FULL_ON" => true,
+                    _ => {
+                        return Err(format!(
+                            "UPF: set_partial_on_translation expects OFF or FULL_ON, got '{name}'"
+                        ));
+                    }
+                };
+                if let Some(previous) = model.partial_on_translation
+                    && previous != translation
+                {
+                    return Err(format!(
+                        "UPF: set_partial_on_translation requested both FULL_ON and OFF"
+                    ));
+                }
+                model.partial_on_translation = Some(translation);
             }
             "add_power_state"
             | "set_port_attributes"
@@ -2538,7 +2557,7 @@ fn generate(
     // PARTIAL_ON to FULL_ON when evaluating supply sets and power domains.
     let fully_on = |net: &str| {
         let net = sup(net);
-        if model.partial_on_is_full {
+        if model.partial_on_translation == Some(true) {
             format!("({net} === 1'b1)")
         } else {
             format!("({net} === 1'b1 && !{net}_partial)")
@@ -3248,7 +3267,7 @@ fn generate(
     pkg.push_str("  function automatic int get_supply_on_state(string path);\n    case (path)\n");
     for &(path, net) in &supply_paths {
         let s = sup(net);
-        let full = if model.partial_on_is_full {
+        let full = if model.partial_on_translation == Some(true) {
             String::new()
         } else {
             format!(" && !{top_name}.{s}_partial")
@@ -3813,6 +3832,28 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
             domain.contains("!upf__VDD_partial"),
             "without translation PARTIAL_ON must not be FULL_ON: {domain}"
         );
+    }
+
+    /// IEEE 1801 §6.47: the translation value is an enum, and conflicting
+    /// values in one description are an error rather than a silent last-win.
+    #[test]
+    fn partial_on_translation_rejects_invalid_and_conflicting_values() {
+        let parse = |upf: &str| -> Result<Model, String> {
+            let path = std::env::temp_dir().join(format!(
+                "xezim_core_upf_partial_translation_{}_{}.upf",
+                std::process::id(),
+                upf.len()
+            ));
+            std::fs::write(&path, upf).unwrap();
+            let mut model = Model::default();
+            let result = parse_upf_file(path.to_str().unwrap(), &mut model, &mut HashMap::new(), 0)
+                .map(|_| model);
+            std::fs::remove_file(&path).ok();
+            result
+        };
+        assert!(parse("set_partial_on_translation PARTIAL_ON\n").is_err());
+        assert!(parse("set_partial_on_translation FULL_ON\nset_partial_on_translation OFF\n").is_err());
+        assert!(parse("set_partial_on_translation OFF\nset_partial_on_translation OFF\n").is_ok());
     }
 
     /// IEEE 1801 §6.17, §6.11 (core#327): `create_supply_set` + `create_power_domain
