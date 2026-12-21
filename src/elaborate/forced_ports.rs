@@ -164,10 +164,13 @@ fn dotted_name(e: &Expression) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join("."),
         ),
-        ExprKind::MemberAccess { expr, member } => {
-            Some(format!("{}.{}", dotted_name(expr)?, member.name))
-        }
-        ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => dotted_name(expr),
+        ExprKind::MemberAccess(access) => Some(format!(
+            "{}.{}",
+            dotted_name(&access.expr)?,
+            access.member.name
+        )),
+        ExprKind::Index { expr, .. } => dotted_name(expr),
+        ExprKind::RangeSelect(sel) => dotted_name(&sel.expr),
         _ => None,
     }
 }
