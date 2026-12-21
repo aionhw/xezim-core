@@ -1637,6 +1637,39 @@ fn retention_snapshot(
     )
 }
 
+/// IEEE 1801 §6.41 `-clamp_value latch`: a keeper cell holds the value the
+/// isolated port had when isolation was applied, rather than following a
+/// powered-down driver. The glue samples the port into a per-lane register and
+/// forces the port to that register; the register is re-sampled on the next
+/// activation, so a release followed by a fresh assertion picks up the new
+/// driver value.
+fn isolation_latch(target: &CorruptSignal, index: usize) -> (String, String) {
+    let id = format!("upf_iso__{index}");
+    let data_type = format!("logic [{}:0]", target.snapshot_width.saturating_sub(1));
+    let (dimension, selection) = if target.indices.is_empty() {
+        ("", id.clone())
+    } else {
+        let format = vec!["%0d"; target.indices.len()].join("/");
+        let indices = target
+            .indices
+            .iter()
+            .map(|index| index.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            " [string]",
+            format!("{id}[$sformatf(\"{format}\", {indices})]"),
+        )
+    };
+    let path = &target.path;
+    let capture = target.statement(&format!("{selection} = {path}"), None);
+    let hold = target.statement(&format!("force {path} = {selection}"), None);
+    (
+        format!("  {data_type} {id}{dimension};\n"),
+        format!("{capture}{hold}"),
+    )
+}
+
 fn within_element(signal: &str, element: &str) -> bool {
     element.is_empty()
         || signal == element
@@ -2979,11 +3012,20 @@ fn generate(
         .collect();
 
     // Isolation: resolve ports to parent nets.
+    /// IEEE 1801 §6.41 `-clamp_value`. `0`/`1`/`z` force a constant for as
+    /// long as the isolation control is active; `latch` is a keeper cell, so
+    /// the port holds the value it had when isolation was applied instead of
+    /// following the powered-down driver.
+    #[derive(Clone, Copy)]
+    enum Clamp {
+        Const(&'static str),
+        Latch,
+    }
     struct IsoPort {
         strategy: String,
         port_path: String,
         targets: Vec<CorruptSignal>,
-        clamp: String,
+        clamp: Clamp,
         signal: String,
         active: &'static str,
         powered: String,
@@ -3014,9 +3056,10 @@ fn generate(
             "1'b1"
         };
         let clamp = match iso.clamp.to_ascii_lowercase().as_str() {
-            "0" => "'0".to_string(),
-            "1" => "'1".to_string(),
-            "z" => "'z".to_string(),
+            "0" => Clamp::Const("'0"),
+            "1" => Clamp::Const("'1"),
+            "z" => Clamp::Const("'z"),
+            "latch" => Clamp::Latch,
             other => {
                 warnings.push(format!(
                     "isolation strategy '{}': clamp value '{}' not simulated",
@@ -3112,7 +3155,7 @@ fn generate(
             };
             let (parent_mod, sub_mod, hi) = (instance.owner, instance.module, instance.ast);
             let formal = Design::child_path(&full_segs.join("."), &port);
-            let targets = if input {
+            let mut targets = if input {
                 design.isolation_targets(sub_mod, &port, &formal)
             } else {
                 let Some((actual, select)) = Design::port_actual(hi, sub_mod, &port, &owner_params)
@@ -3136,6 +3179,19 @@ fn generate(
                     &select,
                 )
             };
+            if matches!(clamp, Clamp::Latch) {
+                // A keeper cell needs one register per storage lane, so only
+                // storage with a static shape can be sampled. Dynamic arrays
+                // keep the corrupt/release behaviour and are reported.
+                let before = targets.len();
+                targets.retain(|target| matches!(target.value, CorruptValue::Scalar(_)));
+                if targets.len() != before {
+                    warnings.push(format!(
+                        "isolation strategy '{}': -clamp_value latch on dynamic storage of port '{}' not simulated",
+                        iso.name, key
+                    ));
+                }
+            }
             if targets.is_empty() {
                 warnings.push(format!("isolation strategy '{}': port '{}' has no supported storage to clamp", iso.name, key));
                 continue;
@@ -3159,6 +3215,8 @@ fn generate(
     }
     // Cells sharing control, polarity and power can share one process.
     let mut groups: Vec<Vec<&IsoPort>> = Vec::new();
+    let mut latch_decls = String::new();
+    let mut latch_index = 0usize;
     for p in &iso_ports {
         if let Some(group) = groups.iter_mut().find(|group| {
             let first = group[0];
@@ -3186,11 +3244,25 @@ fn generate(
         let mut body = format!("    if (({powered}) && ({sig} === {active})) begin\n");
         for p in &ports {
             for target in &p.targets {
-                body.push_str(&target.isolation_statement(Some(&p.clamp)));
+                match p.clamp {
+                    Clamp::Const(value) => body.push_str(&target.isolation_statement(Some(value))),
+                    Clamp::Latch => {
+                        // Capture before forcing: the first entry samples the
+                        // live driver value, later entries re-read the keeper.
+                        let (decl, statement) = isolation_latch(target, latch_index);
+                        latch_index += 1;
+                        latch_decls.push_str(&decl);
+                        body.push_str(&statement);
+                    }
+                }
             }
+            let clamp = match p.clamp {
+                Clamp::Const(value) => value.trim_start_matches('\''),
+                Clamp::Latch => "latch",
+            };
             body.push_str(&format!(
                 "      $display(\"[UPF] Time: %0t, Isolation enabled (strategy {}) on port '{}', clamp {}\", $time);\n",
-                p.strategy, p.port_path, p.clamp.trim_start_matches('\'')
+                p.strategy, p.port_path, clamp
             ));
         }
         body.push_str(&format!(
@@ -3221,6 +3293,8 @@ fn generate(
         };
         items.push_str(&format!("  always @({sensitivity}) begin\n{body}  end\n"));
     }
+    // Keeper registers for `-clamp_value latch`; module-item order is free.
+    items.push_str(&latch_decls);
 
     // Power domains: state, corruption, messages.
     let mut snapshot_index = 0;
@@ -4622,6 +4696,61 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
         assert!(
             glue.items.contains("force q = 'x;"),
             "unknown isolation signal must corrupt the output to x:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.41: `-clamp_value latch` is a keeper cell, so the glue
+    /// samples the port into a register and forces the port to that register.
+    /// A constant clamp here would replace the pre-isolation value instead of
+    /// holding it.
+    #[test]
+    fn isolation_latch_clamp_holds_the_sampled_value() {
+        let design = "
+module core(input logic iso, output logic q);
+  assign q = 1'b1;
+endmodule
+module tb;
+  logic iso = 1'b0;
+  logic q;
+  core dut(.iso(iso), .q(q));
+endmodule
+";
+        let upf = "
+set_design_top core
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value latch -isolation_signal iso -isolation_sense high
+";
+        let glue = glue_for(design, "tb", upf, Some("/tb/dut"));
+        assert!(
+            glue.items.contains("logic [0:0] upf_iso__0;"),
+            "latch clamp must declare a keeper register:\n{}",
+            glue.items
+        );
+        let capture = glue
+            .items
+            .find("upf_iso__0 = q;")
+            .expect("the glue must sample the isolated port");
+        let hold = glue
+            .items
+            .find("force q = upf_iso__0;")
+            .expect("the glue must force the sampled value");
+        assert!(
+            capture < hold,
+            "the sample must precede the force:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("force q = '0;"),
+            "a latch clamp must not force a constant:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("clamp latch"),
+            "the isolation message must name the latch clamp:\n{}",
             glue.items
         );
     }
