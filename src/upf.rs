@@ -2534,9 +2534,15 @@ fn generate(
             .cloned()
             .unwrap_or_else(|| format!("upf__{}", mangle(net)))
     };
+    // IEEE 1801 §6.47: `set_partial_on_translation FULL_ON` translates
+    // PARTIAL_ON to FULL_ON when evaluating supply sets and power domains.
     let fully_on = |net: &str| {
         let net = sup(net);
-        format!("({net} === 1'b1 && !{net}_partial)")
+        if model.partial_on_is_full {
+            format!("({net} === 1'b1)")
+        } else {
+            format!("({net} === 1'b1 && !{net}_partial)")
+        }
     };
     let supply_is_on = |set: Option<&str>, power: Option<&String>, ground: Option<&String>| {
         let ss = set.and_then(|s| model.supply_sets.get(s));
@@ -3777,6 +3783,35 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_sign
                 .contains("if (!upf_apply(\"supply_partial_on\", path, 1'b1, 1'b1, value)) return 0;"),
             "{}",
             glue.package
+        );
+    }
+
+    /// IEEE 1801 §6.47: PARTIAL_ON is translated to FULL_ON for the purpose
+    /// of evaluating a power domain's supply state. The domain must therefore
+    /// stay up while its primary power is PARTIAL_ON.
+    #[test]
+    fn partial_on_translation_full_on_keeps_domain_up() {
+        let with_translation = format!("{ROOT_UPF}\nset_partial_on_translation FULL_ON\n");
+        let glue = glue_for(DESIGN, "top", &with_translation, None);
+        let domain = glue
+            .items
+            .lines()
+            .find(|line| line.contains("wire upf_pd__PD_TOP"))
+            .expect("missing domain power wire");
+        assert!(
+            !domain.contains("_partial"),
+            "FULL_ON translation must ignore the partial flag: {domain}"
+        );
+
+        let glue = glue_for(DESIGN, "top", ROOT_UPF, None);
+        let domain = glue
+            .items
+            .lines()
+            .find(|line| line.contains("wire upf_pd__PD_TOP"))
+            .expect("missing domain power wire");
+        assert!(
+            domain.contains("!upf__VDD_partial"),
+            "without translation PARTIAL_ON must not be FULL_ON: {domain}"
         );
     }
 
