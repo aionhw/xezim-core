@@ -23,10 +23,13 @@
 //!   isolation-enable check).
 //! * `set_retention` (§6.49): selected storage survives power-down. Save
 //!   and restore events transfer values to and from retention storage.
-//! * `set_level_shifter`, `add_port_state`, `create_pst`, `add_pst_state`,
-//!   `add_power_state`, supply sets: parsed and reported, no simulation
-//!   effect (level shifters are functionally transparent; PST analysis is a
-//!   static check).
+//! * `add_port_state`, `create_pst`, `add_pst_state`: parsed and reported;
+//!   references are checked for legality as elaboration warnings (declared
+//!   supplies and port states, state-entry count, duplicate state names, and
+//!   referenced supply sets), but PST state resolution is not simulated.
+//!   `set_level_shifter`, `add_power_state`, and supply-set handle functions
+//!   remain parsed/reported with no simulation effect; level shifters are
+//!   functionally transparent.
 //! * `load_upf` (relative to the including file), `set_design_top`,
 //!   `set_scope`, `set`/`$var`, `puts`, comments, brace lists, backslash
 //!   continuations.
@@ -36,7 +39,7 @@
 //! module's supply state hierarchically) and processes appended to the TOP
 //! module (switch/domain state, corruption, isolation, messages). Everything
 //! downstream is ordinary elaboration and simulation.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use crate::ast::Description;
@@ -426,6 +429,118 @@ impl Model {
             name.to_string()
         } else {
             format!("{}/{}", self.scope, name)
+        }
+    }
+
+    /// Validate references that the subset can check without a full power-state
+    /// solver: PST supplies and declared port states, and supply-set references
+    /// used by domains, isolation and retention strategies.
+    fn validate(&mut self) {
+        fn base(name: &str) -> &str {
+            name.rsplit_once('/').map(|(_, n)| n).unwrap_or(name)
+        }
+        fn same_name(a: &str, b: &str) -> bool {
+            a == b || base(a) == base(b)
+        }
+
+        let mut known_supplies: Vec<String> = self.nets.clone();
+        for (supply, _) in &self.port_states {
+            known_supplies.push(supply.clone());
+        }
+        for sw in &self.switches {
+            for (port, net) in &sw.inputs {
+                known_supplies.push(format!("{}/{}", sw.name, port));
+                if !net.is_empty() {
+                    known_supplies.push(net.clone());
+                }
+            }
+            known_supplies.push(format!("{}/{}", sw.name, sw.output.0));
+            if !sw.output.1.is_empty() {
+                known_supplies.push(sw.output.1.clone());
+            }
+        }
+
+        let supply_known =
+            |supply: &str| supply.is_empty() || known_supplies.iter().any(|k| same_name(k, supply));
+        let port_state_known = |supply: &str, state: &str| {
+            state.eq_ignore_ascii_case("off")
+                || self.port_states.iter().any(|(s, states)| {
+                    same_name(s, supply) && states.iter().any(|(name, _)| name == state)
+                })
+        };
+        let set_known =
+            |key: &str| key.is_empty() || self.supply_sets.keys().any(|k| same_name(k, key));
+
+        for pst in &self.psts {
+            for supply in &pst.supplies {
+                if !supply_known(supply) {
+                    self.warnings.push(format!(
+                        "PST '{}': undeclared supply '{}'",
+                        pst.name, supply
+                    ));
+                }
+            }
+
+            let mut seen_states = HashSet::new();
+            for (state_name, entries) in &pst.states {
+                if !seen_states.insert(state_name.clone()) {
+                    self.warnings.push(format!(
+                        "PST '{}': duplicate state '{}'",
+                        pst.name, state_name
+                    ));
+                }
+                if entries.len() != pst.supplies.len() {
+                    self.warnings.push(format!(
+                        "PST '{}': state '{}' has {} supply entr{} for {} supplies",
+                        pst.name,
+                        state_name,
+                        entries.len(),
+                        if entries.len() == 1 { "y" } else { "ies" },
+                        pst.supplies.len()
+                    ));
+                }
+                for (index, token) in entries.iter().enumerate() {
+                    if let Some(supply) = pst.supplies.get(index)
+                        && !port_state_known(supply, token)
+                    {
+                        self.warnings.push(format!(
+                            "PST '{}': state '{}' on supply '{}' has undeclared port state '{}'",
+                            pst.name, state_name, supply, token
+                        ));
+                    }
+                }
+            }
+        }
+
+        for domain in &self.domains {
+            if let Some(set) = &domain.primary_supply_set
+                && !set_known(set)
+            {
+                self.warnings.push(format!(
+                    "supply set '{}' referenced by domain '{}' is not created",
+                    set, domain.name
+                ));
+            }
+        }
+        for isolation in &self.isolations {
+            if let Some(set) = &isolation.supply_set
+                && !set_known(set)
+            {
+                self.warnings.push(format!(
+                    "supply set '{}' referenced by isolation strategy '{}' is not created",
+                    set, isolation.name
+                ));
+            }
+        }
+        for retention in &self.retentions {
+            if let Some(set) = &retention.supply_set
+                && !set_known(set)
+            {
+                self.warnings.push(format!(
+                    "supply set '{}' referenced by retention strategy '{}' is not created",
+                    set, retention.name
+                ));
+            }
         }
     }
 
@@ -3320,6 +3435,7 @@ pub(crate) fn inject_with_isolation(
     for f in &files {
         parse_upf_file(f, &mut model, &mut vars, 0)?;
     }
+    model.validate();
     let design = Design::new(descriptions);
     let top = *design
         .modules
@@ -3396,6 +3512,7 @@ mod tests {
         std::fs::write(&path, upf).unwrap();
         let mut model = Model::default();
         parse_upf_file(path.to_str().unwrap(), &mut model, &mut HashMap::new(), 0).unwrap();
+        model.validate();
         std::fs::remove_file(&path).ok();
         let top_m = *design.modules.get(top).unwrap();
         generate(&model, &design, top, top_m, top_override).unwrap()
@@ -3418,6 +3535,59 @@ create_supply_net VDD -domain PD_TOP
 create_supply_net VSS -domain PD_TOP
 set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
 ";
+
+    /// IEEE 1801 §6.45 / §6.46: PST supplies and their state entries must
+    /// reference declared supplies and port states; referenced supply sets must
+    /// exist. The subset reports these as elaboration warnings.
+    #[test]
+    fn pst_and_supply_set_references_are_validated() {
+        let valid = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+add_port_state VDD -state {MainVolt 1.0}
+add_port_state VSS -state {ZeroVolt 0.0}
+create_pst ok_pst -supplies {VDD VSS}
+add_pst_state ON -pst ok_pst -state {MainVolt ZeroVolt}
+";
+        let glue = glue_for(DESIGN, "top", valid, None);
+        assert!(
+            !glue.report.iter().any(|r| r.contains("PST 'ok_pst'")),
+            "valid PST should not warn: {:?}",
+            glue.report
+        );
+
+        let invalid = format!(
+            "{valid}
+create_supply_set SS_OK -function {{power VDD}}
+create_power_domain PD_MISSING -elements {{.}} -supply {{primary SS_MISSING}}
+create_pst bad_pst -supplies {{NO_SUPPLY VSS}}
+add_pst_state BAD -pst bad_pst -state {{MainVolt}}
+"
+        );
+        let glue = glue_for(DESIGN, "top", &invalid, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("PST 'bad_pst': undeclared supply 'NO_SUPPLY'"),
+            "missing supply warning:\n{report}"
+        );
+        assert!(
+            report.contains("state 'BAD' has 1 supply entry for 2 supplies"),
+            "state count warning:\n{report}"
+        );
+        assert!(
+            report.contains(
+                "PST 'bad_pst': state 'BAD' on supply 'NO_SUPPLY' has undeclared port state 'MainVolt'"
+            ),
+            "missing port-state warning:\n{report}"
+        );
+        assert!(
+            report.contains(
+                "supply set 'SS_MISSING' referenced by domain 'PD_MISSING' is not created"
+            ),
+            "missing supply-set warning:\n{report}"
+        );
+    }
 
     /// IEEE 1801 §8.1: UPF commands take effect immediately when executed by
     /// a Tcl interpreter, so a `set` must be visible to `$var` in the commands
