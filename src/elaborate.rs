@@ -1701,6 +1701,23 @@ fn top_origin_scope() -> std::sync::Arc<str> {
     TOP.with(std::sync::Arc::clone)
 }
 
+/// IEEE 1800-2017 §29 User-Defined Primitive definition, shared by every
+/// flattened instance of the same primitive name. Holding the truth table here
+/// once (instead of cloning it into each `UdpInstance`) avoids the ~2M `Vec`s
+/// a cell-fabric netlist would otherwise waste on identical row lists.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UdpDef {
+    /// Primitive (UDP) name, the dedup key.
+    pub name: String,
+    /// `reg out;` ⇒ sequential UDP.
+    pub is_sequential: bool,
+    /// §29.6 initial start state ('0'/'1'/'x'); default 'x'.
+    pub init: Option<char>,
+    /// Truth table, shared by every instance with this `def_id`.
+    pub rows: Vec<crate::ast::decl::UdpTableRow>,
+    pub span: crate::ast::Span,
+}
+
 /// IEEE 1800-2017 §29 User-Defined Primitive instance, flattened during
 /// elaboration. Terminal expressions are already rewritten into parent scope,
 /// so the simulator resolves them to signal IDs the same way it resolves a
@@ -1709,20 +1726,15 @@ fn top_origin_scope() -> std::sync::Arc<str> {
 pub struct UdpInstance {
     /// §29: explicit strength of this output driver.
     pub strength: Option<crate::ast::decl::PrimitiveStrength>,
-    /// Primitive (UDP) name, for diagnostics.
-    pub udp_name: String,
+    /// Index into `ElaboratedModule::udp_defs` — the shared truth table and
+    /// sequential/initial flags for this primitive.
+    pub def_id: u32,
     /// Full instance path (e.g. `top.u_dff`), for diagnostics.
     pub inst_path: String,
     /// Output terminal net (the single UDP output).
     pub output: Expression,
     /// Input terminal nets, declaration order.
     pub inputs: Vec<Expression>,
-    /// `reg out;` ⇒ sequential UDP.
-    pub is_sequential: bool,
-    /// §29.6 initial start state ('0'/'1'/'x'); default 'x'.
-    pub init: Option<char>,
-    /// Truth table.
-    pub rows: Vec<crate::ast::decl::UdpTableRow>,
     /// Instance delay in simulation ticks (0 = none): the rise delay, and
     /// every delay when `delay_fall` is None.
     #[serde(default)]
@@ -2960,6 +2972,9 @@ pub struct ElaboratedModule {
     /// §29 User-Defined Primitive instances (flattened).
     #[serde(default)]
     pub udp_instances: Vec<UdpInstance>,
+    /// §29 deduplicated UDP definitions, indexed by `UdpInstance::def_id`.
+    #[serde(default)]
+    pub udp_defs: Vec<UdpDef>,
     pub always_blocks: Vec<AlwaysBlock>,
     pub initial_blocks: Vec<InitialBlock>,
     /// `final` blocks — LRM §9.2.3. Identical AST shape to `initial`, but
@@ -3855,6 +3870,7 @@ impl ElaboratedModule {
             tran_switches: Vec::new(),
             pending_switch_implicit_nets: Vec::new(),
             udp_instances: Vec::new(),
+            udp_defs: Vec::new(),
             always_blocks: Vec::new(),
             initial_blocks: Vec::new(),
             final_blocks: Vec::new(),

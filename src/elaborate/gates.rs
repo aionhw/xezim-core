@@ -521,6 +521,27 @@ pub(super) fn gate_inst_to_assigns(gi: &GateInstantiation, elab: &mut Elaborated
     }
 }
 
+/// Return the index into `elab.udp_defs` for the given primitive, creating a
+/// deduplicated definition (its truth table + sequential/initial flags) on
+/// first sight so identical row lists aren't cloned into every `UdpInstance`.
+fn udp_def_id(elab: &mut ElaboratedModule, udp: &crate::ast::decl::UdpDecl) -> u32 {
+    let name = &udp.name.name;
+    for (i, d) in elab.udp_defs.iter().enumerate() {
+        if &d.name == name {
+            return i as u32;
+        }
+    }
+    let id = elab.udp_defs.len() as u32;
+    elab.udp_defs.push(UdpDef {
+        name: name.clone(),
+        is_sequential: udp.is_sequential,
+        init: udp.init,
+        rows: udp.rows.clone(),
+        span: udp.span,
+    });
+    id
+}
+
 /// IEEE 1800-2017 §29: lower each UDP instance in `inst` into a flattened
 /// `UdpInstance` on `elab`. Terminals are positional; supports instance arrays
 /// (`u[hi:lo](...)`, bit-selecting each terminal) and a scalar `#(delay)`.
@@ -598,6 +619,9 @@ pub(super) fn lower_udp_instances(
     let delay: u64 = delay_at(0).unwrap_or(0);
     // The fall delay: a 1->0 output change waited the rise delay instead.
     let delay_fall: Option<u64> = delay_at(1);
+    // Deduplicated definition (truth table + sequential/initial flags), shared
+    // by every instance of this primitive instead of cloning its rows.
+    let def_id = udp_def_id(elab, udp);
 
     // Diagnostic-only instance path. A NAMED UDP instance's name has already
     // been scope-prefixed by the generate pass (`cells[0].u`); a NAMELESS one
@@ -724,13 +748,10 @@ pub(super) fn lower_udp_instances(
                 // instance, exactly like `ai_expand_instances`'s bail.
                 elab.udp_instances.push(UdpInstance {
                     strength: inst.strength,
-                    udp_name: udp.name.name.clone(),
+                    def_id,
                     inst_path,
                     output: terms[0].clone(),
                     inputs: terms[1..].to_vec(),
-                    is_sequential: udp.is_sequential,
-                    init: udp.init,
-                    rows: udp.rows.clone(),
                     delay,
                     delay_fall,
                     span: udp.span,
@@ -760,13 +781,10 @@ pub(super) fn lower_udp_instances(
                     .join("][");
                 elab.udp_instances.push(UdpInstance {
                     strength: inst.strength,
-                    udp_name: udp.name.name.clone(),
+                    def_id,
                     inst_path: format!("{}[{tag}]", inst_path),
                     output: sel(&terms[0]),
                     inputs: terms[1..].iter().map(sel).collect(),
-                    is_sequential: udp.is_sequential,
-                    init: udp.init,
-                    rows: udp.rows.clone(),
                     delay,
                     delay_fall,
                     span: udp.span,
@@ -775,13 +793,10 @@ pub(super) fn lower_udp_instances(
         } else {
             elab.udp_instances.push(UdpInstance {
                 strength: inst.strength,
-                udp_name: udp.name.name.clone(),
+                def_id,
                 inst_path,
                 output: terms[0].clone(),
                 inputs: terms[1..].to_vec(),
-                is_sequential: udp.is_sequential,
-                init: udp.init,
-                rows: udp.rows.clone(),
                 delay,
                 delay_fall,
                 span: udp.span,
