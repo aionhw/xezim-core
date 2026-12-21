@@ -2918,18 +2918,38 @@ fn generate(
                 continue;
             }
             let mut veto_checks = Vec::new();
+            // UPF selectors use '/' while corruptible-signal paths use '.',
+            // so normalize before matching (IEEE 1801 §6.41/§6.52).
+            let dotted = |elements: &[String]| -> Vec<String> {
+                elements.iter().map(|e| e.replace('/', ".")).collect()
+            };
             for rule in &no_iso {
                 if rule.domain != iso.domain {
                     continue;
                 }
+                let includes = dotted(&rule.elements);
+                let excludes = dotted(&rule.exclude_elements);
+                // A selector may name the domain port (`dut/q`) rather than
+                // the parent storage the clamp writes (`q`).
+                let port_dot = if full_segs.is_empty() {
+                    port.clone()
+                } else {
+                    format!("{}.{}", full_segs.join("."), port)
+                };
+                if includes.iter().any(|e| within_element(&port_dot, e)) {
+                    if !excludes.iter().any(|e| within_element(&port_dot, e)) {
+                        veto_checks.push("1'b1".to_string());
+                    }
+                    continue;
+                }
                 for target in &targets {
-                    let include = if rule.elements.is_empty() {
+                    let include = if includes.is_empty() {
                         Some("1'b1".to_string())
                     } else {
-                        target.matches_any(&rule.elements)
+                        target.matches_any(&includes)
                     };
                     let Some(include) = include else { continue };
-                    let exclude = target.matches_any(&rule.exclude_elements);
+                    let exclude = target.matches_any(&excludes);
                     let condition = match exclude.as_deref() {
                         Some("1'b1") => continue,
                         Some(exclude) => format!("(({include}) && !({exclude}))"),
@@ -3890,13 +3910,17 @@ create_supply_net VSS
 set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
 set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal iso -isolation_sense high
 ";
-        let with_veto = format!("{upf}\nset_isolation iso_off -domain PD -elements {{q}} -no_isolation\n");
-        let glue = glue_for(design, "tb", &with_veto, Some("/tb/dut"));
-        assert!(
-            !glue.items.contains("force q = '0;"),
-            "no_isolation must veto the clamp:\n{}",
-            glue.items
-        );
+        for selector in ["q", "dut/q"] {
+            let with_veto = format!(
+                "{upf}\nset_isolation iso_off -domain PD -elements {{{selector}}} -no_isolation\n"
+            );
+            let glue = glue_for(design, "tb", &with_veto, Some("/tb/dut"));
+            assert!(
+                !glue.items.contains("force q = '0;"),
+                "no_isolation on `{selector}` must veto the clamp:\n{}",
+                glue.items
+            );
+        }
         let glue = glue_for(design, "tb", upf, Some("/tb/dut"));
         assert!(
             glue.items.contains("force q = '0;"),
