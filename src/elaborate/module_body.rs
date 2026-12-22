@@ -5611,6 +5611,16 @@ pub fn elaborate_module_with_defs(
                 // LRM §25.9: register the interface name so runtime
                 // detects virtual-interface task formals.
                 elab.interfaces.insert(iface_name.clone());
+                // §23.4: keep the declared spelling for consumers of the
+                // interface-name set. Lookups in the definitions map use
+                // the lexical key, which distinguishes same-named interfaces.
+                if let Some(parent) = iface.lexical_parent.as_deref()
+                    && let Some(name) = iface_name
+                        .strip_prefix(parent)
+                        .and_then(|tail| tail.strip_prefix("::"))
+                {
+                    elab.interfaces.insert(name.to_owned());
+                }
                 let mut defaults: Vec<(String, Option<String>)> = Vec::new();
                 let mut default_exprs: Vec<(String, Option<Expression>)> = Vec::new();
                 for pd in iface.params.iter().filter(|pd| !pd.local) {
