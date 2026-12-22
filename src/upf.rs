@@ -315,6 +315,10 @@ struct Domain {
     power: Option<String>,
     ground: Option<String>,
     primary_supply_set: Option<String>,
+    /// IEEE 1801 §6.14: `add_power_state <domain> -state {<name> -supply_expr {<expr>}}`,
+    /// in declaration order (a state is selected by the first matching
+    /// expression, as for PST states).
+    power_states: Vec<(String, String)>,
     scope: String,
     #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     file: String,
@@ -760,6 +764,7 @@ fn parse_upf_file(
                     power: None,
                     ground: None,
                     primary_supply_set,
+                    power_states: Vec::new(),
                     scope: model.scope.clone(),
                     file: file_label.clone(),
                 });
@@ -872,8 +877,102 @@ fn parse_upf_file(
             "set_partial_on_translation" => {
                 model.partial_on_is_full = name == "FULL_ON";
             }
-            "add_power_state"
-            | "set_port_attributes"
+            "add_power_state" => {
+                // IEEE 1801 §6.14: `add_power_state <domain> -state {<name>
+                // -supply_expr {<expr>}}`. Several `-state` blocks may follow on
+                // one command, so rescan the raw words (`parse_args` keeps one
+                // value per option).
+                let dom_key = model.scoped(&name);
+                let Some(index) = model.domains.iter().position(|d| d.name == dom_key) else {
+                    model.warnings.push(format!(
+                        "add_power_state: unknown power domain '{}'",
+                        name
+                    ));
+                    continue;
+                };
+                let mut states: Vec<(String, String)> = Vec::new();
+                let mut unevaluable: Vec<String> = Vec::new();
+                // The `-state {...}` argument may itself contain `{...}`, so a
+                // single word is not guaranteed: take words until the braces
+                // balance again.
+                fn balanced_arg(words: &[String], start: usize) -> (String, usize) {
+                    let mut text = String::new();
+                    let mut depth = 0i32;
+                    let mut i = start;
+                    while i < words.len() {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(&words[i]);
+                        depth += words[i].matches('{').count() as i32
+                            - words[i].matches('}').count() as i32;
+                        i += 1;
+                        if depth <= 0 {
+                            break;
+                        }
+                    }
+                    (text, i)
+                }
+                let mut i = 1;
+                while i < words.len() {
+                    if words[i] != "-state" || i + 1 >= words.len() {
+                        i += 1;
+                        continue;
+                    }
+                    let (text, next) = balanced_arg(&words, i + 1);
+                    i = next;
+                    let st = list(&text);
+                    let Some(state) = st.first() else {
+                        continue;
+                    };
+                    let state = state.trim_matches(|c| c == '{' || c == '}').to_string();
+                    let Some(pos) = st.iter().position(|w| w == "-supply_expr") else {
+                        unevaluable.push(state);
+                        continue;
+                    };
+                    let expr = st[pos + 1..]
+                        .join(" ")
+                        .trim()
+                        .trim_matches(|c| c == '{' || c == '}')
+                        .trim()
+                        .to_string();
+                    if expr.is_empty() {
+                        unevaluable.push(state);
+                    } else {
+                        states.push((state, expr));
+                    }
+                }
+                for state in unevaluable {
+                    model.warnings.push(format!(
+                        "add_power_state: state '{}' has no -supply_expr; parsed but not evaluated",
+                        state
+                    ));
+                }
+                if words.iter().any(|w| w == "-complete") {
+                    model.warnings.push(
+                        "add_power_state -complete: completeness checking parsed but not simulated"
+                            .into(),
+                    );
+                }
+                let mut duplicates: Vec<String> = Vec::new();
+                {
+                    let dom = &mut model.domains[index];
+                    for (state, expr) in states {
+                        if dom.power_states.iter().any(|(n, _)| *n == state) {
+                            duplicates.push(state);
+                        } else {
+                            dom.power_states.push((state, expr));
+                        }
+                    }
+                }
+                for state in duplicates {
+                    model.warnings.push(format!(
+                        "add_power_state: duplicate state '{}' ignored (first declaration wins)",
+                        state
+                    ));
+                }
+            }
+            "set_port_attributes"
             | "set_design_attributes"
             | "upf_version"
             | "create_logic_net"
@@ -3330,6 +3429,20 @@ fn generate(
                 format!(", retention exempt: {}", ret_targets.join(","))
             }
         ));
+        if !dom.power_states.is_empty() {
+            report.push(format!(
+                "power state {} (domain): {} declared, first match in declaration order wins",
+                dom.name,
+                dom.power_states
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            for (state, expr) in &dom.power_states {
+                report.push(format!("  {} <- {}", state, expr));
+            }
+        }
     }
     for (n, d) in &model.level_shifters {
         report.push(format!("level shifter {} on {}: transparent", n, d));
@@ -3869,6 +3982,77 @@ add_pst_state ON -pst odd_pst -state {MainVolt ZeroVolt}
                 .any(|r| r.contains("PST odd_pst: parsed and reported only")),
             "report:\n{:?}",
             glue.report
+        );
+    }
+
+    /// IEEE 1801 §6.14: `add_power_state <domain> -state {<name> -supply_expr
+    /// {<expr>}}` declares the domain's abstract power states. Before this
+    /// change the command was only recognised and reported as "parsed but not
+    /// simulated"; the declarations are now modelled and surfaced in the report
+    /// (evaluation and the `get_power_state` query follow in the next step).
+    #[test]
+    fn add_power_state_declarations_are_modelled() {
+        let upf = "
+set_design_top top
+create_power_domain PD_TOP -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+add_power_state PD_TOP -state {ON -supply_expr {power == FULL_ON}} -state {STANDBY -supply_expr {power == ON && ground == ON}} -state {OFF -supply_expr {power == OFF}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("power state PD_TOP (domain): ON, STANDBY, OFF declared"),
+            "power state declarations missing:\n{report}"
+        );
+        assert!(
+            report.contains("  ON <- power == FULL_ON")
+                && report.contains("  STANDBY <- power == ON && ground == ON")
+                && report.contains("  OFF <- power == OFF"),
+            "state expressions not captured in declaration order:\n{report}"
+        );
+        assert!(
+            !report.contains("'add_power_state' parsed but not simulated"),
+            "add_power_state still reported as unmodelled:\n{report}"
+        );
+    }
+
+    /// A state without `-supply_expr` cannot be evaluated, and a state declared
+    /// twice keeps its first declaration: both are reported instead of being
+    /// silently dropped.
+    #[test]
+    fn add_power_state_reports_unevaluable_and_duplicate_states() {
+        let upf = "
+set_design_top top
+create_power_domain PD_TOP -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS
+add_power_state PD_TOP -state {ON -supply_expr {power == FULL_ON}} -state {ON -supply_expr {power == OFF}} -state {NOEXPR}
+add_power_state PD_NOPE -state {ON -supply_expr {power == FULL_ON}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("power state PD_TOP (domain): ON declared"),
+            "duplicate state should not be reported twice:\n{report}"
+        );
+        assert!(
+            report.contains("  ON <- power == FULL_ON") && !report.contains("  ON <- power == OFF"),
+            "first declaration should win:\n{report}"
+        );
+        assert!(
+            report.contains("add_power_state: duplicate state 'ON' ignored"),
+            "duplicate state warning missing:\n{report}"
+        );
+        assert!(
+            report.contains("add_power_state: state 'NOEXPR' has no -supply_expr"),
+            "unevaluable state warning missing:\n{report}"
+        );
+        assert!(
+            report.contains("add_power_state: unknown power domain 'PD_NOPE'"),
+            "unknown domain warning missing:\n{report}"
         );
     }
 
