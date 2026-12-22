@@ -525,3 +525,16 @@ impl Serialize for ElaboratedModule {
         st.end()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_field_count_matches_the_length_hint() {
+        let module = ElaboratedModule::new("top".into());
+        let serialized = serde_json::to_value(module).expect("serialize module");
+        let fields = serialized.as_object().expect("serialized module fields");
+        assert_eq!(fields.len(), ELABORATED_MODULE_FIELD_COUNT);
+    }
+}
