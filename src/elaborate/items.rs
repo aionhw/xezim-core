@@ -1044,6 +1044,8 @@ pub(super) fn elaborate_items(
                     if is_type_string_resolved(data_type, &elab.typedef_types) {
                         for a in assignments {
                             elab.string_signals.insert(a.name.name.clone());
+                            // §6.16: see `names_string_param`.
+                            tls_mark_scope_string_param(&a.name.name);
                         }
                     }
                     let implicit = matches!(data_type, DataType::Implicit { dimensions, .. } if dimensions.is_empty());

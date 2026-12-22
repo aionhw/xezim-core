@@ -1222,6 +1222,12 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                     }
                 }
                 match &inner.kind {
+                    // §6.16: a character of a `string` parameter is a `byte`.
+                    ExprKind::Index { expr: base, .. }
+                        if params.is_some_and(|p| names_string_param(base, p)) =>
+                    {
+                        Some(8)
+                    }
                     // §7.4.5/§20.6.2: an element or slice of a declared
                     // variable (`pk[2]` of `logic [3:0][1:0] pk`) has the
                     // width of the dimensions its index selects leave.

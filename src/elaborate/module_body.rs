@@ -14,6 +14,10 @@ pub fn elaborate_module_with_defs(
     let _oom_trace = crate::oom_trace::session();
     let _oom_definition = crate::oom_trace::definition(module, "elaborate module", module.name());
     let _top_decl_types = crate::decl_types::top_decl_types_scope();
+    register_definition_params(
+        module.name(),
+        std::iter::once(&module).chain(all_defs.into_iter().flat_map(|d| d.values())),
+    );
     let mut elab = ElaboratedModule::new(module.name().to_string());
     elab.default_net_type = module.default_net_type();
     elab.default_automatic = matches!(module.lifetime(), Some(Lifetime::Automatic));
@@ -515,6 +519,11 @@ pub fn elaborate_module_with_defs(
                     resolve_type_width(data_type, Some(&elab.parameters), Some(&elab.typedefs));
                 let base_signed = is_type_signed_resolved(data_type, &elab.typedef_types);
                 let base_is_real = is_type_real_resolved(data_type, &elab.typedef_types);
+                // §6.16: a `string` parameter's index selects a character
+                // in a constant expression (`names_string_param`).
+                if is_type_string_resolved(data_type, &elab.typedef_types) {
+                    tls_mark_scope_string_param(&assign.name.name);
+                }
 
                 // IEEE 1800-2017 §6.20: a struct/union-typed parameter whose
                 // value is an assignment pattern (`parameter cfg_t C = '{f:v}`)
@@ -5795,6 +5804,10 @@ fn preseed_param_fixpoint(
             let base_is_real = is_type_real_resolved(data_type, &elab.typedef_types);
             // §6.20.2: a typedef'd signed type gives the parameter its sign.
             let base_signed = is_type_signed_resolved(data_type, &elab.typedef_types);
+            // §6.16: see `names_string_param`.
+            if is_type_string_resolved(data_type, &elab.typedef_types) {
+                tls_mark_scope_string_param(name);
+            }
             let res = resolve_param_decl_value(
                 elab,
                 data_type,

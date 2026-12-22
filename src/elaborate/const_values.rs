@@ -522,6 +522,8 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 }
             }
             let w: u32 = match &inner.kind {
+                // §6.16: a character of a `string` parameter is a `byte`.
+                ExprKind::Index { expr: base, .. } if names_string_param(base, params) => 8,
                 // §7.4.5/§20.6.2: an element or slice of a declared variable
                 // — see the matching arm in `const_eval_i64_with_params`.
                 ExprKind::Index { .. } | ExprKind::RangeSelect(_)
@@ -1378,6 +1380,11 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 {
                     return ev.clone();
                 }
+            }
+            // §6.16: an index into a `string` parameter reads a character
+            // (a byte), not a bit of the vector that stores the text.
+            if names_string_param(base, params) {
+                return string_param_char(&base_val, signed_index);
             }
             if let Some(elem) = const_packed_array_elem(
                 base,

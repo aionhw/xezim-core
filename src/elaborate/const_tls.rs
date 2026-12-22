@@ -175,6 +175,18 @@ thread_local! {
     /// last operand's text otherwise.
     static STRING_PARAMS_TLS: std::cell::RefCell<HashSet<String>>
         = std::cell::RefCell::new(HashSet::default());
+    /// §6.16: the parameters each definition declares, by definition name,
+    /// each with whether it is a `string`; package parameters are under
+    /// `pkg::name` in `PKG_STRING_PARAMS_TLS`. Decides whether `N[i]` selects
+    /// a character, in the scope that wrote it (`names_string_param`).
+    static DEF_PARAMS_TLS: std::cell::RefCell<HashMap<String, HashMap<String, bool>>>
+        = std::cell::RefCell::new(HashMap::default());
+    static PKG_STRING_PARAMS_TLS: std::cell::RefCell<HashSet<String>>
+        = std::cell::RefCell::new(HashSet::default());
+    /// The definition `elaborate_module_with_defs` is elaborating: the scope
+    /// of an expression read outside every `ImportScope`.
+    static TOP_DEF_TLS: std::cell::RefCell<String>
+        = const { std::cell::RefCell::new(String::new()) };
     /// Globally-visible parameter fallback for const-eval: package/$unit params
     /// (snapshot taken after package elaboration, before module inlining). When a
     /// const-eval `Ident` misses the scoped param map — e.g. a sub-module
@@ -467,10 +479,171 @@ pub(super) fn tls_register_string_param(name: &str) {
     STRING_PARAMS_TLS.with(|c| {
         c.borrow_mut().insert(name.to_string());
     });
+    tls_mark_scope_string_param(name);
 }
 
 pub(super) fn tls_is_string_param(name: &str) -> bool {
     STRING_PARAMS_TLS.with(|c| c.borrow().contains(name))
+}
+
+/// §6.16, §6.18: `name`, declared in the scope being read, is a `string`
+/// parameter. For a type that names a typedef of `string`, which the
+/// declaration scan in `register_definition_params` cannot resolve.
+pub(super) fn tls_mark_scope_string_param(name: &str) {
+    let def = scope_definition(None);
+    DEF_PARAMS_TLS.with(|c| {
+        c.borrow_mut()
+            .entry(def)
+            .or_default()
+            .insert(name.to_string(), true);
+    });
+}
+
+/// §6.16: record the parameters each definition declares, and which of them
+/// are declared `string`, before any of them elaborates. An instance's
+/// parameters fold through several paths, so recording them where they are
+/// evaluated missed an instance's own `localparam byte D = Q[2]`.
+pub(super) fn register_definition_params<'a, 'd: 'a>(
+    top: &str,
+    defs: impl Iterator<Item = &'a Definition<'d>>,
+) {
+    // Every call is a new design (or the same one again): drop the last
+    // one's declarations, which may reuse these definition names.
+    TOP_DEF_TLS.with(|c| *c.borrow_mut() = top.to_string());
+    DEF_PARAMS_TLS.with(|c| c.borrow_mut().clear());
+    PKG_STRING_PARAMS_TLS.with(|c| c.borrow_mut().clear());
+    let is_string = |dt: &DataType| matches!(dt, DataType::Simple { kind: SimpleType::String, .. });
+    for def in defs {
+        if let Definition::Package(p) = def {
+            for item in &p.items {
+                if let crate::ast::decl::PackageItem::Parameter(pd) = item
+                    && let ParameterKind::Data { data_type, assignments } = &pd.kind
+                    && is_string(data_type)
+                {
+                    PKG_STRING_PARAMS_TLS.with(|c| {
+                        let mut c = c.borrow_mut();
+                        for a in assignments {
+                            c.insert(format!("{}::{}", p.name.name, a.name.name));
+                        }
+                    });
+                }
+            }
+            continue;
+        }
+        let mut own: HashMap<String, bool> = HashMap::default();
+        let body = def.items().iter().filter_map(|item| match item {
+            ModuleItem::ParameterDeclaration(pd) | ModuleItem::LocalparamDeclaration(pd) => {
+                Some(pd)
+            }
+            _ => None,
+        });
+        for pd in def.params().iter().chain(body) {
+            if let ParameterKind::Data { data_type, assignments } = &pd.kind {
+                for a in assignments {
+                    *own.entry(a.name.name.clone()).or_default() |= is_string(data_type);
+                }
+            }
+        }
+        DEF_PARAMS_TLS.with(|c| {
+            let mut c = c.borrow_mut();
+            let entry = c.entry(def.name().to_string()).or_default();
+            for (name, s) in own {
+                *entry.entry(name).or_default() |= s;
+            }
+        });
+    }
+}
+
+/// §26.3: the definition that wrote an expression evaluated against
+/// `params`: the innermost definition being read, or its parent when the
+/// map is that parent's (an instance's `#(...)` overrides), as in
+/// `imported_item`; the top definition outside every instance.
+fn scope_definition(params: Option<usize>) -> String {
+    IMPORT_SCOPE_TLS.with(|s| {
+        let scopes = s.borrow();
+        let end = scopes
+            .iter()
+            .rposition(|(_, parent)| params == Some(*parent))
+            .unwrap_or(scopes.len());
+        match end.checked_sub(1) {
+            Some(i) => scopes[i].0.clone(),
+            None => TOP_DEF_TLS.with(|t| t.borrow().clone()),
+        }
+    })
+}
+
+/// §6.16: whether `base` names a `string` parameter (`P`, `pkg::P`), so that
+/// `base[i]` selects a character, not a bit of the stored vector. A bare
+/// name is answered by the definition that wrote the expression when it
+/// declares that parameter, so a vector parameter keeps its bit select when
+/// another module has a `string` parameter of the same name. Otherwise it
+/// may name a package's parameter (`import p::*`).
+pub(super) fn names_string_param<P: ParamLookup + ?Sized>(base: &Expression, params: &P) -> bool {
+    let in_package = |key: &str| PKG_STRING_PARAMS_TLS.with(|c| c.borrow().contains(key));
+    match &base.kind {
+        ExprKind::Ident(h) if h.root.is_none() && h.path.iter().all(|s| s.selects.is_empty()) => {
+            match h.path.as_slice() {
+                [pkg, name] => in_package(&format!("{}::{}", pkg.name.name, name.name.name)),
+                [name] => {
+                    let name = name.name.name.as_str();
+                    let map = params
+                        .as_hashmap_base()
+                        .map(|m| m as *const HashMap<String, Value> as usize);
+                    let def = scope_definition(map);
+                    let own = DEF_PARAMS_TLS
+                        .with(|c| c.borrow().get(&def).and_then(|ps| ps.get(name).copied()));
+                    own.unwrap_or_else(|| {
+                        DEF_IMPORTS_TLS.with(|imports| {
+                            let imports = imports.borrow();
+                            let Some(imports) = imports.get(&def) else { return false };
+                            if let Some((pkg, _)) = imports
+                                .iter()
+                                .find(|(_, item)| item.as_deref() == Some(name))
+                            {
+                                return in_package(&format!("{pkg}::{name}"));
+                            }
+                            let mut matches = imports
+                                .iter()
+                                .filter(|(_, item)| item.is_none())
+                                .filter_map(|(pkg, _)| {
+                                    let key = format!("{pkg}::{name}");
+                                    let is_string = in_package(&key);
+                                    (is_string
+                                        || params.get(&key).is_some()
+                                        || param_fallback_get(&key).is_some())
+                                        .then_some(is_string)
+                                });
+                            matches.next() == Some(true) && matches.next().is_none()
+                        })
+                    })
+                }
+                _ => false,
+            }
+        }
+        // `pkg::P` parses as a member access of the package name.
+        ExprKind::MemberAccess(access) => match &access.expr.kind {
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
+            {
+                in_package(&format!("{}::{}", h.path[0].name.name, access.member.name))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// §6.16: character `index` of a `string` parameter's value: a `byte`, 0 when
+/// the index is out of range or unknown.
+pub(super) fn string_param_char(value: &Value, index: Option<i64>) -> Value {
+    let text = value.sv_string_bytes_cow();
+    let ch = index
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| text.get(i).copied())
+        .unwrap_or(0);
+    let mut v = Value::from_u64(u64::from(ch), 8);
+    v.is_signed = true;
+    v
 }
 
 pub(super) fn tls_register_elem_w(name: &str, elem_w: u32) {
