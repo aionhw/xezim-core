@@ -2077,12 +2077,7 @@ pub fn elaborate_module_with_defs(
                             if is_signed {
                                 existing.is_signed = true;
                             }
-                            register_net_type(
-                                &mut elab,
-                                &decl.name.name,
-                                nd.net_type,
-                                Some(&nd.data_type),
-                            );
+                            register_declared_net(&mut elab, &decl.name.name, nd);
                             // §10.3.1: the net declaration's initializer is a
                             // continuous assignment — it was dropped when the
                             // name was already declared as a port, leaving
@@ -2141,7 +2136,7 @@ pub fn elaborate_module_with_defs(
                     // §6.6.1: an undriven wire reads high-impedance — nets
                     // default to Z, not X (bits with drivers are overwritten
                     // at the first settle; bits nothing drives stay z).
-                    register_net_type(&mut elab, &decl.name.name, nd.net_type, Some(&nd.data_type));
+                    register_declared_net(&mut elab, &decl.name.name, nd);
                     let init_value = default_net_value(nd.net_type, w, is_real);
                     let sig = Signal {
                         is_const: false,

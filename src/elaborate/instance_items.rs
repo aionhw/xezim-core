@@ -1395,7 +1395,11 @@ pub(super) fn inline_instantiation_items(
                                 &|n| elab.typedefs.get(n).copied(),
                             )
                             .unwrap_or(resolved);
-                        let (shape, dims) = type_param_shape(&dt, resolved, scoped_eval_params);
+                        let (mut shape, mut dims) =
+                            type_param_shape(&dt, resolved, scoped_eval_params);
+                        // §6.20.3: its declaration queries name this scope's
+                        // declarations; fold them before the child sees them.
+                        fold_actual_decl_queries(&mut shape, &mut dims, scoped_eval_params);
                         let width = resolve_type_width(
                             &shape,
                             Some(scoped_eval_params),
@@ -4467,12 +4471,7 @@ pub(super) fn inline_instantiation_items(
                                 }
                                 let net_is_real =
                                     is_type_real_resolved(&nd.data_type, &elab.typedef_types);
-                                register_net_type(
-                                    elab,
-                                    &sig_name,
-                                    nd.net_type,
-                                    Some(&nd.data_type),
-                                );
+                                register_declared_net(elab, &sig_name, nd);
                                 // §7.2.1, §6.7.1: a packed-struct NET's declared
                                 // type and field layout, as the top-level net
                                 // arm and this instance's variable and port arms
@@ -6909,7 +6908,7 @@ pub(super) fn inline_instantiation_items(
                             Some(
                                 ResolvedNetKind::Tri0
                                     | ResolvedNetKind::Tri1
-                                    | ResolvedNetKind::ChargeStorage
+                                    | ResolvedNetKind::ChargeStorage(_)
                             )
                         )
                     {

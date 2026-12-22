@@ -438,7 +438,8 @@ pub use value::Value;
 ///         switches (§28.8), exported/`extern forkjoin` interface tasks (§25.7, §25.7.4),
 ///         and UPF array power-down updates.
 ///         v0x9c: boxed expression payloads and corrected constant evaluation.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9c";
+///         v0x9f: trireg charge decay and compact UDP definition tables.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\x9f";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of

@@ -118,7 +118,20 @@ pub(super) fn visit_renamed_decls(
             }
             ModuleItem::ModuleInstantiation(mi) => {
                 for hi in &mi.instances {
-                    visit(&hi.name.name, hi.decl, DeclKind::Instance);
+                    // §29.8 (UDP) a primitive instance may omit its instance
+                    // name (`maj3 (z, a, b);`) — such an instance introduces no
+                    // identifier into the enclosing scope, so it gets no
+                    // declaration (`Bound::UNSET`), exactly like the
+                    // scope-tree builder skips empty names (`ScopeTree`
+                    // `declare` returns early on `name.is_empty()`). Only a
+                    // NAMED instance, whose `decl` wraps a real `DeclId`,
+                    // participates in generate-block renaming. Without this
+                    // guard a nameless UDP instance inside a generate-for /
+                    // generate-if / generate-case tripped the
+                    // `debug_assert!(stamp.as_decl().is_some())` below.
+                    if !hi.name.name.is_empty() {
+                        visit(&hi.name.name, hi.decl, DeclKind::Instance);
+                    }
                     for c in &hi.connections {
                         match c {
                             PortConnection::Named { expr: Some(e), .. }
@@ -1294,7 +1307,16 @@ pub(super) fn prefix_gen_scope(items: &mut [ModuleItem], scope: &str, index: Opt
             }
             ModuleItem::ModuleInstantiation(inst) => {
                 for hi in &mut inst.instances {
-                    hi.name.name = format!("{}.{}", scope, hi.name.name);
+                    // A nameless instance (a UDP primitive per §29.8; §23.3.2
+                    // lets only gate/UDP instances omit the name) introduces no
+                    // identifier into the scope, so it must keep its empty name.
+                    // Rewriting "" to "{scope}." would (a) give it a bogus
+                    // trailing-dot diagnostic path, and (b) BYPASS the §23.3.2
+                    // rejection of a nameless MODULE instance inside a generate
+                    // block (instance_items.rs checks `hi.name.name.is_empty()`).
+                    if !hi.name.name.is_empty() {
+                        hi.name.name = format!("{}.{}", scope, hi.name.name);
+                    }
                     // Inner blocks were expanded first.
                     if let Some(i) = index {
                         hi.gen_indices.insert(0, i);

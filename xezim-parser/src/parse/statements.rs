@@ -299,7 +299,15 @@ impl<'a> Parser<'a> {
                             span,
                         ));
                 }
-                let data_type = if self.is_data_type_keyword() || self.at(TokenKind::Identifier) {
+                // §6.21 with §25.9: the lifetime may qualify a
+                // virtual-interface type — `automatic virtual <iface> v`
+                // (and `static virtual …`). parse_data_type already reads
+                // that type; only the start probe missed it, so the
+                // declarator loop met `virtual` where a name belongs.
+                let data_type = if self.is_data_type_keyword()
+                    || self.at(TokenKind::Identifier)
+                    || self.starts_virtual_interface_type()
+                {
                     self.parse_data_type()
                 } else {
                     DataType::Implicit {
@@ -818,12 +826,7 @@ impl<'a> Parser<'a> {
             // (UVM stores `virtual <bfm>` handles in function-body locals).
             // Only when an identifier (the interface type) and then a declarator
             // name follow, so a stray `virtual` elsewhere isn't misparsed.
-            TokenKind::KwVirtual
-                if matches!(
-                    self.peek_kind(),
-                    TokenKind::Identifier | TokenKind::KwInterface
-                ) =>
-            {
+            TokenKind::KwVirtual if self.starts_virtual_interface_type() => {
                 let data_type = self.parse_data_type();
                 let mut declarators = Vec::new();
                 loop {

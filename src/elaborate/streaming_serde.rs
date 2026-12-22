@@ -195,6 +195,7 @@ impl Serialize for ElaboratedModule {
             tran_switches,
             pending_switch_implicit_nets: _,
             udp_instances,
+            udp_defs,
             always_blocks,
             initial_blocks,
             final_blocks,
@@ -310,6 +311,7 @@ impl Serialize for ElaboratedModule {
             exported_tasks: _,
             forkjoin_tasks: _,
             net_delays: _,
+            charge_decays: _,
             const_decl_inits,
             forward_typedef_names,
             forward_class_names,
@@ -354,6 +356,7 @@ impl Serialize for ElaboratedModule {
         }
         st.serialize_field("tran_switches", tran_switches)?;
         st.serialize_field("udp_instances", udp_instances)?;
+        st.serialize_field("udp_defs", udp_defs)?;
         if pending_always.is_empty() {
             st.serialize_field("always_blocks", always_blocks)?;
         } else {
