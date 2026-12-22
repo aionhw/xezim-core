@@ -5204,7 +5204,11 @@ pub fn elaborate_module_with_defs(
                     sb.paths
                         .iter()
                         .map(|p| {
-                            p.delays.iter().map(|d| eval_const_expr(d, params)).collect()
+                            p.delays
+                                .iter()
+                                .chain(&p.pulse_limits)
+                                .map(|d| eval_const_expr(d, params))
+                                .collect()
                         })
                         .collect()
                 };

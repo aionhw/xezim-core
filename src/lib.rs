@@ -442,7 +442,8 @@ pub use value::Value;
 ///         v0x9f: trireg charge decay and compact UDP definition tables.
 ///         v0xa0: retain the clocking argument of future sampled value functions (§16.9.4).
 ///         v0x9c: class parameter/localparam declared types (`param_types`, §6.19).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa1";
+///         v0xa2: specify path pulse limits and styles (§30.7).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa2";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
