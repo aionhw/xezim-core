@@ -1421,6 +1421,10 @@ impl<'a> Binder<'a> {
             ModuleItem::AliasDecl(a) => self.with_pos("alias", |b| {
                 a.iter_mut().for_each(|e| b.expr(e));
             }),
+            // §20.11: an elaboration task's arguments are expressions of its scope.
+            ModuleItem::ElabSystemTask(t) => self.with_pos("elaboration task", |b| {
+                t.args.iter_mut().for_each(|e| b.expr(e));
+            }),
             // Other definitions with their own trees: §23.4, §17.2. Their
             // lexically enclosing names are found upward (§23.8.1).
             ModuleItem::NestedModule(m) => {

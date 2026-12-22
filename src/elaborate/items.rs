@@ -1362,6 +1362,11 @@ pub(super) fn elaborate_items(
                     });
                 }
             }
+            // §20.11: an elaboration task of this scope (or of a selected
+            // generate block); the generate expansion stamped its block.
+            ModuleItem::ElabSystemTask(t) => {
+                record_elab_system_task(elab, t, t.gen_scope.clone(), |a| a.clone());
+            }
             ModuleItem::FinalConstruct(fc) => {
                 validate_final_procedure(&fc.stmt)?;
                 // §9.2.3, §27.6: a final procedure of a generate block runs

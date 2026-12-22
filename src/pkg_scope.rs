@@ -3821,6 +3821,7 @@ impl Rw<'_> {
                 self.module_body(&m.name.name, &mut m.params, &mut m.ports, &mut m.items);
             }
             ModuleItem::AliasDecl(v) => v.iter_mut().for_each(|x| self.expr(x)),
+            ModuleItem::ElabSystemTask(t) => t.args.iter_mut().for_each(|x| self.expr(x)),
             ModuleItem::GenvarDeclaration(_)
             | ModuleItem::TimeunitsDecl(_)
             | ModuleItem::ModportDeclaration(_)

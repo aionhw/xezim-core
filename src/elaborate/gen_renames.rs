@@ -768,6 +768,13 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
             new_gf.items = gf.items.iter().map(rename_item_decls).collect();
             ModuleItem::GenerateFor(new_gf)
         }
+        // §20.11, §27.4: an elaboration task's arguments may read the
+        // iteration's genvar or the block's parameters.
+        ModuleItem::ElabSystemTask(t) => {
+            let mut new_t = t.clone();
+            new_t.args = t.args.iter().map(gen_expr).collect();
+            ModuleItem::ElabSystemTask(new_t)
+        }
         // §27.4: a defparam value may read the iteration's genvar or a
         // parameter of the block.
         ModuleItem::Defparam(pairs) => ModuleItem::Defparam(
@@ -1380,6 +1387,14 @@ pub(super) fn prefix_gen_scope(items: &mut [ModuleItem], scope: &str, index: Opt
                     scope.to_string()
                 } else {
                     format!("{}.{}", scope, fc.gen_scope)
+                };
+            }
+            // §20.11: an elaboration task reports its generate block's scope.
+            ModuleItem::ElabSystemTask(t) => {
+                t.gen_scope = if t.gen_scope.is_empty() {
+                    scope.to_string()
+                } else {
+                    format!("{}.{}", scope, t.gen_scope)
                 };
             }
             ModuleItem::AssertionItem(_) => assertion_item_in_gen_scope(item, scope),

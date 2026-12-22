@@ -134,6 +134,25 @@ pub enum ModuleItem {
     /// them onto a single signal slot (true unification — an alias is NOT a
     /// pair of continuous assigns; a hand-written assign cycle reads x).
     AliasDecl(Vec<Expression>),
+    /// §20.11 elaboration system task (`$fatal`, `$error`, `$warning` or
+    /// `$info`) written as a module or generate item. Elaboration prints its
+    /// message where the design elaborates the item, and `$error` / `$fatal`
+    /// fail the elaboration. Appended last for bincode index stability.
+    ElabSystemTask(Box<ElabSystemTask>),
+}
+
+/// IEEE 1800-2023 §20.11: `$info("i=%0d", i);` at module or generate level.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ElabSystemTask {
+    /// `$fatal`, `$error`, `$warning` or `$info`.
+    pub name: String,
+    pub args: Vec<Expression>,
+    /// §27.6: the generate block scope the task is elaborated in (`g[1].c`),
+    /// set as the block is expanded, like a process's.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub gen_scope: String,
+    pub span: Span,
 }
 
 /// IEEE 1800-2023 §23.11 — `bind` directive. A lightweight, top-level form

@@ -154,11 +154,31 @@ impl<'a> Parser<'a> {
                     Some(ModuleItem::Defparam(assigns))
                 }
             }
-            // Elaboration-time system tasks at module-item level: $error, $warning,
-            // $info, $fatal — typically inside a `STATIC_ASSERT` macro expansion
-            // (`generate if (!(cond)) $error msg; endgenerate`). Parse and discard.
+            // §20.11 elaboration system tasks at module-item level: $fatal,
+            // $error, $warning, $info (often a `STATIC_ASSERT` macro expansion,
+            // `generate if (!(cond)) $error(msg); endgenerate`). Elaboration
+            // reports them where the design takes the item. Any other system
+            // task here, and the unparenthesised `$error msg;` form, is
+            // consumed and discarded.
             TokenKind::SystemIdentifier => {
+                let start = self.current_span().start;
+                let name = self.current_text().to_string();
                 self.bump();
+                let elab_task = matches!(name.as_str(), "$fatal" | "$error" | "$warning" | "$info");
+                if elab_task && self.at_any(&[TokenKind::LParen, TokenKind::Semicolon]) {
+                    let args = if self.at(TokenKind::LParen) {
+                        self.parse_call_args()
+                    } else {
+                        Vec::new()
+                    };
+                    self.expect(TokenKind::Semicolon);
+                    return Some(ModuleItem::ElabSystemTask(Box::new(ElabSystemTask {
+                        name,
+                        args,
+                        gen_scope: String::new(),
+                        span: self.span_from(start),
+                    })));
+                }
                 if self.at(TokenKind::LParen) {
                     let _ = self.parse_call_args();
                 } else {
