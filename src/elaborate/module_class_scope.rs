@@ -382,3 +382,52 @@ pub(super) fn class(
     }
     result
 }
+
+
+/// §8.3, §23.9: a class declared by an instance sizes its members in
+/// that instance's parameter scope. Keep the class's own parameters for
+/// specialization while substituting references to the enclosing scope.
+pub(super) fn bind_enclosing_dimensions(
+    class: &mut ClassDeclaration,
+    parameters: &HashMap<String, Value>,
+) {
+    let mut shadowed = HashSet::default();
+    for decl in &class.params {
+        decl_param_names(decl, &mut shadowed);
+    }
+    for item in &class.items {
+        match item {
+            ClassItem::Parameter(decl) => decl_param_names(decl, &mut shadowed),
+            ClassItem::Typedef(decl) => { shadowed.insert(decl.name.name.clone()); }
+            _ => {}
+        }
+    }
+    let values: HashMap<_, _> = parameters.iter()
+        .filter(|(name, _)| !shadowed.contains(*name))
+        .filter_map(|(name, value)| Some((name.clone(), const_value_literal(value, Span::dummy())?)))
+        .collect();
+    if values.is_empty() {
+        return;
+    }
+    let names = std::collections::HashSet::new();
+    let interfaces = HashMap::default();
+    for item in &mut class.items {
+        match item {
+            ClassItem::Property(prop) => {
+                prop.data_type = rewrite_data_type_genvar(&prop.data_type, &values, &names, &interfaces);
+                for decl in &mut prop.declarators {
+                    decl.dimensions = rewrite_unpacked_dims_genvar(
+                        &decl.dimensions, &values, &names, &interfaces,
+                    );
+                }
+            }
+            ClassItem::Typedef(decl) => {
+                decl.data_type = rewrite_data_type_genvar(&decl.data_type, &values, &names, &interfaces);
+                decl.dimensions = rewrite_unpacked_dims_genvar(
+                    &decl.dimensions, &values, &names, &interfaces,
+                );
+            }
+            _ => {}
+        }
+    }
+}
