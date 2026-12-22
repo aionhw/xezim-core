@@ -640,6 +640,15 @@ pub fn const_eval_class_param_i64(
     res
 }
 
+/// The 4-state value of `expr`; no `params` is an empty table.
+fn fold_value<P: ParamLookup>(expr: &Expression, params: Option<&P>) -> Value {
+    let types = &mut const_context::Types::default();
+    match params {
+        Some(p) => eval_const_expr_val_inner(expr, p, types),
+        None => eval_const_expr_val_inner(expr, &HashMap::<String, Value>::default(), types),
+    }
+}
+
 pub fn const_eval_i64_with_params_env<P: ParamLookup>(
     expr: &Expression,
     params: Option<&P>,
@@ -838,12 +847,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 // expression through the full value evaluator; an x/z or real result
                 // is not a static bound.
                 BinaryOp::WildcardEq | BinaryOp::WildcardNeq => {
-                    let p = params?;
-                    let v = eval_const_expr_val_inner(
-                        expr,
-                        p,
-                        &mut const_context::Types::default(),
-                    );
+                    let v = fold_value(expr, params);
                     if v.is_real || v.has_xz() {
                         None
                     } else {
@@ -885,17 +889,8 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         // The packed-dimension size then takes the bound's magnitude
                         // (`(hi - lo).abs() + 1`) like the reference (issue #2026 #10).
                         BinaryOp::Power => {
-                            let p = params?;
-                            let lv = eval_const_expr_val_inner(
-                                left,
-                                p,
-                                &mut const_context::Types::default(),
-                            );
-                            let rv = eval_const_expr_val_inner(
-                                right,
-                                p,
-                                &mut const_context::Types::default(),
-                            );
+                            let lv = fold_value(left, params);
+                            let rv = fold_value(right, params);
                             if lv.is_real || rv.is_real || lv.has_xz() || rv.has_xz() {
                                 None
                             } else {
