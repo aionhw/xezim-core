@@ -102,30 +102,166 @@ fn expr_is_new(expr: &Expression) -> bool {
 
 fn expr_explicit_new_class(expr: &Expression) -> Option<String> {
     match &expr.kind {
-        ExprKind::MemberAccess(bx_member_access) if bx_member_access.member.name == "new" => {let (base, _member) = (&bx_member_access.expr, &bx_member_access.member);
-            let mut b = base.as_ref();
-            while let ExprKind::Specialization(bx_specialization) = &b.kind {let inner = &bx_specialization.base;
-                b = inner.as_ref();
-            }
-            if let ExprKind::Ident(bx_ident2) = &b.kind { let h = &**bx_ident2;
-                if h.path.len() == 1 {
-                    return Some(h.path[0].name.name.clone());
+        ExprKind::MemberAccess(access) if access.member.name == "new" => {
+            let base = &access.expr;
+            // The scope chain before `::new`, kept qualified (`pkg::Abs`,
+            // `Outer::Inner`) so a same-named class in another scope is
+            // never mistaken for it.
+            fn chain(e: &Expression) -> Option<String> {
+                match &e.kind {
+                    ExprKind::Specialization(spec) => chain(&spec.base),
+                    ExprKind::Paren(base) => chain(base),
+                    ExprKind::Ident(h) => Some(
+                        h.path
+                            .iter()
+                            .map(|seg| seg.name.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::"),
+                    ),
+                    ExprKind::MemberAccess(access) => {
+                        Some(format!("{}::{}", chain(&access.expr)?, access.member.name))
+                    }
+                    _ => None,
                 }
             }
-            None
+            chain(base).filter(|c| !c.is_empty())
+        }
+        ExprKind::Ident(h) if h.path.len() >= 2 && h.path.last().is_some_and(|s| s.name.name == "new") => {
+            Some(
+                h.path[..h.path.len() - 1]
+                    .iter()
+                    .map(|seg| seg.name.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::"),
+            )
         }
         ExprKind::Call(bx_call1) => { let func = &bx_call1.func; expr_explicit_new_class(func) },
         _ => None,
     }
 }
 
-fn reject_abstract_or_iface_type(tn: &str, elab: &ElaboratedModule) -> Result<(), String> {
-    let base = tn.split('#').next().unwrap_or(tn);
-    if let Some(cls) = elab.classes.get(tn).or_else(|| elab.classes.get(base)) {
-        if cls.is_interface {
-            return Err(format!("Cannot instantiate interface class '{}'", tn));
+/// The qualified name a declared type spells (`pkg::Abs`, `Outer::Inner`),
+/// unlike `get_type_name`, which drops every scope link.
+fn qualified_type_name(dt: &DataType) -> Option<String> {
+    match dt {
+        DataType::TypeReference { name, .. } => Some(name.qualified()),
+        DataType::Interface { name, .. } => Some(name.name.clone()),
+        _ => None,
+    }
+}
+
+/// Where a `new` is being checked: the class whose body contains it (by
+/// its `elab.classes` KEY, so `p1::Base` and `p2::Base` stay distinct),
+/// and whether the enclosing method may defer the abstract-instantiation
+/// judgement to run time.
+#[derive(Clone, Copy)]
+struct NewCheckCtx<'a> {
+    class_key: Option<&'a str>,
+    /// §8.21: an abstract class's own factory `create()` — the shape the
+    /// UVM object-utils macros expand to inside the class itself
+    /// (`T tmp; tmp = new(name); return tmp;` with `T` the class) — is not
+    /// an instantiation of the abstract class at elaboration time: `create`
+    /// is virtual and overridden in concrete derived classes, and
+    /// registering the abstract class with a factory is legal. Only
+    /// actually executing such a `new` creates an abstract object, and
+    /// that is rejected at run time in `instantiate_class_in_scope`. The
+    /// deferral is therefore limited to a NON-STATIC VIRTUAL method of the
+    /// exact abstract class itself that RETURNS that class or an ancestor
+    /// of it — the factory shape (the UVM macros' `create()` returns
+    /// `uvm_object`/`uvm_component`, not the class itself). Any other
+    /// virtual method (`virtual function void g();
+    /// Abs a = new(); endfunction`) is not a factory registration, and
+    /// its `new` is judged here; a static or non-virtual method is
+    /// never overridden in a concrete subclass, an interface class is
+    /// never exempt, and a `new` anywhere else (a module, another class, a
+    /// derived class naming its abstract base, a property initializer)
+    /// stays an elaboration error.
+    defer_to_runtime: bool,
+    /// Qualified return type of the enclosing function, so a bare
+    /// `return new();` is judged against it like an assignment to a
+    /// variable of that type.
+    return_type: Option<&'a str>,
+}
+
+impl NewCheckCtx<'_> {
+    const NONE: Self = Self {
+        class_key: None,
+        defer_to_runtime: false,
+        return_type: None,
+    };
+}
+
+/// Resolve a spelled type name to the class entry it denotes, by identity:
+/// the exact `elab.classes` key first, then the lexically enclosing scopes
+/// of the containing class (`Base` inside `p2::Base` is `p2::Base`, `Inner`
+/// inside `Outer::Inner` is itself), following typedef aliases
+/// (`typedef Abs alias_t; alias_t a = new();`). Never a bare leaf-name
+/// match across scopes.
+fn resolve_new_target<'e>(
+    tn: &str,
+    elab: &'e ElaboratedModule,
+    ctx: NewCheckCtx<'_>,
+) -> Option<&'e std::sync::Arc<ElaboratedClass>> {
+    let mut name = tn.split('#').next().unwrap_or(tn).to_string();
+    for _ in 0..16 {
+        // Lexical scopes first: the bare key of a package class is
+        // whichever same-named class registered last, so `Base` inside
+        // `p2::Base` must resolve to `p2::Base` before the bare entry.
+        if !name.contains("::")
+            && let Some(cc) = ctx.class_key
+        {
+            // Lexical scopes, longest first: `Outer::Inner` sees
+            // `Outer::Inner::<name>`, then `Outer::<name>`.
+            let mut scope = cc;
+            loop {
+                let cand = format!("{scope}::{name}");
+                if let Some(cls) = elab.classes.get(&cand) {
+                    return Some(cls);
+                }
+                match scope.rsplit_once("::") {
+                    Some((parent, _)) => scope = parent,
+                    None => break,
+                }
+            }
         }
-        if cls.is_virtual || cls.has_pure_virtual {
+        if let Some(cls) = elab.classes.get(&name) {
+            return Some(cls);
+        }
+        // A typedef alias of a class (possibly scoped, possibly class-local).
+        let target = elab
+            .typedef_types
+            .get(&name)
+            .or_else(|| {
+                ctx.class_key
+                    .and_then(|cc| elab.classes.get(cc))
+                    .and_then(|cd| cd.typedef_targets.get(&name))
+            })
+            .and_then(qualified_type_name)?;
+        if target == name {
+            return None;
+        }
+        name = target;
+    }
+    None
+}
+
+fn reject_abstract_or_iface_type(
+    tn: &str,
+    elab: &ElaboratedModule,
+    ctx: NewCheckCtx<'_>,
+) -> Result<(), String> {
+    let Some(cls) = resolve_new_target(tn, elab, ctx) else {
+        return Ok(());
+    };
+    if cls.is_interface {
+        return Err(format!("Cannot instantiate interface class '{}'", tn));
+    }
+    if cls.is_virtual || cls.has_pure_virtual {
+        let is_self = ctx
+            .class_key
+            .and_then(|cc| elab.classes.get(cc))
+            .is_some_and(|own| std::sync::Arc::ptr_eq(own, cls));
+        if !(ctx.defer_to_runtime && is_self) {
             return Err(format!("Cannot instantiate abstract class '{}'", tn));
         }
     }
@@ -135,14 +271,14 @@ fn reject_abstract_or_iface_type(tn: &str, elab: &ElaboratedModule) -> Result<()
 fn resolve_var_type_in_scope(
     name: &str,
     elab: &ElaboratedModule,
-    current_class: Option<&str>,
+    ctx: NewCheckCtx<'_>,
     locals: &HashMap<String, (DataType, bool)>,
 ) -> Option<String> {
     if let Some((dt, is_arr)) = locals.get(name) {
         if *is_arr {
             return None;
         }
-        if let Some(tn) = get_type_name(dt) {
+        if let Some(tn) = qualified_type_name(dt) {
             return Some(tn);
         }
     }
@@ -154,7 +290,7 @@ fn resolve_var_type_in_scope(
     {
         return None;
     }
-    if let Some(cc) = current_class {
+    if let Some(cc) = ctx.class_key {
         let mut cur = Some(cc.to_string());
         let mut guard = 0;
         while let Some(cname) = cur {
@@ -178,8 +314,12 @@ fn resolve_var_type_in_scope(
                 return None;
             }
             if let Some(dt) = cd.property_types.get(name) {
-                if let Some(tn) = get_type_name(dt) {
-                    if cd.typedef_unpacked_dims.contains_key(&tn) {
+                if let Some(tn) = qualified_type_name(dt) {
+                    if cd.typedef_unpacked_dims.contains_key(&tn)
+                        || cd
+                            .typedef_unpacked_dims
+                            .contains_key(tn.rsplit("::").next().unwrap_or(&tn))
+                    {
                         return None;
                     }
                     return Some(tn);
@@ -197,11 +337,11 @@ fn check_new_assignment(
     lvalue: &Expression,
     rvalue: &Expression,
     elab: &ElaboratedModule,
-    current_class: Option<&str>,
+    ctx: NewCheckCtx<'_>,
     locals: &HashMap<String, (DataType, bool)>,
 ) -> Result<(), String> {
     if let Some(explicit_cls) = expr_explicit_new_class(rvalue) {
-        reject_abstract_or_iface_type(&explicit_cls, elab)?;
+        reject_abstract_or_iface_type(&explicit_cls, elab, ctx)?;
     }
     if !expr_is_new(rvalue) {
         return Ok(());
@@ -210,20 +350,24 @@ fn check_new_assignment(
         Some(n) => n,
         None => return Ok(()),
     };
-    if let Some(tn) = resolve_var_type_in_scope(&name, elab, current_class, locals) {
-        reject_abstract_or_iface_type(&tn, elab)?;
+    if let Some(tn) = resolve_var_type_in_scope(&name, elab, ctx, locals) {
+        reject_abstract_or_iface_type(&tn, elab, ctx)?;
     }
     Ok(())
 }
 
-fn check_expr_for_abstract_new(e: &Expression, elab: &ElaboratedModule) -> Result<(), String> {
+fn check_expr_for_abstract_new(
+    e: &Expression,
+    elab: &ElaboratedModule,
+    ctx: NewCheckCtx<'_>,
+) -> Result<(), String> {
     let mut err: Option<String> = None;
     for_each_sub_expr(e, &mut |sub| {
         if err.is_some() {
             return;
         }
         if let Some(explicit_cls) = expr_explicit_new_class(sub) {
-            if let Err(msg) = reject_abstract_or_iface_type(&explicit_cls, elab) {
+            if let Err(msg) = reject_abstract_or_iface_type(&explicit_cls, elab, ctx) {
                 err = Some(msg);
             }
         }
@@ -237,15 +381,15 @@ fn check_expr_for_abstract_new(e: &Expression, elab: &ElaboratedModule) -> Resul
 fn walk_stmt_for_class_new(
     stmt: &Statement,
     elab: &ElaboratedModule,
-    current_class: Option<&str>,
+    ctx: NewCheckCtx<'_>,
     locals: &mut HashMap<String, (DataType, bool)>,
 ) -> Result<(), String> {
     match &stmt.kind {
         StatementKind::BlockingAssign { lvalue, rvalue }
         | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
-            check_new_assignment(lvalue, rvalue, elab, current_class, locals)?;
-            check_expr_for_abstract_new(lvalue, elab)?;
-            check_expr_for_abstract_new(rvalue, elab)?;
+            check_new_assignment(lvalue, rvalue, elab, ctx, locals)?;
+            check_expr_for_abstract_new(lvalue, elab, ctx)?;
+            check_expr_for_abstract_new(rvalue, elab, ctx)?;
         }
         StatementKind::VarDecl {
             data_type,
@@ -256,10 +400,10 @@ fn walk_stmt_for_class_new(
                 let is_arr = !d.dimensions.is_empty();
                 locals.insert(d.name.name.clone(), (data_type.clone(), is_arr));
                 if let Some(init) = &d.init {
-                    check_expr_for_abstract_new(init, elab)?;
+                    check_expr_for_abstract_new(init, elab, ctx)?;
                     if !is_arr && expr_is_new(init) {
-                        if let Some(tn) = get_type_name(data_type) {
-                            reject_abstract_or_iface_type(&tn, elab)?;
+                        if let Some(tn) = qualified_type_name(data_type) {
+                            reject_abstract_or_iface_type(&tn, elab, ctx)?;
                         }
                     }
                 }
@@ -267,9 +411,9 @@ fn walk_stmt_for_class_new(
         }
         StatementKind::Expr(e) => {
             if let ExprKind::AssignExpr { lvalue, rvalue } = &e.kind {
-                check_new_assignment(lvalue, rvalue, elab, current_class, locals)?;
+                check_new_assignment(lvalue, rvalue, elab, ctx, locals)?;
             }
-            check_expr_for_abstract_new(e, elab)?;
+            check_expr_for_abstract_new(e, elab, ctx)?;
         }
         StatementKind::If {
             condition,
@@ -277,46 +421,68 @@ fn walk_stmt_for_class_new(
             else_stmt,
             ..
         } => {
-            check_expr_for_abstract_new(condition, elab)?;
-            walk_stmt_for_class_new(then_stmt, elab, current_class, &mut locals.clone())?;
+            check_expr_for_abstract_new(condition, elab, ctx)?;
+            walk_stmt_for_class_new(then_stmt, elab, ctx, &mut locals.clone())?;
             if let Some(eb) = else_stmt {
-                walk_stmt_for_class_new(eb, elab, current_class, &mut locals.clone())?;
+                walk_stmt_for_class_new(eb, elab, ctx, &mut locals.clone())?;
             }
         }
         StatementKind::Case { expr, items, .. } => {
-            check_expr_for_abstract_new(expr, elab)?;
+            check_expr_for_abstract_new(expr, elab, ctx)?;
             for it in items {
-                walk_stmt_for_class_new(&it.stmt, elab, current_class, &mut locals.clone())?;
+                walk_stmt_for_class_new(&it.stmt, elab, ctx, &mut locals.clone())?;
             }
         }
         StatementKind::For { init, body, .. } => {
             let mut inner = locals.clone();
             for i in init {
-                if let crate::ast::stmt::ForInit::Assign { lvalue, rvalue } = i {
-                    check_new_assignment(lvalue, rvalue, elab, current_class, &inner)?;
-                    check_expr_for_abstract_new(rvalue, elab)?;
+                match i {
+                    crate::ast::stmt::ForInit::Assign { lvalue, rvalue } => {
+                        check_new_assignment(lvalue, rvalue, elab, ctx, &inner)?;
+                        check_expr_for_abstract_new(rvalue, elab, ctx)?;
+                    }
+                    // `for (Abs a = new();;)` — the declaration form is
+                    // judged like a statement-level `VarDecl`.
+                    crate::ast::stmt::ForInit::VarDecl {
+                        data_type,
+                        name,
+                        init,
+                    } => {
+                        inner.insert(name.name.clone(), (data_type.clone(), false));
+                        check_expr_for_abstract_new(init, elab, ctx)?;
+                        if expr_is_new(init)
+                            && let Some(tn) = qualified_type_name(data_type)
+                        {
+                            reject_abstract_or_iface_type(&tn, elab, ctx)?;
+                        }
+                    }
                 }
             }
-            walk_stmt_for_class_new(body, elab, current_class, &mut inner)?;
+            walk_stmt_for_class_new(body, elab, ctx, &mut inner)?;
         }
         StatementKind::Foreach { body, .. }
         | StatementKind::While { body, .. }
         | StatementKind::DoWhile { body, .. }
         | StatementKind::Repeat { body, .. }
         | StatementKind::Forever { body } => {
-            walk_stmt_for_class_new(body, elab, current_class, &mut locals.clone())?;
+            walk_stmt_for_class_new(body, elab, ctx, &mut locals.clone())?;
         }
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
             let mut inner = locals.clone();
             for s in stmts {
-                walk_stmt_for_class_new(s, elab, current_class, &mut inner)?;
+                walk_stmt_for_class_new(s, elab, ctx, &mut inner)?;
             }
         }
         StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
-            walk_stmt_for_class_new(stmt, elab, current_class, &mut locals.clone())?;
+            walk_stmt_for_class_new(stmt, elab, ctx, &mut locals.clone())?;
         }
         StatementKind::Return(Some(e)) => {
-            check_expr_for_abstract_new(e, elab)?;
+            check_expr_for_abstract_new(e, elab, ctx)?;
+            if expr_is_new(e)
+                && let Some(tn) = ctx.return_type
+            {
+                reject_abstract_or_iface_type(tn, elab, ctx)?;
+            }
         }
         _ => {}
     }
@@ -1039,19 +1205,19 @@ pub(super) fn validate_class_usage(
     // §8.21/§8.26.5: reject instantiating an abstract or interface class.
     for ib in &elab.initial_blocks {
         let mut locals = HashMap::default();
-        walk_stmt_for_class_new(&ib.stmt, elab, None, &mut locals)?;
+        walk_stmt_for_class_new(&ib.stmt, elab, NewCheckCtx::NONE, &mut locals)?;
     }
     for ab in &elab.always_blocks {
         let mut locals = HashMap::default();
-        walk_stmt_for_class_new(&ab.stmt, elab, None, &mut locals)?;
+        walk_stmt_for_class_new(&ab.stmt, elab, NewCheckCtx::NONE, &mut locals)?;
     }
     for p in &elab.pending_initial {
         let mut locals = HashMap::default();
-        walk_stmt_for_class_new(&p.source, elab, None, &mut locals)?;
+        walk_stmt_for_class_new(&p.source, elab, NewCheckCtx::NONE, &mut locals)?;
     }
     for p in &elab.pending_always {
         let mut locals = HashMap::default();
-        walk_stmt_for_class_new(&p.source, elab, None, &mut locals)?;
+        walk_stmt_for_class_new(&p.source, elab, NewCheckCtx::NONE, &mut locals)?;
     }
     for f in elab.functions.values() {
         let mut locals = HashMap::default();
@@ -1061,8 +1227,13 @@ pub(super) fn validate_class_usage(
                 (p.data_type.clone(), !p.dimensions.is_empty()),
             );
         }
+        let ret = qualified_type_name(&f.return_type);
+        let ctx = NewCheckCtx {
+            return_type: ret.as_deref(),
+            ..NewCheckCtx::NONE
+        };
         for s in &f.items {
-            walk_stmt_for_class_new(s, elab, None, &mut locals)?;
+            walk_stmt_for_class_new(s, elab, ctx, &mut locals)?;
         }
     }
     for t in elab.tasks.values() {
@@ -1074,13 +1245,77 @@ pub(super) fn validate_class_usage(
             );
         }
         for s in &t.items {
-            walk_stmt_for_class_new(s, elab, None, &mut locals)?;
+            walk_stmt_for_class_new(s, elab, NewCheckCtx::NONE, &mut locals)?;
         }
     }
-    for cls in elab.classes.values() {
-        for m in cls.methods.values() {
+    for (class_key, cls) in &elab.classes {
+        // A property initializer is not a virtual method: `static Abs s =
+        // new();` (or an instance property of abstract type) creates the
+        // abstract object unconditionally, so it is judged here, never
+        // deferred to run time.
+        let prop_ctx = NewCheckCtx {
+            class_key: Some(class_key),
+            defer_to_runtime: false,
+            return_type: None,
+        };
+        for (prop, init) in &cls.property_inits {
+            if let Some(explicit) = expr_explicit_new_class(init) {
+                reject_abstract_or_iface_type(&explicit, elab, prop_ctx)?;
+            } else if expr_is_new(init)
+                && let Some(tn) = cls
+                    .property_types
+                    .get(prop)
+                    .and_then(qualified_type_name)
+            {
+                reject_abstract_or_iface_type(&tn, elab, prop_ctx)?;
+            }
+        }
+        for (mname, m) in cls.methods.iter() {
+            // Only a non-static virtual method can be overridden by the
+            // concrete subclass whose factory registration the abstract
+            // class's own `create()` serves (§8.21); a static or
+            // non-virtual method, and the constructor, create the abstract
+            // object whenever they run. The method must also RETURN the
+            // class or an ancestor of it — the factory shape (UVM's
+            // `create()` returns `uvm_object`). A virtual method with
+            // any other return type (or a task) that news the abstract
+            // class is not registering a factory, so it is judged here.
+            let virtual_factory_candidate = method_is_virtual(m)
+                && !m.qualifiers.contains(&ClassQualifier::Static)
+                && mname != "new";
+            let ctx = NewCheckCtx {
+                class_key: Some(class_key),
+                defer_to_runtime: false,
+                return_type: None,
+            };
             match &m.kind {
                 ClassMethodKind::Function(f) => {
+                    let ret = qualified_type_name(&f.return_type);
+                    let returns_self_or_ancestor =
+                        ret.as_deref().is_some_and(|tn| {
+                            let Some(target) = resolve_new_target(tn, elab, ctx)
+                            else {
+                                return false;
+                            };
+                            let mut cur = Some(cls);
+                            for _ in 0..64 {
+                                let Some(c) = cur else { break };
+                                if std::sync::Arc::ptr_eq(c, target) {
+                                    return true;
+                                }
+                                cur = c
+                                    .extends
+                                    .as_deref()
+                                    .and_then(|e| elab.classes.get(e));
+                            }
+                            false
+                        });
+                    let ctx = NewCheckCtx {
+                        defer_to_runtime: virtual_factory_candidate
+                            && returns_self_or_ancestor,
+                        return_type: ret.as_deref(),
+                        ..ctx
+                    };
                     let mut locals = HashMap::default();
                     for p in &f.ports {
                         locals.insert(
@@ -1089,7 +1324,7 @@ pub(super) fn validate_class_usage(
                         );
                     }
                     for s in &f.items {
-                        walk_stmt_for_class_new(s, elab, Some(&cls.name), &mut locals)?;
+                        walk_stmt_for_class_new(s, elab, ctx, &mut locals)?;
                     }
                 }
                 ClassMethodKind::Task(t) => {
@@ -1101,7 +1336,7 @@ pub(super) fn validate_class_usage(
                         );
                     }
                     for s in &t.items {
-                        walk_stmt_for_class_new(s, elab, Some(&cls.name), &mut locals)?;
+                        walk_stmt_for_class_new(s, elab, ctx, &mut locals)?;
                     }
                 }
                 _ => {}
