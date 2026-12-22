@@ -1519,3 +1519,159 @@ fn covergroup_iff_guard_low_precedence_operators() {
     assert!(ast.contains("LogOr"), "or guard lost: {ast}");
     assert!(ast.contains("Inside"), "inside guard lost: {ast}");
 }
+
+/// §22.14: the file name picks the keyword set — a `.v` file is
+/// Verilog-2005, so `int` is a port name there and a type in a `.sv`
+/// file, while `uwire` (the net type 1364-2005 added) stays reserved.
+#[test]
+fn language_mode_by_extension() {
+    use crate::lexer::scanner::{LanguageMode, language_mode_for_file};
+    assert_eq!(
+        language_mode_for_file(Some("dut.v")),
+        LanguageMode::Verilog2005
+    );
+    assert_eq!(
+        language_mode_for_file(Some("dir/dut.vh")),
+        LanguageMode::Verilog2005
+    );
+    assert_eq!(
+        language_mode_for_file(Some("dut.sv")),
+        LanguageMode::SystemVerilog
+    );
+    assert_eq!(
+        language_mode_for_file(Some("dut.svh")),
+        LanguageMode::SystemVerilog
+    );
+    assert_eq!(language_mode_for_file(None), LanguageMode::SystemVerilog);
+
+    let src = "module m(input wire int, output wire o); assign o = int; endmodule";
+    let v = crate::parse_for_file(src, Some(std::path::Path::new("m.v")));
+    assert!(v.errors.is_empty(), "{:?}", v.errors);
+    let sv = crate::parse_for_file(src, Some(std::path::Path::new("m.sv")));
+    assert!(!sv.errors.is_empty(), "int port must fail as SystemVerilog");
+
+    let uwire = "module m(output wire o); uwire w; assign w = 1'b1; assign o = w; endmodule";
+    let v = crate::parse_for_file(uwire, Some(std::path::Path::new("m.v")));
+    assert!(v.errors.is_empty(), "uwire net in a .v file: {:?}", v.errors);
+}
+
+
+
+
+
+/// §22.14/§23.3.2/§23.6: after a `.`, only a word a Verilog-1364 set
+/// frees (plus the array methods `and`/`or`/`xor`) is a name. A word
+/// every set reserves is still the "expected identifier" error, so
+/// `u.end` and `.end(i)` cannot eat the enclosing construct.
+#[test]
+fn binding_name_only_legacy_keywords() {
+    for src in [
+        "module top; reg a; initial a = u.int; endmodule",
+        "module top; reg i; dut u(.int(i)); endmodule",
+        "module top; initial $display(arr.and); endmodule",
+        "module top; initial $display(arr.unique); endmodule",
+    ] {
+        let result = parse(src);
+        assert!(result.errors.is_empty(), "{src}: {:?}", result.errors);
+    }
+    for src in [
+        "module top; reg a; initial begin a = u.end; end endmodule",
+        "module top; reg i; dut u(.end(i)); endmodule",
+        "module top; reg a; initial a = u.begin; endmodule",
+        "module top; reg a; initial a = u.module; endmodule",
+    ] {
+        let result = parse(src);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("expected identifier")),
+            "{src}: {:?}",
+            result.errors
+        );
+    }
+}
+
+/// §22.14, Table 22-2: the full partition of the lexer's keyword table
+/// against the 1364-2005 set a `.v` file is read with. Every word a
+/// later standard reserved lexes as an identifier in a `.v` file (the
+/// spot checks: `unsigned` is 1364-2001 and stays reserved; `timeunit`,
+/// `binsof`, `wildcard`, `clocking`, `package` are SystemVerilog and
+/// are freed), and every 1364-2005 keyword stays reserved there. All
+/// of them are keywords in a `.sv` file. `wreal` is the one
+/// Verilog-AMS word in the table, freed with the SystemVerilog set.
+#[test]
+fn keyword_table_partition_against_verilog_2005() {
+    use crate::lexer::{Lexer, TokenKind};
+    const FREED: &[&str] = &[
+        "accept_on", "alias", "always_comb", "always_ff", "always_latch", "assert",
+        "assume", "before", "bind", "bins", "binsof", "bit",
+        "break", "byte", "chandle", "checker", "class", "clocking",
+        "const", "constraint", "context", "continue", "cover", "covergroup",
+        "coverpoint", "cross", "dist", "do", "endchecker", "endclass",
+        "endclocking", "endgroup", "endinterface", "endpackage", "endprogram", "endproperty",
+        "endsequence", "enum", "eventually", "expect", "export", "extends",
+        "extern", "final", "first_match", "foreach", "forkjoin", "global",
+        "iff", "ignore_bins", "illegal_bins", "implements", "implies", "import",
+        "inside", "int", "interconnect", "interface", "intersect", "join_any",
+        "join_none", "let", "local", "logic", "longint", "matches",
+        "modport", "nettype", "new", "nexttime", "null", "package",
+        "packed", "priority", "program", "property", "protected", "pure",
+        "rand", "randc", "randcase", "randsequence", "ref", "reject_on",
+        "restrict", "return", "s_always", "s_eventually", "s_nexttime", "s_until",
+        "s_until_with", "sequence", "shortint", "shortreal", "soft", "solve",
+        "static", "string", "strong", "struct", "super", "sync_accept_on",
+        "sync_reject_on", "tagged", "this", "throughout", "timeprecision", "timeunit",
+        "type", "typedef", "union", "unique", "unique0", "until",
+        "until_with", "untyped", "var", "virtual", "void", "wait_order",
+        "weak", "wildcard", "with", "within", "wreal",
+    ];
+    const RESERVED: &[&str] = &[
+        "always", "and", "assign", "automatic", "begin", "buf",
+        "bufif0", "bufif1", "case", "casex", "casez", "cell",
+        "cmos", "config", "deassign", "default", "defparam", "design",
+        "disable", "edge", "else", "end", "endcase", "endconfig",
+        "endfunction", "endgenerate", "endmodule", "endprimitive", "endspecify", "endtable",
+        "endtask", "event", "for", "force", "forever", "fork",
+        "function", "generate", "genvar", "highz0", "highz1", "if",
+        "ifnone", "incdir", "include", "initial", "inout", "input",
+        "instance", "integer", "join", "large", "liblist", "library",
+        "localparam", "macromodule", "medium", "module", "nand", "negedge",
+        "nmos", "nor", "noshowcancelled", "not", "notif0", "notif1",
+        "or", "output", "parameter", "pmos", "posedge", "primitive",
+        "pull0", "pull1", "pulldown", "pullup", "pulsestyle_ondetect", "pulsestyle_onevent",
+        "rcmos", "real", "realtime", "reg", "release", "repeat",
+        "rnmos", "rpmos", "rtran", "rtranif0", "rtranif1", "scalared",
+        "showcancelled", "signed", "small", "specify", "specparam", "strong0",
+        "strong1", "supply0", "supply1", "table", "task", "time",
+        "tran", "tranif0", "tranif1", "tri", "tri0", "tri1",
+        "triand", "trior", "trireg", "unsigned", "use", "uwire",
+        "vectored", "wait", "wand", "weak0", "weak1", "while",
+        "wire", "wor", "xnor", "xor",
+    ];
+    let kind = |word: &str, file: &str| Lexer::new_for_file(word, Some(file)).tokenize()[0].kind;
+    for word in FREED {
+        assert_eq!(
+            kind(word, "dut.v"),
+            TokenKind::Identifier,
+            "{word} must be a name in a .v file"
+        );
+        assert_ne!(
+            kind(word, "dut.sv"),
+            TokenKind::Identifier,
+            "{word} must stay a keyword in a .sv file"
+        );
+    }
+    for word in RESERVED {
+        assert_ne!(
+            kind(word, "dut.v"),
+            TokenKind::Identifier,
+            "{word} must stay reserved in a .v file"
+        );
+        assert_ne!(
+            kind(word, "dut.sv"),
+            TokenKind::Identifier,
+            "{word} must stay a keyword in a .sv file"
+        );
+    }
+}

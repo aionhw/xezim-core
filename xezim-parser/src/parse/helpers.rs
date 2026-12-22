@@ -282,6 +282,38 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The name after a `.`: a named port or parameter connection
+    /// (`.int(i)`, `#(.logic(1))`, §23.3.2), a named argument, or a
+    /// hierarchical/member reference (`u.int`, §23.6). A module read with
+    /// an older keyword set (§22.14) may declare a port, parameter or
+    /// member whose name a newer set reserves, and the referencing file —
+    /// SystemVerilog — must still be able to name it, so a keyword a
+    /// Verilog-1364 set frees is accepted as the name here. Only those:
+    /// a word every set reserves (`end`, `begin`, `module`, ...) after a
+    /// `.` is the diagnosed "expected identifier" it always was, not a
+    /// member name that eats the enclosing construct. The array methods
+    /// `and`/`or`/`xor` (§7.12.3) keep their long-standing allowance
+    /// (`arr.and`); `new` and `unique` are in the freed set already.
+    pub(super) fn parse_binding_name(&mut self) -> Identifier {
+        let tok = self.current();
+        if !matches!(
+            tok.kind,
+            TokenKind::Identifier | TokenKind::EscapedIdentifier
+        ) {
+            let text = self.token_text(tok);
+            if crate::lexer::scanner::is_legacy_name_keyword(&text)
+                || matches!(text.as_ref(), "and" | "or" | "xor")
+            {
+                self.bump();
+                return Identifier {
+                    name: text.into_owned(),
+                    span: self.token_span(tok),
+                };
+            }
+        }
+        self.parse_identifier()
+    }
+
     pub(super) fn parse_end_label(&mut self) -> Option<Identifier> {
         if self.eat(TokenKind::Colon).is_some() {
             let id = if self.at(TokenKind::KwNew) {

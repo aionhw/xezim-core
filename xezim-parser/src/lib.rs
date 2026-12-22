@@ -223,8 +223,16 @@ pub fn record_reference_census(tokens: &lexer::TokenStream<'_>) {
                     continue;
                 }
                 if let Some(next) = tokens.get(i + 1) {
-                    if matches!(next.kind, K::Identifier | K::EscapedIdentifier) {
-                        let text = tokens.text(next);
+                    // A keyword after the dot can still be a member name:
+                    // a module read with an older keyword set (§22.14) may
+                    // declare a port `int`, referenced as `u.int` from a
+                    // SystemVerilog file where `int` lexes as a keyword.
+                    // Only a word a Verilog-1364 set frees counts, as in
+                    // `parse_binding_name` — `u.end` is not a member.
+                    let text = tokens.text(next);
+                    if matches!(next.kind, K::Identifier | K::EscapedIdentifier)
+                        || crate::lexer::scanner::is_legacy_name_keyword(&text)
+                    {
                         let n = bare(&text);
                         if !census.dotted.contains(n) {
                             census.dotted.insert(n.to_string());
@@ -580,8 +588,9 @@ fn parse_impl(
     };
     let line_map = pp.take_line_map();
 
-    // Lex
-    let tokens = lexer::Lexer::new(&processed).tokenize();
+    // Lex, in the language mode the file name selects (`.v` is
+    // Verilog-2005; see `lexer::LanguageMode`).
+    let tokens = lexer::Lexer::new_for_file(&processed, path.and_then(|p| p.to_str())).tokenize();
 
     // Parse
     let mut parser = parse::Parser::new(tokens);
@@ -621,6 +630,14 @@ pub fn parse_file(
     dirs.push(parent);
 
     Ok(parse_impl(&content, Some(Path::new(path)), &dirs, defines))
+}
+
+/// Parse a source string as the file `path` names it, for the language
+/// mode its extension selects (`.v` is Verilog-2005, so SystemVerilog
+/// keywords are identifiers there; see `lexer::LanguageMode`). The text
+/// is still preprocessed, with `include`s resolved relative to `path`.
+pub fn parse_for_file(source: &str, path: Option<&Path>) -> ParseResult {
+    parse_impl(source, path, &[], &[])
 }
 
 /// Parse multiple SystemVerilog source strings.

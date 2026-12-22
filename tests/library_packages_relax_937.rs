@@ -24,7 +24,7 @@ fn elaborate(src: &str, lib: &std::path::Path) -> Result<xezim_core::ElaboratedM
 fn relax_library_packages_compiles_a_v_file_package() {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("relax_lib_pkg_937");
     std::fs::create_dir_all(&dir).unwrap();
-    let lib = dir.join("lib.v");
+    let lib = dir.join("lib.sv");
     std::fs::write(
         &lib,
         "package LP; localparam int W = 5; endpackage\nmodule unused_cell; endmodule\n",

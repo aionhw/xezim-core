@@ -129,6 +129,7 @@ pub fn set_default_keywords(version: &str) -> Result<(), String> {
         no_config: r.no_config || keep,
         ..r
     });
+    KEYWORDS_VERSION_SET.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -141,15 +142,171 @@ pub fn set_no_config_keywords(on: bool) {
     *d = Some(r);
 }
 
+/// Whether a `--keywords <version>` (or `XEZIM_KEYWORDS`) choice was made
+/// explicitly. An explicit choice wins over the per-extension language
+/// mode (and over `-sv`, which only lifts the `.v` default), so it is
+/// part of the effective keyword set even when it names the full latest
+/// set: `--keywords 1800-2023` reads a `.v` file as SystemVerilog where
+/// no flag reads it as Verilog-2005.
+pub fn explicit_keywords() -> bool {
+    if KEYWORDS_VERSION_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ENV_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Only a value `env_region` honors counts: an unknown or empty
+    // `XEZIM_KEYWORDS` is ignored there, so it must not flip a `.v`
+    // file to SystemVerilog (or split the cache) here either.
+    *ENV_SET.get_or_init(|| {
+        std::env::var("XEZIM_KEYWORDS")
+            .ok()
+            .is_some_and(|v| KwRegion::of_version(v.trim()).is_some())
+    })
+}
+
 /// The default keyword set, for cache keys: how many versions back it is
-/// (0 for the full set), with bit 4 for `-noconfig`.
+/// (0 for the full set), with bit 4 for `-noconfig` and bit 5 when the
+/// choice was explicit (see `explicit_keywords` — without it,
+/// `--keywords 1800-2023` and no flag shared a cache entry although a
+/// `.v` file lexes differently under each).
 pub fn default_keywords_key() -> u8 {
     let r = default_region();
-    (V_LATEST - r.version) | (r.no_config as u8) << 4
+    (V_LATEST - r.version) | (r.no_config as u8) << 4 | (explicit_keywords() as u8) << 5
+}
+
+/// The language a source file is read as, which decides its keyword set
+/// outside `begin_keywords` regions (§22.14). A `.v`/`.vh` file is
+/// Verilog-2005 — the last IEEE 1364 set, so `uwire` is the net type it
+/// added — and a name SystemVerilog later reserved (`int`, `logic`,
+/// `bit`, ...) is an ordinary identifier there; every other file
+/// (`.sv`, `.svh`, no extension) is SystemVerilog. Only the keyword set
+/// changes: the grammar stays the SystemVerilog one, so a Verilog file
+/// that uses a keyword-only SystemVerilog construct (`always_ff`,
+/// `package`, ...) fails to parse, while a built-in type name (`logic`,
+/// `int`) still resolves as a type. The CLI's `-sv`/`--sv` reads every
+/// file as SystemVerilog instead (unless an explicit `--keywords`
+/// choice says otherwise), and `--v2001` reads every file with the
+/// Verilog-2001 set. An `include`d file is preprocessed into its
+/// includer's text, so it takes the includer's mode; a
+/// `begin_keywords` region in the source still wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanguageMode {
+    SystemVerilog,
+    Verilog2005,
+    Verilog2001,
+}
+
+/// A `--keywords <version>` choice was made (see `explicit_keywords`).
+static KEYWORDS_VERSION_SET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The `-sv`/`--sv` / `--v2001` override for every file, if given.
+static LANGUAGE_MODE_OVERRIDE: std::sync::Mutex<Option<LanguageMode>> =
+    std::sync::Mutex::new(None);
+
+/// Force every file to one language mode (`None` restores the
+/// per-extension default). The last flag given wins.
+pub fn set_language_mode_override(mode: Option<LanguageMode>) {
+    *LANGUAGE_MODE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = mode;
+}
+
+/// The forced language mode, if any.
+pub fn language_mode_override() -> Option<LanguageMode> {
+    *LANGUAGE_MODE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The forced language mode, for cache keys: 0 = per-extension default,
+/// 1 = SystemVerilog, 2 = Verilog-2001, 3 = Verilog-2005. (The per-file
+/// mode itself needs no key of its own: the design cache already hashes
+/// each source path, extension included, and the preprocessed text,
+/// `include`s included; `-v`/`-y` library paths are hashed as cache
+/// dependencies the same way.)
+pub fn language_mode_override_key() -> u8 {
+    match language_mode_override() {
+        None => 0,
+        Some(LanguageMode::SystemVerilog) => 1,
+        Some(LanguageMode::Verilog2001) => 2,
+        Some(LanguageMode::Verilog2005) => 3,
+    }
+}
+
+/// The language mode a file is read in: the forced mode if any, else the
+/// one its extension names (`.v`/`.vh`, any case, are Verilog-2005).
+pub fn language_mode_for_file(path: Option<&str>) -> LanguageMode {
+    if let Some(mode) = language_mode_override() {
+        return mode;
+    }
+    let ext = path
+        .and_then(|p| p.rsplit(['/', '\\']).next())
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext);
+    match ext {
+        Some(ext) if ext.eq_ignore_ascii_case("v") || ext.eq_ignore_ascii_case("vh") => {
+            LanguageMode::Verilog2005
+        }
+        _ => LanguageMode::SystemVerilog,
+    }
+}
+
+/// The §22.14 version specifier a file is effectively read with, when it
+/// is not the full latest set: `1364-2005` for a `.v` file, whatever an
+/// explicit `--keywords` chose, `-noconfig` included. `None` when the
+/// file reads with every keyword reserved. A `--dump-merged-sv` section
+/// wraps itself in this version so the merged file re-lexes the same way
+/// standalone.
+pub fn keywords_version_for_file(path: Option<&str>) -> Option<String> {
+    let region = region_for_file(path);
+    if region.version == V_LATEST && !region.no_config {
+        return None;
+    }
+    let base = KEYWORD_VERSIONS[region.version as usize];
+    Some(if region.no_config {
+        format!("{base}-noconfig")
+    } else {
+        base.to_string()
+    })
+}
+
+/// The keyword set outside `begin_keywords` regions for one file.
+/// Precedence: `--v2001` forces the 1364-2001 set; an explicit
+/// `--keywords`/`XEZIM_KEYWORDS` choice wins over the extension and
+/// over `-sv` (a legacy no-op flag that flows combine with
+/// `--keywords`, so it only lifts the `.v` default and never overrides
+/// a version the user named); otherwise the extension decides.
+/// `--no-config-keywords` applies in every mode.
+fn region_for_file(path: Option<&str>) -> KwRegion {
+    let default = default_region();
+    let forced = |version| KwRegion {
+        version,
+        no_config: default.no_config,
+    };
+    match (language_mode_override(), explicit_keywords()) {
+        (Some(LanguageMode::Verilog2001), _) => forced(V1364_2001),
+        (Some(LanguageMode::Verilog2005), _) => forced(V1364_2005),
+        (Some(LanguageMode::SystemVerilog), false) => forced(V_LATEST),
+        (_, true) => default,
+        (None, false) => match language_mode_for_file(path) {
+            LanguageMode::Verilog2005 => forced(V1364_2005),
+            LanguageMode::Verilog2001 => forced(V1364_2001),
+            LanguageMode::SystemVerilog => default,
+        },
+    }
 }
 
 impl<'a> Lexer<'a> {
+    /// Lex a source string with no file name: SystemVerilog keywords,
+    /// unless a language-mode flag or `--keywords` chose otherwise.
     pub fn new(source: &'a str) -> Self {
+        Self::new_for_file(source, None)
+    }
+
+    /// Lex one file's (preprocessed) text in the language mode its name
+    /// selects — see [`LanguageMode`]. Mixed file lists work per file
+    /// because every file is lexed on its own.
+    pub fn new_for_file(source: &'a str, path: Option<&str>) -> Self {
         assert!(
             source.len() <= u32::MAX as usize,
             "SystemVerilog source exceeds 4 GiB byte-offset limit"
@@ -159,7 +316,7 @@ impl<'a> Lexer<'a> {
             input: source.as_bytes(),
             pos: 0,
             kw_stack: Vec::new(),
-            default_kw: default_region(),
+            default_kw: region_for_file(path),
         }
     }
 
@@ -997,12 +1154,16 @@ fn is_1364_2001_keyword(s: &str) -> bool {
 }
 
 /// IEEE 1800-2023 §B.1 vs §22.14: a keyword that SystemVerilog adds over
-/// Verilog-1364 (2001). Inside a `begin_keywords "1364-*"` region these are not
-/// reserved and lex as ordinary identifiers. Verilog-2001 keywords (`reg`,
-/// `wire`, `module`, `begin`, `if`, …) are deliberately excluded so they stay
-/// reserved. The set is generous — it only ever applies inside a (rare) legacy
-/// keyword region, so over-inclusion is harmless while under-inclusion would
-/// leave a legacy identifier wrongly reserved.
+/// Verilog-1364. Inside a `begin_keywords "1364-*"` region — and in a
+/// `.v` file, which defaults to the 1364-2005 set — these are not
+/// reserved and lex as ordinary identifiers. Verilog keywords (`reg`,
+/// `wire`, `module`, `begin`, `if`, …) are deliberately excluded so they
+/// stay reserved. The list must stay complete against `token::keyword`:
+/// a word missing here is a legacy identifier wrongly reserved in every
+/// `.v` file; the parser tests pin the full partition of the keyword
+/// table. (The 1800-2009/2012 additions live in their own lists above
+/// and are freed by the same version comparison; `wreal` is a
+/// Verilog-AMS word the lexer also reserves, freed with the rest.)
 fn is_sv_only_keyword(s: &str) -> bool {
     matches!(
         s,
@@ -1010,16 +1171,19 @@ fn is_sv_only_keyword(s: &str) -> bool {
         "logic" | "bit" | "byte" | "shortint" | "int" | "longint"
         | "shortreal" | "void" | "chandle" | "string" | "var" | "type"
         | "enum" | "struct" | "union" | "packed" | "tagged" | "const"
+        | "typedef" | "wreal"
         // classes / OOP
         | "class" | "endclass" | "extends" | "implements" | "super" | "this"
         | "virtual" | "pure" | "local" | "protected" | "rand" | "randc"
+        | "randcase" | "randsequence"
         | "constraint" | "solve" | "before" | "null" | "new" | "extern"
-        | "forkjoin" | "interface" | "endinterface" | "modport"
+        | "forkjoin" | "join_any" | "join_none" | "interface" | "endinterface" | "modport"
         // procedural / control additions
         | "always_comb" | "always_ff" | "always_latch" | "final" | "do"
         | "return" | "break" | "continue" | "unique" | "unique0" | "priority"
         | "iff" | "inside" | "dist" | "with" | "throughout" | "within"
         | "first_match" | "matches" | "ref" | "context" | "import" | "export"
+        | "foreach" | "static" | "wait_order" | "alias" | "bind"
         // assertions / coverage
         | "assert" | "assume" | "cover" | "property" | "endproperty"
         | "sequence" | "endsequence" | "expect" | "covergroup" | "endgroup"
@@ -1029,4 +1193,13 @@ fn is_sv_only_keyword(s: &str) -> bool {
         | "clocking" | "endclocking" | "program" | "endprogram" | "package"
         | "endpackage" | "timeunit" | "timeprecision"
     )
+}
+
+/// Whether `s` is a word a Verilog-1364 keyword set frees — one a later
+/// standard reserved. Such a word may be a declared name in a `.v` file
+/// (or a `begin_keywords "1364-*"` region) that a SystemVerilog file
+/// then has to name after a `.` (`u.int`, `.int(i)`). `uwire` counts:
+/// reserved from 1364-2005, it is a name in a 1364-2001 file.
+pub(crate) fn is_legacy_name_keyword(s: &str) -> bool {
+    s == "uwire" || is_sv_only_keyword(s) || is_1800_2009_keyword(s) || is_1800_2012_keyword(s)
 }
