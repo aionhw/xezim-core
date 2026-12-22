@@ -13,8 +13,9 @@ pub enum ResolvedNetKind {
     /// Pulls to 1 on bits no driver is driving.
     Tri1,
     /// §6.6.4 `trireg` charge storage: bits no driver is driving HOLD the
-    /// last driven value (modeled as an implicit weak self-driver).
-    ChargeStorage,
+    /// last driven value (modeled as an implicit weak self-driver). Holds the
+    /// §28.12 strength level of the charge: 4 large, 2 medium, 1 small.
+    ChargeStorage(u8),
     /// Verilog-AMS `wreal`: drivers are SUMMED rather than resolved
     /// bitwise. Verilog-AMS leaves multi-driver `wreal` resolution to the
     /// tool; summing is the one that makes a current-summing wrapper mean
@@ -35,7 +36,8 @@ impl ResolvedNetKind {
             NetType::Wor | NetType::TriOr => Some(Self::Wor),
             NetType::Tri0 => Some(Self::Tri0),
             NetType::Tri1 => Some(Self::Tri1),
-            NetType::TriReg => Some(Self::ChargeStorage),
+            // §6.3.2.1: medium unless the declaration gives a size.
+            NetType::TriReg => Some(Self::ChargeStorage(2)),
             NetType::Wreal => Some(Self::RealSum),
             NetType::Supply0 => Some(Self::Supply0),
             NetType::Supply1 => Some(Self::Supply1),

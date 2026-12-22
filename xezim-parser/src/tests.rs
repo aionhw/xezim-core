@@ -1360,3 +1360,41 @@ fn ansi_port_inherits_only_when_it_omits_direction_kind_and_type() {
     assert_eq!(p[1].direction, Some(PortDirection::Input));
     assert!(p[1].net_type.is_none());
 }
+
+/// §6.21 with §25.9: a lifetime qualifies a virtual-interface local —
+/// `automatic virtual <iface> v = vif;` and `static virtual …`, with the
+/// optional `interface` keyword, parameter list and modport — and the
+/// lifetime reaches the declaration. `virtual function` stays a
+/// qualifier, not a type.
+#[test]
+fn lifetime_qualified_virtual_interface_locals() {
+    for (decl, lifetime) in [
+        ("automatic virtual alert_if v = vif;", "Automatic"),
+        ("static virtual alert_if v = vif;", "Static"),
+        ("automatic virtual interface alert_if v = vif;", "Automatic"),
+        ("automatic virtual alert_if #(8).mp v = vif, w = vif;", "Automatic"),
+        ("local automatic virtual alert_if v = vif;", "Automatic"),
+    ] {
+        let src = format!(
+            "interface alert_if; logic ping; modport mp(output ping); endinterface \
+             class c; virtual alert_if vif; task t(); {decl} endtask endclass"
+        );
+        let result = parse(&src);
+        assert!(result.errors.is_empty(), "{decl}: {:?}", result.errors);
+        let ast = format!("{:?}", result.source);
+        assert!(
+            ast.contains(&format!("lifetime: Some({lifetime})")),
+            "{decl}: lifetime lost: {ast}"
+        );
+        assert!(ast.contains("Interface"), "{decl}: type lost: {ast}");
+    }
+    // The qualifier forms are untouched.
+    let result = parse(
+        "virtual class c; pure virtual function void f(); \
+         virtual function void g(); endfunction endclass",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    // `automatic virtual function` is not a declaration of a variable.
+    let result = parse("class c; task t(); automatic virtual function void f(); endtask endclass");
+    assert!(!result.errors.is_empty(), "automatic virtual function accepted");
+}
