@@ -1176,6 +1176,7 @@ fn inline_instantiations_inner(
     set_typedef_widths_tls(&elab.typedefs);
     let mut cache = InlineCache {
         isolated_ports: isolated_ports.clone(),
+        forced_ports: super::forced_ports::ForcedPorts::collect(definitions),
         ..InlineCache::default()
     };
     let bind_driver = if let Some(binds) = bind_driver.as_ref().and_then(|(unit_binds, _)| {

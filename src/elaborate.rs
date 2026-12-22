@@ -75,6 +75,7 @@ pub(crate) use driver_conflicts::validate_inlined_procedural_drivers;
 mod enums;
 mod expr_rewrite;
 mod expr_typing;
+mod forced_ports;
 mod fork_checks;
 pub use fork_checks::validate_class_fork_rules;
 mod gates;
@@ -4654,6 +4655,8 @@ struct InlineCache {
     /// IEEE 1801 §6.41: the UPF isolation boundary must retain distinct
     /// storage on either side of the port connection.
     isolated_ports: HashSet<String>,
+    /// §10.6.2, §23.3.3: the ports a `force` or `release` may name.
+    forced_ports: forced_ports::ForcedPorts,
     /// Portless compilation-unit binds keyed by target definition (§23.11).
     unit_module_binds: HashMap<String, Vec<crate::ast::decl::BindDirective>>,
     /// Prepared bodies (`prepare_module_items`).
