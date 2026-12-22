@@ -2939,7 +2939,23 @@ impl Value {
         if self.has_xz() {
             return None;
         }
-        self.to_i64()
+        let index = self.to_i64()?;
+        if self.width < 64 || (self.width == 64 && (self.is_signed || index >= 0)) {
+            return Some(index);
+        }
+        self.wide_index(index)
+    }
+
+    /// Check that an index can fit the simulator's signed label domain.
+    #[cold]
+    fn wide_index(&self, index: i64) -> Option<i64> {
+        if !self.is_signed && index < 0 {
+            return None;
+        }
+        let extension = if index < 0 { LogicBit::One } else { LogicBit::Zero };
+        (64..self.width)
+            .all(|bit| self.get_bit(bit as usize) == extension)
+            .then_some(index)
     }
 
     /// Convert to i64 (sign-extended if is_signed).
@@ -8140,7 +8156,7 @@ impl Value {
     fn bit_select_slow(&self, index: usize) -> Value {
         // §11.5.1: a bit-select address outside the vector bounds reads as x
         // (for a 4-state type). A fill value replicates instead (§5.7.1).
-        if (index as u32) >= self.width && !self.is_fill {
+        if index >= self.width as usize && !self.is_fill {
             return Value::new(1);
         }
         // Same result as `Value::zero(1)` + `set_bit(0, get_bit(index))` —

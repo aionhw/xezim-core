@@ -857,20 +857,10 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         BinaryOp::Add => l.checked_add(r),
                         BinaryOp::Sub => l.checked_sub(r),
                         BinaryOp::Mul => l.checked_mul(r),
-                        BinaryOp::Div => {
-                            if r != 0 {
-                                Some(l / r)
-                            } else {
-                                None
-                            }
-                        }
-                        BinaryOp::Mod => {
-                            if r != 0 {
-                                Some(l % r)
-                            } else {
-                                None
-                            }
-                        }
+                        // §11.4.3: the 64-bit result wraps at MIN / -1;
+                        // MIN % -1 is zero. Zero divisors remain invalid.
+                        BinaryOp::Div => (r != 0).then(|| l.wrapping_div(r)),
+                        BinaryOp::Mod => (r != 0).then(|| l.wrapping_rem(r)),
                         // LRM §11.4.3 power. The result is truncated to the BASE
                         // operand's self-determined width and takes the base's
                         // signedness (§11.8.1, Table 11-21): `4'sd3 ** 3` is -5, not
