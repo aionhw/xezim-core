@@ -72,3 +72,17 @@ fn wide_value_to_real() {
     assert_eq!(design.parameters["R"].to_f64(), 18446744073709551616.0);
     assert_eq!(design.parameters["N"].to_f64(), -5.0);
 }
+
+/// §11.4.3: the extreme signed quotient and remainder elaborate without a panic.
+#[test]
+fn smallest_longint_can_be_divided_by_minus_one() {
+    let design = elaborate(
+        "module t;
+           localparam longint A = 64'h8000_0000_0000_0000;
+           logic [(A % -1) + 7:0] remainder_width;
+           logic [((A / -1 == A) ? 3 : 0):0] quotient_width;
+         endmodule",
+    );
+    assert_eq!(design.signals["remainder_width"].width, 8);
+    assert_eq!(design.signals["quotient_width"].width, 4);
+}
