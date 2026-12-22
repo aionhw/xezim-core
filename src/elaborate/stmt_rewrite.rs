@@ -1081,7 +1081,8 @@ fn stmt_has_unstamped_var_decl(stmt: &Statement) -> bool {
         | StatementKind::Coverpoint { .. }
         | StatementKind::Cross { .. }
         | StatementKind::RsReturn { .. }
-        | StatementKind::ParamDecl { .. } => false,
+        | StatementKind::ParamDecl { .. }
+        | StatementKind::Import(_) => false,
     }
 }
 
@@ -1168,7 +1169,8 @@ pub(super) fn stamp_automatic_var_decls(stmt: &mut Statement) {
         | StatementKind::Coverpoint { .. }
         | StatementKind::Cross { .. }
         | StatementKind::RsReturn { .. }
-        | StatementKind::ParamDecl { .. } => {}
+        | StatementKind::ParamDecl { .. }
+        | StatementKind::Import(_) => {}
     }
 }
 
