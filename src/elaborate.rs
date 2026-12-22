@@ -121,7 +121,7 @@ mod walkers;
 pub use aggregates::*;
 pub use array_assigns::*;
 use bind_inline::*;
-use body_checks::*;
+pub use body_checks::*;
 use class_checks::*;
 use class_constraints::*;
 pub use class_links::*;

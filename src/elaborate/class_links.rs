@@ -296,7 +296,12 @@ pub fn null_init_class_handles(elab: &mut ElaboratedModule) {
 /// the AST and would otherwise clobber any earlier linking. A class of an
 /// instantiated module took its bodies where its copies were made
 /// (`ExternBodies`).
-pub fn link_extern_methods(elab: &mut ElaboratedModule, definitions: &HashMap<String, Definition>) -> Result<(), String> {
+pub fn link_extern_methods(
+    elab: &mut ElaboratedModule,
+    definitions: &HashMap<String, Definition>,
+    unit_functions: &[crate::ast::decl::FunctionDeclaration],
+    unit_tasks: &[crate::ast::decl::TaskDeclaration],
+) -> Result<(), String> {
     use crate::ast::decl::{ClassMethodKind, PackageItem};
     let top = elab.name.clone();
     // Attach a single out-of-body method body to its class, replacing the
@@ -444,7 +449,66 @@ pub fn link_extern_methods(elab: &mut ElaboratedModule, definitions: &HashMap<St
             _ => {}
         }
     }
+    // §8.24/§3.12.1: compilation-unit out-of-block definitions
+    // (`function int C::foo(...); ... endfunction` at $unit scope) are
+    // normally injected into a module/interface/program carrier, whose
+    // items the loop above scans. In a class-only file there is no
+    // carrier, so the caller passes those bodies here directly;
+    // without this they were silently dropped — never linked, never
+    // header-checked against the prototype.
+    for f in unit_functions.iter().filter(|f| f.name.has_scope()) {
+        attach(
+            f.name.scope_prefix(),
+            f.name.name.name.clone(),
+            ClassMethodKind::Function(f.clone()),
+            f.span,
+        )?;
+    }
+    for t in unit_tasks.iter().filter(|t| t.name.has_scope()) {
+        attach(
+            t.name.scope_prefix(),
+            t.name.name.name.clone(),
+            ClassMethodKind::Task(t.clone()),
+            t.span,
+        )?;
+    }
     Ok(())
+}
+
+/// §8.24: an `extern` method prototype must be completed by an
+/// out-of-block definition in the compilation. One left unlinked after
+/// [`link_extern_methods`] silently no-oped at every call (returning 0);
+/// report it at elaboration instead. `pure virtual` prototypes are a
+/// different kind and are not affected.
+pub fn validate_extern_methods_linked(elab: &ElaboratedModule) -> Result<(), String> {
+    let mut unlinked: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (cname, cd) in &elab.classes {
+        if !seen.insert(std::sync::Arc::as_ptr(cd) as usize) {
+            continue;
+        }
+        for (mname, m) in cd.methods.iter() {
+            if let ClassMethodKind::Extern(fd) = &m.kind {
+                // §18.11: an invalid randomization-callback profile is
+                // diagnosed by that check, which runs after elaboration;
+                // reporting the missing definition first would mask it.
+                let invalid_hook = matches!(mname.as_str(), "pre_randomize" | "post_randomize")
+                    && !(matches!(fd.return_type, crate::ast::types::DataType::Void(_))
+                        && fd.ports.is_empty()
+                        && fd.strict_body_ports.is_empty());
+                if !invalid_hook {
+                    unlinked.push(format!("{cname}::{mname}"));
+                }
+            }
+        }
+    }
+    unlinked.sort();
+    match unlinked.first() {
+        Some(first) => Err(format!(
+            "Extern method '{first}' has no out-of-block definition (IEEE 1800-2017 §8.24)"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// §8.23/§26.3: colliding class names have already been qualified by
