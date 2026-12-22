@@ -169,10 +169,11 @@ pub(super) fn collect_local_scope_names(items: &[ModuleItem]) -> std::collection
                     }
                 }
             }
-            ModuleItem::FunctionDeclaration(fd) => {
+            // §8.24: an out-of-block body (`function C::f`) declares no name here.
+            ModuleItem::FunctionDeclaration(fd) if fd.name.scopes.is_empty() => {
                 out.insert(fd.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(td) => {
+            ModuleItem::TaskDeclaration(td) if td.name.scopes.is_empty() => {
                 out.insert(td.name.name.name.clone());
             }
             ModuleItem::ClassDeclaration(cd) => {

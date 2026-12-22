@@ -876,8 +876,14 @@ pub(super) fn rewrite_expr_impl<'a>(
             }
             let rewritten_base =
                 rewrite_expr_impl(base, prefix, port_map, local_names, interface_map);
+            // §8.15: `super.m` names the parent's `m` and nothing else, also when
+            // the parent declares none (`super.pre_randomize()`, §18.6.2). As one
+            // path it was looked up as a call through `this`.
+            let on_super = matches!(&base.kind, ExprKind::Ident(h)
+                if h.root.is_none() && h.path.len() == 1 && h.path[0].name.name == "super");
             // `flatten_pkg_member_refs`: only a package-headed `P::m` folds.
-            let keep = gen_in_class()
+            let keep = on_super
+                || gen_in_class()
                 || PKG_FLATTEN_ONLY.with(|s| {
                     s.borrow().as_ref().is_some_and(|pkgs| {
                         !matches!(&rewritten_base.kind, ExprKind::Ident(h)

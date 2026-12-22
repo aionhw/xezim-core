@@ -3183,7 +3183,10 @@ impl Rw<'_> {
         // they need a frame nested in the package's for `resolve_value` to
         // qualify a package parameter in them (its `depth > 0` check).
         self.frames.push(Frame::default());
-        self.dtype(&mut f.return_type);
+        match self.own_class_return(f) {
+            Some(own) => f.return_type = own,
+            None => self.dtype(&mut f.return_type),
+        }
         let pushed = self.push_method_class(&f.name);
         self.subroutine_body(&mut f.ports, &mut f.items);
         if pushed {
@@ -3202,6 +3205,49 @@ impl Rw<'_> {
             self.frames.pop();
         }
         self.frames.pop();
+    }
+
+    /// §8.24: `function D::t D::f()` returns the `t` a name inside `D` finds,
+    /// also one `D` inherits (§8.13) or takes from its base's arguments. The
+    /// type, when this pass spells that `t` another way.
+    fn own_class_return(&mut self, f: &FunctionDeclaration) -> Option<DataType> {
+        let mut own = f.return_type.clone();
+        let DataType::TypeReference { name, .. } = &mut own else {
+            return None;
+        };
+        let path = |scopes: &[TypeScope]| -> Option<Vec<String>> {
+            scopes.iter().map(|s| s.type_args.is_empty().then(|| s.name.name.clone())).collect()
+        };
+        let class = self.class_path(&path(&name.scopes)?)?;
+        if self.class_path(&path(&f.name.scopes)?)? != class {
+            return None;
+        }
+        name.scopes.clear();
+        let written = name.name.name.clone();
+        // A type parameter or a class alias, which comes first, stays as written.
+        let bases = self.class_bases(&class);
+        let declared = std::iter::once(&class).chain(&bases).find_map(|k| {
+            let ci = self.info.classes.get(k)?;
+            let renamed = ci.types.contains(&written) || ci.inline.contains_key(&written);
+            (renamed
+                || ci.typedefs.contains(&written)
+                || ci.params.iter().any(|p| p.name == written))
+            .then_some(renamed)
+        });
+        if declared != Some(true) {
+            return None;
+        }
+        let errors = self.errors.len();
+        self.push_method_class(&f.name);
+        self.dtype(&mut own);
+        self.frames.pop();
+        if self.errors.len() > errors {
+            self.errors.truncate(errors);
+            return None;
+        }
+        let kept = matches!(&own, DataType::TypeReference { name, .. }
+            if name.scopes.is_empty() && name.name.name == written);
+        (!kept).then_some(own)
     }
 
     /// §8.24: the formals and body of an out-of-block method `C::f` are in
@@ -3981,10 +4027,11 @@ fn module_item_names(items: &[ModuleItem], f: &mut Frame) {
             ModuleItem::GenvarDeclaration(g) => {
                 f.values.extend(g.names.iter().map(|n| n.name.clone()))
             }
-            ModuleItem::FunctionDeclaration(fd) => {
+            // §8.24: an out-of-block body (`function C::f`) declares no name here.
+            ModuleItem::FunctionDeclaration(fd) if fd.name.scopes.is_empty() => {
                 f.values.insert(fd.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(td) => {
+            ModuleItem::TaskDeclaration(td) if td.name.scopes.is_empty() => {
                 f.values.insert(td.name.name.name.clone());
             }
             ModuleItem::DPIImport(di) => {

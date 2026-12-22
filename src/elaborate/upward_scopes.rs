@@ -250,10 +250,11 @@ fn collect_scope_labels_in_items(items: &[ModuleItem], out: &mut HashSet<String>
             ModuleItem::AlwaysConstruct(a) => collect_block_labels(&a.stmt, out),
             ModuleItem::InitialConstruct(i) => collect_block_labels(&i.stmt, out),
             ModuleItem::FinalConstruct(f) => collect_block_labels(&f.stmt, out),
-            ModuleItem::FunctionDeclaration(f) => {
+            // §8.24: an out-of-block body (`function C::f`) declares no name here.
+            ModuleItem::FunctionDeclaration(f) if f.name.scopes.is_empty() => {
                 out.insert(f.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(t) => {
+            ModuleItem::TaskDeclaration(t) if t.name.scopes.is_empty() => {
                 out.insert(t.name.name.name.clone());
             }
             _ => {}

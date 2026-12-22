@@ -650,10 +650,13 @@ pub(super) fn prepare_root_module_items<'a>(
                     local_names.insert(decl.name.name.clone());
                 }
             }
-            ModuleItem::FunctionDeclaration(fd) => {
+            // §8.24: an out-of-block body (`function C::f`) declares no name here.
+            ModuleItem::FunctionDeclaration(fd) if fd.name.scopes.is_empty() => {
                 local_names.insert(fd.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(td) if td.interface_port.is_none() => {
+            ModuleItem::TaskDeclaration(td)
+                if td.interface_port.is_none() && td.name.scopes.is_empty() =>
+            {
                 local_names.insert(td.name.name.name.clone());
             }
             ModuleItem::AlwaysConstruct(ac) => {
@@ -954,10 +957,13 @@ pub(super) fn prepare_module_items(
                     local_names.insert(decl.name.name.clone());
                 }
             }
-            ModuleItem::FunctionDeclaration(fd) => {
+            // §8.24: an out-of-block body (`function C::f`) declares no name here.
+            ModuleItem::FunctionDeclaration(fd) if fd.name.scopes.is_empty() => {
                 local_names.insert(fd.name.name.name.clone());
             }
-            ModuleItem::TaskDeclaration(td) if td.interface_port.is_none() => {
+            ModuleItem::TaskDeclaration(td)
+                if td.interface_port.is_none() && td.name.scopes.is_empty() =>
+            {
                 local_names.insert(td.name.name.name.clone());
             }
             // §23.6: a named block of a process is a scope of this module:
