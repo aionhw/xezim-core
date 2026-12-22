@@ -52,10 +52,10 @@ pub fn resolve_exported_tasks(elab: &mut ElaboratedModule) -> Result<(), String>
              the call has no effect (IEEE 1800-2023 §25.7.4)"
         );
         let error = Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: "$error".to_string(),
                 args: vec![Expression::new(ExprKind::StringLiteral(msg), Span::dummy())],
-            },
+            })),
             Span::dummy(),
         );
         elab.deferred_task_bodies.remove(&key);
