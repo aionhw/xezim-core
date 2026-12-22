@@ -975,9 +975,22 @@ impl<'a> Parser<'a> {
             // Normalize the count form `[N]` to the inclusive range `[0 : N-1]`
             // so downstream expansion is uniform.
             let range = if self.eat(TokenKind::LBracket).is_some() {
-                let first = self.parse_expression();
+                let parse_bound = |parser: &mut Self| {
+                    use crate::ast::expr::{ExprKind, NumberLiteral};
+                    let bound = parser.parse_expression();
+                    if !matches!(&bound.kind, ExprKind::Number(n)
+                        if matches!(&**n, NumberLiteral::Integer { .. }))
+                    {
+                        parser.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                            "enum name range requires an integral number (IEEE 1800-2023 A.2.4)",
+                            bound.span,
+                        ));
+                    }
+                    bound
+                };
+                let first = parse_bound(self);
                 let (lo, hi) = if self.eat(TokenKind::Colon).is_some() {
-                    (first, self.parse_expression())
+                    (first, parse_bound(self))
                 } else {
                     let sp = first.span;
                     let zero = crate::ast::expr::Expression::new(

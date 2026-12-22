@@ -230,13 +230,8 @@ pub(super) fn enum_member_expanded_names(
         .collect()
 }
 
-/// §6.19.2/§6.20.1: the constant scope a name collector expands enum
-/// name ranges against — `base` overlaid with `decls`' value-parameter
-/// defaults, evaluated in order. Collectors that expanded against an
-/// empty map turned `enum {R[N]}` with `localparam int N = 3;` into
-/// just `R0` (the unbound bound folds to the low end), so legal `R1`/
-/// `R2` references were rejected as undeclared. A parameter with no
-/// default stays unbound, as in `class_const_scope`.
+/// Overlay the enclosing constants with value-parameter defaults in declaration
+/// order. A parameter with no default stays unbound, as in `class_const_scope`.
 pub(crate) fn param_scope<'a>(
     decls: impl IntoIterator<Item = &'a ParameterDeclaration>,
     base: &HashMap<String, Value>,
@@ -342,38 +337,9 @@ fn insert_anon_enum_entries(entries: Vec<(String, Value, u32, bool)>, elab: &mut
 ///    Without it the phase-DAG successor writeback was silently lost and every
 ///    such test stalled at t=0.
 pub fn register_class_enum_members(c: &ClassDeclaration, elab: &mut ElaboratedModule) {
-    // §6.19/§8.23: the members of an ANONYMOUS enum declared as a class
-    // property's (or parameter's) type are constants of the class scope,
-    // exactly like a class-local `typedef enum`'s members — visible bare
-    // in methods, initializers and constraints, and inherited (§8.13).
-    // Only the typedef form was registered, so the property form read as
-    // 0/x in methods and was rejected as undeclared in constraints.
-    fn register_anon_enum_props(c: &ClassDeclaration, elab: &mut ElaboratedModule) {
-        // §6.19/§8.25: evaluate against the class's own constant scope
-        // (header parameter defaults + body localparams over the design
-        // table), not the design table alone.
-        let scope = class_const_scope(c, Some(&elab.parameters));
-        for p in &c.params {
-            if let ParameterKind::Data { data_type, .. } = &p.kind {
-                register_anonymous_enum_members_with_params(data_type, &scope, elab);
-            }
-        }
-        for item in &c.items {
-            match item {
-                ClassItem::Property(p) => {
-                    register_anonymous_enum_members_with_params(&p.data_type, &scope, elab);
-                }
-                ClassItem::Parameter(pd) => {
-                    if let ParameterKind::Data { data_type, .. } = &pd.kind {
-                        register_anonymous_enum_members_with_params(data_type, &scope, elab);
-                    }
-                }
-                ClassItem::Class(inner) => register_anon_enum_props(inner, elab),
-                _ => {}
-            }
-        }
-    }
-    register_anon_enum_props(c, elab);
+    // Property and parameter enums use the class-qualified registrations in
+    // register_class_scoped_typedef_aliases. Putting their members in the
+    // design-wide bare table would hide unrelated module declarations.
     let scope = class_const_scope(c, Some(&elab.parameters));
     for item in &c.items {
         if let ClassItem::Typedef(td) = item {
