@@ -274,13 +274,14 @@ pub(super) fn validate_stmt_idents(
             for fi in init {
                 match fi {
                     ForInit::VarDecl { name, init: e, .. } => {
-                        validate_expr_idents(e, elab, locals)?;
                         // §12.7.1/§12.7.3: a loop variable shadows a
                         // same-named local only inside the loop; the local
-                        // stays declared after it.
+                        // stays declared after it. Its own initializer is in
+                        // its scope (`for (e_t e = e.first(); ...)`).
                         if locals.insert(name.name.clone()) {
                             for_locals.push(name.name.clone());
                         }
+                        validate_expr_idents(e, elab, locals)?;
                     }
                     ForInit::Assign { lvalue, rvalue } => {
                         validate_expr_idents(lvalue, elab, locals)?;
@@ -419,6 +420,11 @@ pub(super) fn validate_stmt_idents(
         | StatementKind::ParamDecl { declarators, .. } => {
             let is_param = matches!(&stmt.kind, StatementKind::ParamDecl { .. });
             for d in declarators {
+                // §6.19.6: a variable's initializer may name the variable
+                // (`Colors c = c.first;`); a constant's may not.
+                if !is_param {
+                    locals.insert(d.name.name.clone());
+                }
                 if let Some(init) = &d.init {
                     validate_expr_idents(init, elab, locals)?;
                 }
