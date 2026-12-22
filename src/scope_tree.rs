@@ -62,6 +62,10 @@ pub struct Scope {
     pub by_name: HashMap<SharedName, DeclId>,
     /// §26.3: packages of `import p::*` in this scope.
     pub wildcard_imports: Vec<String>,
+    /// §6.19.2/§6.20.1: the constant scope of this scope (enclosing
+    /// scopes' parameters/localparams overlaid with its own), bounding
+    /// anonymous-enum name ranges declared here.
+    pub params: HashMap<String, crate::Value>,
     /// §26.3: name to package for `import p::name` in this scope.
     pub explicit_imports: HashMap<String, String>,
     /// §27.5: blocks with the same group exclude each other at elaboration.
@@ -102,7 +106,20 @@ impl ScopeTree {
         items: &mut [ModuleItem],
         others: &mut Vec<ScopeTree>,
     ) -> ScopeTree {
+        Self::build_in(def, params, ports, items, others, &HashMap::default())
+    }
+
+    fn build_in(
+        def: &str,
+        params: &[ParameterDeclaration],
+        ports: &PortList,
+        items: &mut [ModuleItem],
+        others: &mut Vec<ScopeTree>,
+        enclosing: &HashMap<String, crate::Value>,
+    ) -> ScopeTree {
+        let header = crate::elaborate::param_scope(params.iter(), enclosing);
         let mut b = Builder {
+            params: vec![header],
             tree: ScopeTree {
                 def: def.to_string(),
                 root: ScopeId(0),
@@ -116,6 +133,7 @@ impl ScopeTree {
             others,
         };
         let root = b.open(None, ScopeKind::Definition, None, None);
+        b.tree.scopes[root.0 as usize].params = b.params[0].clone();
         for p in params {
             b.declare_param(root, p);
         }
@@ -202,6 +220,8 @@ impl ScopeTree {
 
 struct Builder<'a> {
     tree: ScopeTree,
+    /// Constant scopes of the enclosing scopes, innermost last.
+    params: Vec<HashMap<String, crate::Value>>,
     groups: u32,
     /// Generate loop variables of the enclosing loops (§27.4).
     loop_vars: Vec<String>,
@@ -225,6 +245,7 @@ impl Builder<'_> {
             decls: Vec::new(),
             by_name: HashMap::default(),
             wildcard_imports: Vec::new(),
+            params: HashMap::default(),
             explicit_imports: HashMap::default(),
             arm_group,
         });
@@ -237,6 +258,19 @@ impl Builder<'_> {
     /// Declarations first: a name declared after a construct still conflicts
     /// with its implicit name (§27.6).
     fn fill(&mut self, s: ScopeId, items: &mut [ModuleItem]) {
+        // §6.19.2: this scope's parameters/localparams bound its
+        // anonymous-enum name ranges.
+        let scope_params = crate::elaborate::param_scope(
+            items.iter().filter_map(|it| match it {
+                ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => {
+                    Some(p)
+                }
+                _ => None,
+            }),
+            self.params.last().unwrap(),
+        );
+        self.tree.scopes[s.0 as usize].params = scope_params.clone();
+        self.params.push(scope_params);
         self.declare_items(s, items);
         self.declare_implicit_nets(s, items);
         let mut next = 0;
@@ -246,6 +280,7 @@ impl Builder<'_> {
         for (name, span) in implicit {
             self.declare(s, DeclKind::Label, &name, span);
         }
+        self.params.pop();
     }
 
     /// §6.10: a name in a port connection, a gate terminal or the left-hand
@@ -309,7 +344,8 @@ impl Builder<'_> {
     }
 
     fn declare_enum_members(&mut self, s: ScopeId, dt: &DataType) {
-        for_each_enum_member(dt, &mut |n| {
+        let params = self.params.last().cloned().unwrap_or_default();
+        for_each_enum_member(dt, &params, &mut |n| {
             self.declare(s, DeclKind::EnumMember, &n.name, n.span)
         });
     }
@@ -545,13 +581,28 @@ impl Builder<'_> {
                 }
                 ModuleItem::NestedModule(m) => {
                     let def = self.tree.nested_def(s, &m.name.name);
-                    let tree =
-                        ScopeTree::build(&def, &m.params, &m.ports, &mut m.items, self.others);
+                    let enclosing = self.params.last().cloned().unwrap_or_default();
+                    let tree = ScopeTree::build_in(
+                        &def,
+                        &m.params,
+                        &m.ports,
+                        &mut m.items,
+                        self.others,
+                        &enclosing,
+                    );
                     self.others.push(tree);
                 }
                 ModuleItem::CheckerDeclaration(c) => {
                     let def = self.tree.nested_def(s, &c.name.name);
-                    let tree = ScopeTree::build(&def, &[], &c.ports, &mut c.items, self.others);
+                    let enclosing = self.params.last().cloned().unwrap_or_default();
+                    let tree = ScopeTree::build_in(
+                        &def,
+                        &[],
+                        &c.ports,
+                        &mut c.items,
+                        self.others,
+                        &enclosing,
+                    );
                     self.others.push(tree);
                 }
                 _ => {}
@@ -656,7 +707,15 @@ pub(crate) fn for_each_block_label(stmt: &Statement, f: &mut dyn FnMut(&Identifi
 
 /// §6.19: the labels of `dt`'s enums, struct members included. They are names
 /// of the scope that declares the type.
-pub(crate) fn for_each_enum_member(dt: &DataType, f: &mut dyn FnMut(&Identifier)) {
+/// `params` is the enclosing constant scope: a §6.19.2 name range
+/// may be bounded by a `localparam` (`enum {R[N]}` declares
+/// `R0..R(N-1)`); evaluating the bound with no parameters kept only
+/// `R0` (or nothing), so legal `R1`/`R2` bound nowhere.
+pub(crate) fn for_each_enum_member(
+    dt: &DataType,
+    params: &HashMap<String, crate::Value>,
+    f: &mut dyn FnMut(&Identifier),
+) {
     match dt {
         DataType::Enum(e) => {
             for m in &e.members {
@@ -665,7 +724,7 @@ pub(crate) fn for_each_enum_member(dt: &DataType, f: &mut dyn FnMut(&Identifier)
                     continue;
                 };
                 // §6.19.2: `A[N]` names A0 to A(N-1), `A[N:M]` AN to AM.
-                let eval = |e| crate::elaborate::const_eval_i64_with_params(e, None);
+                let eval = |e| crate::elaborate::const_eval_i64_with_params(e, Some(params));
                 let Some(lo) = eval(lo) else { continue };
                 let hi = eval(hi).unwrap_or(lo);
                 for i in lo.min(hi)..=lo.max(hi) {
@@ -678,7 +737,7 @@ pub(crate) fn for_each_enum_member(dt: &DataType, f: &mut dyn FnMut(&Identifier)
         }
         DataType::Struct(s) => {
             for m in &s.members {
-                for_each_enum_member(&m.data_type, f);
+                for_each_enum_member(&m.data_type, params, f);
             }
         }
         _ => {}
@@ -783,7 +842,21 @@ pub fn clear() {
 
 /// The tree of one description that is a definition. Trees of nested
 /// definitions go to `others`.
-pub(crate) fn build_one(d: &mut Description, others: &mut Vec<ScopeTree>) -> Option<ScopeTree> {
+fn unit_params(descs: &[Description]) -> HashMap<String, crate::Value> {
+    crate::elaborate::param_scope(
+        descs.iter().filter_map(|d| match d {
+            Description::PackageItem(PackageItem::Parameter(p)) => Some(p),
+            _ => None,
+        }),
+        &HashMap::default(),
+    )
+}
+
+pub(crate) fn build_one(
+    d: &mut Description,
+    others: &mut Vec<ScopeTree>,
+    enclosing: &HashMap<String, crate::Value>,
+) -> Option<ScopeTree> {
     let (def, params, ports, items) = match d {
         Description::Module(m) => (&m.name, &m.params[..], &m.ports, &mut m.items),
         Description::Interface(m) => (&m.name, &m.params[..], &m.ports, &mut m.items),
@@ -794,14 +867,15 @@ pub(crate) fn build_one(d: &mut Description, others: &mut Vec<ScopeTree>) -> Opt
         }
         _ => return None,
     };
-    Some(ScopeTree::build(&def.name, params, ports, items, others))
+    Some(ScopeTree::build_in(&def.name, params, ports, items, others, enclosing))
 }
 
 /// Build the tree of every definition in `descs` and stamp the constructs.
 pub fn build_all(descs: &mut [Description]) -> Vec<ScopeTree> {
+    let unit = unit_params(descs);
     let mut trees = Vec::new();
     for d in descs.iter_mut() {
-        if let Some(tree) = build_one(d, &mut trees) {
+        if let Some(tree) = build_one(d, &mut trees, &unit) {
             trees.push(tree);
         }
     }
@@ -813,11 +887,12 @@ pub fn build_all(descs: &mut [Description]) -> Vec<ScopeTree> {
 /// (§3.3).
 pub fn build_design(descs: &mut [Description]) {
     let names = Rc::new(DesignNames::collect(descs));
+    let unit = unit_params(descs);
     let audit = bind::audit_enabled();
     let mut all = Vec::new();
     for i in 0..descs.len() {
         let mut trees = Vec::new();
-        if let Some(tree) = build_one(&mut descs[i], &mut trees) {
+        if let Some(tree) = build_one(&mut descs[i], &mut trees, &unit) {
             trees.push(tree);
             bind::bind_description(&mut descs[i], &trees, &names, audit);
             all.append(&mut trees);

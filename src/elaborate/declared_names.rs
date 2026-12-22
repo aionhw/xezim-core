@@ -4,20 +4,43 @@ use super::*;
 /// parameters, typedefs and their enum members, genvars, subroutines, class
 /// properties and methods, clocking/let/property/sequence/covergroup names —
 /// across modules, interfaces, programs, packages, classes, generate blocks.
-fn decl_enum_member_names(dt: &DataType, out: &mut HashSet<String>) {
+/// `params` is the enclosing constant scope (§6.19.2 name ranges may
+/// be bounded by a `localparam`: `enum {R[N]}` declares `R0..R(N-1)`,
+/// and expanding against an empty map kept only `R0`).
+fn decl_enum_member_names(
+    dt: &DataType,
+    out: &mut HashSet<String>,
+    params: &HashMap<String, Value>,
+) {
+    // §6.19: an enum declared inside a struct member's type installs its
+    // members in the scope enclosing the struct, like the bare form.
+    if let DataType::Struct(su) = dt {
+        for m in &su.members {
+            decl_enum_member_names(&m.data_type, out, params);
+        }
+        return;
+    }
     if let DataType::Enum(e) = dt {
+        // §6.19.2: `A[3]` declares A0/A1/A2, not `A`.
         for m in &e.members {
-            out.insert(m.name.name.clone());
+            out.extend(enums::enum_member_expanded_names(m, params));
         }
     }
 }
 pub(super) fn decl_param_names(p: &ParameterDeclaration, out: &mut HashSet<String>) {
+    decl_param_names_in(p, out, &HashMap::default());
+}
+fn decl_param_names_in(
+    p: &ParameterDeclaration,
+    out: &mut HashSet<String>,
+    params: &HashMap<String, Value>,
+) {
     match &p.kind {
         ParameterKind::Data {
             data_type,
             assignments,
         } => {
-            decl_enum_member_names(data_type, out);
+            decl_enum_member_names(data_type, out, params);
             for a in assignments {
                 out.insert(a.name.name.clone());
             }
@@ -30,9 +53,13 @@ pub(super) fn decl_param_names(p: &ParameterDeclaration, out: &mut HashSet<Strin
         }
     }
 }
-fn decl_typedef_names(t: &crate::ast::decl::TypedefDeclaration, out: &mut HashSet<String>) {
+fn decl_typedef_names(
+    t: &crate::ast::decl::TypedefDeclaration,
+    out: &mut HashSet<String>,
+    params: &HashMap<String, Value>,
+) {
     out.insert(t.name.name.clone());
-    decl_enum_member_names(&t.data_type, out);
+    decl_enum_member_names(&t.data_type, out, params);
 }
 fn decl_port_names(pl: &PortList, out: &mut HashSet<String>) {
     match pl {
@@ -54,15 +81,25 @@ pub(super) fn decl_class_member_names(
     c: &crate::ast::decl::ClassDeclaration,
     out: &mut HashSet<String>,
 ) {
+    decl_class_member_names_in(c, out, &HashMap::default());
+}
+fn decl_class_member_names_in(
+    c: &crate::ast::decl::ClassDeclaration,
+    out: &mut HashSet<String>,
+    enclosing: &HashMap<String, Value>,
+) {
     use crate::ast::decl::ClassItem as CI;
+    // §6.19.2/§8.25: header parameters and body `localparam`s bound
+    // the name ranges of the class's anonymous enums.
+    let params = class_const_scope(c, Some(enclosing));
     out.insert(c.name.name.clone());
     for p in &c.params {
-        decl_param_names(p, out);
+        decl_param_names_in(p, out, &params);
     }
     for it in &c.items {
         match it {
             CI::Property(p) => {
-                decl_enum_member_names(&p.data_type, out);
+                decl_enum_member_names(&p.data_type, out, &params);
                 for d in &p.declarators {
                     out.insert(d.name.name.clone());
                 }
@@ -78,9 +115,9 @@ pub(super) fn decl_class_member_names(
                 #[allow(unreachable_patterns)]
                 _ => {}
             },
-            CI::Typedef(t) => decl_typedef_names(t, out),
-            CI::Parameter(p) => decl_param_names(p, out),
-            CI::Class(inner) => decl_class_member_names(inner, out),
+            CI::Typedef(t) => decl_typedef_names(t, out, &params),
+            CI::Parameter(p) => decl_param_names_in(p, out, &params),
+            CI::Class(inner) => decl_class_member_names_in(inner, out, &params),
             CI::Covergroup(cg) => {
                 out.insert(cg.name.name.clone());
             }
@@ -104,9 +141,10 @@ pub(super) fn collect_design_declared_names(
         c: &crate::ast::decl::ClassDeclaration,
         out: &mut HashSet<String>,
         members: bool,
+        enclosing: &HashMap<String, Value>,
     ) {
         if members {
-            decl_class_member_names(c, out);
+            decl_class_member_names_in(c, out, enclosing);
         } else {
             out.insert(c.name.name.clone());
         }
@@ -117,31 +155,47 @@ pub(super) fn collect_design_declared_names(
             crate::ast::decl::DPIProto::Task(td) => td.name.name.name.clone(),
         }
     }
-    fn module_items(items: &[ModuleItem], out: &mut HashSet<String>, members: bool) {
+    fn module_items(
+        items: &[ModuleItem],
+        out: &mut HashSet<String>,
+        members: bool,
+        enclosing: &HashMap<String, Value>,
+    ) {
+        // §6.19.2: this scope's parameters/localparams bound its
+        // anonymous-enum name ranges.
+        let params = enums::param_scope(
+            items.iter().filter_map(|it| match it {
+                ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => {
+                    Some(p)
+                }
+                _ => None,
+            }),
+            enclosing,
+        );
         for it in items {
             match it {
                 ModuleItem::PortDeclaration(pd) => {
-                    decl_enum_member_names(&pd.data_type, out);
+                    decl_enum_member_names(&pd.data_type, out, &params);
                     for d in &pd.declarators {
                         out.insert(d.name.name.clone());
                     }
                 }
                 ModuleItem::NetDeclaration(nd) => {
-                    decl_enum_member_names(&nd.data_type, out);
+                    decl_enum_member_names(&nd.data_type, out, &params);
                     for d in &nd.declarators {
                         out.insert(d.name.name.clone());
                     }
                 }
                 ModuleItem::DataDeclaration(dd) => {
-                    decl_enum_member_names(&dd.data_type, out);
+                    decl_enum_member_names(&dd.data_type, out, &params);
                     for d in &dd.declarators {
                         out.insert(d.name.name.clone());
                     }
                 }
                 ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => {
-                    decl_param_names(p, out);
+                    decl_param_names_in(p, out, &params);
                 }
-                ModuleItem::TypedefDeclaration(t) => decl_typedef_names(t, out),
+                ModuleItem::TypedefDeclaration(t) => decl_typedef_names(t, out, &params),
                 ModuleItem::GenvarDeclaration(g) => {
                     for n in &g.names {
                         out.insert(n.name.clone());
@@ -156,7 +210,7 @@ pub(super) fn collect_design_declared_names(
                 ModuleItem::DPIImport(di) => {
                     out.insert(dpi_name(di));
                 }
-                ModuleItem::ClassDeclaration(c) => class_names(c, out, members),
+                ModuleItem::ClassDeclaration(c) => class_names(c, out, members, &params),
                 ModuleItem::ClockingDeclaration(c) => {
                     out.insert(c.name.name.clone());
                 }
@@ -180,32 +234,33 @@ pub(super) fn collect_design_declared_names(
                         out.insert(hi.name.name.clone());
                     }
                 }
-                ModuleItem::GenerateRegion(gr) => module_items(&gr.items, out, members),
+                ModuleItem::GenerateRegion(gr) => module_items(&gr.items, out, members, &params),
                 // §27.6: a generate block's label is a scope name, legal as the
                 // root of a hierarchical reference (`blk.f(0)`, `g[i-1].t`).
                 ModuleItem::GenerateIf(gi) => {
                     out.extend(gi.branch_labels.iter().flatten().cloned());
                     for (_, items) in &gi.branches {
-                        module_items(items, out, members);
+                        module_items(items, out, members, &params);
                     }
                 }
                 ModuleItem::GenerateFor(gf) => {
                     out.insert(gf.var.clone());
                     out.extend(gf.name.iter().cloned());
-                    module_items(&gf.items, out, members);
+                    module_items(&gf.items, out, members, &params);
                 }
                 ModuleItem::GenerateCase(gc) => {
                     for arm in &gc.arms {
                         out.extend(arm.label.iter().cloned());
-                        module_items(&arm.items, out, members);
+                        module_items(&arm.items, out, members, &params);
                     }
                 }
                 ModuleItem::NestedModule(m) => {
+                    let inner = enums::param_scope(m.params.iter(), &params);
                     for p in &m.params {
-                        decl_param_names(p, out);
+                        decl_param_names_in(p, out, &inner);
                     }
                     decl_port_names(&m.ports, out);
-                    module_items(&m.items, out, members);
+                    module_items(&m.items, out, members, &inner);
                 }
                 ModuleItem::ModportDeclaration(md) => {
                     for mi in &md.items {
@@ -215,7 +270,7 @@ pub(super) fn collect_design_declared_names(
                 ModuleItem::CheckerDeclaration(cd) => {
                     out.insert(cd.name.name.clone());
                     decl_port_names(&cd.ports, out);
-                    module_items(&cd.items, out, members);
+                    module_items(&cd.items, out, members, &params);
                 }
                 ModuleItem::Bind(b) => {
                     for hi in &b.instantiation.instances {
@@ -229,20 +284,28 @@ pub(super) fn collect_design_declared_names(
     let mut out = HashSet::default();
     for def in definitions.values() {
         out.insert(def.name().to_string());
+        let header = enums::param_scope(def.params().iter(), &HashMap::default());
         for p in def.params() {
-            decl_param_names(p, &mut out);
+            decl_param_names_in(p, &mut out, &header);
         }
         decl_port_names(def.ports(), &mut out);
         match def {
             Definition::Module(_) | Definition::Interface(_) | Definition::Program(_) => {
-                module_items(def.items(), &mut out, class_members);
+                module_items(def.items(), &mut out, class_members, &header);
             }
             Definition::Package(p) => {
                 use crate::ast::decl::PackageItem as PI;
+                let params = enums::param_scope(
+                    p.items.iter().filter_map(|it| match it {
+                        PI::Parameter(pd) => Some(pd),
+                        _ => None,
+                    }),
+                    &header,
+                );
                 for it in &p.items {
                     match it {
-                        PI::Parameter(pd) => decl_param_names(pd, &mut out),
-                        PI::Typedef(t) => decl_typedef_names(t, &mut out),
+                        PI::Parameter(pd) => decl_param_names_in(pd, &mut out, &params),
+                        PI::Typedef(t) => decl_typedef_names(t, &mut out, &params),
                         PI::Function(fd) => {
                             out.insert(fd.name.name.name.clone());
                         }
@@ -253,12 +316,12 @@ pub(super) fn collect_design_declared_names(
                             out.insert(dpi_name(di));
                         }
                         PI::Data(dd) => {
-                            decl_enum_member_names(&dd.data_type, &mut out);
+                            decl_enum_member_names(&dd.data_type, &mut out, &params);
                             for d in &dd.declarators {
                                 out.insert(d.name.name.clone());
                             }
                         }
-                        PI::Class(c) => class_names(c, &mut out, class_members),
+                        PI::Class(c) => class_names(c, &mut out, class_members, &params),
                         PI::Let(l) => {
                             out.insert(l.name.name.clone());
                         }
@@ -275,8 +338,8 @@ pub(super) fn collect_design_declared_names(
                     }
                 }
             }
-            Definition::Class(c) => class_names(c, &mut out, class_members),
-            Definition::Typedef(t) => decl_typedef_names(t, &mut out),
+            Definition::Class(c) => class_names(c, &mut out, class_members, &header),
+            Definition::Typedef(t) => decl_typedef_names(t, &mut out, &header),
             _ => {}
         }
     }
@@ -329,6 +392,13 @@ pub(super) fn collect_block_labels<S: std::hash::BuildHasher>(
 }
 
 pub(super) fn collect_stmt_declared_names(stmt: &Statement, out: &mut HashSet<String>) {
+    collect_stmt_declared_names_in(stmt, out, &HashMap::default());
+}
+fn collect_stmt_declared_names_in(
+    stmt: &Statement,
+    out: &mut HashSet<String>,
+    params: &HashMap<String, Value>,
+) {
     use crate::ast::stmt::StatementKind as K;
     match &stmt.kind {
         K::VarDecl {
@@ -344,11 +414,10 @@ pub(super) fn collect_stmt_declared_names(stmt: &Statement, out: &mut HashSet<St
             for d in declarators {
                 out.insert(d.name.name.clone());
             }
-            if let DataType::Enum(e) = data_type {
-                for m in &e.members {
-                    out.insert(m.name.name.clone());
-                }
-            }
+            // §6.19: a method-local struct's embedded anonymous enum (and
+            // name-range members) installs its members in the block scope,
+            // like the direct inline-enum local.
+            decl_enum_member_names(data_type, out, params);
         }
         K::For { init, body, .. } => {
             for i in init {
@@ -356,13 +425,13 @@ pub(super) fn collect_stmt_declared_names(stmt: &Statement, out: &mut HashSet<St
                     out.insert(name.name.clone());
                 }
             }
-            collect_stmt_declared_names(body, out);
+            collect_stmt_declared_names_in(body, out, params);
         }
         K::Foreach { vars, body, .. } => {
             for v in vars.iter().flatten() {
                 out.insert(v.name.clone());
             }
-            collect_stmt_declared_names(body, out);
+            collect_stmt_declared_names_in(body, out, params);
         }
         K::ForeachTail(ft) => {
             if let Some(v) = &ft.loop_var {
@@ -371,7 +440,7 @@ pub(super) fn collect_stmt_declared_names(stmt: &Statement, out: &mut HashSet<St
             for k in &ft.keys {
                 out.insert(k.clone());
             }
-            collect_stmt_declared_names(&ft.body, out);
+            collect_stmt_declared_names_in(&ft.body, out, params);
         }
         K::If {
             condition,
@@ -385,9 +454,9 @@ pub(super) fn collect_stmt_declared_names(stmt: &Statement, out: &mut HashSet<St
                 collect_pattern_bindings(pattern, &mut bound);
                 out.extend(bound);
             }
-            collect_stmt_declared_names(then_stmt, out);
+            collect_stmt_declared_names_in(then_stmt, out, params);
             if let Some(e) = else_stmt {
-                collect_stmt_declared_names(e, out);
+                collect_stmt_declared_names_in(e, out, params);
             }
         }
         K::Case { items, .. } => {
@@ -398,7 +467,7 @@ pub(super) fn collect_stmt_declared_names(stmt: &Statement, out: &mut HashSet<St
                     collect_pattern_bindings(pat, &mut bound);
                     out.extend(bound);
                 }
-                collect_stmt_declared_names(&it.stmt, out);
+                collect_stmt_declared_names_in(&it.stmt, out, params);
             }
         }
         K::While { body, .. }
@@ -406,17 +475,34 @@ pub(super) fn collect_stmt_declared_names(stmt: &Statement, out: &mut HashSet<St
         | K::Repeat { body, .. }
         | K::Forever { body }
         | K::ForeverTail { body }
-        | K::RsAction { body } => collect_stmt_declared_names(body, out),
+        | K::RsAction { body } => collect_stmt_declared_names_in(body, out, params),
         K::SeqBlock { name, stmts } | K::ParBlock { name, stmts, .. } => {
             if let Some(n) = name {
                 out.insert(n.name.clone());
             }
+            // §6.19.2: a block `localparam` may bound a name range in
+            // the same block (`localparam int N = 3; enum {R[N]} r;`).
+            let mut inner = params.clone();
             for st in stmts {
-                collect_stmt_declared_names(st, out);
+                if let K::ParamDecl { declarators, .. } = &st.kind {
+                    for d in declarators {
+                        if let Some(init) = &d.init {
+                            let v = eval_const_expr_val(init, &inner);
+                            if !(v.has_xz()
+                                && inner.get(&d.name.name).is_some_and(|old| !old.has_xz()))
+                            {
+                                inner.insert(d.name.name.clone(), v);
+                            }
+                        }
+                    }
+                }
+            }
+            for st in stmts {
+                collect_stmt_declared_names_in(st, out, &inner);
             }
         }
         K::TimingControl { stmt, .. } | K::Wait { stmt, .. } => {
-            collect_stmt_declared_names(stmt, out);
+            collect_stmt_declared_names_in(stmt, out, params);
         }
         // §16 immediate/concurrent assertions: the `pass` / `else` statements
         // may declare block-locals (e.g. `assert (c) else begin int e; ... end`
@@ -424,24 +510,20 @@ pub(super) fn collect_stmt_declared_names(stmt: &Statement, out: &mut HashSet<St
         // reference. Mirror the `K::If` recursion so those names are collected.
         K::Assertion(a) => {
             if let Some(s) = &a.action {
-                collect_stmt_declared_names(s, out);
+                collect_stmt_declared_names_in(s, out, params);
             }
             if let Some(s) = &a.else_action {
-                collect_stmt_declared_names(s, out);
+                collect_stmt_declared_names_in(s, out, params);
             }
         }
         K::RandCase { items } => {
             for (_, st) in items {
-                collect_stmt_declared_names(st, out);
+                collect_stmt_declared_names_in(st, out, params);
             }
         }
         K::Typedef(t) => {
             out.insert(t.name.name.clone());
-            if let DataType::Enum(e) = &t.data_type {
-                for m in &e.members {
-                    out.insert(m.name.name.clone());
-                }
-            }
+            decl_enum_member_names(&t.data_type, out, params);
         }
         _ => {}
     }
