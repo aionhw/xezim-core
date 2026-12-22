@@ -2477,7 +2477,7 @@ struct CorruptSignal {
     value: CorruptValue,
     indices: Vec<ArrayIndex>,
     snapshot_width: u32,
-    retainable: bool,
+    retention_storage: bool,
 }
 
 enum CorruptValue {
@@ -2637,7 +2637,7 @@ fn corrupt_decl<'a>(
                 value,
                 indices: indices.to_vec(),
                 snapshot_width: 0,
-                retainable: true,
+                retention_storage: true,
             });
         }
         return;
@@ -2763,7 +2763,7 @@ fn corrupt_decl<'a>(
             value: CorruptValue::Scalar(value),
             indices: indices.to_vec(),
             snapshot_width: dt.map_or(1, |dt| design.snapshot_width(scope, dt, params, 0)),
-            retainable: true,
+            retention_storage: true,
         });
     }
 }
@@ -3570,7 +3570,7 @@ impl<'a> Design<'a> {
             value: CorruptValue::Scalar("'x"),
             indices: Vec::new(),
             snapshot_width: 1,
-            retainable: false,
+            retention_storage: false,
         };
         let Some((instance_scope, _)) = instance.rsplit_once('.') else {
             let path = Self::child_path(owner_path, actual);
@@ -3673,7 +3673,7 @@ impl<'a> Design<'a> {
         let mut continuous = Vec::new();
 
         // Only a whole object is driven by a claim on its name. A select of
-        // a packed variable must not make all its other bits non-retainable.
+        // a packed variable must not make all its other bits non-retention_storage.
         fn whole_name(expr: &crate::ast::expr::Expression) -> Option<String> {
             match &expr.kind {
                 ExprKind::Ident(h)
@@ -3842,7 +3842,7 @@ impl<'a> Design<'a> {
                     .match_indices(['.', '['])
                     .any(|(end, _)| driven.contains(&path[..end]))
             {
-                target.retainable = false;
+                target.retention_storage = false;
             }
         }
     }
@@ -5101,7 +5101,7 @@ fn generate(
             };
             let strategies: Vec<_> = retention
                 .iter()
-                .filter(|(rule, _, _)| target.retainable && rule.domain == dom.name)
+                .filter(|(rule, _, _)| rule.domain == dom.name)
                 .filter_map(|(rule, i, e)| Some((*rule, selected_by(i, e)?)))
                 .collect();
             let disabled = strategies
@@ -5170,7 +5170,10 @@ fn generate(
                     }
                 }
             }
-            if scalar {
+            // A retention strategy can hold the observed value while power
+            // is off. Continuously driven signals have no independent state
+            // to write back on an explicit restore (IEEE 1801 §9.7).
+            if scalar && target.retention_storage {
                 for (rule, selected) in kept {
                     let (Some(save), Some(restore)) = (&rule.save, &rule.restore) else {
                         continue;
