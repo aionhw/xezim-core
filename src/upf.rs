@@ -383,6 +383,15 @@ fn parse_state_options(
                 }
                 k = next;
             }
+            // IEEE 1801 §6.5.1: -power_expr is a legal state option. It needs
+            // a power model (§6.5.5), which this subset does not model, but the
+            // expression must still be consumed as one value — otherwise its
+            // tokens are re-parsed as unknown options (core#10gaps).
+            "power_expr" => {
+                let (_, next) = option_value(tokens, k + 1);
+                decl.power_expr = true;
+                k = next;
+            }
             other => {
                 warnings.push(format!(
                     "add_power_state '{command}': unknown option -{other} in state '{state}'"
@@ -1187,6 +1196,17 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // IEEE 1801 §6.24/§6.20: these are published options that this four-
+        // state simulation subset does not act on. Report them rather than
+        // accepting them as if they had been applied.
+        "create_supply_net",
+        &["resolve", "reuse"],
+    ),
+    (
+        "create_power_domain",
+        &["atomic", "available_supplies", "define_func_type"],
+    ),
+    (
         "set_level_shifter",
         &[
             "source",
@@ -1574,7 +1594,10 @@ impl Model {
                         supply, state
                     ));
                 }
-                if value.trim().parse::<f64>().is_err() {
+                // IEEE 1801 §6.4: `off` is a legal symbolic voltage for a
+                // port state (the PST evaluator maps it to 0 V). It is not a
+                // numeric literal, so exempt it from the numeric check.
+                if !value.trim().eq_ignore_ascii_case("off") && value.trim().parse::<f64>().is_err() {
                     self.warnings.push(format!(
                         "add_port_state '{}': state '{}' has non-numeric voltage '{}'",
                         supply, state, value
@@ -1922,7 +1945,15 @@ fn parse_upf_file(
                             match role.as_str() {
                                 "power" => power = Some(scoped_net),
                                 "ground" => ground = Some(scoped_net),
-                                _ => {}
+                                _ => {
+                                    // IEEE 1801 §6.26: -function publishes
+                                    // power/ground (and the other handle
+                                    // functions); an unknown role is reported
+                                    // instead of being silently dropped.
+                                    model.warnings.push(format!(
+                                        "create_supply_set '{ss_key}': unknown -function role '{role}'"
+                                    ));
+                                }
                             }
                         }
                         i += 2;
@@ -1940,19 +1971,30 @@ fn parse_upf_file(
             }
             "associate_supply_set" => {
                 // IEEE 1801 §6.10: `associate_supply_set <supply_set> -handle <domain>.primary`
-                if let Some(handle) = a.opts.get("handle")
-                    && let Some((dom_name, slot)) = handle.rsplit_once('.')
-                    && slot == "primary"
-                {
-                    let ss_key = model.scoped(&name);
-                    let dom_key = model.scoped(dom_name);
-                    model.associations.push(Association {
-                        supply_set: ss_key.clone(),
-                        object: dom_key.clone(),
-                        slot: slot.to_string(),
-                    });
-                    if let Some(d) = model.domains.iter_mut().find(|d| d.name == dom_key) {
-                        d.primary_supply_set = Some(ss_key);
+                if let Some(handle) = a.opts.get("handle") {
+                    if let Some((dom_name, slot)) = handle.rsplit_once('.') {
+                        if slot == "primary" {
+                            let ss_key = model.scoped(&name);
+                            let dom_key = model.scoped(dom_name);
+                            model.associations.push(Association {
+                                supply_set: ss_key.clone(),
+                                object: dom_key.clone(),
+                                slot: slot.to_string(),
+                            });
+                            if let Some(d) = model.domains.iter_mut().find(|d| d.name == dom_key) {
+                                d.primary_supply_set = Some(ss_key);
+                            }
+                        } else {
+                            // The guide promises "any other handle is reported";
+                            // only the `primary` handle is modelled.
+                            model.warnings.push(format!(
+                                "associate_supply_set: handle '{handle}' is not modelled (only <domain>.primary is)"
+                            ));
+                        }
+                    } else {
+                        model.warnings.push(format!(
+                            "associate_supply_set: handle '{handle}' is not modelled (expected <domain>.primary)"
+                        ));
                     }
                 }
             }
@@ -2104,6 +2146,17 @@ fn parse_upf_file(
                     .map(|e| model.scoped(e))
                     .collect();
                 let disabled = a.flags.iter().any(|f| f == "no_isolation");
+                // IEEE 1801 §6.44: -isolation_sense publishes only high/low.
+                // An invalid value used to be silently treated as "high", which
+                // inverted the clamp polarity without any diagnostic.
+                if let Some(sense) = a.opts.get("isolation_sense")
+                    && !sense.eq_ignore_ascii_case("high")
+                    && !sense.eq_ignore_ascii_case("low")
+                {
+                    model.warnings.push(format!(
+                        "set_isolation '{strat}': invalid -isolation_sense '{sense}' (expected high or low); treated as high"
+                    ));
+                }
                 let opt_signal = a.opts.get("isolation_signal").map(|v| model.scoped(v));
                 // UPF 2.1/3.0 spell this -isolation_supply_set, UPF 3.1
                 // -isolation_supply; both take a supply set reference.
@@ -2335,8 +2388,18 @@ fn parse_upf_file(
                 model.port_states.push((model.scoped(&name), states));
             }
             "create_pst" => {
+                let key = model.scoped(&name);
+                // IEEE 1801 §6.23: a PST is a named object; re-creating it
+                // without -update is a duplicate declaration (the same check
+                // create_logic_net applies to logic nets).
+                if model.psts.iter().any(|p| p.name == key) {
+                    model.warnings.push(format!(
+                        "create_pst: '{}' declared twice",
+                        name
+                    ));
+                }
                 model.psts.push(Pst {
-                    name: model.scoped(&name),
+                    name: key,
                     supplies: lst("supplies").iter().map(|s| model.scoped(s)).collect(),
                     states: Vec::new(),
                 });
@@ -5448,10 +5511,15 @@ fn generate(
             items.push_str(&format!("  bit upf_ps_act__{index}_{k};\n"));
         }
         items.push_str(&format!(
-            "  integer upf_ps_cnt__{index};\n  integer upf_ps_best__{index};\n  string upf_ps_deep__{index};\n  bit upf_ps_chain__{index};\n  string upf_ps_next__{index};\n  string upf_ps__{index} = \"UNDETERMINED\";\n  always @({sensitivity}) begin\n"
+            "  integer upf_ps_cnt__{index};\n  integer upf_ps_best__{index};\n  string upf_ps_deep__{index};\n  bit upf_ps_chain__{index};\n  string upf_ps_next__{index};\n  string upf_ps__{index} = \"UNDETERMINED\";\n"
         ));
+        // IEEE 1801 §9.3: the current state is defined at time 0, before any
+        // supply transition. An `always @(sensitivity)` alone never fires for
+        // the initial value of a variable, so compute once at #0 as well (the
+        // same pattern the domain and isolation processes use).
+        let mut ps_body = String::new();
         for (k, (_, condition, _)) in object.states.iter().enumerate() {
-            items.push_str(&format!("    upf_ps_act__{index}_{k} = ({condition});\n"));
+            ps_body.push_str(&format!("    upf_ps_act__{index}_{k} = ({condition});\n"));
         }
         let legal: Vec<usize> = object
             .states
@@ -5469,26 +5537,26 @@ fn generate(
                 .collect::<Vec<_>>()
                 .join(" + ")
         };
-        items.push_str(&format!("    upf_ps_cnt__{index} = {counted};\n"));
+        ps_body.push_str(&format!("    upf_ps_cnt__{index} = {counted};\n"));
         for (k, (state, _, illegal)) in object.states.iter().enumerate() {
             if !*illegal {
                 continue;
             }
-            items.push_str(&format!(
+            ps_body.push_str(&format!(
                 "    if (upf_ps_act__{index}_{k}) $error(\"[UPF] Time: %0t, power state '%s' of '{name}' is active but declared -illegal\", $time, \"{}\");\n",
                 sv_str(state)
             ));
         }
         let predefined = if object.domain { "UNDEFINED" } else { "OFF" };
-        items.push_str(&format!(
+        ps_body.push_str(&format!(
             "    if (upf_ps_cnt__{index} == 0) begin\n      upf_ps_next__{index} = \"{predefined}\";\n"
         ));
         if object.complete {
-            items.push_str(&format!(
+            ps_body.push_str(&format!(
                 "      $error(\"[UPF] Time: %0t, power state of '{name}' matches none of the declared states, and the command is -complete\", $time);\n"
             ));
         }
-        items.push_str("    end");
+        ps_body.push_str("    end");
         if !legal.is_empty() {
             let mut one = format!(
                 "\"{}\"",
@@ -5500,37 +5568,41 @@ fn generate(
                     sv_str(&object.states[*k].0)
                 );
             }
-            items.push_str(&format!(
+            ps_body.push_str(&format!(
                 " else if (upf_ps_cnt__{index} == 1) begin\n      upf_ps_next__{index} = {one};\n    end"
             ));
         }
         if legal.len() > 1 {
-            items.push_str(&format!(
+            ps_body.push_str(&format!(
                 " else begin\n      upf_ps_best__{index} = -1;\n      upf_ps_deep__{index} = \"\";\n"
             ));
             for k in &legal {
                 let (state, _, _) = &object.states[*k];
                 let dots = state.matches('.').count();
-                items.push_str(&format!(
+                ps_body.push_str(&format!(
                     "      if (upf_ps_act__{index}_{k} && {dots} > upf_ps_best__{index}) begin upf_ps_best__{index} = {dots}; upf_ps_deep__{index} = \"{}\"; end\n",
                     sv_str(state)
                 ));
             }
-            items.push_str(&format!("      upf_ps_chain__{index} = 1'b1;\n"));
+            ps_body.push_str(&format!("      upf_ps_chain__{index} = 1'b1;\n"));
             for k in &legal {
                 let (state, _, _) = &object.states[*k];
-                items.push_str(&format!(
+                ps_body.push_str(&format!(
                     "      if (upf_ps_act__{index}_{k} && upf_ps_deep__{index} != \"{}\" && !UPF::upf_refines(upf_ps_deep__{index}, \"{}\")) upf_ps_chain__{index} = 1'b0;\n",
                     sv_str(state),
                     sv_str(state)
                 ));
             }
-            items.push_str(&format!(
+            ps_body.push_str(&format!(
                 "      if (upf_ps_chain__{index}) begin\n        upf_ps_next__{index} = upf_ps_deep__{index};\n      end else begin\n        upf_ps_next__{index} = \"ERROR\";\n        $error(\"[UPF] Time: %0t, power state of '{name}': several unrelated states are active at once\", $time);\n      end\n    end\n"
             ));
         }
+        ps_body.push_str(&format!(
+            "\n    if (upf_ps_next__{index} != upf_ps__{index}) begin\n      upf_ps__{index} = upf_ps_next__{index};\n      $display(\"[UPF] Time: %0t, Power state '{name}' is '%s'\", $time, upf_ps__{index});\n    end\n"
+        ));
+        // Compute at #0 (initial variable values) and on every supply change.
         items.push_str(&format!(
-            "\n    if (upf_ps_next__{index} != upf_ps__{index}) begin\n      upf_ps__{index} = upf_ps_next__{index};\n      $display(\"[UPF] Time: %0t, Power state '{name}' is '%s'\", $time, upf_ps__{index});\n    end\n  end\n"
+            "  initial begin\n    #0;\n{ps_body}  end\n  always @({sensitivity}) begin\n{ps_body}  end\n"
         ));
         report.push(format!(
             "power state {} ({}): {} state(s) evaluated, {}{}",
@@ -8214,6 +8286,151 @@ add_power_state PD2 -update -state {{SLEEP -supply_expr {{power == OFF}}}}
                 "power state PD2: state ON.TURBO (refines 'ON', which is not an earlier state of the same object) reported only"
             ),
             "a refinement needs its abstract state first:\n{report}"
+        );
+    }
+
+    // ---- 10-gap batch: IEEE 1801 diagnostics/semantics regressions ----
+
+    /// IEEE 1801 §6.5.1: `-power_expr` is a legal state option (it takes an
+    /// expression over a power model). Its tokens must be consumed as one value
+    /// rather than re-parsed as separate unknown options.
+    #[test]
+    fn power_expr_is_consumed_as_one_state_option() {
+        let upf = format!(
+            "set_design_top top\n{TWO_DOMAINS}\nadd_power_state PD1 -state {{OFF -power_expr {{VDD == 0}}}}\n"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("unknown option -power_expr"),
+            "-power_expr is a published option:\n{report}"
+        );
+        assert!(
+            !report.contains("unknown option -VDD")
+                && !report.contains("unknown option -==")
+                && !report.contains("unknown option -0"),
+            "the expression must not be split into options:\n{report}"
+        );
+        assert!(
+            report.contains("needs a power model") || report.contains("-power_expr only"),
+            "the state should be reported as power-model-only:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §9.3: the current power state is defined at time 0, before
+    /// any supply transition. A bare `always @(sensitivity)` does not fire for
+    /// initial variable values, so the state must also be computed at #0.
+    #[test]
+    fn power_state_is_computed_at_time_zero() {
+        let upf = format!(
+            "set_design_top top\n{TWO_DOMAINS}\nadd_power_state PD1 -state {{OFF -supply_expr {{power == 0}}}}\nadd_power_state PD1 -state {{ON -supply_expr {{power == FULL_ON}}}}\n"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        let items = &glue.items;
+        assert!(
+            items.contains("initial begin\n    #0;\n    upf_ps_act__0_0"),
+            "the power state must be evaluated at #0:\n{items}"
+        );
+        assert!(
+            items.contains("always @(") && items.contains("upf_ps_act__0_0 = ("),
+            "and re-evaluated on supply changes:\n{items}"
+        );
+    }
+
+    /// IEEE 1801 §4.3 / §6.4: `off` is a legal symbolic port-state voltage.
+    #[test]
+    fn add_port_state_accepts_off_voltage() {
+        let upf = "set_design_top top\ncreate_supply_port VDD -direction in\nadd_port_state VDD -state {OFF off}\nadd_port_state VDD -state {ON 1.0}\n";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("non-numeric voltage 'off'"),
+            "off is a legal port-state value:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.44: `-isolation_sense` publishes only `high` and `low`.
+    #[test]
+    fn invalid_isolation_sense_is_reported() {
+        let upf = format!(
+            "{ROOT_UPF}\nset_isolation iso0 -domain PD_TOP -applies_to outputs -clamp_value 0 -isolation_signal clk -isolation_sense sideways\n"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("invalid -isolation_sense 'sideways'"),
+            "an invalid sense must be reported:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.26: `create_supply_set -function` publishes `power` and
+    /// `ground` (and the other handle functions); an unknown role is reported.
+    #[test]
+    fn invalid_supply_set_function_role_is_reported() {
+        let upf = "set_design_top top\ncreate_supply_net VDD\ncreate_supply_set SS -function {bogus VDD}\n";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("unknown -function role 'bogus'"),
+            "an invalid function role must be reported:\n{report}"
+        );
+    }
+
+    /// The guide promises "any other handle is reported" for
+    /// `associate_supply_set -handle`.
+    #[test]
+    fn unsupported_associate_supply_set_handle_is_reported() {
+        let upf = format!(
+            "{ROOT_UPF}\ncreate_supply_set SS -function {{power VDD}}\nassociate_supply_set SS -handle {{PD_TOP.backup}}\n"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("handle 'PD_TOP.backup' is not modelled"),
+            "an unsupported handle slot must be reported:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.24: `-resolve` is a published `create_supply_net` option
+    /// with no simulation effect in this subset; it must be reported as such.
+    #[test]
+    fn unmodelled_supply_net_options_are_reported() {
+        let upf = "set_design_top top\ncreate_supply_net VDD -resolve bogus -reuse other\ncreate_supply_net VSS\n";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("-resolve is parsed but has no effect"),
+            "-resolve must be reported as unmodelled:\n{report}"
+        );
+        assert!(
+            report.contains("-reuse is parsed but has no effect"),
+            "-reuse must be reported as unmodelled:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.20: `-atomic` is a published `create_power_domain` option
+    /// with no simulation effect in this subset.
+    #[test]
+    fn unmodelled_domain_atomic_option_is_reported() {
+        let upf = "set_design_top top\ncreate_supply_net VDD\ncreate_supply_net VSS\ncreate_power_domain PD -elements {.} -atomic\nset_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS\n";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("-atomic is parsed but has no effect"),
+            "-atomic must be reported as unmodelled:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.23: re-creating a PST with the same name should be flagged
+    /// (other declared objects such as logic nets already check duplicates).
+    #[test]
+    fn duplicate_pst_is_reported() {
+        let upf = "set_design_top top\ncreate_supply_net VDD\ncreate_pst PST1 -supplies {VDD}\ncreate_pst PST1 -supplies {VDD}\n";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("create_pst: 'PST1' declared twice"),
+            "a duplicate PST must be reported:\n{report}"
         );
     }
 
