@@ -23,13 +23,13 @@
 //!   isolation-enable check).
 //! * `set_retention` (§6.49): selected storage survives power-down. Save
 //!   and restore events transfer values to and from retention storage.
-//! * `add_port_state`, `create_pst`, `add_pst_state`: parsed and reported;
-//!   references are checked for legality as elaboration warnings (declared
-//!   supplies and port states, state-entry count, duplicate state names, and
-//!   referenced supply sets), but PST state resolution is not simulated.
-//!   `set_level_shifter`, `add_power_state`, and supply-set handle functions
-//!   remain parsed/reported with no simulation effect; level shifters are
-//!   functionally transparent.
+//! * `add_port_state`, `create_pst`, `add_pst_state`: resolve the current PST
+//!   state as its supply nets change. Elaboration reports invalid state and
+//!   supply references, state-entry counts and duplicate state names.
+//! * `add_power_state`: evaluate power domain and supply-set states, including
+//!   predicates that refer to a supply-set handle such as `PD.primary.power`.
+//! * `set_level_shifter`: transparent to logic values. Report an input rail
+//!   above its output rail while both are powered.
 //! * `load_upf` (relative to the including file), `set_design_top`,
 //!   `set_scope`, `set`/`$var`, `puts`, comments, brace lists, backslash
 //!   continuations.
