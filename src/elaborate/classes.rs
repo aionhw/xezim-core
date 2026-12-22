@@ -978,51 +978,47 @@ pub(super) fn class_const_scope(
             params.insert(n, v);
         }
     }
-    let mut bind =
-        |name: &str, init: Option<&crate::ast::expr::Expression>, real: Option<RealType>| {
-            // A parameter with no default (`#(parameter int W)`) contributes
-            // nothing — leave it unbound so the dimension stays unresolved
-            // rather than silently binding zero.
-            if let Some(init) = init {
-                let mut v = eval_const_expr_val(init, &params);
-                if let Some(kind) = real {
-                    v = conform_to_real_kind(&v, kind);
+    // §6.19: members enter the class scope before the initializer
+    // of a parameter declared with the enum type or a later localparam.
+    fn bind_members(dt: &DataType, params: &mut HashMap<String, Value>) {
+        let mut enum_types = Vec::new();
+        enums::enums_of_type(dt, &mut enum_types);
+        for dt in enum_types {
+            let DataType::Enum(et) = dt else { continue };
+            let width = et
+                .base_type
+                .as_ref()
+                .map(|base| typedefs_snapshot(|td| resolve_type_width(base, Some(params), td)))
+                .unwrap_or(32);
+            let members = enums::enum_members_values(et, width, is_type_signed(dt), params);
+            params.extend(members.into_iter().map(|(name, _, value)| (name, value)));
+        }
+    }
+
+    fn bind_param(p: &ParameterDeclaration, params: &mut HashMap<String, Value>) {
+        let ParameterKind::Data { data_type, assignments } = &p.kind else { return };
+        bind_members(data_type, params);
+        for a in assignments {
+            // An omitted default leaves the parameter unbound.
+            if let Some(init) = &a.init {
+                let mut value = eval_const_expr_val(init, params);
+                if let Some(real) = class_const_real_kind(data_type, &a.dimensions) {
+                    value = conform_to_real_kind(&value, real);
                 }
-                params.insert(name.to_string(), v);
-            }
-        };
-    for p in &c.params {
-        if let crate::ast::decl::ParameterKind::Data {
-            data_type,
-            assignments,
-        } = &p.kind
-        {
-            for a in assignments {
-                bind(
-                    &a.name.name,
-                    a.init.as_ref(),
-                    class_const_real_kind(data_type, &a.dimensions),
-                );
+                params.insert(a.name.name.clone(), value);
             }
         }
     }
-    // Class-body `localparam`s are class constants and may be used to size a
-    // property declared after them.
+
+    for p in &c.params {
+        bind_param(p, &mut params);
+    }
     for item in &c.items {
-        if let ClassItem::Parameter(pd) = item {
-            if let crate::ast::decl::ParameterKind::Data {
-                data_type,
-                assignments,
-            } = &pd.kind
-            {
-                for a in assignments {
-                    bind(
-                        &a.name.name,
-                        a.init.as_ref(),
-                        class_const_real_kind(data_type, &a.dimensions),
-                    );
-                }
-            }
+        match item {
+            ClassItem::Parameter(p) => bind_param(p, &mut params),
+            ClassItem::Property(p) => bind_members(&p.data_type, &mut params),
+            ClassItem::Typedef(t) => bind_members(&t.data_type, &mut params),
+            _ => {}
         }
     }
     params
