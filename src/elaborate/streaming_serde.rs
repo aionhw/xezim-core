@@ -10,6 +10,9 @@
 use super::*;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 
+// Each field is counted once, including fields with eager and deferred paths.
+const ELABORATED_MODULE_FIELD_COUNT: usize = 134;
+
 /// Returns `false` only when `p` is guaranteed not to trigger unpacked-array
 /// expansion (`expanded_array_assign_parts`), avoiding a redundant rewrite
 /// during the length-counting pass for ordinary scalar continuous assignments.
@@ -339,7 +342,8 @@ impl Serialize for ElaboratedModule {
             adopted_libs,
         } = self;
 
-        let mut st = serializer.serialize_struct("ElaboratedModule", 127)?;
+        let mut st =
+            serializer.serialize_struct("ElaboratedModule", ELABORATED_MODULE_FIELD_COUNT)?;
         st.serialize_field("name", name)?;
         st.serialize_field("default_net_type", default_net_type)?;
         st.serialize_field("default_net_types", default_net_types)?;

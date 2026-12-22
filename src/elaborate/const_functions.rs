@@ -1986,6 +1986,27 @@ pub(super) fn const_fn_lexical_key(name: &str) -> Option<String> {
     })
 }
 
+/// §13.4.3, §26.3: resolve a function's declaration in the same scope for
+/// both evaluation and operations on its declared return type.
+fn const_fn_decl<'a>(
+    elab: &'a ElaboratedModule,
+    name: &str,
+    scoped: Option<&str>,
+) -> Option<(Option<&'a str>, std::borrow::Cow<'a, FunctionDeclaration>)> {
+    use std::borrow::Cow;
+    if scoped.is_none()
+        && let Some(local) = CONST_FN_LOCAL_BODIES.with(|bodies| {
+            bodies.borrow().as_ref().and_then(|bodies| bodies.get(name).cloned())
+        })
+    {
+        return Some((None, Cow::Owned(local)));
+    }
+    let (key, decl) = scoped
+        .and_then(|key| elab.functions.get_key_value(key))
+        .or_else(|| elab.functions.get_key_value(name))?;
+    Some((Some(key.as_str()), Cow::Borrowed(decl)))
+}
+
 /// The package that declares `fd`, found through its qualified registration
 /// (`pkg::f`), so a module function that happens to share a package
 /// function's name is not attributed to the package.
@@ -2443,46 +2464,17 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                 }
             };
             let scoped_key = scoped_key.or_else(|| const_fn_lexical_key(&fname));
-            // §13.4.3: a call the instance declares at its own scope is that
-            // declaration, not whichever same-named function registered
-            // first design-wide (`calcBaseAddrs` in verilog-axi's
-            // `axi_interconnect` and in `axi_apb_bridge` are different
-            // functions with different parameters).
-            let local_fd = if scoped_key.is_none() {
-                CONST_FN_LOCAL_BODIES.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .and_then(|bodies| bodies.get(&fname).cloned())
+            let Some((resolved_key, mut fd)) = const_fn_decl(elab, &fname, scoped_key.as_deref()) else {
+                param_trace("const-fn:MISS", &fname, "no function registration");
+                return None;
+            };
+            if let Some(key) = resolved_key
+                && let Some(items) = crate::ast::cache::without_scope_caches(|| {
+                    elab.materialize_function_body(key, &fd)
                 })
-            } else {
-                None
-            };
-            let mut owned_fd;
-            let fd: &FunctionDeclaration = if let Some(local_fd) = local_fd {
-                owned_fd = local_fd;
-                &owned_fd
-            } else {
-                let (resolved_key, fd_ref) = match scoped_key
-                    .as_deref()
-                    .and_then(|k| elab.functions.get_key_value(k))
-                    .or_else(|| elab.functions.get_key_value(&fname))
-                {
-                    Some((k, fd)) => (k.as_str(), fd),
-                    None => {
-                        param_trace("const-fn:MISS", &fname, "no function registration");
-                        return None;
-                    }
-                };
-                if let Some(items) = crate::ast::cache::without_scope_caches(|| {
-                    elab.materialize_function_body(resolved_key, fd_ref)
-                }) {
-                    owned_fd = fd_ref.clone();
-                    owned_fd.items = items;
-                    &owned_fd
-                } else {
-                    fd_ref
-                }
-            };
+            {
+                fd.to_mut().items = items;
+            }
             let mut argv = Vec::with_capacity(args.len());
             for a in args {
                 // §6.24.1: a typedef cast in an actual (`num_operands(opgroup_e'(i))`,
@@ -2637,10 +2629,8 @@ fn const_fn_call_member<P: ParamLookup>(
         return None;
     };let func = &bx_call5.func;
     let (fname, scoped_key) = const_fn_call_name(func)?;
-    let fd = scoped_key
-        .as_deref()
-        .and_then(|k| elab.functions.get(k))
-        .or_else(|| elab.functions.get(&fname))?;
+    let scoped_key = scoped_key.or_else(|| const_fn_lexical_key(&fname));
+    let (_, fd) = const_fn_decl(elab, &fname, scoped_key.as_deref())?;
     let inlined = inline_instance_typedefs(&fd.return_type);
     let ret = inlined.as_ref().unwrap_or(&fd.return_type);
     let env: &dyn ParamLookup = match params {

@@ -2477,6 +2477,7 @@ struct CorruptSignal {
     value: CorruptValue,
     indices: Vec<ArrayIndex>,
     snapshot_width: u32,
+    retainable: bool,
 }
 
 enum CorruptValue {
@@ -2636,6 +2637,7 @@ fn corrupt_decl<'a>(
                 value,
                 indices: indices.to_vec(),
                 snapshot_width: 0,
+                retainable: true,
             });
         }
         return;
@@ -2692,8 +2694,11 @@ fn corrupt_decl<'a>(
         return;
     }
     let value = match dt {
-        Some(DataType::TypeReference { name, .. }) => {
+        Some(DataType::TypeReference {
+            name, dimensions, span, ..
+        }) => {
             if let Some((td, declaring_scope)) = design.resolve_typedef(scope, name) {
+                let first = out.len();
                 corrupt_decl(
                     design,
                     declaring_scope,
@@ -2706,6 +2711,20 @@ fn corrupt_decl<'a>(
                     out,
                     depth + 1,
                 );
+                if !dimensions.is_empty() {
+                    // IEEE 1800 §7.4.1: packed dimensions on the alias
+                    // reference multiply the width of each underlying element.
+                    let outer = DataType::Implicit {
+                        signing: None,
+                        dimensions: dimensions.clone(),
+                        span: *span,
+                    };
+                    let lanes = crate::elaborate::resolve_type_width(&outer, params, None);
+                    for target in &mut out[first..] {
+                        target.snapshot_width =
+                            target.snapshot_width.saturating_mul(lanes.max(1));
+                    }
+                }
                 return;
             }
             "'x"
@@ -2743,11 +2762,8 @@ fn corrupt_decl<'a>(
             path: path.to_string(),
             value: CorruptValue::Scalar(value),
             indices: indices.to_vec(),
-            snapshot_width: dt
-                .map_or(1, |dt| {
-                    crate::elaborate::resolve_type_width(dt, params, None)
-                })
-                .max(1),
+            snapshot_width: dt.map_or(1, |dt| design.snapshot_width(scope, dt, params, 0)),
+            retainable: true,
         });
     }
 }
@@ -2919,6 +2935,7 @@ struct UpfInstance<'a> {
     module: &'a ModuleDeclaration,
     ast: &'a crate::ast::decl::HierarchicalInstance,
     path: String,
+    site_params: UpfParams,
     params: UpfParams,
 }
 
@@ -3043,6 +3060,51 @@ impl<'a> Design<'a> {
             return Some((td, TypedefScope::Unit));
         }
         self.resolve_from_imports(self.unit_imports.iter().copied(), name)
+    }
+
+    /// IEEE 1801 §9.7: a saved value has the width of the retained storage.
+    /// Type references inside a packed aggregate use the aggregate's scope.
+    fn snapshot_width(
+        &self,
+        scope: TypedefScope<'a>,
+        ty: &DataType,
+        params: Option<&UpfParams>,
+        depth: usize,
+    ) -> u32 {
+        fn collect<'a>(
+            design: &Design<'a>,
+            scope: TypedefScope<'a>,
+            ty: &DataType,
+            params: Option<&UpfParams>,
+            widths: &mut crate::hasher::HashMap<String, u32>,
+            depth: usize,
+        ) {
+            if depth >= 32 {
+                return;
+            }
+            match ty {
+                DataType::TypeReference { name, .. } => {
+                    if let Some((td, owner)) = design.resolve_typedef(scope, name) {
+                        let width = design.snapshot_width(owner, &td.data_type, params, depth + 1);
+                        widths.insert(name.qualified(), width);
+                    }
+                }
+                DataType::Struct(su) => {
+                    for member in &su.members {
+                        collect(design, scope, &member.data_type, params, widths, depth + 1);
+                    }
+                }
+                DataType::Enum(en) => {
+                    if let Some(base) = &en.base_type {
+                        collect(design, scope, base, params, widths, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut widths = crate::hasher::HashMap::default();
+        collect(self, scope, ty, params, &mut widths, depth);
+        crate::elaborate::resolve_type_width(ty, params, Some(&widths)).max(1)
     }
     fn scoped_items(
         items: &'a [ModuleItem],
@@ -3254,6 +3316,7 @@ impl<'a> Design<'a> {
                                 module,
                                 ast: instance,
                                 path,
+                                site_params: params.clone(),
                                 params: Self::module_params(
                                     module,
                                     mi.params.as_deref().unwrap_or_default(),
@@ -3507,6 +3570,7 @@ impl<'a> Design<'a> {
             value: CorruptValue::Scalar("'x"),
             indices: Vec::new(),
             snapshot_width: 1,
+            retainable: false,
         };
         let Some((instance_scope, _)) = instance.rsplit_once('.') else {
             let path = Self::child_path(owner_path, actual);
@@ -3603,19 +3667,57 @@ impl<'a> Design<'a> {
         if depth > 32 || skip.iter().any(|element| within_element(prefix, element)) {
             return;
         }
+        let first_target = out.len();
+        let mut driven = crate::hasher::HashSet::default();
+        let mut declared = crate::hasher::HashSet::default();
+        let mut continuous = Vec::new();
+
+        // Only a whole object is driven by a claim on its name. A select of
+        // a packed variable must not make all its other bits non-retainable.
+        fn whole_name(expr: &crate::ast::expr::Expression) -> Option<String> {
+            match &expr.kind {
+                ExprKind::Ident(h)
+                    if h.root.is_none() && h.path.iter().all(|seg| seg.selects.is_empty()) =>
+                {
+                    Some(h.path.iter().map(|seg| seg.name.name.as_str()).collect::<Vec<_>>().join("."))
+                }
+                ExprKind::MemberAccess(member) => {
+                    Some(Design::child_path(&whole_name(&member.expr)?, &member.member.name))
+                }
+                ExprKind::Paren(inner) => whole_name(inner),
+                _ => None,
+            }
+        }
+        fn visit_targets(expr: &crate::ast::expr::Expression, visit: &mut impl FnMut(String)) {
+            match &expr.kind {
+                ExprKind::Concatenation(parts) => {
+                    for part in parts {
+                        visit_targets(part, visit);
+                    }
+                }
+                _ => {
+                    if let Some(name) = whole_name(expr) {
+                        visit(name);
+                    }
+                }
+            }
+        }
+
         let inputs = Self::input_ports(m);
-        let push_decl = |params: &UpfParams,
+        let mut push_decl = |params: &UpfParams,
                          scope: &str,
                          name: &str,
                          dims: &'a [UnpackedDimension],
                          dt: Option<&'a DataType>,
                          out: &mut Vec<CorruptSignal>| {
+            let path = Self::child_path(&Self::child_path(prefix, scope), name);
+            declared.insert(path.clone());
             if !scope.is_empty() || !inputs.iter().any(|i| i == name) {
                 corrupt_decl(
                     self,
                     TypedefScope::Module(m),
                     Some(params),
-                    &Self::child_path(&Self::child_path(prefix, scope), name),
+                    &path,
                     dims,
                     dt,
                     skip,
@@ -3628,15 +3730,23 @@ impl<'a> Design<'a> {
         if let PortList::Ansi(ps) = &m.ports {
             let mut last = None;
             let mut data_type = None;
+            let mut is_net = false;
             for p in ps {
                 if p.direction.is_some() {
                     last = p.direction;
                     data_type = p.data_type.as_ref();
-                } else if p.data_type.is_some() {
+                    is_net = p.net_type.is_some()
+                        || (!p.var_kw && matches!(data_type, None | Some(DataType::Implicit { .. })));
+                } else if p.data_type.is_some() || p.net_type.is_some() || p.var_kw {
                     data_type = p.data_type.as_ref();
+                    is_net = p.net_type.is_some()
+                        || (!p.var_kw && matches!(data_type, None | Some(DataType::Implicit { .. })));
                 }
                 if matches!(last, Some(PortDirection::Output)) {
                     push_decl(params, "", &p.name.name, &p.dimensions, data_type, out);
+                    if is_net {
+                        driven.insert(Self::child_path(prefix, &p.name.name));
+                    }
                 }
             }
         }
@@ -3644,6 +3754,10 @@ impl<'a> Design<'a> {
             match it {
                 ModuleItem::NetDeclaration(nd) => {
                     for d in &nd.declarators {
+                        driven.insert(Self::child_path(
+                            &Self::child_path(prefix, scope),
+                            &d.name.name,
+                        ));
                         push_decl(
                             params,
                             scope,
@@ -3666,8 +3780,19 @@ impl<'a> Design<'a> {
                         );
                     }
                 }
+                ModuleItem::ContinuousAssign(assign) => {
+                    for (lhs, _) in &assign.assignments {
+                        visit_targets(lhs, &mut |name| continuous.push((scope.to_owned(), name)));
+                    }
+                }
                 ModuleItem::PortDeclaration(pd) if pd.direction == PortDirection::Output => {
                     for d in &pd.declarators {
+                        if pd.net_type.is_some() {
+                            driven.insert(Self::child_path(
+                                &Self::child_path(prefix, scope),
+                                &d.name.name,
+                            ));
+                        }
                         push_decl(
                             params,
                             scope,
@@ -3694,6 +3819,32 @@ impl<'a> Design<'a> {
                 _ => {}
             }
         });
+        for (mut scope, name) in continuous {
+            let root = name.split('.').next().unwrap_or(&name);
+            loop {
+                let qualified_scope = Self::child_path(prefix, &scope);
+                if declared.contains(&Self::child_path(&qualified_scope, root)) {
+                    driven.insert(Self::child_path(&qualified_scope, &name));
+                    break;
+                }
+                if scope.is_empty() {
+                    break;
+                }
+                scope.truncate(scope.rfind('.').unwrap_or(0));
+            }
+        }
+        // Driven signals can still be corrupted while power is off. Once
+        // power returns their drivers compute the value (IEEE 1801 §6.49).
+        for target in &mut out[first_target..] {
+            let path = &target.path;
+            if driven.contains(path)
+                || path
+                    .match_indices(['.', '['])
+                    .any(|(end, _)| driven.contains(&path[..end]))
+            {
+                target.retainable = false;
+            }
+        }
     }
 
     /// Parent-side net and constant lane selection connected to an output.
@@ -4341,7 +4492,7 @@ fn generate(
     let mut report = Vec::new();
     items.push_str("  // ---- IEEE 1801 power intent (generated by xezim from UPF) ----\n");
     for n in &nets {
-        let name = sup(n);
+        let name = &supply_names[n.as_str()];
         let initial = if switched.contains(n) || supply_drivers.contains_key(n) {
             ""
         } else {
@@ -4353,10 +4504,10 @@ fn generate(
         let path = sv_str(&slash_path(n));
         items.push_str(&format!(
             "  always @({name} or {name}_partial) begin\n    if ({name} === 1'b1) $display(\"[UPF] Time: %0t, Supply net '{path}' toggled to '{{%s %0.2f V}}'\", $time, {state}, {name}_v);\n    else if ({name} === 1'b0) $display(\"[UPF] Time: %0t, Supply net '{path}' toggled to '{{OFF 0 V}}'\", $time);\n    else $display(\"[UPF] Time: %0t, Supply net '{path}' toggled to '{{UNDETERMINED}}'\", $time);\n  end\n",
-            state = state_name(&name),
+            state = state_name(name),
         ));
         if let Some(source) = supply_drivers.get(n) {
-            let source = sup(source);
+            let source = &supply_names[source.as_str()];
             items.push_str(&format!(
                 "  assign {name} = {source};\n  assign {name}_partial = {source}_partial;\n  always_comb {name}_v = {source}_v;\n"
             ));
@@ -4655,7 +4806,8 @@ fn generate(
             let (mut targets, actual_name) = if input {
                 (design.isolation_targets(sub_mod, &port, &formal), None)
             } else {
-                let Some((actual, select)) = Design::port_actual(hi, sub_mod, &port, &owner_params)
+                let Some((actual, select)) =
+                    Design::port_actual(hi, sub_mod, &port, &instance.site_params)
                 else {
                     warnings.push(format!(
                         "isolation strategy '{}': port '{}' needs a net or constant select",
@@ -4949,7 +5101,7 @@ fn generate(
             };
             let strategies: Vec<_> = retention
                 .iter()
-                .filter(|(rule, _, _)| rule.domain == dom.name)
+                .filter(|(rule, _, _)| target.retainable && rule.domain == dom.name)
                 .filter_map(|(rule, i, e)| Some((*rule, selected_by(i, e)?)))
                 .collect();
             let disabled = strategies

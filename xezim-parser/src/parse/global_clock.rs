@@ -40,6 +40,7 @@ impl<'a> Parser<'a> {
         let mut found: Option<GlobalClock> = None;
         let mut duplicate = false;
         let mut nested_ends = Vec::new();
+        let mut parens = 0usize;
         let mut i = 0usize;
         loop {
             let Some(tok) = self.tokens.get(self.pos + i) else {
@@ -55,6 +56,20 @@ impl<'a> Parser<'a> {
                     nested_ends.push(TokenKind::KwEndmodule);
                 }
                 TokenKind::KwProgram => nested_ends.push(TokenKind::KwEndprogram),
+                // §14.14: only a nested interface definition starts its own
+                // clock scope. Port types, virtual interfaces and interface
+                // classes have no matching endinterface.
+                TokenKind::KwInterface if parens == 0
+                    && self.kind_ahead(i + 1) != TokenKind::KwClass
+                    && !i.checked_sub(1).is_some_and(|prev| {
+                        matches!(self.kind_ahead(prev), TokenKind::KwVirtual
+                            | TokenKind::KwTypedef | TokenKind::KwExtern)
+                    }) =>
+                {
+                    nested_ends.push(TokenKind::KwEndinterface);
+                }
+                TokenKind::LParen => parens += 1,
+                TokenKind::RParen => parens = parens.saturating_sub(1),
                 kind if nested_ends.last() == Some(&kind) => {
                     nested_ends.pop();
                 }
