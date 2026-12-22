@@ -2580,7 +2580,7 @@ fn corrupt_decl<'a>(
     scope: TypedefScope<'a>,
     params: Option<&UpfParams>,
     path: &str,
-    dims: &'a [UnpackedDimension],
+    dims: &[UnpackedDimension],
     dt: Option<&'a DataType>,
     skip: &[String],
     indices: &[ArrayIndex],
@@ -2590,6 +2590,28 @@ fn corrupt_decl<'a>(
     if depth > 32 || skip.iter().any(|element| within_element(path, element)) {
         return;
     }
+    // The parser also represents an identifier-sized fixed dimension as
+    // an associative dimension. Distinguish [N] from [key_t] in this scope
+    // before choosing whether to corrupt elements or delete the collection.
+    let resolved_dims = params.and_then(|params| {
+        let mut resolved = None;
+        for (index, dim) in dims.iter().enumerate() {
+            let UnpackedDimension::Associative { data_type: Some(dt), .. } = dim else {
+                continue;
+            };
+            let DataType::TypeReference { name, .. } = dt.as_ref() else { continue };
+            if design.resolve_typedef(scope, name).is_some() {
+                continue;
+            }
+            if let Some(replacement) = crate::elaborate::normalize_unpacked_dims(
+                std::slice::from_ref(dim), params, &crate::hasher::HashMap::default(),
+            ).pop() && matches!(replacement, UnpackedDimension::Expression { .. }) {
+                resolved.get_or_insert_with(|| dims.to_vec())[index] = replacement;
+            }
+        }
+        resolved
+    });
+    let dims = resolved_dims.as_deref().unwrap_or(dims);
     // IEEE 1800 §7.6/§7.8/§7.10: the default value of a dynamic array, a
     // queue or an associative array is an empty array. Only stop expanding
     // when the outermost remaining dimension is dynamic/queue/associative so

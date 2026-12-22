@@ -2822,27 +2822,65 @@ fn parse_and_elaborate(
         }
         match desc {
             ast::Description::Module(mut m) => {
-                // §23.4: hoist NESTED module declarations (recursively) into
-                // the definitions map; the enclosing body keeps everything
-                // else. Scope access into the enclosing module is not modeled.
+                // §23.4: give each nested definition a unique key and
+                // resolve local instantiations before flattening the scopes.
+                fn bind_nested_types(
+                    items: &mut [ast::decl::ModuleItem],
+                    local: &crate::hasher::HashMap<String, String>,
+                ) {
+                    use ast::decl::ModuleItem;
+                    let rename = |id: &mut ast::Identifier| {
+                        if let Some(key) = local.get(&id.name) {
+                            id.name.clone_from(key);
+                        }
+                    };
+                    for item in items {
+                        match item {
+                            ModuleItem::ModuleInstantiation(i) => rename(&mut i.module_name),
+                            ModuleItem::Bind(b) => rename(&mut b.instantiation.module_name),
+                            ModuleItem::GenerateRegion(g) => bind_nested_types(&mut g.items, local),
+                            ModuleItem::GenerateFor(g) => bind_nested_types(&mut g.items, local),
+                            ModuleItem::GenerateIf(g) => {
+                                for (_, branch) in &mut g.branches {
+                                    bind_nested_types(branch, local);
+                                }
+                            }
+                            ModuleItem::GenerateCase(g) => {
+                                for arm in &mut g.arms {
+                                    bind_nested_types(&mut arm.items, local);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
                 fn hoist_nested(
                     m: &mut ast::module::ModuleDeclaration,
+                    inherited: &crate::hasher::HashMap<String, String>,
                     out: &mut Vec<ast::module::ModuleDeclaration>,
                 ) {
-                    // Flat generated modules need no replacement item buffer.
-                    if !m
-                        .items
-                        .iter()
-                        .any(|item| matches!(item, ast::decl::ModuleItem::NestedModule(_)))
-                    {
+                    if !m.items.iter().any(|item| matches!(item, ast::decl::ModuleItem::NestedModule(_))) {
+                        if !inherited.is_empty() {
+                            bind_nested_types(&mut m.items, inherited);
+                        }
                         return;
                     }
+                    let mut local = inherited.clone();
+                    for item in &m.items {
+                        if let ast::decl::ModuleItem::NestedModule(inner) = item {
+                            let name = &inner.name.name;
+                            local.insert(name.clone(), format!("{}::{name}", m.name.name));
+                        }
+                    }
+                    bind_nested_types(&mut m.items, &local);
                     let mut kept = Vec::with_capacity(m.items.len());
                     for item in m.items.drain(..) {
                         if let ast::decl::ModuleItem::NestedModule(inner) = item {
                             let mut inner = *inner;
                             inner.lexical_parent = Some(m.name.name.clone());
-                            hoist_nested(&mut inner, out);
+                            inner.name.name = local[&inner.name.name].clone();
+                            hoist_nested(&mut inner, &local, out);
                             out.push(inner);
                         } else {
                             kept.push(item);
@@ -2851,7 +2889,7 @@ fn parse_and_elaborate(
                     m.items = kept;
                 }
                 let mut nested: Vec<ast::module::ModuleDeclaration> = Vec::new();
-                hoist_nested(&mut m, &mut nested);
+                hoist_nested(&mut m, &crate::hasher::HashMap::default(), &mut nested);
                 for n in nested {
                     let nname = n.name.name.clone();
                     let (unit_s, prec_s) = eff_ts.get(&nname).copied().unwrap_or((tick_s, tick_s));

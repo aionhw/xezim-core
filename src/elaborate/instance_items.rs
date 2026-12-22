@@ -237,6 +237,27 @@ pub(super) fn inline_instantiation_items(
             };
             crate::param_override_lists::check_instance(elab, inst, sub_mod, source_def.name())?;
 
+            // §23.3.2 and §27.5: validate the actual connection on this
+            // elaborated instance. A discarded generate branch never reaches
+            // this path, even if it reuses an active branch's instance name.
+            for connection in inst.instances.iter().flat_map(|instance| &instance.connections) {
+                let Some(name) = connection.named_port() else { continue };
+                let declared = match sub_mod.ports() {
+                    PortList::Ansi(ports) => ports.iter().any(|port| port.name.name == name.name),
+                    PortList::NonAnsi(ports) => ports.iter().any(|port| port.name == name.name),
+                    PortList::Empty => true,
+                };
+                if !declared {
+                    let error = span_error(elab, name.span, &format!(
+                        "port '{}' is not a port of module '{}' (IEEE 1800-2023 §23.3.2)",
+                        name.name, sub_mod_name,
+                    ));
+                    if !cache.port_connection_errors.contains(&error) {
+                        cache.port_connection_errors.push(error);
+                    }
+                }
+            }
+
             for hi in &inst.instances {
                 let __th = iprof_now();
                 let inst_name = &hi.name.name;
@@ -740,7 +761,7 @@ pub(super) fn inline_instantiation_items(
                 // connection list) that declares a default value is driven by
                 // that default. Its sub-scope constant is substituted for the
                 // port name throughout the inlined body.
-                let mut port_defaults: Vec<(String, Expression, bool, Vec<UnpackedDimension>)> = Vec::new();
+                let mut port_defaults = Vec::new();
                 if let PortList::Ansi(ports) = sub_mod.ports() {
                     // §22.9: if this module was declared inside an active
                     // `unconnected_drive region, its unconnected INPUT ports
@@ -762,16 +783,7 @@ pub(super) fn inline_instantiation_items(
                         if let Some(def) = &port.default {
                             // Resolved below, once this instance's own
                             // parameters are known.
-                            let is_string = port
-                                .data_type
-                                .as_ref()
-                                .is_some_and(|dt| is_type_string_resolved(dt, &elab.typedef_types));
-                            port_defaults.push((
-                                name.clone(),
-                                def.as_ref().clone(),
-                                is_string,
-                                port.dimensions.clone(),
-                            ));
+                            port_defaults.push((port, def));
                         } else if let Some(pull1) = pulled {
                             let lit = Expression::new(
                                 ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized(if pull1 {
@@ -2767,32 +2779,48 @@ pub(super) fn inline_instantiation_items(
                 // parameter `F`, per instance). The port map holds PARENT-scope
                 // actuals, so a default that names anything is folded to its
                 // value here; a literal default is kept as written.
-                for (name, def, is_string, dims) in port_defaults {
-                    // §23.2.2.4, §10.9.1: an UNPACKED default (an assignment
-                    // pattern, or an unpacked-array parameter) is folded in
-                    // the child's scope to a pattern of literal elements.
-                    if let Some(pattern) =
-                        unpacked_port_default(&def, &dims, &sub_local_params, elab, &inst_prefix)
+                for (port, def) in port_defaults {
+                    let name = &port.name.name;
+                    let dims = match port.data_type.as_ref() {
+                        Some(DataType::TypeReference { name, .. }) if port.dimensions.is_empty() => {
+                            lookup_scoped_type(name, &elab.typedef_unpacked_dims)
+                                .map_or(&[][..], Vec::as_slice)
+                        }
+                        _ => port.dimensions.as_slice(),
+                    };
+                    // §23.2.2.4, §10.9.1: fold an unpacked port's default
+                    // with the declared element type as its assignment context.
+                    if !dims.is_empty()
+                        && let Some(pattern) = unpacked_port_default(
+                            def,
+                            dims,
+                            port.data_type.as_ref(),
+                            &sub_local_params,
+                            elab,
+                            &inst_prefix,
+                        )
                     {
-                        port_map.insert(name, pattern);
+                        port_map.insert(name.clone(), pattern);
                         continue;
                     }
-                    let child_const = is_const_expr(&def, &sub_local_params);
-                    if !child_const && !is_const_expr(&def, &elab.parameters) {
+                    let child_const = is_const_expr(def, &sub_local_params);
+                    if !child_const && !is_const_expr(def, &elab.parameters) {
                         return Err(format!(
                             "Value assigned to default of port '{}' of module '{}' must be a constant expression (§23.2.2.4)",
                             name, sub_mod_name
                         ));
                     }
                     let mut names = Vec::new();
-                    collect_ident_names(&def, &mut names);
+                    collect_ident_names(def, &mut names);
+                    let is_string = port.data_type.as_ref()
+                        .is_some_and(|dt| is_type_string_resolved(dt, &elab.typedef_types));
                     let actual = if names.is_empty() || is_string || !child_const {
-                        def
+                        def.as_ref().clone()
                     } else {
-                        let v = eval_const_expr_val(&def, &sub_local_params);
-                        const_value_literal(&v, def.span).unwrap_or(def)
+                        let v = eval_const_expr_val(def, &sub_local_params);
+                        const_value_literal(&v, def.span).unwrap_or_else(|| def.as_ref().clone())
                     };
-                    port_map.insert(name, actual);
+                    port_map.insert(name.clone(), actual);
                 }
 
                 let __tp = iprof_now();
@@ -3266,6 +3294,31 @@ pub(super) fn inline_instantiation_items(
                                 &sub_merged_params,
                                 &elab.typedef_types,
                             );
+                            // §23.3.3.1 and §7.6: a packed select cannot
+                            // implicitly unpack into an unpacked array port.
+                            // Likewise a whole fixed unpacked array cannot
+                            // implicitly pack into a packed vector or struct.
+                            if let Some(actual) = port_map.get(&port.name.name) {
+                                let bad_unpack = !effective_port_dims.is_empty()
+                                    && actual_is_risky_packed_select(actual, elab)
+                                    && actual_raw_packed_dims(actual, elab, local_params)
+                                        .is_some_and(|dims| !dims.is_empty());
+                                let bad_pack = effective_port_dims.is_empty()
+                                    && eff_port_dt.is_some_and(|dt| matches!(
+                                        resolve_typedef_chain(dt, &elab.typedef_types),
+                                        DataType::IntegerVector { .. }
+                                            | DataType::IntegerAtom { .. }
+                                    ) || matches!(resolve_typedef_chain(dt, &elab.typedef_types),
+                                        DataType::Struct(su) if su.packed))
+                                    && whole_net_ident_name(actual)
+                                        .is_some_and(|name| is_unpacked_array_name(elab, &name));
+                                if bad_unpack || bad_pack {
+                                    return Err(span_error(elab, actual.span, &format!(
+                                        "packed and unpacked array types are incompatible at port '{}' (§7.6, §23.3.3.1)",
+                                        port.name.name,
+                                    )));
+                                }
+                            }
                             let port_shape =
                                 fixed_unpacked_shape(&effective_port_dims, &sub_merged_params)
                                     .unwrap_or_default();
@@ -8657,6 +8710,7 @@ fn own_class_decl_type(
 fn unpacked_port_default(
     def: &Expression,
     dims: &[UnpackedDimension],
+    element_type: Option<&DataType>,
     params: &HashMap<String, Value>,
     elab: &ElaboratedModule,
     inst_prefix: &str,
@@ -8665,6 +8719,10 @@ fn unpacked_port_default(
     while let ExprKind::Paren(inner) = &d.kind {
         d = inner;
     }
+    let element = element_type.map(|dt| {
+        let width = resolve_type_width(dt, Some(params), Some(&elab.typedefs));
+        (dt, width.max(1))
+    });
     let fold = |e: &Expression| -> Option<Expression> {
         if matches!(e.kind, ExprKind::StringLiteral(_)) {
             return Some(e.clone());
@@ -8672,7 +8730,11 @@ fn unpacked_port_default(
         if !is_const_expr(e, params) {
             return None;
         }
-        const_value_literal(&eval_const_expr_val(e, params), e.span)
+        let value = match element {
+            Some((dt, width)) => eval_param_init(dt, e, params, &elab.typedef_types, width),
+            None => eval_const_expr_val_ctx(e, params, 1).resize_for_assign(1),
+        };
+        const_value_literal(&value, e.span)
     };
     match &d.kind {
         ExprKind::AssignmentPattern(items) => {
@@ -8705,7 +8767,8 @@ fn unpacked_port_default(
                     // one-dimensional port (§10.9.1).
                     AssignmentPatternItem::Default(e) if items.len() == 1 => {
                         let v = fold(e)?;
-                        let n = match dims {
+                        let dims = normalize_unpacked_dims(dims, params, &elab.typedef_types);
+                        let n = match dims.as_slice() {
                             [UnpackedDimension::Expression { expr, .. }] => {
                                 if !is_const_expr(expr, params) {
                                     return None;

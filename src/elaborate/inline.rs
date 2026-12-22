@@ -1180,7 +1180,7 @@ fn inline_instantiations_inner(
         ..InlineCache::default()
     };
     let bind_driver = if let Some(binds) = bind_driver.as_ref().and_then(|(unit_binds, _)| {
-        super::bind_inline::unit_module_binds(unit_binds, definitions, &elab.checker_decls)
+        super::bind_inline::unit_module_binds(&module_name, unit_binds, definitions, &elab.checker_decls)
     }) {
         crate::oom_trace::checkpoint(
             "bind.single_pass",
@@ -1321,6 +1321,9 @@ fn inline_instantiations_inner(
             return Ok(true);
         }
         drop(bs);
+    }
+    if !cache.port_connection_errors.is_empty() {
+        return Err(cache.port_connection_errors.join("\n"));
     }
     crate::oom_trace::model("inline.top.ready", elab, Some(cache.prepared.len()));
     // Release prepared module bodies (including top-level expanded generate

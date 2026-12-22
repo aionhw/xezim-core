@@ -2881,6 +2881,38 @@ fn charge_decay_stage(
     )
 }
 
+/// IEEE 1800 §28.8 and §28.14: apply Table 28-8 once per resistive
+/// switch between the driver and the terminal that will resolve it.
+fn attenuate_switch_driver(
+    value: &Expression,
+    hops: usize,
+    span: Span,
+    gate: impl FnOnce(Expression) -> Expression,
+) -> Expression {
+    let (inner, code) = match &value.kind {
+        ExprKind::SystemCall(sc)
+            if matches!(sc.name.as_str(), "$__supply" | "$__drive" | "$__pull" | "$__weak")
+                && sc.args.len() >= 2 =>
+        {
+            let code = const_eval_i64_with_params(&sc.args[1], None)
+                .map(|c| c as u8)
+                .unwrap_or(6 * 8 + 6);
+            (sc.args[0].clone(), code)
+        }
+        _ => (value.clone(), 6 * 8 + 6),
+    };
+    const REDUCED: [u8; 8] = [0, 1, 1, 2, 2, 3, 5, 5];
+    let reduce = |level: u8| (0..hops.min(5)).fold(level, |level, _| REDUCED[level as usize]);
+    let s0 = reduce((code / 8).min(7));
+    let s1 = reduce(code % 8);
+    let marker = if s0.max(s1) <= 3 { "$__weak" } else { "$__pull" };
+    make_syscall(
+        marker,
+        vec![gate(inner), strength_code_literal(s0 * 8 + s1, span)],
+        span,
+    )
+}
+
 pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
     let switches = std::mem::take(&mut elab.tran_switches);
     if switches.is_empty() {
@@ -2959,6 +2991,94 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         }
         true
     });
+
+    // §28.8: propagate original drivers through each static resistive
+    // network before resolving any terminal. For one driver, a longer path
+    // adds no strength that its least-resistive path did not already deliver.
+    if parsed.iter().any(|sw| sw.resistive && sw.ctl.is_none()) {
+        use std::collections::VecDeque;
+        let mut graph: HashMap<&str, Vec<(&str, usize)>> = HashMap::default();
+        let mut dynamic = HashSet::default();
+        for sw in &parsed {
+            if sw.ctl.is_some() {
+                dynamic.insert(sw.na.as_str());
+                dynamic.insert(sw.nb.as_str());
+            } else {
+                let cost = usize::from(sw.resistive);
+                graph.entry(&sw.na).or_default().push((&sw.nb, cost));
+                graph.entry(&sw.nb).or_default().push((&sw.na, cost));
+            }
+        }
+        let mut visited = HashSet::default();
+        let mut resolved = HashSet::default();
+        for switch in parsed.iter().filter(|sw| sw.resistive && sw.ctl.is_none()) {
+            let root = switch.na.as_str();
+            if !visited.insert(root) {
+                continue;
+            }
+            let mut members = vec![root];
+            let mut cursor = 0;
+            while let Some(&name) = members.get(cursor) {
+                cursor += 1;
+                for &(next, _) in &graph[name] {
+                    if visited.insert(next) {
+                        members.push(next);
+                    }
+                }
+            }
+            if members.iter().any(|name| dynamic.contains(name)) {
+                continue;
+            }
+            members.sort_unstable();
+            let originals: Vec<_> = members.iter()
+                .filter_map(|&name| drivers_by_lhs.remove(name).map(|ds| (name, ds)))
+                .collect();
+            for (origin, drivers) in originals {
+                let mut distance = HashMap::default();
+                let mut work = VecDeque::from([(origin, 0)]);
+                distance.insert(origin, 0);
+                while let Some((node, hops)) = work.pop_front() {
+                    if distance[node] != hops {
+                        continue;
+                    }
+                    for &(next, cost) in &graph[node] {
+                        let candidate = hops + cost;
+                        if distance.get(next).is_some_and(|&best| candidate >= best) {
+                            continue;
+                        }
+                        distance.insert(next, candidate);
+                        if cost == 0 {
+                            work.push_front((next, candidate));
+                        } else {
+                            work.push_back((next, candidate));
+                        }
+                    }
+                }
+                for &terminal in &members {
+                    let hops = distance[terminal];
+                    let slot = drivers_by_lhs.entry(terminal.to_owned()).or_default();
+                    if hops == 0 {
+                        slot.extend(drivers.iter().cloned());
+                    } else {
+                        slot.extend(drivers.iter().map(|driver| {
+                            attenuate_switch_driver(driver, hops, switch.span, |value| value)
+                        }));
+                    }
+                }
+            }
+            for name in members {
+                resolved.insert(name.to_owned());
+                if let Some(drivers) = drivers_by_lhs.remove(name) {
+                    for driver in drivers {
+                        elab.continuous_assigns.push(ContinuousAssignment::plain_scoped(
+                            make_ident_expr(name), driver, true,
+                        ));
+                    }
+                }
+            }
+        }
+        parsed.retain(|sw| !resolved.contains(&sw.na));
+    }
 
     // Build Union-Find over unconditional (`tran`/`rtran`) switches so pure
     // unconditional switch networks collapse to O(N) connected-component nets
@@ -3129,40 +3249,7 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
                     make_tristate(cond, v, span)
                 }
             };
-            let reduce_level = |lvl: u8| -> u8 {
-                match lvl {
-                    7 | 6 => 5, // supply/strong -> pull
-                    5 => 3,     // pull -> weak
-                    4 | 3 => 2, // large/weak -> medium
-                    2 | 1 => 1, // medium/small -> small
-                    _ => 0,     // highz -> highz
-                }
-            };
-            let passed = |v: &Expression| {
-                let (inner, code) = match &v.kind {
-                    ExprKind::SystemCall(sc)
-                        if matches!(
-                            sc.name.as_str(),
-                            "$__supply" | "$__drive" | "$__pull" | "$__weak"
-                        ) && sc.args.len() >= 2 =>
-                    {
-                        let raw_code = const_eval_i64_with_params(&sc.args[1], None)
-                            .map(|c| c as u8)
-                            .unwrap_or(6 * 8 + 6);
-                        (sc.args[0].clone(), raw_code)
-                    }
-                    _ => (v.clone(), 6 * 8 + 6),
-                };
-                let s0 = reduce_level(code / 8);
-                let s1 = reduce_level(code % 8);
-                let new_code = s0 * 8 + s1;
-                let marker = if s0.max(s1) <= 3 { "$__weak" } else { "$__pull" };
-                make_syscall(
-                    marker,
-                    vec![gated(inner), strength_code_literal(new_code, span)],
-                    span,
-                )
-            };
+            let passed = |driver: &Expression| attenuate_switch_driver(driver, 1, span, gated);
             for (me, own_me, other) in [(&sw.na, &raw_a, &raw_b), (&sw.nb, &raw_b, &raw_a)] {
                 if emitted_seen.insert(me.clone()) {
                     emitted_order.push(me.clone());

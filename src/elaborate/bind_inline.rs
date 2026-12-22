@@ -226,6 +226,7 @@ pub(super) fn single_pass_blockers(
 /// names can take precedence, local binds or defparams exist, or a cycle must
 /// be diagnosed.
 pub(super) fn unit_module_binds(
+    top: &str,
     unit_binds: &[BindDirective],
     definitions: &HashMap<String, Definition>,
     checker_decls: &HashMap<String, crate::ast::decl::CheckerDeclaration>,
@@ -264,37 +265,52 @@ pub(super) fn unit_module_binds(
     // The old resolver also recognizes a top-level instance with the same
     // name as a target. Avoid that ambiguity, plus local bind sites whose
     // activation and declaration context the regular resolver tracks.
-    fn unambiguous(items: &[ModuleItem], binds: &HashMap<String, Vec<BindDirective>>) -> bool {
+    fn unambiguous<'a>(
+        items: &'a [ModuleItem],
+        binds: &HashMap<String, Vec<BindDirective>>,
+        pending: &mut Vec<&'a str>,
+    ) -> bool {
         items.iter().all(|item| match item {
             ModuleItem::Bind(_) | ModuleItem::Defparam(_) | ModuleItem::NestedModule(_) => false,
-            ModuleItem::ModuleInstantiation(inst) => inst
-                .instances
-                .iter()
-                .all(|i| !binds.contains_key(&i.name.name)),
-            ModuleItem::GenerateRegion(region) => unambiguous(&region.items, binds),
-            ModuleItem::GenerateFor(loop_) => unambiguous(&loop_.items, binds),
+            ModuleItem::ModuleInstantiation(inst) => {
+                pending.push(inst.module_name.name.as_str());
+                inst.instances.iter().all(|i| !binds.contains_key(&i.name.name))
+            }
+            ModuleItem::GenerateRegion(region) => unambiguous(&region.items, binds, pending),
+            ModuleItem::GenerateFor(loop_) => unambiguous(&loop_.items, binds, pending),
             ModuleItem::GenerateIf(cond) => cond
                 .branches
                 .iter()
-                .all(|(_, branch)| unambiguous(branch, binds)),
+                .all(|(_, branch)| unambiguous(branch, binds, pending)),
             ModuleItem::GenerateCase(case) => case
                 .arms
                 .iter()
-                .all(|arm| unambiguous(&arm.items, binds)),
+                .all(|arm| unambiguous(&arm.items, binds, pending)),
             _ => true,
         })
     }
-    if !definitions
-        .values()
-        .all(|def| unambiguous(def.items(), &binds))
-        || unit_binds.iter().any(|b| {
-            b.instantiation
-                .instances
-                .iter()
-                .any(|i| binds.contains_key(&i.name.name))
-        })
-    {
+    if unit_binds.iter().any(|b| {
+        b.instantiation
+            .instances
+            .iter()
+            .any(|i| binds.contains_key(&i.name.name))
+    }) {
         return None;
+    }
+    // §23.10.1, §23.11: a definition outside the selected design cannot
+    // contribute a local bind, defparam, or competing instance. Include
+    // bound bodies and every possible generate branch in the closure.
+    let mut pending = vec![top];
+    pending.extend(unit_binds.iter().map(|b| b.instantiation.module_name.name.as_str()));
+    let mut visited = HashSet::default();
+    while let Some(name) = pending.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        let def = definitions.get(name)?;
+        if !unambiguous(def.items(), &binds, &mut pending) {
+            return None;
+        }
     }
     // Verify the combined instantiation + bind dependency graph over bound
     // modules is acyclic so cyclic binds stay on the fixed-point diagnostic path.

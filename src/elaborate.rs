@@ -4660,6 +4660,8 @@ struct PreparedModuleItems {
 /// instance.
 #[derive(Default)]
 struct InlineCache {
+    /// Named-port diagnostics found in selected instance declarations.
+    port_connection_errors: Vec<String>,
     /// IEEE 1801 §6.41: the UPF isolation boundary must retain distinct
     /// storage on either side of the port connection.
     isolated_ports: HashSet<String>,
