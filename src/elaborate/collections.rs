@@ -329,11 +329,12 @@ pub(super) fn register_assoc_element_key_type(
     elab.associative_arrays.insert(name, string_key);
 }
 
-/// [`resolve_typedef_chain`] for a type parameter's actual: a packed
-/// dimension a link of the chain adds (`typedef word_t [1:0] acc_t;`) stays
-/// in front of the vector the chain ends at (§7.4.1, §6.18), where the plain
-/// chain dropped it and `acc_t` was one `word_t` wide. A chain that ends at
-/// something other than a bit vector keeps the plain resolution.
+/// [`resolve_typedef_chain`] for a type parameter's actual or default: a
+/// packed dimension a link of the chain adds (`typedef word_t [1:0] acc_t;`,
+/// `localparam type rt_t = id_t [D-1:0]`) stays in front of the vector,
+/// packed struct or enum the chain ends at (§7.4.1, §6.18, §6.20.3), where
+/// the plain chain dropped it and `acc_t` was one `word_t` wide. A chain that
+/// ends at any other type keeps the plain resolution.
 pub(super) fn resolve_typedef_chain_packed(
     dt: &DataType,
     typedef_types: &HashMap<String, DataType>,
@@ -377,6 +378,18 @@ pub(super) fn resolve_typedef_chain_packed(
             dimensions: outer.into_iter().chain(dimensions.iter().cloned()).collect(),
             span: *span,
         },
+        DataType::Struct(su) if su.packed => {
+            let mut su = su.clone();
+            outer.append(&mut su.dimensions);
+            su.dimensions = outer;
+            DataType::Struct(su)
+        }
+        DataType::Enum(e) => {
+            let mut e = e.clone();
+            outer.append(&mut e.dimensions);
+            e.dimensions = outer;
+            DataType::Enum(e)
+        }
         _ => resolve_typedef_chain(dt, typedef_types).clone(),
     }
 }
