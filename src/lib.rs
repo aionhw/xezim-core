@@ -79,6 +79,7 @@ pub mod packed_value;
 pub mod bits2;
 pub mod decl_types;
 pub mod elaborate;
+mod body_const_params;
 mod body_type_params;
 mod duplicate_definitions;
 mod param_override_lists;
@@ -2446,6 +2447,7 @@ fn parse_and_elaborate(
     // flat per-design type tables by it (#300).
     oom_trace::checkpoint("prepare.body_types.begin", &[]);
     body_type_params::normalize(&mut all_descriptions);
+    body_const_params::inline(&mut all_descriptions);
     oom_trace::checkpoint("prepare.body_types.ready", &[]);
     pkg_scope::qualify_colliding_package_types(&mut all_descriptions)?;
     oom_trace::checkpoint("prepare.package_types.ready", &[]);

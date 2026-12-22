@@ -1824,6 +1824,10 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
             let p = params?;
             eval_const_expr_val_inner(expr, p, &mut const_context::Types::default()).to_i64()
         }
+        // The same of a body parameter's value (`body_const_params`).
+        ExprKind::RangeSelect { .. } if selects_constant(expr, params) => {
+            constant_value(expr, params).to_i64()
+        }
         // §11.4.12: a constant concatenation or replication, such as the
         // `{Width{1'b1}}` bound of a covergroup bin range.
         ExprKind::Concatenation(_) => {
@@ -1864,6 +1868,34 @@ pub fn const_eval_i64_with_params(
     params: Option<&HashMap<String, Value>>,
 ) -> Option<i64> {
     const_eval_i64_with_params_env(expr, params)
+}
+
+/// Is `e` a select of a parenthesized constant (`body_const_params` writes
+/// `(5)[1:0]` for `N[1:0]`)?
+fn selects_constant<P: ParamLookup>(e: &Expression, params: Option<&P>) -> bool {
+    let mut root = match &e.kind {
+        ExprKind::Index { expr, .. } => expr,
+        ExprKind::RangeSelect(sel) => &sel.expr,
+        _ => return false,
+    };
+    while let ExprKind::Index { expr, .. } = &root.kind {
+        root = expr;
+    }
+    matches!(root.kind, ExprKind::Paren(_)) && !expr_has_unbound_ident(e, params)
+}
+
+/// Is `e` a cast of a constant to a size or to a type that is written out?
+fn is_constant_cast<P: ParamLookup>(e: &Expression, params: Option<&P>) -> bool {
+    matches!(&e.kind, ExprKind::SystemCall(call)
+        if matches!(call.name.as_str(), "$__xz_size_cast" | "$__xz_type_cast")
+            && !call.args.iter().any(|a| expr_has_unbound_ident(a, params)))
+}
+
+fn constant_value<P: ParamLookup>(e: &Expression, params: Option<&P>) -> Value {
+    match params {
+        Some(p) => eval_const_expr_val_inner(e, p, &mut const_context::Types::default()),
+        None => eval_const_expr_val(e, &HashMap::default()),
+    }
 }
 
 /// Value and width of a constant concatenation operand (§11.4.12), when
@@ -1916,6 +1948,10 @@ fn const_concat_bits<P: ParamLookup>(
                 }
             }
             (v, w)
+        }
+        _ if is_constant_cast(e, params) || selects_constant(e, params) => {
+            let v = constant_value(e, params);
+            (v.to_u64().filter(|_| !v.has_xz() && !v.is_real)?, v.width)
         }
         _ => return None,
     };
