@@ -42,7 +42,7 @@ pub(super) fn stmt_contains_nonblocking(s: &Statement) -> bool {
     }
 }
 
-/// §26.3: names declared in packages this module does NOT import.
+/// §26.3: local names that coincide with members this module has not imported.
 ///
 /// A package's contents — enum members especially — are registered design-wide
 /// under their BARE name, so they are visible to every module whether or not it
@@ -59,14 +59,20 @@ pub(super) fn compute_foreign_package_names(
     items: &[ModuleItem],
     defs: &HashMap<String, Definition>,
 ) -> HashSet<String> {
-    // Any mention of a package in an import — wildcard or explicit — makes its
-    // names legitimately visible here, and a collision with one of those is a
-    // real conflict (or, for a wildcard, a legal shadow handled separately).
-    let mut imported: std::collections::HashSet<&str> = std::collections::HashSet::default();
+    // An explicit import binds only the named member. The rest of its
+    // package must keep its own storage (for example, a helper variable
+    // used by an imported function).
+    let mut wildcard = HashSet::default();
+    let mut explicit = HashMap::<&str, HashSet<&str>>::default();
     for item in items {
         if let ModuleItem::ImportDeclaration(imp) = item {
             for ii in &imp.items {
-                imported.insert(ii.package.name.as_str());
+                let package = ii.package.name.as_str();
+                if let Some(member) = &ii.item {
+                    explicit.entry(package).or_default().insert(member.name.as_str());
+                } else {
+                    wildcard.insert(package);
+                }
             }
         }
     }
@@ -82,20 +88,22 @@ pub(super) fn compute_foreign_package_names(
     // No unimported package can collide with a local declaration. Avoid
     // copying the whole module's names for an empty intersection (§26.3).
     if !defs.iter().any(|(name, def)| {
-        matches!(def, Definition::Package(_)) && !imported.contains(name.as_str())
+        matches!(def, Definition::Package(_)) && !wildcard.contains(name.as_str())
     }) {
         return HashSet::default();
     }
     let local = collect_local_scope_names(items);
     let mut out = HashSet::default();
     for (pkg_name, def) in defs {
-        if imported.contains(pkg_name.as_str()) {
+        if wildcard.contains(pkg_name.as_str()) {
             continue;
         }
         if let Definition::Package(pkg) = def {
             for pi in &pkg.items {
                 for n in package_item_names(pi) {
-                    if local.contains(&n) {
+                    if local.contains(&n)
+                        && !explicit.get(pkg_name.as_str()).is_some_and(|m| m.contains(n.as_str()))
+                    {
                         out.insert(n);
                     }
                 }
