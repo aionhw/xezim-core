@@ -1901,7 +1901,6 @@ impl<'a> Binder<'a> {
 
     fn stmt(&mut self, stmt: &mut Statement) {
         let mark = self.hidden.len();
-        let is_param = matches!(stmt.kind, StatementKind::ParamDecl { .. });
         match &mut stmt.kind {
             StatementKind::Null
             | StatementKind::ScopePop
