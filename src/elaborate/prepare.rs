@@ -429,10 +429,9 @@ pub(super) fn ai_scope_shapes(
             };
             // §7.4: a typedef-based packed shape only resolves through the
             // typedef chain (`input slab_t p;`).
-            if let Some(dims) = ai_packed_full_dims(dt, local_params, &types) {
-                let width = resolve_type_width(dt, Some(local_params), Some(typedef_widths)).max(1);
-                packed.insert(port.name.name.clone(), (dims, width));
-            }
+            let dims = ai_packed_full_dims(dt, local_params, &types).unwrap_or_default();
+            let width = resolve_type_width(dt, Some(local_params), Some(typedef_widths)).max(1);
+            packed.insert(port.name.name.clone(), (dims, width));
         }
     }
     (widths, unpacked_shapes, packed)

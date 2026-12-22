@@ -1111,7 +1111,12 @@ pub(super) fn ai_packed_full_dims(
     types: &HashMap<String, DataType>,
 ) -> Option<Vec<(i64, i64)>> {
     packed_full_dims_of(dt, params)
-        .or_else(|| packed_full_dims_chained(dt, params, types))
+        // Unlike `packed_full_dims_chained`, with a lone dimension that is not
+        // `[N:0]`: `typedef logic [0:3] row_t;` counts its bits from the left.
+        .or_else(|| {
+            decl_shapes::packed_vector_dims_chained(dt, params, types)
+                .filter(|dims| !port_elision::normalized_packed_shape(Some(dims)).is_empty())
+        })
         .or_else(|| packed_struct_array_info(dt, params, types).map(|(dims, _)| dims))
 }
 
@@ -1307,8 +1312,8 @@ pub(super) fn ai_scan_signal_widths(
 }
 
 /// §7.4: the packed dimensions (outermost first) and packed width of each
-/// signal and port `items` declare whose type spells its packed dimensions;
-/// for an unpacked array, those of its element.
+/// signal and port `items` declare; for an unpacked array, those of its
+/// element. The dimensions are empty for a plain `[N:0]` vector.
 pub(super) fn ai_scan_packed_shapes(
     items: &[ModuleItem],
     params: &HashMap<String, Value>,
@@ -1319,9 +1324,7 @@ pub(super) fn ai_scan_packed_shapes(
     let mut note = |dt: &DataType, names: &mut dyn Iterator<Item = &Identifier>| {
         // §7.4: a typedef-based packed shape (`slab_t s;`,
         // `goop_t [0:3][0:3] a;`) only resolves through the typedef chain.
-        let Some(dims) = ai_packed_full_dims(dt, params, &types) else {
-            return;
-        };
+        let dims = ai_packed_full_dims(dt, params, &types).unwrap_or_default();
         let width = resolve_type_width(dt, Some(params), Some(typedefs)).max(1);
         for name in names {
             shapes.insert(name.name.clone(), (dims.clone(), width));
