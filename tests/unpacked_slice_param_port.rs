@@ -117,3 +117,72 @@ endmodule
         }
     }
 }
+
+#[test]
+fn body_unpacked_array_localparam_bounds_connect_element_by_element() {
+    let m = elaborate(
+        r#"
+module leaf(
+  input  wire d_i [0:0],
+  output wire q_o [0:0]
+);
+  assign q_o[0] = d_i[0];
+endmodule
+
+module mid #(
+  parameter int N = 2
+) (
+  input  wire [N-1:0] in_v,
+  output wire [N-1:0] out_v
+);
+  typedef int idx_t [N-1:0];
+  function automatic idx_t f_idx();
+    for (int i = 0; i < N; i++) f_idx[i] = i;
+  endfunction
+  localparam idx_t START = f_idx();
+  localparam idx_t LEN   = '{default: 1};
+
+  wire a [N:0];
+  wire b [N:0];
+  for (genvar i = 0; i < N; i++) begin : g_in
+    assign a[START[i]] = in_v[i];
+    assign out_v[i]    = b[START[i]];
+  end
+
+  for (genvar s = 0; s < N; s++) begin : g_slv
+    leaf u_leaf(
+      .d_i (a[(START[s] + LEN[s]) - 1 : START[s]]),
+      .q_o (b[(START[s] + LEN[s]) - 1 : START[s]])
+    );
+  end
+endmodule
+
+module t;
+  logic [2:0] in_v  = 3'b101;
+  wire  [2:0] out_v;
+  mid #(.N(3)) u_mid(.in_v(in_v), .out_v(out_v));
+endmodule
+"#,
+    );
+    let pairs: Vec<(String, String)> = m
+        .continuous_assigns
+        .iter()
+        .map(|ca| (text(&ca.lhs_expr()), text(&ca.rhs_expr())))
+        .collect();
+    for s in 0..3 {
+        assert!(
+            pairs.contains(&(
+                format!("u_mid.g_slv[{s}].u_leaf.d_i[0]"),
+                format!("u_mid.a[{s}]"),
+            )),
+            "missing d_i[{s}] in {pairs:?}"
+        );
+        assert!(
+            pairs.contains(&(
+                format!("u_mid.b[{s}]"),
+                format!("u_mid.g_slv[{s}].u_leaf.q_o[0]"),
+            )),
+            "missing b[{s}] in {pairs:?}"
+        );
+    }
+}

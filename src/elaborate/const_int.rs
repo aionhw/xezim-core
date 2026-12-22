@@ -697,6 +697,9 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 }
             }
             let p = params?;
+            if !is_const_expr(expr, p) {
+                return None;
+            }
             eval_const_expr_val_inner(expr, p, &mut const_context::Types::default()).to_i64()
         }
         ExprKind::Number(bx_number1)

@@ -2829,6 +2829,7 @@ pub(super) fn inline_instantiation_items(
                 // fold stays in sub_local_params for the child's own
                 // const-eval. Runs for the top module too (prefix ""), where
                 // it re-registers what the module-body pass already recorded.
+                let mut installed_const_fn_context = false;
                 for it in sub_mod.items() {
                     let (ModuleItem::ParameterDeclaration(pd)
                     | ModuleItem::LocalparamDeclaration(pd)) = it
@@ -2880,6 +2881,22 @@ pub(super) fn inline_instantiation_items(
                         // §6.20.2: with this body's own types inlined, as
                         // the constant fold above evaluated the elements.
                         let inlined = inline_instance_typedefs(data_type);
+                        if !installed_const_fn_context {
+                            let mut fn_types = local_types.clone();
+                            fn_types.extend(type_overrides.iter().cloned());
+                            let mut fn_dims: HashMap<String, Vec<crate::ast::types::UnpackedDimension>> =
+                                HashMap::default();
+                            for sub_it in prepared_sub.effective_items.iter() {
+                                if let ModuleItem::TypedefDeclaration(td) = sub_it
+                                    && !td.dimensions.is_empty()
+                                {
+                                    fn_dims.insert(td.name.name.clone(), td.dimensions.clone());
+                                }
+                            }
+                            CONST_FN_LOCAL_TYPES.with(|c| *c.borrow_mut() = Some(fn_types));
+                            CONST_FN_LOCAL_DIMS.with(|c| *c.borrow_mut() = Some(fn_dims));
+                            installed_const_fn_context = true;
+                        }
                         if array_params::register(
                             elab,
                             &inst_prefix,
