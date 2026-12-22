@@ -847,7 +847,12 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 // expression through the full value evaluator; an x/z or real result
                 // is not a static bound.
                 BinaryOp::WildcardEq | BinaryOp::WildcardNeq => {
-                    let v = fold_value(expr, params);
+                    let p = params?;
+                    let v = eval_const_expr_val_inner(
+                        expr,
+                        p,
+                        &mut const_context::Types::default(),
+                    );
                     if v.is_real || v.has_xz() {
                         None
                     } else {

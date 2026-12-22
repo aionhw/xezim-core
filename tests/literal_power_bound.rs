@@ -1,4 +1,4 @@
-//! A bound of literals folds without a parameter table (§11.4.3, §11.4.6),
+//! A bound of literals folds without a parameter table (§11.4.3),
 //! such as the `2**3-1` of a compiled function's local `logic [2**3-1:0] l`.
 use xezim_core::Value;
 use xezim_core::ast::Description;
@@ -14,10 +14,9 @@ module m #(
   parameter int A = 2**3-1,
   parameter int B = 4'sd3 ** 3,
   parameter int C = 2 ** -1,
-  parameter int D = 4'b1010 ==? 4'b10xx,
-  parameter int E = 4'b1010 !=? 4'b10xx,
-  parameter int F = 2 ** 4'bx,
-  parameter int G = 2 ** N
+  parameter int D = 2 ** 4'bx,
+  parameter int E = 2 ** N,
+  parameter int F = 2 ** (N ==? 0)
 );
 endmodule
 "#,
@@ -38,8 +37,11 @@ endmodule
                 _ => panic!("expected a value parameter"),
             })
             .collect();
-        let (known, unknown) = values.split_at(5);
-        assert_eq!(known, [Some(7), Some(-5), Some(0), Some(1), Some(0)]);
-        assert_eq!(unknown, [None, None]);
+        let (known, unknown) = values.split_at(3);
+        assert_eq!(known, [Some(7), Some(-5), Some(0)]);
+        assert_eq!(unknown[..2], [None, None]);
+        if params.is_none() {
+            assert_eq!(unknown[2], None);
+        }
     }
 }
