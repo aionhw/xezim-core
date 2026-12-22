@@ -1860,40 +1860,42 @@ pub(super) fn inline_instantiation_items(
                             // the FIRST instance's value in. Recomputed each
                             // round like the localparams above, so a member
                             // depending on a later-resolved name converges.
-                            for item in effective_items.iter().map(|c| &**c) {
-                                if let ModuleItem::TypedefDeclaration(td) = item {
-                                    if let DataType::Enum(et) = &td.data_type {
-                                        let bw = et
-                                            .base_type
-                                            .as_ref()
-                                            .map(|bt| {
-                                                resolve_type_width(
-                                                    bt,
-                                                    Some(local_map),
-                                                    Some(&elab_ro.typedefs),
-                                                )
-                                            })
-                                            .unwrap_or(32);
-                                        let mut next_val: u64 = 0;
-                                        for member in &et.members {
-                                            let val = if let Some(init) = &member.init {
-                                                eval_const_expr(init, local_map)
-                                            } else {
-                                                next_val
-                                            };
-                                            next_val = val.wrapping_add(1);
-                                            if frozen.contains(&member.name.name) {
-                                                continue;
-                                            }
-                                            let v = Value::from_u64(val, bw);
-                                            let stale = local_map
-                                                .get(&member.name.name)
-                                                .is_none_or(|p| p.to_u64() != Some(val));
-                                            if stale {
-                                                local_map.insert(member.name.name.clone(), v);
-                                                changed = true;
-                                            }
-                                        }
+                            // The anonymous enums of the module's scope
+                            // declare their members here as well.
+                            let mut enum_types = enums::module_scope_anonymous_enums(items);
+                            for item in effective_items.iter() {
+                                if let ModuleItem::TypedefDeclaration(td) = &**item {
+                                    enums::enums_of_type(&td.data_type, &mut enum_types);
+                                }
+                            }
+                            for dt in enum_types {
+                                let DataType::Enum(et) = dt else {
+                                    continue;
+                                };
+                                let bw = et
+                                    .base_type
+                                    .as_ref()
+                                    .map(|bt| {
+                                        resolve_type_width(
+                                            bt,
+                                            Some(local_map),
+                                            Some(&elab_ro.typedefs),
+                                        )
+                                    })
+                                    .unwrap_or(32);
+                                let signed = is_type_signed_resolved(dt, &elab_ro.typedef_types);
+                                let members =
+                                    enums::enum_members_values(et, bw, signed, local_map);
+                                for (name, _, v) in members {
+                                    if frozen.contains(&name) {
+                                        continue;
+                                    }
+                                    // The map can hold a package's member of
+                                    // the same name and value but of another
+                                    // width; `Value` equality covers both.
+                                    if local_map.get(&name) != Some(&v) {
+                                        local_map.insert(name, v);
+                                        changed = true;
                                     }
                                 }
                             }
@@ -2593,12 +2595,14 @@ pub(super) fn inline_instantiation_items(
                     });
                 }
                 // The fixpoint only reads body parameter, localparam and
-                // typedef declarations. A body with none (at any generate
-                // depth) leaves `sub_local_params` as it is after one round,
-                // so skip expanding its generate constructs, twice per
-                // instance, just to find that out; the round's typedef-width
-                // scope is still installed below.
-                let body_declares = items_declare_params_or_typedefs(sub_mod.items());
+                // typedef declarations, and the anonymous enums of the body's
+                // scope. A body with none (at any generate depth) leaves
+                // `sub_local_params` as it is after one round, so skip
+                // expanding its generate constructs, twice per instance, just
+                // to find that out; the round's typedef-width scope is still
+                // installed below.
+                let body_declares = items_declare_params_or_typedefs(sub_mod.items())
+                    || !enums::module_scope_anonymous_enums(sub_mod.items()).is_empty();
                 // §6.20.2: the instance's LOCAL types — type-parameter
                 // defaults and body typedefs — so a body localparam declared
                 // with one (`typedef logic signed [1:0] T; localparam T C = …`)
@@ -2806,7 +2810,24 @@ pub(super) fn inline_instantiation_items(
                     let mut declared = HashSet::default();
                     for pd in item_param_decls(&prepared_sub.effective_items) {
                         if let ParameterKind::Data { assignments, .. } = &pd.kind {
-                            declared.extend(assignments.iter().map(|a| a.name.name.as_str()));
+                            declared.extend(assignments.iter().map(|a| a.name.name.clone()));
+                        }
+                    }
+                    // §6.19, §26.3: the child's own enum members are its
+                    // constants too and hide a package's of the same name.
+                    // Dropped here, a child's parameter override or packed
+                    // range read the package's member, imported or not.
+                    let mut own_enums = enums::module_scope_anonymous_enums(sub_mod.items());
+                    for item in prepared_sub.effective_items.iter() {
+                        if let ModuleItem::TypedefDeclaration(td) = item {
+                            enums::enums_of_type(&td.data_type, &mut own_enums);
+                        }
+                    }
+                    for data_type in own_enums {
+                        if let Some(members) =
+                            anon_enum_members_ordered(data_type, &sub_local_params)
+                        {
+                            declared.extend(members.into_iter().map(|(name, _)| name));
                         }
                     }
                     for name in inherited_constants {

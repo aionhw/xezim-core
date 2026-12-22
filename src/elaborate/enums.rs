@@ -129,6 +129,40 @@ pub fn wide_enum_value_map(
     map
 }
 
+/// The enums `dt` declares in the scope around it: `dt` itself, or those of a
+/// struct's or union's members (§6.19).
+pub(super) fn enums_of_type<'a>(dt: &'a DataType, out: &mut Vec<&'a DataType>) {
+    match dt {
+        DataType::Enum(_) => out.push(dt),
+        DataType::Struct(su) => {
+            for m in &su.members {
+                enums_of_type(&m.data_type, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The anonymous enums that the ports, nets and variables of `items` declare
+/// in the module's own scope. A generate region adds no scope (§27.3); a
+/// generate block's enums belong to the block.
+pub(super) fn module_scope_anonymous_enums(items: &[ModuleItem]) -> Vec<&DataType> {
+    fn walk<'a>(items: &'a [ModuleItem], out: &mut Vec<&'a DataType>) {
+        for item in items {
+            match item {
+                ModuleItem::DataDeclaration(d) => enums_of_type(&d.data_type, out),
+                ModuleItem::NetDeclaration(d) => enums_of_type(&d.data_type, out),
+                ModuleItem::PortDeclaration(d) => enums_of_type(&d.data_type, out),
+                ModuleItem::GenerateRegion(g) => walk(&g.items, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(items, &mut out);
+    out
+}
+
 /// Compute an anonymous enum's members in declaration order (which is the LRM
 /// §6.19.6 iteration order for first/last/next/prev/num). Mirrors the value
 /// expansion in `register_anonymous_enum_members`.
