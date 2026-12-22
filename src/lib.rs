@@ -4795,6 +4795,10 @@ fn parse_and_elaborate(
     elab_phase("class/typedef re-registration", &mut phase_t);
     elaborate::expand_whole_struct_continuous_assigns(&mut elab);
     elab_phase("whole-struct assign expansion", &mut phase_t);
+    // §11.4.11: before any pass that counts or resolves the drivers of an
+    // array element.
+    elaborate::lower_array_conditionals(&mut elab);
+    elab_phase("array conditionals", &mut phase_t);
     // §25.7.4: every connected module's task definitions are in hand.
     elaborate::resolve_exported_tasks(&mut elab)?;
     // §28.8: bidirectional switches need every terminal's drivers in hand.

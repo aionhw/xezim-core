@@ -360,11 +360,12 @@ fn concat_pattern_element_type(
     {
         return base.clone();
     }
-    let kind = if is_type_two_state_resolved(ty, tables.typedef_types) {
-        IntegerVectorType::Bit
-    } else {
-        IntegerVectorType::Logic
-    };
+    vector_type(width, signed, is_type_two_state_resolved(ty, tables.typedef_types))
+}
+
+/// `logic [width-1:0]`, or its signed or 2-state form.
+pub(super) fn vector_type(width: u32, signed: bool, two_state: bool) -> DataType {
+    let kind = if two_state { IntegerVectorType::Bit } else { IntegerVectorType::Logic };
     let span = Span::dummy();
     DataType::IntegerVector {
         kind,
@@ -1362,6 +1363,25 @@ fn fixed_slice_assign_parts(
     {
         return None;
     }
+    // Keep the existing 1-D bulk-copy lowering and its dynamic RHS handling.
+    let one_dimensional = |e| {
+        fixed_slice_layout(elab, e)
+            .is_some_and(|(_, prefix, dims)| prefix.is_empty() && dims.len() == 1)
+    };
+    if one_dimensional(lhs) && one_dimensional(rhs) {
+        return None;
+    }
+    fixed_array_assign_parts(elab, lhs, rhs, delay)
+}
+
+/// One driver per element of a fixed array, row or slice whose source is
+/// another of the same shape, or an assignment pattern (§7.6, §10.9.1).
+pub(super) fn fixed_array_assign_parts(
+    elab: &ElaboratedModule,
+    lhs: &Expression,
+    rhs: &Expression,
+    delay: u64,
+) -> Option<Vec<ContinuousAssignment>> {
     let (name, prefix, dims) = fixed_slice_layout(elab, lhs)?;
     let shape = |dims: &[(i64, i64)]| -> Option<Vec<u64>> {
         let lengths: Vec<_> = dims.iter().map(|&(l, r)| l.abs_diff(r).checked_add(1)).collect::<Option<_>>()?;
@@ -1380,11 +1400,7 @@ fn fixed_slice_assign_parts(
             ContinuousAssignment::with_delay(make_multi_index_expr(&name, &indices), rhs, delay)
         }).collect());
     }
-    // Keep the existing 1-D bulk-copy lowering and its dynamic RHS handling.
     let (src, src_prefix, src_dims) = fixed_slice_layout(elab, rhs)?;
-    if prefix.is_empty() && src_prefix.is_empty() && dims.len() == 1 && src_dims.len() == 1 {
-        return None;
-    }
     if dst_shape != shape(&src_dims)? {
         return None;
     }
