@@ -2297,8 +2297,9 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
 /// net's driver side `<net>$netdrv` or per-bit stage `<net>$netbit<i>`
 /// (`apply_net_delays`), a delayed driver's own net `<net>$drv<k>`
 /// (`resolve_multi_driver_nets`), a decaying trireg's `<net>$chargedrv` and
-/// `<net>$decay<i>`. Not a design object: dumps and scope
-/// listings leave it out.
+/// `<net>$decay<i>` — or a predicate of a conditional of arrays, to read it
+/// once (`<array>$arraysel<i>`, `lower_array_conditionals`). Not a design
+/// object: dumps and scope listings leave it out.
 pub fn is_delay_stage_net(name: &str) -> bool {
     let leaf = name.rsplit('.').next().unwrap_or(name);
     let Some(at) = leaf.rfind('$') else {
@@ -2315,6 +2316,7 @@ pub fn is_delay_stage_net(name: &str) -> bool {
         || numbered("netbit")
         || numbered("drv")
         || numbered("vpidrv")
+        || numbered("arraysel")
         || numbered("structdelay")
 }
 

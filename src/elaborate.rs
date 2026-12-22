@@ -49,6 +49,7 @@ pub(crate) mod relaxed_static;
 
 mod aggregates;
 mod array_assigns;
+mod array_conditionals;
 mod bind_inline;
 mod body_checks;
 mod class_checks;
@@ -118,6 +119,7 @@ mod walkers;
 
 pub use aggregates::*;
 pub use array_assigns::*;
+pub use array_conditionals::lower_array_conditionals;
 use bind_inline::*;
 use body_checks::*;
 use class_checks::*;

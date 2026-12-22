@@ -552,7 +552,7 @@ pub fn struct_pattern_has_array_member(
 /// (only its leaves are), and the pass had already moved past it, so a nested
 /// member read back 0 while sibling scalar members were correct.
 /// Peel any surrounding parentheses from an expression.
-fn peel_parens(mut e: &Expression) -> &Expression {
+pub(super) fn peel_parens(mut e: &Expression) -> &Expression {
     while let ExprKind::Paren(inner) = &e.kind {
         e = inner;
     }
@@ -560,7 +560,7 @@ fn peel_parens(mut e: &Expression) -> &Expression {
 }
 
 /// IEEE 1800-2023 Table 7-1 default expression for a scalar leaf of type `dt`.
-fn unpacked_struct_leaf_default(
+pub(super) fn unpacked_struct_leaf_default(
     dt: &DataType,
     typedef_types: &HashMap<String, DataType>,
     params: &HashMap<String, Value>,
@@ -600,7 +600,7 @@ fn unpacked_struct_leaf_default(
 }
 
 /// Flatten an unpacked struct's `(name, type, unpacked_dims)` members in declaration order.
-fn struct_flat_members(
+pub(super) fn struct_flat_members(
     su: &crate::ast::types::StructUnionType,
     typedef_unpacked_dims: &HashMap<String, Vec<UnpackedDimension>>,
 ) -> Vec<(String, DataType, Vec<UnpackedDimension>)> {
@@ -619,7 +619,7 @@ fn struct_flat_members(
 
 /// Collect the scalar leaf `DataType`s of an unpacked struct in the exact
 /// emission order of `emit_struct_member_assigns` / `struct_expr_to_pattern`.
-fn collect_flat_leaf_types(
+pub(super) fn collect_flat_leaf_types(
     flat: &[(String, DataType, Vec<UnpackedDimension>)],
     typedef_types: &HashMap<String, DataType>,
     typedef_unpacked_dims: &HashMap<String, Vec<UnpackedDimension>>,
@@ -658,7 +658,7 @@ fn collect_flat_leaf_types(
     }
 }
 
-fn bit_lit(bit: &str, span: Span) -> Expression {
+pub(super) fn bit_lit(bit: &str, span: Span) -> Expression {
     Expression::new(
         ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: Some(1),
@@ -774,6 +774,45 @@ fn combine_struct_cond_leaf(
     )
 }
 
+/// The scalar leaves of an ordered pattern tree, in order.
+pub(super) fn collect_pattern_leaves(e: &Expression, out: &mut Vec<Expression>) {
+    match &e.kind {
+        ExprKind::AssignmentPattern(items) => {
+            for it in items {
+                if let AssignmentPatternItem::Ordered(sub) = it {
+                    collect_pattern_leaves(sub, out);
+                } else {
+                    out.push(e.clone());
+                    return;
+                }
+            }
+        }
+        _ => out.push(e.clone()),
+    }
+}
+
+/// `template` with the leaves of its pattern tree replaced, in order.
+pub(super) fn rebuild_pattern_tree(
+    template: &Expression,
+    iter: &mut std::vec::IntoIter<Expression>,
+) -> Expression {
+    match &template.kind {
+        ExprKind::AssignmentPattern(items) => {
+            let new_items = items
+                .iter()
+                .map(|it| match it {
+                    AssignmentPatternItem::Ordered(sub) => {
+                        AssignmentPatternItem::Ordered(rebuild_pattern_tree(sub, iter))
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            Expression::new(ExprKind::AssignmentPattern(new_items), template.span)
+        }
+        _ => iter.next().unwrap_or_else(|| template.clone()),
+    }
+}
+
 /// Convert an unpacked-struct expression (including `?:`, parenthesized
 /// expressions, assignment patterns, variables, array elements, and calls)
 /// into a normalized ordered `AssignmentPattern` tree whose leaves are scalar
@@ -801,21 +840,6 @@ pub(super) fn struct_expr_to_pattern(
         let f_pat = struct_expr_to_pattern(else_expr, flat, scope, elab, depth + 1);
         let mut t_leaves = Vec::new();
         let mut f_leaves = Vec::new();
-        fn collect_pattern_leaves(e: &Expression, out: &mut Vec<Expression>) {
-            match &e.kind {
-                ExprKind::AssignmentPattern(items) => {
-                    for it in items {
-                        if let AssignmentPatternItem::Ordered(sub) = it {
-                            collect_pattern_leaves(sub, out);
-                        } else {
-                            out.push(e.clone());
-                            return;
-                        }
-                    }
-                }
-                _ => out.push(e.clone()),
-            }
-        }
         collect_pattern_leaves(&t_pat, &mut t_leaves);
         collect_pattern_leaves(&f_pat, &mut f_leaves);
         let mut leaf_dts = Vec::new();
@@ -848,26 +872,6 @@ pub(super) fn struct_expr_to_pattern(
                     combine_struct_cond_leaf(&cond_is_1, &cond_is_0, &eq_all, t_e, f_e, def_e, span)
                 })
                 .collect();
-            fn rebuild_pattern_tree(
-                template: &Expression,
-                iter: &mut std::vec::IntoIter<Expression>,
-            ) -> Expression {
-                match &template.kind {
-                    ExprKind::AssignmentPattern(items) => {
-                        let new_items = items
-                            .iter()
-                            .map(|it| match it {
-                                AssignmentPatternItem::Ordered(sub) => {
-                                    AssignmentPatternItem::Ordered(rebuild_pattern_tree(sub, iter))
-                                }
-                                other => other.clone(),
-                            })
-                            .collect();
-                        Expression::new(ExprKind::AssignmentPattern(new_items), template.span)
-                    }
-                    _ => iter.next().unwrap_or_else(|| template.clone()),
-                }
-            }
             let mut iter = combined.drain(..).collect::<Vec<_>>().into_iter();
             return rebuild_pattern_tree(&t_pat, &mut iter);
         }
