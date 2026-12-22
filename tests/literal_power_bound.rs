@@ -3,6 +3,7 @@
 use xezim_core::Value;
 use xezim_core::ast::Description;
 use xezim_core::ast::decl::ParameterKind;
+use xezim_core::ast::types::{DataType, PackedDimension};
 use xezim_core::elaborate::const_eval_i64_with_params;
 use xezim_core::hasher::HashMap;
 
@@ -44,4 +45,32 @@ endmodule
             assert_eq!(unknown[2], None);
         }
     }
+}
+
+/// §6.20.2, §23.10: a power of a parameter waits for the instance's own value,
+/// not the value the parent has under the same name.
+#[test]
+fn a_power_of_a_parameter_uses_the_instances_value() {
+    let source = r#"
+module child #(parameter int N = 1); localparam logic [2**N-1:0] P = '1; endmodule
+module top; parameter int N = 2; child #(.N(3)) u(); endmodule
+"#;
+    let design = xezim_core::parse_and_elaborate_multi(
+        &[source.to_string()],
+        Some("top"),
+        &[],
+        &["top.sv".to_string()],
+        &[],
+    )
+    .expect("elaborate")
+    .1;
+    let declared = design.param_decl_types.get("u.P").expect("declared type");
+    let DataType::IntegerVector { dimensions, .. } = declared else {
+        panic!("expected a vector");
+    };
+    let [PackedDimension::Range { left, .. }] = &dimensions[..] else {
+        panic!("expected one range");
+    };
+    let none: Option<&HashMap<String, Value>> = None;
+    assert_eq!(const_eval_i64_with_params(left, none), Some(7));
 }
