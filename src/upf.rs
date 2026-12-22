@@ -1575,6 +1575,15 @@ impl Model {
                     set, retention.name
                 ));
             }
+            // IEEE 1801 §6.49/§6.50: -domain names an existing power domain.
+            if !retention.domain.is_empty()
+                && !self.domains.iter().any(|d| same_name(&d.name, &retention.domain))
+            {
+                self.warnings.push(format!(
+                    "set_retention '{}': unknown power domain '{}'",
+                    retention.name, retention.domain
+                ));
+            }
         }
         // IEEE 1801 §6.24 `add_port_state`: each supply port state must be a
         // distinct name mapped to a voltage.
@@ -1603,6 +1612,24 @@ impl Model {
                         supply, state, value
                     ));
                 }
+            }
+        }
+        // IEEE 1801 §6.14: `connect_supply_net` names a net that must have
+        // been created. The net may be a declared supply net or a supply port
+        // (a port is also a connection point), so accept either. Switch ports
+        // are handled in generate() rather than declared here.
+        for net in self
+            .low_supply_connections
+            .values()
+            .chain(self.high_supply_connections.values())
+        {
+            if !self.nets.iter().any(|n| same_name(n, net))
+                && !self.ports.iter().any(|(p, _)| same_name(p, net))
+            {
+                self.warnings.push(format!(
+                    "connect_supply_net: supply net '{}' has not been created",
+                    net
+                ));
             }
         }
         // IEEE 1801 §6.18: `connect_logic_net` names declared logic ports and
@@ -1887,6 +1914,12 @@ fn parse_upf_file(
                 };
                 if cmd == "create_supply_port" {
                     let dir = a.opts.get("direction").cloned().unwrap_or_else(|| "in".into());
+                    // IEEE 1801 §6.25: -direction publishes only in/out/inout.
+                    if !matches!(dir.as_str(), "in" | "out" | "inout") {
+                        model.warnings.push(format!(
+                            "{cmd} '{n}': invalid -direction '{dir}' (expected in, out or inout)"
+                        ));
+                    }
                     model.ports.push((n, dir));
                 } else if !model.nets.contains(&n) {
                     model.nets.push(n);
@@ -1960,6 +1993,27 @@ fn parse_upf_file(
                     } else {
                         i += 1;
                     }
+                }
+                // IEEE 1801 §6.26: referencing a previously created supply set
+                // without -update is an error, and -update on a set that was
+                // never defined is an error. A domain's primary handle is
+                // created implicitly by create_power_domain, so it also counts
+                // as previously defined.
+                let updates = a.flags.iter().any(|f| f == "update");
+                let existed = model.supply_sets.contains_key(&ss_key)
+                    || model.domains.iter().any(|d| {
+                        // "<domain>.primary" is the implicit supply-set handle.
+                        d.name == ss_key.trim_end_matches(".primary")
+                            && ss_key.ends_with(".primary")
+                    });
+                if existed && !updates {
+                    model.warnings.push(format!(
+                        "create_supply_set '{ss_key}': already created; -update is required to modify it"
+                    ));
+                } else if !existed && updates {
+                    model.warnings.push(format!(
+                        "create_supply_set '{ss_key}': -update names a supply set that was not previously created"
+                    ));
                 }
                 let entry = model.supply_sets.entry(ss_key).or_default();
                 if let Some(p) = power {
@@ -2345,6 +2399,16 @@ fn parse_upf_file(
                 // in UPF 2.1 and 3.0 and shortened to
                 // `-input_supply`/`-output_supply`/`-internal_supply` in 3.1;
                 // all of them take a supply set reference, not a net name.
+                // IEEE 1801 §6.45: -applies_to_boundary publishes only
+                // lower/upper/both.
+                if let Some(boundary) = a.opts.get("applies_to_boundary")
+                    && !matches!(boundary.as_str(), "lower" | "upper" | "both")
+                {
+                    model.warnings.push(format!(
+                        "set_level_shifter '{}': invalid -applies_to_boundary '{boundary}' (expected lower, upper or both)",
+                        model.scoped(&name)
+                    ));
+                }
                 let rail = |short: &str| -> Option<String> {
                     let long = format!("{short}_set");
                     let prefer_short = model
@@ -5370,15 +5434,15 @@ fn generate(
                             resolved = false;
                             break;
                         };
+                        // IEEE 1801 §6.14/§6.46: a PST state matches the port
+                        // states declared by add_port_state. `set_partial_on_translation`
+                        // only translates PARTIAL_ON for *power state* evaluation
+                        // (§6.46), not for PST port-state matching: a PARTIAL_ON
+                        // rail is neither the declared OFF nor its FULL_ON voltage.
                         terms.push(if voltage == 0.0 {
-                            supply_is_off(&q)
+                            format!("({q} === 1'b0)")
                         } else {
-                            let on = if model.partial_on_translation == Some(true) {
-                                format!("{q} === 1'b1")
-                            } else {
-                                format!("{q} === 1'b1 && !{q}_partial")
-                            };
-                            format!("({on} && {q}_v == {voltage:?})")
+                            format!("({q} === 1'b1 && !{q}_partial && {q}_v == {voltage:?})")
                         });
                         if !touched.contains(&net) {
                             touched.push(net.clone());
@@ -8596,6 +8660,114 @@ add_power_state PD2 -update -state {{SLEEP -supply_expr {{power == OFF}}}}
             report.contains("-atomic is parsed but has no effect"),
             "-atomic must be reported as unmodelled:\n{report}"
         );
+    }
+
+    /// IEEE 1801 §6.25: `-direction` publishes only in/out/inout.
+    #[test]
+    fn invalid_supply_port_direction_is_reported() {
+        let upf = "set_design_top top\ncreate_supply_port P -direction sideways\n";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("invalid -direction 'sideways'"),
+            "an invalid direction must be reported:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.26: re-referencing a created supply set without -update,
+    /// and -update on a set never created, are both errors (reported here).
+    #[test]
+    fn supply_set_redeclaration_and_undefined_update_are_reported() {
+        let dup = "set_design_top top\ncreate_supply_net VDD\ncreate_supply_set SS -function {power VDD}\ncreate_supply_set SS -function {ground VDD}\n";
+        let glue = glue_for(DESIGN, "top", dup, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("'SS': already created; -update is required"),
+            "a duplicate supply set must be reported:\n{report}"
+        );
+
+        let upd = "set_design_top top\ncreate_supply_net VDD\ncreate_supply_set SS -update -function {power VDD}\n";
+        let glue = glue_for(DESIGN, "top", upd, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("'SS': -update names a supply set that was not previously created"),
+            "an update of an undefined supply set must be reported:\n{report}"
+        );
+
+        // -update of an existing set is accepted without a diagnostic.
+        let ok = "set_design_top top\ncreate_supply_net VDD\ncreate_supply_set SS -function {power VDD}\ncreate_supply_set SS -update -function {ground VDD}\n";
+        let glue = glue_for(DESIGN, "top", ok, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("already created") && !report.contains("was not previously created"),
+            "a valid -update must not be reported:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.45: `-applies_to_boundary` publishes only lower/upper/both.
+    #[test]
+    fn invalid_level_shifter_boundary_is_reported() {
+        let upf = format!(
+            "{ROOT_UPF}\nset_level_shifter LS -domain PD_TOP -applies_to_boundary sideways\n"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("invalid -applies_to_boundary 'sideways'"),
+            "an invalid boundary must be reported:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.49/§6.50: `-domain` on a retention strategy names an
+    /// existing power domain (isolation and level shifter already check this).
+    #[test]
+    fn retention_with_unknown_domain_is_reported() {
+        let upf = format!("{ROOT_UPF}\nset_retention RET -domain PD_MISSING -elements {{u_b}}\n");
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("set_retention 'RET': unknown power domain 'PD_MISSING'"),
+            "an unknown retention domain must be reported:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.14: `connect_supply_net` names a net that must exist.
+    #[test]
+    fn connect_supply_net_with_undeclared_net_is_reported() {
+        let upf = "set_design_top top\ncreate_supply_port VDD -direction in\nconnect_supply_net NO_NET -ports {VDD}\n";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("connect_supply_net: supply net 'NO_NET' has not been created"),
+            "an undeclared connected net must be reported:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.46: `set_partial_on_translation` translates PARTIAL_ON only
+    /// for power-state evaluation. A PST's port-state predicates must still
+    /// match the declared FULL_ON/OFF states: a PARTIAL_ON rail matches neither
+    /// the OFF port state nor a FULL_ON voltage state.
+    #[test]
+    fn pst_port_states_ignore_partial_on_translation() {
+        let mk = |translation: &str| {
+            format!(
+                "set_design_top top\ncreate_supply_port VDD -direction in\nadd_port_state VDD -state {{ON 1.0}}\nadd_port_state VDD -state {{OFF off}}\ncreate_pst PST -supplies {{VDD}}\nadd_pst_state OFFLINE -pst PST -state {{OFF}}\nadd_pst_state ACTIVE -pst PST -state {{ON}}\nset_partial_on_translation {translation}\n"
+            )
+        };
+        for translation in ["OFF", "FULL_ON"] {
+            let glue = glue_for(DESIGN, "top", &mk(translation), None);
+            // OFF is strictly rail === 0; a nonzero-voltage state requires FULL_ON.
+            assert!(
+                glue.items.contains("(upf__VDD === 1'b0)"),
+                "PST OFF must be a strict OFF for {translation}:\n{}",
+                glue.items
+            );
+            assert!(
+                glue.items.contains("(upf__VDD === 1'b1 && !upf__VDD_partial && upf__VDD_v == 1.0)"),
+                "PST FULL_ON state must exclude PARTIAL_ON for {translation}:\n{}",
+                glue.items
+            );
+        }
     }
 
     /// IEEE 1801 §6.23: re-creating a PST with the same name should be flagged
