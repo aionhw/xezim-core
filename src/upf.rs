@@ -837,6 +837,7 @@ impl StdVersion {
             (2, 1) => "IEEE 1801-2013 (UPF 2.1)",
             (3, 0) => "IEEE 1801-2015 (UPF 3.0)",
             (3, 1) => "IEEE 1801-2018 (UPF 3.1)",
+            (4, 0) => "IEEE 1801-2024 (UPF 4.0)",
             _ => "an unlisted IEEE 1801 revision",
         }
     }
@@ -1687,7 +1688,9 @@ impl Model {
                 ));
             }
         }
-        // IEEE 1801 §6.54: `upf_version` is "<major>.<minor>".
+        // IEEE 1801 §6.54: `upf_version` is "<major>.<minor>" and the
+        // standard defines only the values that map to a revision. A value
+        // such as 9.9 is syntactically well-formed but undefined.
         if let Some(version) = &self.upf_version {
             let numeric = version
                 .split('.')
@@ -1695,6 +1698,14 @@ impl Model {
             if !numeric || version.matches('.').count() != 1 {
                 self.warnings.push(format!(
                     "upf_version: '{}' is not a <major>.<minor> version",
+                    version
+                ));
+            } else if !matches!(
+                version.as_str(),
+                "1.0" | "2.0" | "2.1" | "3.0" | "3.1" | "4.0"
+            ) {
+                self.warnings.push(format!(
+                    "upf_version: '{}' is not a defined IEEE 1801 revision (expected 1.0, 2.0, 2.1, 3.0, 3.1 or 4.0)",
                     version
                 ));
             }
@@ -1926,6 +1937,23 @@ fn parse_upf_file(
                 }
             }
             "connect_supply_net" => {
+                // IEEE 1801 §6.14: exactly one connection form. `-ports` is
+                // mutually exclusive with -cells/-domain/-elements/-pg_type,
+                // and one of -ports/-pg_type must be present.
+                if !a.opts.contains_key("ports") && !a.opts.contains_key("pg_type") {
+                    model.warnings.push(format!(
+                        "connect_supply_net '{name}': neither -ports nor -pg_type is specified (IEEE 1801 §6.14)"
+                    ));
+                }
+                if a.opts.contains_key("ports") {
+                    for exclusive in ["cells", "domain", "elements", "pg_type"] {
+                        if a.opts.contains_key(exclusive) || a.flags.iter().any(|f| f == exclusive) {
+                            model.warnings.push(format!(
+                                "connect_supply_net '{name}': -ports is mutually exclusive with -{exclusive} (IEEE 1801 §6.14)"
+                            ));
+                        }
+                    }
+                }
                 let net = model.scoped(&name);
                 for p in lst("ports") {
                     let port = model.scoped(&p);
@@ -1949,8 +1977,29 @@ fn parse_upf_file(
                 let pw = a.opts.get("primary_power_net").map(|s| model.scoped(s));
                 let gd = a.opts.get("primary_ground_net").map(|s| model.scoped(s));
                 let dom_key = model.scoped(&name);
+                // IEEE 1801 §6.39/§6.42: the net names must be previously
+                // created supply nets (the command is equivalent to
+                // create_supply_set -function + associate_supply_set).
+                for (label, net) in [("power", &pw), ("ground", &gd)] {
+                    if let Some(net) = net
+                        && !model.nets.contains(net)
+                        && !model.ports.iter().any(|(p, _)| p == net)
+                    {
+                        model.warnings.push(format!(
+                            "set_domain_supply_net '{name}': primary {label} net '{net}' has not been created"
+                        ));
+                    }
+                }
                 match model.domains.iter_mut().find(|d| d.name == dom_key) {
                     Some(d) => {
+                        // IEEE 1801 §6.39/§6.42: it is an error if the domain's
+                        // primary supply set already has a power or ground
+                        // function association.
+                        if d.power.is_some() || d.ground.is_some() {
+                            model.warnings.push(format!(
+                                "set_domain_supply_net '{name}': the primary power/ground association is already set (IEEE 1801 §6.39)"
+                            ));
+                        }
                         d.power = pw;
                         d.ground = gd;
                     }
@@ -1976,8 +2025,25 @@ fn parse_upf_file(
                                 model.nets.push(scoped_net.clone());
                             }
                             match role.as_str() {
-                                "power" => power = Some(scoped_net),
-                                "ground" => ground = Some(scoped_net),
+                                "power" | "ground" => {
+                                    // IEEE 1801 §6.26: the same function may
+                                    // not be associated with two different
+                                    // supply nets.
+                                    let slot = if role == "power" {
+                                        &mut power
+                                    } else {
+                                        &mut ground
+                                    };
+                                    if let Some(existing) = slot
+                                        && existing != &scoped_net
+                                    {
+                                        model.warnings.push(format!(
+                                            "create_supply_set '{ss_key}': -function {role} associates two different nets ('{existing}' and '{scoped_net}') (IEEE 1801 §6.26)"
+                                        ));
+                                    } else {
+                                        *slot = Some(scoped_net);
+                                    }
+                                }
                                 _ => {
                                     // IEEE 1801 §6.26: -function publishes
                                     // power/ground (and the other handle
@@ -2200,6 +2266,29 @@ fn parse_upf_file(
                     .map(|e| model.scoped(e))
                     .collect();
                 let disabled = a.flags.iter().any(|f| f == "no_isolation");
+                // IEEE 1801 §6.41/§6.44: -no_isolation is mutually exclusive
+                // with every control/implementation option of the strategy.
+                if disabled {
+                    for exclusive in [
+                        "force_isolation",
+                        "isolation_signal",
+                        "isolation_sense",
+                        "instance",
+                        "location",
+                        "name_prefix",
+                        "name_suffix",
+                        "isolation_supply",
+                        "isolation_supply_set",
+                        "isolation_power_net",
+                        "isolation_ground_net",
+                    ] {
+                        if a.opts.contains_key(exclusive) || a.flags.iter().any(|f| f == exclusive) {
+                            model.warnings.push(format!(
+                                "set_isolation '{strat}': -no_isolation is mutually exclusive with -{exclusive} (IEEE 1801 §6.41)"
+                            ));
+                        }
+                    }
+                }
                 // IEEE 1801 §6.44: -isolation_sense publishes only high/low.
                 // An invalid value used to be silently treated as "high", which
                 // inverted the clamp polarity without any diagnostic.
@@ -2209,6 +2298,15 @@ fn parse_upf_file(
                 {
                     model.warnings.push(format!(
                         "set_isolation '{strat}': invalid -isolation_sense '{sense}' (expected high or low); treated as high"
+                    ));
+                }
+                // IEEE 1801 §6.44: -applies_to_boundary publishes only
+                // lower/upper/both.
+                if let Some(boundary) = a.opts.get("applies_to_boundary")
+                    && !matches!(boundary.as_str(), "lower" | "upper" | "both")
+                {
+                    model.warnings.push(format!(
+                        "set_isolation '{strat}': invalid -applies_to_boundary '{boundary}' (expected lower, upper or both)"
                     ));
                 }
                 let opt_signal = a.opts.get("isolation_signal").map(|v| model.scoped(v));
@@ -2394,6 +2492,41 @@ fn parse_upf_file(
                 }
             }
             "set_level_shifter" => {
+                // IEEE 1801 §6.45: -no_shift is mutually exclusive with the
+                // shift controls and the implementation/supply options. Both
+                // the UPF 2.1/3.0 (`*_supply_set`) and 3.1 (`*_supply`)
+                // spellings are covered.
+                // IEEE 1801 §6.45: -applies_to publishes only inputs/outputs/both.
+                if let Some(applies) = a.opts.get("applies_to")
+                    && !matches!(applies.as_str(), "inputs" | "outputs" | "both")
+                {
+                    model.warnings.push(format!(
+                        "set_level_shifter '{}': invalid -applies_to '{applies}' (expected inputs, outputs or both)",
+                        model.scoped(&name)
+                    ));
+                }
+                if a.flags.iter().any(|f| f == "no_shift") {
+                    for exclusive in [
+                        "force_shift",
+                        "instance",
+                        "location",
+                        "name_prefix",
+                        "name_suffix",
+                        "input_supply",
+                        "input_supply_set",
+                        "output_supply",
+                        "output_supply_set",
+                        "internal_supply",
+                        "internal_supply_set",
+                    ] {
+                        if a.opts.contains_key(exclusive) || a.flags.iter().any(|f| f == exclusive) {
+                            model.warnings.push(format!(
+                                "set_level_shifter '{}': -no_shift is mutually exclusive with -{exclusive} (IEEE 1801 §6.45)",
+                                model.scoped(&name)
+                            ));
+                        }
+                    }
+                }
                 // IEEE 1801 §6.45. The rail options are spelled
                 // `-input_supply_set`/`-output_supply_set`/`-internal_supply_set`
                 // in UPF 2.1 and 3.0 and shortened to
@@ -8603,6 +8736,61 @@ add_power_state PD2 -update -state {{SLEEP -supply_expr {{power == OFF}}}}
         assert!(
             report.contains("create_pst: 'PST1' declared twice"),
             "a duplicate PST must be reported:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 mandatory rules that were silently accepted (batch 608b):
+    /// mutual-exclusion of veto/control options, connect_supply_net forms,
+    /// domain supply association, function re-assignment, published value
+    /// sets, and the defined upf_version values.
+    #[test]
+    fn published_1801_rules_are_reported() {
+        let report_for = |upf: &str| glue_for(DESIGN, "top", upf, None).report.join("\n");
+
+        // §6.41/§6.44: -no_isolation is exclusive with the control options.
+        let r = report_for("set_design_top top\ncreate_power_domain PD -elements {.}\nset_isolation iso -domain PD -no_isolation -isolation_signal s -clamp_value 0\n");
+        assert!(r.contains("-no_isolation is mutually exclusive with -isolation_signal"), "{r}");
+
+        // §6.14: connect_supply_net needs one of -ports/-pg_type.
+        let r = report_for("set_design_top top\ncreate_supply_net VDD\nconnect_supply_net VDD\n");
+        assert!(r.contains("neither -ports nor -pg_type is specified"), "{r}");
+        // §6.14: -ports is exclusive with -domain.
+        let r = report_for("set_design_top top\ncreate_supply_net VDD\ncreate_power_domain PD -elements {.}\nconnect_supply_net VDD -ports {P} -domain PD\n");
+        assert!(r.contains("-ports is mutually exclusive with -domain"), "{r}");
+
+        // §6.45: -no_shift is exclusive with the supply options.
+        let r = report_for("set_design_top top\ncreate_power_domain PD -elements {.}\nset_level_shifter ls -domain PD -no_shift -input_supply_set VDD\n");
+        assert!(r.contains("-no_shift is mutually exclusive with -input_supply_set"), "{r}");
+
+        // §6.39/§6.42: a domain's primary association may be set only once,
+        // and the net must exist.
+        let r = report_for("set_design_top top\ncreate_supply_net VDD\ncreate_supply_net VSS\ncreate_power_domain PD -elements {.}\nset_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS\nset_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS\n");
+        assert!(r.contains("primary power/ground association is already set"), "{r}");
+        let r = report_for("set_design_top top\ncreate_power_domain PD -elements {.}\nset_domain_supply_net PD -primary_power_net NO_NET -primary_ground_net NO_GND\n");
+        assert!(r.contains("primary power net 'NO_NET' has not been created"), "{r}");
+        assert!(r.contains("primary ground net 'NO_GND' has not been created"), "{r}");
+
+        // §6.26: one function may not map to two different nets.
+        let r = report_for("set_design_top top\ncreate_supply_net VDD\ncreate_supply_net VDD2\ncreate_supply_set SS -function {power VDD} -function {power VDD2}\n");
+        assert!(r.contains("-function power associates two different nets"), "{r}");
+
+        // §6.45/§6.44: published value sets for -applies_to variants.
+        let r = report_for("set_design_top top\ncreate_power_domain PD -elements {.}\nset_level_shifter ls -domain PD -applies_to sideways\n");
+        assert!(r.contains("invalid -applies_to 'sideways'"), "{r}");
+        let r = report_for("set_design_top top\ncreate_power_domain PD -elements {.}\nset_isolation iso -domain PD -applies_to_boundary sideways -clamp_value 0 -isolation_signal s\n");
+        assert!(r.contains("invalid -applies_to_boundary 'sideways'"), "{r}");
+
+        // §6.54: only the revisions defined by IEEE 1801 are legal.
+        let r = report_for("set_design_top top\nupf_version 9.9\n");
+        assert!(r.contains("'9.9' is not a defined IEEE 1801 revision"), "{r}");
+        let r = report_for("set_design_top top\nupf_version 4.0\n");
+        assert!(
+            !r.contains("is not a defined IEEE 1801 revision"),
+            "IEEE 1801-2024 (UPF 4.0) must be accepted:\n{r}"
+        );
+        assert!(
+            r.contains("upf_version 4.0 (IEEE 1801-2024 (UPF 4.0))"),
+            "4.0 must map to the 1801-2024 revision:\n{r}"
         );
     }
 
