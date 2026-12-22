@@ -970,6 +970,26 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
         &["primary_power_net", "primary_ground_net"],
     ),
     (
+        "create_power_switch",
+        "6.22",
+        &[
+            "switch_type",
+            "output_supply_port",
+            "input_supply_port",
+            "control_port",
+            "on_state",
+            "on_partial_state",
+            "off_state",
+            "supply_set",
+            "ack_port",
+            "ack_delay",
+            "error_state",
+            "domain",
+            "instances",
+            "update",
+        ],
+    ),
+    (
         "create_supply_net",
         "6.24",
         &["domain", "reuse", "resolve"],
@@ -1052,6 +1072,11 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
+        "set_isolation_control",
+        "6.44",
+        &["domain", "isolation_signal", "isolation_sense", "location"],
+    ),
+    (
         "set_isolation",
         "6.44",
         &[
@@ -1078,6 +1103,20 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
             "name_suffix",
             "instance",
             "update",
+        ],
+    ),
+    (
+        "set_retention_control",
+        "6.49",
+        &[
+            "domain",
+            "elements",
+            "exclude_elements",
+            "save_signal",
+            "restore_signal",
+            "save_condition",
+            "restore_condition",
+            "retention_condition",
         ],
     ),
     (
@@ -1132,6 +1171,21 @@ fn lrm_option_warnings(command: &str, name: &str, args: &Args) -> Vec<String> {
 /// (a full-flow file must still load) and reported once as having no effect,
 /// so a reader is never left believing they were applied.
 const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
+    (
+        // IEEE 1801 §6.22: the subset resolves switch supply contributions
+        // but does not model switch acknowledgements, device granularity,
+        // explicit supply-set references, instance binding or command
+        // refinement. These are accepted and reported, not applied.
+        "create_power_switch",
+        &[
+            "switch_type",
+            "supply_set",
+            "ack_port",
+            "ack_delay",
+            "instances",
+            "update",
+        ],
+    ),
     (
         "set_level_shifter",
         &[
@@ -8003,6 +8057,60 @@ set_level_shifter ls -domain PD -elements {.} -rule low_to_high -threshold 0.2 -
         assert!(
             !report.contains("-applies_to is not an option"),
             "a listed option must not be reported:\n{report}"
+        );
+    }
+
+    /// IEEE 1801 §6.22, §6.44, §6.49: option checking must cover the power
+    /// switch and the legacy *control commands as well. Before this change
+    /// a misspelled option on any of them was silently swallowed, and the
+    /// switch options the subset does not act on were accepted without the
+    /// "parsed but has no effect" report promised by the guide.
+    #[test]
+    fn options_are_checked_on_switch_and_control_commands() {
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+create_power_switch SW -domain PD -input_supply_port {vin VDD} -output_supply_port {vout VDD} -control_port {en en} -on_state {on vin {en}} -element typoBAD -switch_type coarse_grain -ack_port {vack ack {en}}
+set_isolation iso0 -domain PD -applies_to outputs -clamp_value 0 -isolation_signal en
+set_isolation_control iso0 -domain PD -isolation_signal en -element typoBAD2
+set_retention ret0 -domain PD -elements {.} -save_signal {en high}
+set_retention_control ret0 -domain PD -save_signal {en high} -element typoBAD3
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains(
+                "'create_power_switch' SW: -element is not an option of the command in IEEE 1801-2015 (§6.22)"
+            ),
+            "a misspelled switch option must be reported:\n{report}"
+        );
+        assert!(
+            report.contains(
+                "'set_isolation_control' iso0: -element is not an option of the command in IEEE 1801-2015 (§6.44)"
+            ),
+            "a misspelled isolation-control option must be reported:\n{report}"
+        );
+        assert!(
+            report.contains(
+                "'set_retention_control' ret0: -element is not an option of the command in IEEE 1801-2015 (§6.49)"
+            ),
+            "a misspelled retention-control option must be reported:\n{report}"
+        );
+        assert!(
+            report.contains(
+                "'create_power_switch' SW: -switch_type is parsed but has no effect in this subset"
+            ) && report.contains(
+                "'create_power_switch' SW: -ack_port is parsed but has no effect in this subset"
+            ),
+            "listed but unmodelled switch options must be reported:\n{report}"
+        );
+        assert!(
+            !report.contains("-on_state is not an option")
+                && !report.contains("-control_port is not an option"),
+            "listed switch options must not be reported as unknown:\n{report}"
         );
     }
 
