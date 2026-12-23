@@ -168,21 +168,21 @@ pub(super) fn for_each_stmt_expr_with_children(
     }
 }
 
-/// Leaf names of every `force` / `release` / procedural `assign` /
+/// Every name on the path of each `force` / `release` / procedural `assign` /
 /// `deassign` target in the design's procedural code: always, initial and
 /// final blocks, program blocks, module tasks and functions, and class
-/// methods. A net that is ever overridden this way must keep storage of its
-/// own — the simulator's
+/// methods. A net that is ever overridden this way, whole or in part (`s` in
+/// `force top.s.x[1] = e`), must keep storage of its own: the simulator's
 /// buffer-collapse pass aliases `assign y = x` onto `x`, and a later
-/// `force y = ...` would then reach the shared net. Leaf names (the last path
-/// segment) are an over-approximation on purpose: a target spelled without
-/// its instance prefix inside a task body must still exclude the prefixed net.
+/// `force y = ...` would then reach the shared net. Single names are an
+/// over-approximation on purpose: a target spelled without its instance
+/// prefix inside a task body must still exclude the prefixed net.
 pub fn collect_override_target_leaves(elab: &ElaboratedModule) -> crate::hasher::HashSet<String> {
     collect_write_targets(Some(elab), &mut |_| {}).0
 }
 
 /// The two censuses of a single statement, as written (no instance rewrite
-/// applied): (override target leaves, procedurally written flat names).
+/// applied): (names on the paths of override targets, procedurally written flat names).
 #[allow(clippy::type_complexity)]
 pub fn stmt_write_targets(
     stmt: &Statement,
@@ -255,22 +255,22 @@ fn collect_write_targets(
             _ => {}
         }
     }
-    fn leaf(e: &Expression, out: &mut crate::hasher::HashSet<String>) {
+    fn path_names(e: &Expression, out: &mut crate::hasher::HashSet<String>) {
         match &e.kind {
-            ExprKind::Ident(bx_ident1) => { let h = &**bx_ident1;
+            ExprKind::Ident(h) => {
                 // An instance's rewritten name holds its whole path in one segment.
-                if let Some(leaf) = h.path.last().and_then(|s| s.name.name.rsplit('.').next()) {
-                    out.insert(leaf.to_string());
-                }
+                let parts = h.path.iter().flat_map(|s| s.name.name.split('.'));
+                out.extend(parts.map(str::to_string));
             }
-            ExprKind::MemberAccess(bx_member_access1) => {let member = &bx_member_access1.member;
-                out.insert(member.name.clone());
+            ExprKind::MemberAccess(m) => {
+                out.insert(m.member.name.clone());
+                path_names(&m.expr, out);
             }
-            ExprKind::Index { expr, .. } => { leaf(expr, out) },
-            ExprKind::RangeSelect(bx_range_select1) => { let expr = &bx_range_select1.expr; leaf(expr, out) },
+            ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => path_names(expr, out),
+            ExprKind::RangeSelect(r) => path_names(&r.expr, out),
             ExprKind::Concatenation(parts) => {
                 for p in parts {
-                    leaf(p, out);
+                    path_names(p, out);
                 }
             }
             _ => {}
@@ -293,9 +293,9 @@ fn collect_write_targets(
         match &stmt.kind {
             K::ProceduralContinuous(pc) => match pc {
                 PC::Assign { lvalue, .. } | PC::Force { lvalue, .. } => {
-                    leaf(lvalue, &mut out.overrides)
+                    path_names(lvalue, &mut out.overrides)
                 }
-                PC::Deassign(e) | PC::Release(e) => leaf(e, &mut out.overrides),
+                PC::Deassign(e) | PC::Release(e) => path_names(e, &mut out.overrides),
             },
             K::BlockingAssign { lvalue, .. } | K::NonblockingAssign { lvalue, .. } => {
                 flat(lvalue, &mut out.writes)
@@ -414,7 +414,7 @@ fn collect_write_targets(
             if !is_shadowed(o)
                 && let Some(actual) = dctx.ctx.port_map.get(o)
             {
-                leaf(actual, &mut out.overrides);
+                path_names(actual, &mut out.overrides);
             } else {
                 out.overrides.insert(o.clone());
             }
