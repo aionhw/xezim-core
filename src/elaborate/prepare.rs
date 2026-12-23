@@ -385,13 +385,14 @@ pub(super) fn has_instance_arrays(items: &[ModuleItem]) -> bool {
     })
 }
 
-/// The widths and unpacked shapes of the signals and ports of the scope
-/// holding `items` (a definition's body), which an instance array's
-/// connections are sliced by.
+/// The widths, unpacked and packed shapes, and structure types of the
+/// signals and ports of the scope holding `items` (a definition's body),
+/// which an instance array's connections are sliced by.
 type ScopeShapes = (
     HashMap<String, u32>,
     HashMap<String, Vec<(i64, i64)>>,
     HashMap<String, (Vec<(i64, i64)>, u32)>,
+    HashMap<String, DataType>,
 );
 
 pub(super) fn ai_scope_shapes(
@@ -421,6 +422,7 @@ pub(super) fn ai_scope_shapes(
         }
     }
     let mut packed = ai_scan_packed_shapes(items, local_params, typedef_widths);
+    let mut structs = ai_scan_struct_types(items);
     if let PortList::Ansi(ports) = source_def.ports() {
         let types = ai_tls_typedef_types();
         for port in ports {
@@ -432,9 +434,12 @@ pub(super) fn ai_scope_shapes(
             let dims = ai_packed_full_dims(dt, local_params, &types).unwrap_or_default();
             let width = resolve_type_width(dt, Some(local_params), Some(typedef_widths)).max(1);
             packed.insert(port.name.name.clone(), (dims, width));
+            if ai_is_struct(dt) {
+                structs.insert(port.name.name.clone(), dt.clone());
+            }
         }
     }
-    (widths, unpacked_shapes, packed)
+    (widths, unpacked_shapes, packed, structs)
 }
 
 /// §23.2.3, §23.10: the parameters a module's header ports are sized by in
@@ -492,7 +497,7 @@ fn ai_instance_header_params(
 /// §23.3.2: replace each array of instances among `items` by its elements.
 pub(super) fn ai_expand_instance_arrays(
     items: &mut [ModuleItem],
-    (widths, unpacked_shapes, packed): &ScopeShapes,
+    (widths, unpacked_shapes, packed, structs): &ScopeShapes,
     definitions: &HashMap<String, Definition>,
     local_params: &HashMap<String, Value>,
     typedef_widths: &HashMap<String, u32>,
@@ -501,7 +506,10 @@ pub(super) fn ai_expand_instance_arrays(
         widths,
         packed,
         unpacked: unpacked_shapes,
+        structs,
+        typedefs: typedef_widths,
         params: local_params,
+        input: false,
     };
     for item in items.iter_mut() {
         if let ModuleItem::ModuleInstantiation(inst) = item {
@@ -520,8 +528,15 @@ pub(super) fn ai_expand_instance_arrays(
                     .map(|d| ai_module_port_shapes(d, header_params))
                     .unwrap_or_default();
                 let port_names = def.map(ai_module_port_names).unwrap_or_default();
-                inst.instances =
-                    ai_expand_instances(&inst.instances, &port_widths, &port_shapes, &port_names, cx);
+                let input_ports = def.map(ai_module_input_ports).unwrap_or_default();
+                inst.instances = ai_expand_instances(
+                    &inst.instances,
+                    &port_widths,
+                    &port_shapes,
+                    &port_names,
+                    &input_ports,
+                    cx,
+                );
             }
         }
     }
