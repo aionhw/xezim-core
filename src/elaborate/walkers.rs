@@ -170,8 +170,9 @@ pub(super) fn for_each_stmt_expr_with_children(
 
 /// Leaf names of every `force` / `release` / procedural `assign` /
 /// `deassign` target in the design's procedural code: always, initial and
-/// final blocks, module tasks and functions, and class methods. A net that is
-/// ever overridden this way must keep storage of its own — the simulator's
+/// final blocks, program blocks, module tasks and functions, and class
+/// methods. A net that is ever overridden this way must keep storage of its
+/// own — the simulator's
 /// buffer-collapse pass aliases `assign y = x` onto `x`, and a later
 /// `force y = ...` would then reach the shared net. Leaf names (the last path
 /// segment) are an over-approximation on purpose: a target spelled without
@@ -257,8 +258,9 @@ fn collect_write_targets(
     fn leaf(e: &Expression, out: &mut crate::hasher::HashSet<String>) {
         match &e.kind {
             ExprKind::Ident(bx_ident1) => { let h = &**bx_ident1;
-                if let Some(s) = h.path.last() {
-                    out.insert(s.name.name.clone());
+                // An instance's rewritten name holds its whole path in one segment.
+                if let Some(leaf) = h.path.last().and_then(|s| s.name.name.rsplit('.').next()) {
+                    out.insert(leaf.to_string());
                 }
             }
             ExprKind::MemberAccess(bx_member_access1) => {let member = &bx_member_access1.member;
@@ -346,6 +348,16 @@ fn collect_write_targets(
                     walk(st, out);
                 }
             }
+            K::Assertion(a) => {
+                for action in [&a.action, &a.else_action].into_iter().flatten() {
+                    walk(action, out);
+                }
+            }
+            K::WaitOrder { pass, fail, .. } => {
+                for action in [pass, fail].into_iter().flatten() {
+                    walk(action, out);
+                }
+            }
             _ => {}
         }
     }
@@ -362,7 +374,8 @@ fn collect_write_targets(
         walk(&b.stmt, &mut out);
     }
     extra(&mut |st: &Statement| walk(st, &mut out));
-    for b in elab.initial_blocks.iter().chain(elab.final_blocks.iter()) {
+    let initial = elab.initial_blocks.iter().chain(&elab.program_initial_blocks);
+    for b in initial.chain(&elab.final_blocks) {
         walk(&b.stmt, &mut out);
     }
     struct RoutineRaw {

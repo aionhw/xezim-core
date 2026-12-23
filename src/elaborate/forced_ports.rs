@@ -75,6 +75,10 @@ impl ForcedPorts {
                 ModuleItem::InitialConstruct(i) => self.stmt(definition, &i.stmt),
                 ModuleItem::AlwaysConstruct(a) => self.stmt(definition, &a.stmt),
                 ModuleItem::FinalConstruct(f) => self.stmt(definition, &f.stmt),
+                ModuleItem::AssertionItem(a) => [&a.action, &a.else_action]
+                    .into_iter()
+                    .flatten()
+                    .for_each(|s| self.stmt(definition, s)),
                 ModuleItem::FunctionDeclaration(f) => {
                     f.items.iter().for_each(|s| self.stmt(definition, s))
                 }
