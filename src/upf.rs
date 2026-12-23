@@ -2691,6 +2691,22 @@ struct ArrayIndex {
 }
 
 impl CorruptSignal {
+    // IEEE 1801 §4.4. A collection can grow after the power-down event.
+    // Watch its size and delete only nonempty storage so settling converges.
+    fn collection_watch(&self, selection: Option<&str>) -> String {
+        let count = match self.value {
+            CorruptValue::Sequence => "size",
+            CorruptValue::Associative => "num",
+            CorruptValue::Scalar(_) => return String::new(),
+        };
+        let nonempty = format!("{}.{}() != 0", self.path, count);
+        let guard = match selection {
+            Some(condition) => format!("({condition}) && {nonempty}"),
+            None => nonempty,
+        };
+        self.corruption_statement(Some(&guard))
+    }
+
     fn corruption_statement(&self, guard: Option<&str>) -> String {
         let operation = match self.value {
             CorruptValue::Scalar(value) => format!("force {} = {value}", self.path),
@@ -5281,6 +5297,7 @@ fn generate(
             ))
             .collect();
         let mut forces = String::new();
+        let mut collection_watches = String::new();
         let mut holds = String::new();
         let mut releases = String::new();
         // §6.50 limits a strategy to its own domain and makes
@@ -5337,6 +5354,7 @@ fn generate(
                 if kept.is_empty() {
                     corruptible_count += 1;
                     forces.push_str(&target.corruption_statement(None));
+                    collection_watches.push_str(&target.collection_watch(None));
                 } else if scalar {
                     ret_targets.push(target.path.clone());
                     let hold = format!("force {0} = {0}", target.path);
@@ -5355,6 +5373,7 @@ fn generate(
                 corruptible_count += 1;
                 let corrupt = format!("!({excluded}) && !({retained})");
                 forces.push_str(&target.corruption_statement(Some(&corrupt)));
+                collection_watches.push_str(&target.collection_watch(Some(&corrupt)));
                 if scalar {
                     let release = format!("release {}", target.path);
                     releases.push_str(&target.statement(&release, Some(&format!("!({excluded})"))));
@@ -5424,6 +5443,11 @@ fn generate(
                     snapshot_index += 1;
                 }
             }
+        }
+        if !collection_watches.is_empty() {
+            items.push_str(&format!(
+                "  always @* begin\n    if ({pd}__startup_done && {pd} !== 1'b1) begin\n{collection_watches}    end\n  end\n"
+            ));
         }
         // Wait for active-region supply calls before corrupting a domain
         // that may already power up in the first simulation slot.
