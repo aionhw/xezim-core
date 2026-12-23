@@ -31,9 +31,10 @@ fn specify(src: &str) -> (SpecifyBlock, Vec<String>) {
 /// The limits of each path as source numbers.
 fn limits(sb: &SpecifyBlock) -> Vec<Vec<u64>> {
     let value = |e: &sv_parser::ast::expr::Expression| match &e.kind {
-        ExprKind::Number(sv_parser::ast::expr::NumberLiteral::Integer { value, .. }) => {
-            value.parse().unwrap()
-        }
+        ExprKind::Number(n) => match n.as_ref() {
+            sv_parser::ast::expr::NumberLiteral::Integer { value, .. } => value.parse().unwrap(),
+            other => panic!("{other:?}"),
+        },
         other => panic!("{other:?}"),
     };
     sb.paths
