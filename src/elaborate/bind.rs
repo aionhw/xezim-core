@@ -1786,7 +1786,10 @@ impl<'a> Binder<'a> {
             if let Some(c) = &mut p.cond {
                 self.expr(c);
             }
-            p.delays.iter_mut().for_each(|d| self.expr(d));
+            p.delays
+                .iter_mut()
+                .chain(&mut p.pulse_limits)
+                .for_each(|d| self.expr(d));
         }
         for t in &mut s.timing_checks {
             for a in t.args.iter_mut().flatten() {

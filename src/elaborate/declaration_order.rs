@@ -1343,7 +1343,7 @@ pub(super) fn check_module_use_before_decl(
                             if let Some(e) = &p.cond {
                                 self.expr(e, scope);
                             }
-                            for e in &p.delays {
+                            for e in p.delays.iter().chain(&p.pulse_limits) {
                                 self.expr(e, scope);
                             }
                         }

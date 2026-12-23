@@ -8260,6 +8260,7 @@ pub(super) fn inline_instantiation_items(
                             .map(|p| {
                                 p.delays
                                     .iter()
+                                    .chain(&p.pulse_limits)
                                     .map(|d| eval_const_expr(d, &sub_merged_params))
                                     .collect()
                             })

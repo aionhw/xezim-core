@@ -539,8 +539,23 @@ pub struct SpecifyPath {
     /// §30.5.1 delay list: 1, 2, 3, 6 or 12 values, each already the
     /// min/typ/max selection.
     pub delays: Vec<Expression>,
+    /// §30.7.1 `PATHPULSE$` limits of this path, reject then error; empty
+    /// when no `PATHPULSE$` names it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pulse_limits: Vec<Expression>,
+    /// §30.7.4 pulse style of each of `dsts` (`PULSE_ONDETECT`,
+    /// `PULSE_SHOWCANCELLED`); empty when none is declared.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pulse_styles: Vec<u8>,
     pub span: Span,
 }
+
+/// §30.7.4.1 `pulsestyle_ondetect`: a pulse filtered to x turns the output
+/// to x when it is detected, not at the time of its leading edge.
+pub const PULSE_ONDETECT: u8 = 1;
+/// §30.7.4.2 `showcancelled`: a pulse whose trailing edge is scheduled
+/// before its leading edge shows as x.
+pub const PULSE_SHOWCANCELLED: u8 = 2;
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
