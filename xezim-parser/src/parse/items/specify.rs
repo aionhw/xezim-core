@@ -451,6 +451,8 @@ impl<'a> Parser<'a> {
             edge,
             ifnone,
             delays,
+            pulse_limits: Vec::new(),
+            pulse_styles: Vec::new(),
             span: self.span_from(sp_start),
         })
     }
@@ -484,33 +486,175 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A delay or limit value, `v` or the selected one of `min:typ:max`.
+    fn parse_mintypmax_value(&mut self) -> Expression {
+        let first = self.parse_expression();
+        if self.eat(TokenKind::Colon).is_none() {
+            return first;
+        }
+        let typ = self.parse_expression();
+        let max = self.eat(TokenKind::Colon).map(|_| self.parse_expression());
+        match crate::delay_select() {
+            0 => first,
+            2 => max.unwrap_or(typ),
+            _ => typ,
+        }
+    }
+
+    /// Whether the `specparam` declaration here has a §30.7.1 `PATHPULSE$`
+    /// entry, which `parse_parameter_declaration` cannot read.
+    pub(super) fn at_pulse_specparam(&self) -> bool {
+        self.tokens
+            .iter()
+            .skip(self.pos)
+            .take_while(|t| !matches!(t.kind, TokenKind::Semicolon | TokenKind::Eof))
+            .any(|t| {
+                t.kind == TokenKind::Identifier && self.tokens.text(t).starts_with("PATHPULSE$")
+            })
+    }
+
+    /// A `specparam` declaration with `PATHPULSE$` entries: `(name, [reject,
+    /// error])` of each goes to `limits`, and the other entries are returned
+    /// as an ordinary specparam declaration.
+    pub(super) fn parse_pulse_specparam(
+        &mut self,
+        limits: &mut Vec<(String, Vec<Expression>)>,
+    ) -> Option<ModuleItem> {
+        let start = self.current_span().start;
+        self.bump(); // specparam
+        let dimensions = if self.at(TokenKind::LBracket) {
+            self.parse_packed_dimensions()
+        } else {
+            Vec::new()
+        };
+        let data_type = DataType::Implicit {
+            signing: None,
+            dimensions,
+            span: self.span_from(start),
+        };
+        let mut assignments = Vec::new();
+        loop {
+            let astart = self.current_span().start;
+            let name = self.parse_identifier();
+            self.expect(TokenKind::Assign);
+            if name.name.starts_with("PATHPULSE$") {
+                limits.push((name.name.to_string(), self.parse_pulse_limits()));
+            } else {
+                let init = Some(self.parse_mintypmax_value());
+                assignments.push(ParamAssignment {
+                    decl: crate::ast::binding::Bound::UNSET,
+                    name,
+                    dimensions: Vec::new(),
+                    init,
+                    span: self.span_from(astart),
+                });
+            }
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect(TokenKind::Semicolon);
+        (!assignments.is_empty()).then(|| {
+            ModuleItem::LocalparamDeclaration(ParameterDeclaration {
+                local: true,
+                specparam: true,
+                kind: ParameterKind::Data {
+                    data_type,
+                    assignments,
+                },
+                span: self.span_from(start),
+            })
+        })
+    }
+
+    /// §30.7.1 `( reject [, error] )`, also without the parentheses as in
+    /// the standard's example. One value sets both limits.
+    fn parse_pulse_limits(&mut self) -> Vec<Expression> {
+        let start = self.pos;
+        if self.eat(TokenKind::LParen).is_some() {
+            let reject = self.parse_mintypmax_value();
+            let error = match self.eat(TokenKind::Comma) {
+                Some(_) => self.parse_mintypmax_value(),
+                None => reject.clone(),
+            };
+            if self.eat(TokenKind::RParen).is_some()
+                && matches!(self.current_kind(), TokenKind::Comma | TokenKind::Semicolon)
+            {
+                return vec![reject, error];
+            }
+            self.pos = start;
+        }
+        let limit = self.parse_mintypmax_value();
+        vec![limit.clone(), limit]
+    }
+
+    /// §30.7.4 `pulsestyle_onevent`, `pulsestyle_ondetect`, `showcancelled`
+    /// or `noshowcancelled` with its list of path outputs. The last
+    /// declaration of a kind for an output applies.
+    pub(super) fn parse_pulse_style(&mut self, styles: &mut Vec<(String, u8)>) {
+        let (bit, set) = match self.current_kind() {
+            TokenKind::KwPulsestyle_ondetect => (PULSE_ONDETECT, true),
+            TokenKind::KwPulsestyle_onevent => (PULSE_ONDETECT, false),
+            TokenKind::KwShowcancelled => (PULSE_SHOWCANCELLED, true),
+            _ => (PULSE_SHOWCANCELLED, false),
+        };
+        self.bump();
+        for out in self.parse_specify_terminals().unwrap_or_default() {
+            let name = out.name.to_string();
+            let k = match styles.iter().position(|(n, _)| *n == name) {
+                Some(k) => k,
+                None => {
+                    styles.push((name, 0));
+                    styles.len() - 1
+                }
+            };
+            styles[k].1 = if set {
+                styles[k].1 | bit
+            } else {
+                styles[k].1 & !bit
+            };
+        }
+        self.skip_to_semi();
+    }
+
+    /// Give each path of a specify block its pulse limits and styles. A
+    /// `PATHPULSE$in$out` names the first input and output of a path and
+    /// covers all of its paths; a plain `PATHPULSE$` covers the rest
+    /// (§30.7.1).
+    pub(super) fn apply_pulse_controls(
+        paths: &mut [SpecifyPath],
+        limits: &[(String, Vec<Expression>)],
+        styles: &[(String, u8)],
+    ) {
+        let find = |name: &str| limits.iter().rev().find(|(n, _)| n == name);
+        for p in paths {
+            let own = match (p.srcs.first(), p.dsts.first()) {
+                (Some(s), Some(d)) => find(&format!("PATHPULSE${}${}", s.name, d.name)),
+                _ => None,
+            };
+            if let Some((_, l)) = own.or_else(|| find("PATHPULSE$")) {
+                p.pulse_limits = l.clone();
+            }
+            let of = |d: &Identifier| {
+                styles
+                    .iter()
+                    .find(|(n, _)| n.as_str() == &*d.name)
+                    .map_or(0, |(_, b)| *b)
+            };
+            if p.dsts.iter().any(|d| of(d) != 0) {
+                p.pulse_styles = p.dsts.iter().map(of).collect();
+            }
+        }
+    }
+
     /// §30.5.1 `path_delay_value`: a list of delay values, parenthesized or
     /// not. A parenthesized form followed by anything but `;` was a bare
     /// expression that merely starts with `(`.
     fn parse_path_delay_value(&mut self) -> Option<Vec<Expression>> {
-        let entry = |p: &mut Self| -> Expression {
-            let first = p.parse_expression();
-            if !p.at(TokenKind::Colon) {
-                return first;
-            }
-            p.bump();
-            let typ = p.parse_expression();
-            let max = if p.at(TokenKind::Colon) {
-                p.bump();
-                Some(p.parse_expression())
-            } else {
-                None
-            };
-            match crate::delay_select() {
-                0 => first,
-                2 => max.unwrap_or(typ),
-                _ => typ,
-            }
-        };
         let list = |p: &mut Self| -> Vec<Expression> {
-            let mut v = vec![entry(p)];
+            let mut v = vec![p.parse_mintypmax_value()];
             while p.eat(TokenKind::Comma).is_some() {
-                v.push(entry(p));
+                v.push(p.parse_mintypmax_value());
             }
             v
         };

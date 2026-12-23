@@ -1788,6 +1788,13 @@ pub struct ModulePath {
     /// §30.4.4.3 `ifnone`: enabled only while no conditional path from the
     /// same input is.
     pub ifnone: bool,
+    /// §30.7.1 `PATHPULSE$` reject and error limits, in ticks.
+    #[serde(default)]
+    pub pulse_limits: Option<[u64; 2]>,
+    /// §30.7.4 pulse style of the output (`PULSE_ONDETECT`,
+    /// `PULSE_SHOWCANCELLED`).
+    #[serde(default)]
+    pub pulse_style: u8,
 }
 
 /// An always block for combinatorial logic.

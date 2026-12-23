@@ -1585,13 +1585,14 @@ impl<'a> Parser<'a> {
                 }
                 // §30 specify block: module paths (every §30.4 form) into
                 // SpecifyPaths so the elaborator can model their delays, plus
-                // the §31 timing checks and `specparam`s. Anything else
-                // (`pulsestyle_*`, `showcancelled`, ...) is skipped to the
-                // next `;`.
+                // the §31 timing checks, `specparam`s and the §30.7 pulse
+                // controls. Anything else is skipped to the next `;`.
                 self.bump();
                 let mut paths = Vec::new();
                 let mut delayed_nets: Vec<(String, String)> = Vec::new();
                 let mut timing_checks = Vec::new();
+                let mut pulse_limits = Vec::new();
+                let mut pulse_styles = Vec::new();
                 while !self.at(TokenKind::KwEndspecify) && !self.at(TokenKind::Eof) {
                     if matches!(
                         self.current_kind(),
@@ -1623,14 +1624,29 @@ impl<'a> Parser<'a> {
                     // module-scoped constant, like one at module level: emit
                     // it through the module-level specparam handling.
                     if self.at(TokenKind::KwSpecparam) {
-                        let item = self.parse_module_item();
+                        let item = if self.at_pulse_specparam() {
+                            self.parse_pulse_specparam(&mut pulse_limits)
+                        } else {
+                            self.parse_module_item()
+                        };
                         self.pending_module_items.extend(item);
+                        continue;
+                    }
+                    if matches!(
+                        self.current_kind(),
+                        TokenKind::KwPulsestyle_onevent
+                            | TokenKind::KwPulsestyle_ondetect
+                            | TokenKind::KwShowcancelled
+                            | TokenKind::KwNoshowcancelled
+                    ) {
+                        self.parse_pulse_style(&mut pulse_styles);
                         continue;
                     }
                     // Unrecognized specify item: skip to (and past) the next ';'.
                     self.skip_to_semi();
                 }
                 self.expect(TokenKind::KwEndspecify);
+                Self::apply_pulse_controls(&mut paths, &pulse_limits, &pulse_styles);
                 // A delayed net is typically named as the delayed_data/ref of
                 // MANY checks on the same source — dedup so it gets exactly one
                 // zero-delay driver (redundant identical drivers churn settle).

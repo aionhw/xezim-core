@@ -90,7 +90,8 @@ pub fn path_transition_delays(d: &[u64]) -> [u64; 12] {
 /// the net as path-delayed). `params` evaluates the delays in the instance's
 /// own parameter scope; `rewrite` maps a module-local expression into the
 /// flat namespace. The delays were scaled to ticks by the module-delay
-/// rewrite. `delay_vals[i][j]` is the pre-evaluated `paths[i].delays[j]`.
+/// rewrite. `delay_vals[i]` holds the pre-evaluated `paths[i].delays`, then its
+/// `pulse_limits`.
 pub(super) fn elaborate_module_paths(
     elab: &mut ElaboratedModule,
     paths: &[crate::ast::decl::SpecifyPath],
@@ -110,11 +111,17 @@ pub(super) fn elaborate_module_paths(
         }
     };
     for (p, vals) in paths.iter().zip(delay_vals.iter()) {
+        let (vals, limits) = vals.split_at(p.delays.len().min(vals.len()));
         let delays = path_transition_delays(vals);
+        // §30.7: the error limit is at least as large as the reject limit.
+        let pulse_limits = match limits {
+            [reject, error] => Some([*reject, *error.max(reject)]),
+            _ => None,
+        };
         let srcs: Vec<String> = p.srcs.iter().filter_map(|s| flat(s)).collect();
         let cond = p.cond.as_ref().map(rewrite);
         let most = delays.iter().copied().max().unwrap_or(0);
-        for dst in &p.dsts {
+        for (i, dst) in p.dsts.iter().enumerate() {
             let Some(name) = flat(dst) else {
                 continue;
             };
@@ -127,6 +134,8 @@ pub(super) fn elaborate_module_paths(
                 cond_text: p.cond_text.clone(),
                 edge: p.edge.clone(),
                 ifnone: p.ifnone,
+                pulse_limits,
+                pulse_style: p.pulse_styles.get(i).copied().unwrap_or(0),
             });
         }
     }

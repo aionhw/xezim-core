@@ -847,7 +847,7 @@ fn rewrite_module_item_delays(items: &mut [ModuleItem], unit_s: f64, prec_s: f64
             // 1ns/1ps module delayed 5 ps instead of 5 ns.
             ModuleItem::SpecifyBlock(sb) => {
                 for p in sb.paths.iter_mut() {
-                    for d in p.delays.iter_mut() {
+                    for d in p.delays.iter_mut().chain(&mut p.pulse_limits) {
                         rewrite_delay_expr(d, unit_s, prec_s, tick_s);
                     }
                 }
