@@ -826,7 +826,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
             // unnecessary right-side eval (and to match LRM §11.4.7 logical
             // short-circuit semantics).
             match op {
-                BinaryOp::LogAnd => {
+                BinaryOp::LogAnd | BinaryOp::CondAnd => {
                     let l = const_eval_i64_with_params_env(left, params)?;
                     if l == 0 {
                         return Some(0);

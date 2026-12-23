@@ -116,7 +116,11 @@ pub(super) fn infer<P: ParamLookup>(expr: &Expression, params: &P, types: &mut T
             if is_comparison(*op)
                 || matches!(
                     op,
-                    BinaryOp::LogAnd | BinaryOp::LogOr | BinaryOp::LogImplies | BinaryOp::LogEquiv
+                    BinaryOp::LogAnd
+                        | BinaryOp::CondAnd
+                        | BinaryOp::LogOr
+                        | BinaryOp::LogImplies
+                        | BinaryOp::LogEquiv
                 ) =>
         {
             Type::integer(1, false)

@@ -916,6 +916,7 @@ pub fn untyped_param_width(e: &Expression, params: &HashMap<String, Value>) -> O
             | BinaryOp::Gt
             | BinaryOp::Geq
             | BinaryOp::LogAnd
+            | BinaryOp::CondAnd
             | BinaryOp::LogOr
             | BinaryOp::LogImplies
             | BinaryOp::LogEquiv => Some(1),

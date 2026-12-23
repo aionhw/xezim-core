@@ -316,6 +316,7 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
                 BinaryOp::BitOr => "|",
                 BinaryOp::BitXor => "^",
                 BinaryOp::LogAnd => "&&",
+                BinaryOp::CondAnd => "&&&",
                 BinaryOp::LogOr => "||",
                 BinaryOp::ShiftLeft => "<<",
                 BinaryOp::ShiftRight => ">>",

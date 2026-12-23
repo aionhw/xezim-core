@@ -215,6 +215,7 @@ pub fn binary_yields_one_bit(op: BinaryOp) -> bool {
             | BinaryOp::Gt
             | BinaryOp::Geq
             | BinaryOp::LogAnd
+            | BinaryOp::CondAnd
             | BinaryOp::LogOr
             | BinaryOp::LogImplies
             | BinaryOp::LogEquiv

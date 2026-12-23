@@ -1706,6 +1706,7 @@ pub fn untyped_param_is_signed(init: &Expression, params: &HashMap<String, Value
             | BinaryOp::Gt
             | BinaryOp::Geq
             | BinaryOp::LogAnd
+            | BinaryOp::CondAnd
             | BinaryOp::LogOr
             | BinaryOp::LogImplies
             | BinaryOp::LogEquiv => false,

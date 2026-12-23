@@ -76,6 +76,24 @@ pub(super) fn collect_pattern_bindings(p: &crate::ast::stmt::Pattern, out: &mut 
     }
 }
 
+/// §12.6.2 / §12.6.3: all `.v` pattern bindings introduced by a
+/// `cond_predicate` (`clause &&& clause ...`), walking through parentheses.
+pub(super) fn collect_cond_predicate_bindings(expr: &Expression, out: &mut Vec<String>) {
+    match &expr.kind {
+        ExprKind::Matches { pattern, .. } => collect_pattern_bindings(pattern, out),
+        ExprKind::Paren(inner) => collect_cond_predicate_bindings(inner, out),
+        ExprKind::Binary {
+            op: BinaryOp::CondAnd,
+            left,
+            right,
+        } => {
+            collect_cond_predicate_bindings(left, out);
+            collect_cond_predicate_bindings(right, out);
+        }
+        _ => {}
+    }
+}
+
 /// §27.6: every `begin : label` name introduced by a generate construct, at
 /// any nesting depth. These are SCOPES in the hierarchical namespace
 /// (`gblk.u.ID`, `g[0].u.ID`), not values, and validation runs before generate
@@ -216,12 +234,11 @@ pub(super) fn validate_stmt_idents(
             ..
         } => {
             validate_expr_idents(condition, elab, locals)?;
-            // §12.6.2: `if (e matches p)` declares the pattern's `.v` bindings
-            // for the then-branch (not the else-branch).
+            // §12.6.2: `if (cond_predicate)` declares all `.v` bindings from
+            // `matches` clauses (including `&&&`-chained predicates) for the
+            // then-branch (not the else-branch).
             let mut bound: Vec<String> = Vec::new();
-            if let ExprKind::Matches { pattern, .. } = &condition.kind {
-                collect_pattern_bindings(pattern, &mut bound);
-            }
+            collect_cond_predicate_bindings(condition, &mut bound);
             let fresh: Vec<String> = bound
                 .iter()
                 .filter(|b| locals.insert((*b).clone()))
@@ -947,10 +964,38 @@ fn validate_expr_idents_as(
             check_automatic_hier_seg(&hier_names(hier), elab, expr.span)?;
         }
         ExprKind::Unary { operand, .. } => validate_expr_idents(operand, elab, locals)?,
+        ExprKind::Binary {
+            op: BinaryOp::CondAnd,
+            left,
+            right,
+        } => {
+            // §12.6.2 / §12.6.3: bindings introduced by earlier `&&&` clauses
+            // are in scope for the remaining clauses.
+            validate_expr_idents(left, elab, locals)?;
+            let mut bound = Vec::new();
+            collect_cond_predicate_bindings(left, &mut bound);
+            if bound.is_empty() {
+                validate_expr_idents(right, elab, locals)?;
+            } else {
+                let mut extended = locals.clone();
+                extended.extend(bound);
+                validate_expr_idents(right, elab, &extended)?;
+            }
+        }
         ExprKind::Binary { left, right, .. } => { validate_expr_idents(left, elab, locals)?; validate_expr_idents(right, elab, locals)?; }
         ExprKind::Conditional { condition, then_expr, else_expr } => {
+            // §12.6.3: pattern bindings from `condition` are in scope for
+            // `then_expr` (not `else_expr`).
             validate_expr_idents(condition, elab, locals)?;
-            validate_expr_idents(then_expr, elab, locals)?;
+            let mut bound = Vec::new();
+            collect_cond_predicate_bindings(condition, &mut bound);
+            if bound.is_empty() {
+                validate_expr_idents(then_expr, elab, locals)?;
+            } else {
+                let mut extended = locals.clone();
+                extended.extend(bound);
+                validate_expr_idents(then_expr, elab, &extended)?;
+            }
             validate_expr_idents(else_expr, elab, locals)?;
         }
         ExprKind::Concatenation(parts) => { for p in parts { validate_expr_idents(p, elab, locals)?; } }
@@ -1013,6 +1058,7 @@ fn validate_expr_idents_as(
             validate_expr_idents(right, elab, locals)?;
         }
         ExprKind::Paren(inner) => validate_expr_idents(inner, elab, locals)?,
+        ExprKind::Matches { expr, .. } => validate_expr_idents(expr, elab, locals)?,
         ExprKind::Call(bx_call1) => {let (func, args) = (&bx_call1.func, &bx_call1.args);
             let generated = generated_subroutine_name(func, &elab.parameters)
                 .is_some_and(|name| {

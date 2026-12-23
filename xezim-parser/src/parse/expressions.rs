@@ -537,6 +537,29 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            // §12.6.2 / §12.6.3: `cond_predicate` clause separator `&&&`.
+            // Left-associative, looser than `||` (13, 14) and tighter than `?:`
+            // (3, 1) and `##` (6, 7), so `a || b &&& c matches p ? d : e`
+            // groups as `((a || b) &&& (c matches p)) ? d : e`. Adjacent-span
+            // check keeps `a && &b` as `LogAnd` + unary reduction `BitAnd`.
+            if self.at_cond_and() {
+                if 11 < min_bp {
+                    break;
+                }
+                self.bump(); // &&
+                self.bump(); // &
+                let rhs = self.parse_expr_bp_ctx(12, no_arrow);
+                lhs = Expression::new(
+                    ExprKind::Binary {
+                        op: BinaryOp::CondAnd,
+                        left: Box::new(lhs),
+                        right: Box::new(rhs),
+                    },
+                    self.span_from(start),
+                );
+                continue;
+            }
+
             // Binary/ternary operators
             if let Some((op, l_bp, r_bp)) = self.infix_bp(no_arrow) {
                 if l_bp < min_bp {
