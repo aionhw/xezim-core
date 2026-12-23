@@ -47,3 +47,4 @@ mod type_param_struct_member_same_name;
 mod type_param_subroutine_locals;
 mod typed_param_dimension_894;
 mod typedef_overlay_674;
+mod literal_power_bound;
