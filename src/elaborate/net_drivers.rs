@@ -969,6 +969,41 @@ fn make_z_fill(k: u32, span: Span) -> Expression {
     )
 }
 
+/// §11.5.1: the constant index `index` of a select of the net `base`. An array
+/// of instances writes a slice of a net of another scope as
+/// `x[($increment(x) == 1) ? down : up]` (§20.7), whose direction is known
+/// once that scope is elaborated.
+fn net_select_index(base: &Expression, index: &Expression, elab: &ElaboratedModule) -> Option<i64> {
+    let constant = |e| const_eval_i64_with_params(e, Some(&elab.parameters));
+    if let ExprKind::Conditional {
+        condition,
+        then_expr,
+        else_expr,
+    } = &index.kind
+        && let ExprKind::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = &condition.kind
+        && let ExprKind::SystemCall(call) = &left.kind
+        && call.name == "$increment"
+        && let [queried] = call.args.as_slice()
+        && constant(right) == Some(1)
+        && let Some(net) = ident_flat_name(base)
+        && ident_flat_name(queried).as_ref() == Some(&net)
+        && elab.signals.contains_key(&net)
+    {
+        let descends = !elab.ascending_packed.contains_key(&net)
+            && elab
+                .packed_full_dims
+                .get(&net)
+                .and_then(|dims| dims.first())
+                .is_none_or(|(l, r)| l >= r);
+        return constant(if descends { then_expr } else { else_expr });
+    }
+    constant(index)
+}
+
 /// The constant bit span `(net, lo, hi)` a continuous assign drives: the whole
 /// net for a bare name, or the physical bits of a constant bit/part select
 /// (`w[3]`, `w[7:2]`, `w[2 +: 4]`). `None` for anything else (a variable
@@ -997,12 +1032,12 @@ pub(super) fn cont_assign_net_span(
     };
     let (base, l, r) = match &lhs.kind {
         ExprKind::Index { expr, index } => {
-            let i = const_eval_i64_with_params(index, Some(&elab.parameters))?;
+            let i = net_select_index(expr, index, elab)?;
             (expr, i, i)
         }
         ExprKind::RangeSelect(bx_range_select1) => {
             let (expr, kind, left, right) = (&bx_range_select1.expr, &bx_range_select1.kind, &bx_range_select1.left, &bx_range_select1.right);
-            let a = const_eval_i64_with_params(left, Some(&elab.parameters))?;
+            let a = net_select_index(expr, left, elab)?;
             let b = const_eval_i64_with_params(right, Some(&elab.parameters))?;
             match kind {
                 RangeKind::Constant => (expr, a, b),
