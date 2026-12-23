@@ -640,6 +640,18 @@ pub fn const_eval_class_param_i64(
     res
 }
 
+/// The 4-state value of `expr`. Without `params`, only an expression without
+/// names has one: a name could resolve to another scope's parameter.
+fn fold_value<P: ParamLookup>(expr: &Expression, params: Option<&P>) -> Option<Value> {
+    let types = &mut const_context::Types::default();
+    let Some(p) = params else {
+        let empty = HashMap::<String, Value>::default();
+        return is_const_expr(expr, &empty)
+            .then(|| eval_const_expr_val_inner(expr, &empty, types));
+    };
+    Some(eval_const_expr_val_inner(expr, p, types))
+}
+
 pub fn const_eval_i64_with_params_env<P: ParamLookup>(
     expr: &Expression,
     params: Option<&P>,
@@ -875,17 +887,8 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                         // The packed-dimension size then takes the bound's magnitude
                         // (`(hi - lo).abs() + 1`) like the reference (issue #2026 #10).
                         BinaryOp::Power => {
-                            let p = params?;
-                            let lv = eval_const_expr_val_inner(
-                                left,
-                                p,
-                                &mut const_context::Types::default(),
-                            );
-                            let rv = eval_const_expr_val_inner(
-                                right,
-                                p,
-                                &mut const_context::Types::default(),
-                            );
+                            let lv = fold_value(left, params)?;
+                            let rv = fold_value(right, params)?;
                             if lv.is_real || rv.is_real || lv.has_xz() || rv.has_xz() {
                                 None
                             } else {
