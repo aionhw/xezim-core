@@ -844,103 +844,142 @@ impl StdVersion {
     }
 }
 
-/// An option whose spelling or availability changed between IEEE 1801
-/// revisions. `first`/`last` bound the revisions whose syntax lists the
-/// spelling; `renamed` points at the spelling of the neighbouring revision.
+/// How a revision treats an option: valid, still accepted but deprecated, or
+/// a legacy construct listed in Annex D.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptionStatus {
+    Current,
+    Deprecated,
+    Legacy,
+}
+
+const V1_0: StdVersion = StdVersion::new(1, 0);
+const V2_1: StdVersion = StdVersion::new(2, 1);
+const V3_0: StdVersion = StdVersion::new(3, 0);
+const V3_1: StdVersion = StdVersion::new(3, 1);
+const V4_0: StdVersion = StdVersion::new(4, 0);
+
+/// An option whose spelling or status changed between IEEE 1801 revisions.
+/// For `Current` entries `first`/`last` bound the revisions whose syntax lists
+/// the spelling; for `Deprecated`/`Legacy` entries they bound the revisions in
+/// which that status applies. `note` names the replacement or neighbouring
+/// revision spelling.
 struct VersionedOption {
     command: &'static str,
     option: &'static str,
     first: StdVersion,
     last: Option<StdVersion>,
+    status: OptionStatus,
     note: &'static str,
 }
 
-/// The revision-dependent options this subset parses. Every entry is taken
-/// from the published syntax of the revision named in `note`; options that the
-/// subset cannot pin to a revision are deliberately absent so they never
-/// produce a spurious diagnostic.
+impl VersionedOption {
+    const fn new(
+        command: &'static str,
+        option: &'static str,
+        first: StdVersion,
+        last: Option<StdVersion>,
+        status: OptionStatus,
+        note: &'static str,
+    ) -> Self {
+        Self { command, option, first, last, status, note }
+    }
+}
+
+/// Every revision-dependent option of the commands this subset models, taken
+/// from the published syntax and Annex D of IEEE 1801-2013/2015/2018/2024.
 const VERSIONED_OPTIONS: &[VersionedOption] = &[
-    // `set_level_shifter` grew `-applies_to_boundary` in UPF 3.0: the
-    // 1801-2013 syntax table lists `-applies_to <inputs|outputs|both>` while
-    // 1801-2015 adds `<lower|upper|both>`.
-    VersionedOption {
-        command: "set_level_shifter",
-        option: "applies_to_boundary",
-        first: StdVersion::new(3, 0),
-        last: None,
-        note: "added in IEEE 1801-2015 (UPF 3.0)",
-    },
-    // UPF 3.1 renamed the level shifter supply options from
-    // `-input_supply_set`/`-output_supply_set`/`-internal_supply_set` to
-    // `-input_supply`/`-output_supply`/`-internal_supply` (1801-2018 table).
-    VersionedOption {
-        command: "set_level_shifter",
-        option: "input_supply_set",
-        first: StdVersion::new(1, 0),
-        last: Some(StdVersion::new(3, 0)),
-        note: "renamed -input_supply in IEEE 1801-2018 (UPF 3.1)",
-    },
-    VersionedOption {
-        command: "set_level_shifter",
-        option: "output_supply_set",
-        first: StdVersion::new(1, 0),
-        last: Some(StdVersion::new(3, 0)),
-        note: "renamed -output_supply in IEEE 1801-2018 (UPF 3.1)",
-    },
-    VersionedOption {
-        command: "set_level_shifter",
-        option: "internal_supply_set",
-        first: StdVersion::new(1, 0),
-        last: Some(StdVersion::new(3, 0)),
-        note: "renamed -internal_supply in IEEE 1801-2018 (UPF 3.1)",
-    },
-    VersionedOption {
-        command: "set_level_shifter",
-        option: "input_supply",
-        first: StdVersion::new(3, 1),
-        last: None,
-        note: "-input_supply_set in IEEE 1801-2013/2015 (UPF 2.1/3.0)",
-    },
-    VersionedOption {
-        command: "set_level_shifter",
-        option: "output_supply",
-        first: StdVersion::new(3, 1),
-        last: None,
-        note: "-output_supply_set in IEEE 1801-2013/2015 (UPF 2.1/3.0)",
-    },
-    VersionedOption {
-        command: "set_level_shifter",
-        option: "internal_supply",
-        first: StdVersion::new(3, 1),
-        last: None,
-        note: "-internal_supply_set in IEEE 1801-2013/2015 (UPF 2.1/3.0)",
-    },
-    // The same 3.1 rename for isolation: 1801-2018 lists `-isolation_supply`.
-    VersionedOption {
-        command: "set_isolation",
-        option: "isolation_supply_set",
-        first: StdVersion::new(1, 0),
-        last: Some(StdVersion::new(3, 0)),
-        note: "renamed -isolation_supply in IEEE 1801-2018 (UPF 3.1)",
-    },
-    // IEEE 1801-2013 §6.49 spells the retention supply option
-    // `-retention_supply_set`; IEEE 1801-2015 §6.49 shortens it to
-    // `-retention_supply`, kept in 1801-2018 §6.50. Both name a supply
-    // set or supply set handle.
-    VersionedOption {
-        command: "set_retention",
-        option: "retention_supply_set",
-        first: StdVersion::new(1, 0),
-        last: Some(StdVersion::new(2, 1)),
-        note: "-retention_supply in IEEE 1801-2015 (UPF 3.0)",
-    },
-    VersionedOption {
-        command: "set_retention",
-        option: "retention_supply",
-        first: StdVersion::new(3, 0),
-        last: None,
-        note: "-retention_supply_set in IEEE 1801-2013 (UPF 2.1)",
-    },
+    // ---- add_power_state (§6.5 in 2015/2024; §6.4 in 2013) ----
+    VersionedOption::new("add_power_state", "model", V3_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("add_power_state", "instance", V3_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("add_power_state", "power_expr", V3_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2015 (UPF 3.0)"),
+
+    // ---- create_power_domain (§6.20 in 2015/2018; §6.21 in 2024) ----
+    VersionedOption::new("create_power_domain", "boundary_supplies", V3_1, None, OptionStatus::Current,
+        "added in IEEE 1801-2018 (UPF 3.1)"),
+
+    // ---- connect_supply_net (§6.14) ----
+    VersionedOption::new("connect_supply_net", "vcm", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0)"),
+    VersionedOption::new("connect_supply_net", "vct", V4_0, None, OptionStatus::Legacy,
+        "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.5"),
+
+    // ---- create_power_switch / create_supply_net (§6.23/§6.25 in 2024) ----
+    VersionedOption::new("create_power_switch", "domain", V4_0, None, OptionStatus::Legacy,
+        "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.8"),
+    VersionedOption::new("create_supply_net", "domain", V4_0, None, OptionStatus::Legacy,
+        "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.9"),
+
+    // ---- load_upf (§6.35 in 2024) ----
+    VersionedOption::new("load_upf", "implementation", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0)"),
+
+    // ---- set_level_shifter (§6.43/§6.45/§6.49) ----
+    VersionedOption::new("set_level_shifter", "applies_to_boundary", V3_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("set_level_shifter", "input_supply_set", V1_0, Some(V2_1), OptionStatus::Current,
+        "-input_supply in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("set_level_shifter", "output_supply_set", V1_0, Some(V2_1), OptionStatus::Current,
+        "-output_supply in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("set_level_shifter", "internal_supply_set", V1_0, Some(V2_1), OptionStatus::Current,
+        "-internal_supply in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("set_level_shifter", "input_supply", V3_0, None, OptionStatus::Current,
+        "-input_supply_set in IEEE 1801-2013 (UPF 2.1)"),
+    VersionedOption::new("set_level_shifter", "output_supply", V3_0, None, OptionStatus::Current,
+        "-output_supply_set in IEEE 1801-2013 (UPF 2.1)"),
+    VersionedOption::new("set_level_shifter", "internal_supply", V3_0, None, OptionStatus::Current,
+        "-internal_supply_set in IEEE 1801-2013 (UPF 2.1)"),
+
+    // ---- set_isolation (§6.41/§6.44/§6.48) ----
+    VersionedOption::new("set_isolation", "applies_to_boundary", V3_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("set_isolation", "isolation_supply_set", V1_0, Some(V2_1), OptionStatus::Current,
+        "-isolation_supply in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("set_isolation", "isolation_supply", V3_0, None, OptionStatus::Current,
+        "-isolation_supply_set in IEEE 1801-2013 (UPF 2.1)"),
+    VersionedOption::new("set_isolation", "use_equivalence", V1_0, Some(V3_0), OptionStatus::Current,
+        "-use_functional_equivalence in IEEE 1801-2018 (UPF 3.1)"),
+    VersionedOption::new("set_isolation", "use_functional_equivalence", V3_1, None, OptionStatus::Current,
+        "-use_equivalence in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("set_isolation", "applies_to_sink_off_clamp", V4_0, None, OptionStatus::Deprecated,
+        "deprecated in IEEE 1801-2024 (UPF 4.0), Annex D.2.2.2"),
+    VersionedOption::new("set_isolation", "applies_to_source_off_clamp", V4_0, None, OptionStatus::Deprecated,
+        "deprecated in IEEE 1801-2024 (UPF 4.0), Annex D.2.2.2"),
+    VersionedOption::new("set_isolation", "isolation_power_net", V3_1, None, OptionStatus::Legacy,
+        "use -isolation_supply (legacy in IEEE 1801-2018 (UPF 3.1), Annex D.2.3.8)"),
+    VersionedOption::new("set_isolation", "isolation_ground_net", V3_1, None, OptionStatus::Legacy,
+        "use -isolation_supply (legacy in IEEE 1801-2018 (UPF 3.1), Annex D.2.3.8)"),
+
+    // ---- set_retention (§6.49/§6.50/§6.53) ----
+    VersionedOption::new("set_retention", "retention_supply_set", V1_0, Some(V2_1), OptionStatus::Current,
+        "-retention_supply in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("set_retention", "retention_supply", V3_0, None, OptionStatus::Current,
+        "-retention_supply_set in IEEE 1801-2013 (UPF 2.1)"),
+    VersionedOption::new("set_retention", "save_condition", V4_0, None, OptionStatus::Legacy,
+        "use -save_event_condition (legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.15)"),
+    VersionedOption::new("set_retention", "restore_condition", V4_0, None, OptionStatus::Legacy,
+        "use -restore_event_condition (legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.15)"),
+    VersionedOption::new("set_retention", "retention_condition", V4_0, None, OptionStatus::Legacy,
+        "use -powerdown_period_condition (legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.15)"),
+    VersionedOption::new("set_retention", "save_event_condition", V4_0, None, OptionStatus::Current,
+        "-save_condition in IEEE 1801-2018 (UPF 3.1)"),
+    VersionedOption::new("set_retention", "restore_event_condition", V4_0, None, OptionStatus::Current,
+        "-restore_condition in IEEE 1801-2018 (UPF 3.1)"),
+    VersionedOption::new("set_retention", "powerdown_period_condition", V4_0, None, OptionStatus::Current,
+        "-retention_condition in IEEE 1801-2018 (UPF 3.1)"),
+    VersionedOption::new("set_retention", "restore_period_condition", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0)"),
+    VersionedOption::new("set_retention", "applies_to", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0)"),
+    VersionedOption::new("set_retention", "async_set_reset_effect", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0)"),
+    VersionedOption::new("set_retention", "retention_power_net", V3_1, None, OptionStatus::Legacy,
+        "use -retention_supply (legacy in IEEE 1801-2018 (UPF 3.1), Annex D.2.3.9)"),
+    VersionedOption::new("set_retention", "retention_ground_net", V3_1, None, OptionStatus::Legacy,
+        "use -retention_supply (legacy in IEEE 1801-2018 (UPF 3.1), Annex D.2.3.9)"),
 ];
 
 /// The options each modelled command has in IEEE 1801-2015, with the clause
@@ -1176,24 +1215,138 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-/// Report every option that the syntax of the command does not list. Options
-/// that changed spelling between revisions are skipped here, because
-/// `version_option_warnings` already reports them with the revision they do
-/// belong to.
-fn lrm_option_warnings(command: &str, name: &str, args: &Args) -> Vec<String> {
+/// Report every option that no IEEE 1801 revision lists for this command,
+/// plus any revision-dependent spelling, deprecation or legacy status.
+fn option_warnings(
+    command: &str,
+    name: &str,
+    args: &Args,
+    words: &[String],
+    version: Option<StdVersion>,
+) -> Vec<String> {
     let Some((_, clause, known)) = LRM_OPTIONS.iter().find(|(c, _, _)| *c == command) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for option in args.opts.keys().chain(args.flags.iter()) {
-        if known.contains(&option.as_str()) || version_of_option(command, option).is_some() {
+        let rule = version_of_option(command, option);
+        if !known.contains(&option.as_str()) && rule.is_none() {
+            out.push(format!(
+                "'{command}' {name}: -{option} is not an option of the command in IEEE 1801-2015 (§{clause})"
+            ));
             continue;
         }
-        out.push(format!(
-            "\'{command}\' {name}: -{option} is not an option of the command in IEEE 1801-2015 (§{clause})"
-        ));
+        if let (Some(version), Some(rule)) = (version, rule) {
+            let in_range = version >= rule.first && rule.last.is_none_or(|last| version <= last);
+            if rule.status == OptionStatus::Current && !in_range {
+                out.push(format!(
+                    "'{command}' {name}: option -{option} is not part of {}; it is {}",
+                    version.revision(),
+                    rule.note
+                ));
+            } else if rule.status != OptionStatus::Current && in_range {
+                let status = if rule.status == OptionStatus::Deprecated {
+                    "deprecated"
+                } else {
+                    "legacy"
+                };
+                out.push(format!(
+                    "'{command}' {name}: option -{option} is {status} in {}; {}",
+                    version.revision(),
+                    rule.note
+                ));
+            }
+        }
+    }
+    // `add_power_state` keeps `-power_expr` and several selectors inside
+    // `-state {...}` blocks, so check nested option words as well.
+    if command == "add_power_state" {
+        let mut seen = HashSet::<String>::new();
+        let nested = words
+            .iter()
+            .flat_map(|w| split_block(w))
+            .flat_map(|w| split_block(w.trim_matches(|c| c == '{' || c == '}')));
+        for word in nested.filter(|w| w.starts_with('-')) {
+            let option = &word[1..];
+            if args.opts.contains_key(option) || args.flags.iter().any(|f| f == option) {
+                continue;
+            }
+            if !seen.insert(option.to_owned()) {
+                continue;
+            }
+            let rule = version_of_option(command, option);
+            if !known.contains(&option) && rule.is_none() {
+                out.push(format!(
+                    "'{command}' {name}: -{option} is not an option of the command in IEEE 1801-2015 (§{clause})"
+                ));
+                continue;
+            }
+            if let (Some(version), Some(rule)) = (version, rule)
+                && rule.status == OptionStatus::Current
+                && (version < rule.first || rule.last.is_none_or(|last| version > last))
+            {
+                out.push(format!(
+                    "'{command}' {name}: option -{option} is not part of {}; it is {}",
+                    version.revision(),
+                    rule.note
+                ));
+            }
+        }
+    }
+    if let Some(version) = version
+        && command == "set_level_shifter"
+        && let Some(location) = args.opts.get("location")
+    {
+        let allowed = if version >= V3_0 {
+            LEVEL_SHIFTER_LOCATION_3_0
+        } else {
+            LEVEL_SHIFTER_LOCATION_2_1
+        };
+        if !allowed.contains(&location.as_str()) {
+            out.push(format!(
+                "'{command}' {name}: -location {location} is not part of {}; allowed: {}",
+                version.revision(),
+                allowed.join("|")
+            ));
+        }
     }
     out
+}
+
+/// Select the option spelling valid for `version` from a rename pair whose
+/// `new` spelling replaced `old` in `cutoff`. An undeclared revision accepts
+/// both spellings, preferring `new` (the 1801-2015 baseline of this subset).
+fn option_spelling<'a>(
+    args: &'a Args,
+    version: Option<StdVersion>,
+    old: &str,
+    new: &str,
+    cutoff: StdVersion,
+) -> Option<&'a str> {
+    let raw = match version {
+        Some(v) if v < cutoff => args.opts.get(old),
+        Some(_) => args.opts.get(new),
+        None => args.opts.get(new).or_else(|| args.opts.get(old)),
+    }?;
+    Some(raw.as_str())
+}
+
+/// Commands superseded or marked legacy in a given revision (Annex D).
+const COMMAND_STATUS: &[(&str, StdVersion, &str)] = &[
+    ("set_isolation_control", V2_1, "merged into set_isolation in IEEE 1801-2013 (UPF 2.1)"),
+    ("set_retention_control", V2_1, "merged into set_retention in IEEE 1801-2013 (UPF 2.1)"),
+    ("add_port_state", V4_0, "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.2"),
+    ("add_pst_state", V4_0, "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.3"),
+    ("create_pst", V4_0, "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.7"),
+    ("set_domain_supply_net", V4_0, "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.12"),
+];
+
+fn command_status_warnings(command: &str, name: &str, version: StdVersion) -> Vec<String> {
+    COMMAND_STATUS
+        .iter()
+        .filter(|(c, first, _)| *c == command && version >= *first)
+        .map(|(_, _, note)| format!("'{command}' {name}: {note}"))
+        .collect()
 }
 
 /// Options the syntax lists but this subset does not act on. They are accepted
@@ -1224,7 +1377,15 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
     ),
     (
         "create_power_domain",
-        &["atomic", "available_supplies", "define_func_type"],
+        &["atomic", "available_supplies", "boundary_supplies", "define_func_type"],
+    ),
+    (
+        "connect_supply_net",
+        &["vcm"],
+    ),
+    (
+        "load_upf",
+        &["implementation"],
     ),
     (
         "set_level_shifter",
@@ -1232,6 +1393,7 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
             "source",
             "sink",
             "use_equivalence",
+            "use_functional_equivalence",
             "rule",
             "threshold",
             "no_shift",
@@ -1250,6 +1412,7 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
             "sink",
             "diff_supply_only",
             "use_equivalence",
+            "use_functional_equivalence",
             "applies_to_clamp",
             "applies_to_sink_off_clamp",
             "applies_to_source_off_clamp",
@@ -1270,6 +1433,11 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
             "instance",
             "update",
             "exclude_elements",
+            // IEEE 1801-2024 §6.53: targets and async set/reset behaviour
+            // are published options this four-state subset does not model.
+            "applies_to",
+            "restore_period_condition",
+            "async_set_reset_effect",
         ],
     ),
 ];
@@ -1301,46 +1469,6 @@ fn version_of_option(command: &str, option: &str) -> Option<&'static VersionedOp
     VERSIONED_OPTIONS
         .iter()
         .find(|rule| rule.command == command && rule.option == option)
-}
-
-fn version_option_warnings(
-    command: &str,
-    name: &str,
-    args: &Args,
-    version: StdVersion,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for option in args.opts.keys() {
-        let Some(rule) = version_of_option(command, option) else {
-            continue;
-        };
-        let too_old = version < rule.first;
-        let too_new = rule.last.is_some_and(|last| version > last);
-        if too_old || too_new {
-            out.push(format!(
-                "'{command}' {name}: option -{option} is not part of {}; it is {}",
-                version.revision(),
-                rule.note
-            ));
-        }
-    }
-    if command == "set_level_shifter"
-        && let Some(location) = args.opts.get("location")
-    {
-        let allowed = if version >= StdVersion::new(3, 0) {
-            LEVEL_SHIFTER_LOCATION_3_0
-        } else {
-            LEVEL_SHIFTER_LOCATION_2_1
-        };
-        if !allowed.contains(&location.as_str()) {
-            out.push(format!(
-                "'{command}' {name}: -location {location} is not part of {}; allowed: {}",
-                version.revision(),
-                allowed.join("|")
-            ));
-        }
-    }
-    out
 }
 
 #[derive(Default, Debug)]
@@ -1781,20 +1909,17 @@ fn parse_upf_file(
         let a = parse_args(&words[1..]);
         let name = a.positional.first().cloned().unwrap_or_default();
         let lst = |k: &str| a.opts.get(k).map(|v| list(v)).unwrap_or_default();
-        // The option set of several commands changed between IEEE 1801
-        // revisions; check the options of every command against the revision
-        // the file declares (a file without `upf_version` is checked later,
-        // once the whole file is read).
+        // Every option is checked once against the declared revision (and the
+        // IEEE 1801-2015 baseline when no version is declared). Commands
+        // superseded or marked legacy by the declared revision are reported
+        // separately.
+        for warning in option_warnings(cmd, &name, &a, &words, model.std_version) {
+            model.warnings.push(warning);
+        }
         if let Some(version) = model.std_version {
-            for warning in version_option_warnings(cmd, &name, &a, version) {
+            for warning in command_status_warnings(cmd, &name, version) {
                 model.warnings.push(warning);
             }
-        }
-        // The option list of a command does not depend on the declared
-        // revision, so it is checked for every file; an option that belongs to
-        // another revision is reported by `version_option_warnings` instead.
-        for warning in lrm_option_warnings(cmd, &name, &a) {
-            model.warnings.push(warning);
         }
         for warning in unmodelled_option_warnings(cmd, &name, &a) {
             model.warnings.push(warning);
@@ -2331,13 +2456,17 @@ fn parse_upf_file(
                     ));
                 }
                 let opt_signal = a.opts.get("isolation_signal").map(|v| model.scoped(v));
-                // UPF 2.1/3.0 spell this -isolation_supply_set, UPF 3.1
-                // -isolation_supply; both take a supply set reference.
-                let supply_set = a
-                    .opts
-                    .get("isolation_supply")
-                    .or_else(|| a.opts.get("isolation_supply_set"))
-                    .map(|v| model.resolve_supply_set(v).unwrap_or_else(|| model.scoped(v)));
+                // IEEE 1801 §6.41/§6.44/§6.48: the supply set reference was
+                // spelled -isolation_supply_set in UPF 2.1 and -isolation_supply
+                // from UPF 3.0 onwards.
+                let supply_set = option_spelling(
+                    &a,
+                    model.std_version,
+                    "isolation_supply_set",
+                    "isolation_supply",
+                    V3_0,
+                )
+                .map(|v| model.resolve_supply_set(v).unwrap_or_else(|| model.scoped(v)));
                 let opt_power = a.opts.get("isolation_power_net").map(|v| model.scoped(v));
                 let opt_ground = a.opts.get("isolation_ground_net").map(|v| model.scoped(v));
                 if a.flags.iter().any(|f| f == "update") {
@@ -2465,16 +2594,13 @@ fn parse_upf_file(
                     // selects exactly one spelling; without `upf_version`
                     // both are accepted (1801-2015 syntax first).
                     supply_set: (if cmd == "set_retention" {
-                        match model.std_version {
-                            Some(v) if v < StdVersion::new(3, 0) => {
-                                a.opts.get("retention_supply_set")
-                            }
-                            Some(_) => a.opts.get("retention_supply"),
-                            None => a
-                                .opts
-                                .get("retention_supply")
-                                .or_else(|| a.opts.get("retention_supply_set")),
-                        }
+                        option_spelling(
+                            &a,
+                            model.std_version,
+                            "retention_supply_set",
+                            "retention_supply",
+                            V3_0,
+                        )
                     } else {
                         None
                     })
@@ -2483,9 +2609,32 @@ fn parse_upf_file(
                     ground: a.opts.get("retention_ground_net").map(|v| model.scoped(v)),
                     save,
                     restore,
-                    save_condition: a.opts.get("save_condition").cloned(),
-                    restore_condition: a.opts.get("restore_condition").cloned(),
-                    retention_condition: a.opts.get("retention_condition").cloned(),
+                    // IEEE 1801-2024 §6.53 renamed the three condition options;
+                    // their old spellings remain as legacy synonyms (Annex D.2.3.15).
+                    save_condition: option_spelling(
+                        &a,
+                        model.std_version,
+                        "save_condition",
+                        "save_event_condition",
+                        V4_0,
+                    )
+                    .map(str::to_owned),
+                    restore_condition: option_spelling(
+                        &a,
+                        model.std_version,
+                        "restore_condition",
+                        "restore_event_condition",
+                        V4_0,
+                    )
+                    .map(str::to_owned),
+                    retention_condition: option_spelling(
+                        &a,
+                        model.std_version,
+                        "retention_condition",
+                        "powerdown_period_condition",
+                        V4_0,
+                    )
+                    .map(str::to_owned),
                 };
                 let control = cmd == "set_retention_control";
                 if (control || a.flags.iter().any(|f| f == "update"))
@@ -2583,17 +2732,11 @@ fn parse_upf_file(
                         model.scoped(&name)
                     ));
                 }
+                // IEEE 1801 §6.43/§6.45/§6.49: the three rail options were
+                // renamed from -*_supply_set (UPF 2.1) to -*_supply (UPF 3.0+).
                 let rail = |short: &str| -> Option<String> {
                     let long = format!("{short}_set");
-                    let prefer_short = model
-                        .std_version
-                        .is_some_and(|v| v >= StdVersion::new(3, 1));
-                    let candidates = if prefer_short {
-                        [short.to_string(), long.clone()]
-                    } else {
-                        [long.clone(), short.to_string()]
-                    };
-                    let raw = candidates.iter().find_map(|key| a.opts.get(key))?;
+                    let raw = option_spelling(&a, model.std_version, &long, short, V3_0)?;
                     Some(model.resolve_supply_set(raw).unwrap_or_else(|| model.scoped(raw)))
                 };
                 model.level_shifters.push(LevelShifter {
@@ -8517,8 +8660,8 @@ associate_supply_set SS2 -handle PD2.primary
 
     #[test]
     fn level_shifter_options_are_checked_against_the_declared_revision() {
-        // UPF 3.0 added -applies_to_boundary and UPF 3.1 renamed the rail
-        // options from -input_supply_set to -input_supply.
+        // UPF 3.0 added -applies_to_boundary and renamed the rail options
+        // from -input_supply_set to -input_supply.
         let older = format!(
             "set_design_top top
 upf_version 2.1
@@ -9481,6 +9624,142 @@ create_power_switch SW -input_supply_port {vin VDD} -output_supply_port {vout VD
             "the literal must appear intact in the generated switch:\n{}",
             glue.items
         );
+    }
+
+    /// IEEE 1801-2024 (UPF 4.0) §6.48/§6.53 renamed the retention condition
+    /// options and deprecated/legacy-ized several strategy options (Annex D).
+    #[test]
+    fn upf_4_0_option_renames_and_deprecations_are_reported_and_applied() {
+        let base = "set_design_top top
+upf_version 4.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+associate_supply_set SS -handle {PD.primary}
+";
+        let loaded = std::env::temp_dir().join("xezim_core_upf_4_0_impl.upf");
+        std::fs::write(&loaded, "").unwrap();
+        let new = format!(
+            "{base}set_retention RET -domain PD -retention_supply PD.primary -save_signal {{clk posedge}} -restore_signal {{clk negedge}} -save_event_condition {{!clk}} -restore_event_condition {{!clk}} -powerdown_period_condition {{!clk}}
+set_isolation ISO -domain PD -use_functional_equivalence -isolation_supply PD.primary -isolation_signal clk -clamp_value 0
+load_upf {} -implementation
+connect_supply_net VDD -ports {{u_b/VDD}} -vcm my_vcm
+create_power_domain PD2 -elements {{u_b}} -boundary_supplies {{}}
+",
+            loaded.display()
+        );
+        let glue = glue_for(DESIGN, "top", &new, None);
+        let report = glue.report.join("\n");
+        assert!(!report.contains("is not an option") && !report.contains("is not part of"),
+            "UPF 4.0 syntax must be accepted:\n{report}");
+        assert!(report.contains("-implementation is parsed but has no effect"),
+            "4.0-only option must be reported as unmodelled:\n{report}");
+        assert!(report.contains("'connect_supply_net' VDD: -vcm is parsed but has no effect"),
+            "4.0-only option must be reported as unmodelled:\n{report}");
+        assert!(report.contains("'create_power_domain' PD2: -boundary_supplies is parsed but has no effect"),
+            "3.1+ option must be reported as unmodelled:\n{report}");
+        assert!(glue.items.contains("&& (!clk)"),
+            "renamed retention conditions must still gate the glue:\n{}", glue.items);
+
+        let old = format!(
+            "{base}set_retention OLD -domain PD -save_signal {{clk posedge}} -restore_signal {{clk negedge}} -save_condition {{!clk}} -restore_condition {{!clk}} -retention_condition {{!clk}}
+set_isolation ISO -domain PD -applies_to_sink_off_clamp 0 -isolation_power_net VDD -isolation_signal clk -clamp_value 0
+add_port_state VDD -state {{ON 1.0}}
+create_pst PST -supplies {{VDD}}
+add_pst_state ON -pst PST -state {{ON}}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation_control ISO -domain PD -isolation_signal clk -isolation_sense high
+"
+        );
+        let glue = glue_for(DESIGN, "top", &old, None);
+        let report = glue.report.join("\n");
+        for expected in [
+            "'set_retention' OLD: option -save_condition is legacy in IEEE 1801-2024 (UPF 4.0)",
+            "'set_retention' OLD: option -restore_condition is legacy in IEEE 1801-2024 (UPF 4.0)",
+            "'set_retention' OLD: option -retention_condition is legacy in IEEE 1801-2024 (UPF 4.0)",
+            "'set_isolation' ISO: option -applies_to_sink_off_clamp is deprecated in IEEE 1801-2024 (UPF 4.0)",
+            "'set_isolation' ISO: option -isolation_power_net is legacy in IEEE 1801-2024 (UPF 4.0)",
+            "'add_port_state' VDD: legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.2",
+            "'create_pst' PST: legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.7",
+            "'add_pst_state' ON: legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.3",
+            "'set_domain_supply_net' PD: legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.12",
+            "'set_isolation_control' ISO: merged into set_isolation in IEEE 1801-2013 (UPF 2.1)",
+        ] {
+            assert!(report.contains(expected), "missing diagnostic:\n{report}");
+        }
+        assert!(!report.contains("is not an option"), "legacy constructs must still load:\n{report}");
+    }
+
+    /// The rename boundary for supply, equivalence and power-state options is
+    /// UPF 3.0 (1801-2015) or UPF 3.1 (1801-2018) as published, not a single
+    /// catch-all version.
+    #[test]
+    fn option_spellings_follow_declared_revision() {
+        let base = "create_power_domain PD1 -elements {u_b}
+create_power_domain PD2 -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+";
+        let run = |version: &str, extra: &str| {
+            let upf = format!("set_design_top top\nupf_version {version}\n{base}{extra}");
+            glue_for(DESIGN, "top", &upf, None)
+        };
+
+        let v21 = run("2.1", "set_level_shifter ls -domain PD2 -input_supply_set PD1.primary -output_supply_set PD2.primary
+set_isolation iso -domain PD2 -isolation_supply_set PD1.primary -use_equivalence
+set_retention ret -domain PD2 -retention_supply_set PD1.primary
+set_level_shifter bad -domain PD2 -input_supply PD1.primary
+set_isolation bad_iso -domain PD2 -isolation_supply PD1.primary -use_functional_equivalence
+add_power_state PD1.primary -supply -state {ON {-power_expr {power == FULL_ON}}}
+");
+        let report = v21.report.join("\n");
+        assert!(
+            !report.contains("'set_level_shifter' ls: option")
+                && !report.contains("'set_isolation' iso: option")
+                && !report.contains("'set_retention' ret: option"),
+            "2.1 spellings must be accepted:\n{report}"
+        );
+        for expected in [
+            "'set_level_shifter' bad: option -input_supply is not part of IEEE 1801-2013 (UPF 2.1)",
+            "'set_isolation' bad_iso: option -isolation_supply is not part of IEEE 1801-2013 (UPF 2.1)",
+            "'set_isolation' bad_iso: option -use_functional_equivalence is not part of IEEE 1801-2013 (UPF 2.1)",
+            "'add_power_state' PD1.primary: option -power_expr is not part of IEEE 1801-2013 (UPF 2.1)",
+        ] {
+            assert!(report.contains(expected), "missing 2.1 diagnostic:\n{report}");
+        }
+
+        let v30 = run("3.0", "set_level_shifter ls -domain PD2 -input_supply PD1.primary -output_supply PD2.primary -internal_supply PD1.primary
+set_isolation iso -domain PD2 -isolation_supply PD1.primary -use_equivalence
+set_retention ret -domain PD2 -retention_supply PD1.primary
+set_level_shifter bad -domain PD2 -input_supply_set PD1.primary
+set_retention bad_ret -domain PD2 -retention_supply_set PD1.primary
+");
+        let report = v30.report.join("\n");
+        assert!(
+            !report.contains("'set_level_shifter' ls: option")
+                && !report.contains("'set_isolation' iso: option")
+                && !report.contains("'set_retention' ret: option"),
+            "3.0 spellings must be accepted:\n{report}"
+        );
+        assert!(report.contains("'set_level_shifter' bad: option -input_supply_set is not part of IEEE 1801-2015 (UPF 3.0)"),
+            "3.0 must reject the 2.1 level-shifter spelling:\n{report}");
+        assert!(report.contains("'set_retention' bad_ret: option -retention_supply_set is not part of IEEE 1801-2015 (UPF 3.0)"),
+            "3.0 must reject the 2.1 retention spelling:\n{report}");
+
+        let v31 = run("3.1", "set_isolation iso -domain PD2 -use_functional_equivalence
+create_power_domain PD3 -elements {u_b} -boundary_supplies {}
+set_isolation bad -domain PD2 -use_equivalence
+set_retention old_ret -domain PD2 -retention_power_net VDD -retention_ground_net VSS
+");
+        let report = v31.report.join("\n");
+        assert!(!report.contains("iso: option") && !report.contains("PD3: -boundary_supplies is not part of"),
+            "3.1 spellings must be accepted:\n{report}");
+        assert!(report.contains("'set_isolation' bad: option -use_equivalence is not part of IEEE 1801-2018 (UPF 3.1)"),
+            "3.1 must reject the old equivalence spelling:\n{report}");
+        assert!(report.contains("'set_retention' old_ret: option -retention_power_net is legacy in IEEE 1801-2018 (UPF 3.1)"),
+            "3.1 Annex D marks the power-net options legacy:\n{report}");
     }
 
 }
