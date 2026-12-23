@@ -1,6 +1,7 @@
 //! §10.6, §16.4, §15.5.4, §24.3: the write census covers the action blocks of
 //! an assertion and `wait_order`, and the procedures of a program. An override
-//! is recorded by its last name, also where an instance names its own port.
+//! is recorded by each name on its path, also where an instance names its own
+//! port, so a force of a struct's member counts as one of the struct.
 
 use xezim_core::elaborate::{collect_override_target_leaves, collect_procedural_write_names};
 
@@ -56,5 +57,34 @@ endmodule
             writes.iter().any(|w| w.ends_with(name)),
             "{name} missing: {writes:?}"
         );
+    }
+}
+
+#[test]
+fn a_part_of_a_signal_counts_as_the_signal() {
+    let source = r#"
+typedef struct packed { logic [3:0] x, y; } p_t;
+typedef struct packed { p_t [1:0] m; } q_t;
+module top;
+  p_t by_member, by_bit, by_concat;
+  q_t by_element;
+  initial begin
+    force by_member.x = 1;
+    release top.by_bit.y[2];
+    force {by_concat.x, by_element.m[1].y} = 0;
+  end
+endmodule
+"#;
+    let (_, model) = xezim_core::parse_and_elaborate_multi(
+        &[source.to_string()],
+        Some("top"),
+        &[],
+        &["part-census.sv".to_string()],
+        &[],
+    )
+    .expect("elaborate");
+    let overrides = collect_override_target_leaves(&model);
+    for name in ["by_member", "by_bit", "by_concat", "by_element"] {
+        assert!(overrides.contains(name), "{name} missing: {overrides:?}");
     }
 }
