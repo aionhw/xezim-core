@@ -1,0 +1,18 @@
+//! Integration tests linked together to share one test executable.
+
+mod checker_event_formal_edge_actual;
+mod clocking_edge_skew;
+mod coll_shapes;
+mod final_procedure_controls;
+mod flat_leaf_inlining;
+mod gated_clk_cell_passthrough;
+mod initializer_names_its_own_variable;
+mod lazy_always_forms;
+mod name_key;
+mod nested_extern_methods_842;
+mod pr_integration_gaps;
+mod read_only_expression_visitors;
+mod repeat_elaboration_same_thread;
+mod shallow_copy_source_names;
+mod tolerance_bounds_wide;
+mod unit_subroutine_usage_675;

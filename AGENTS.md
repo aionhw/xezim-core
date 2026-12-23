@@ -122,7 +122,13 @@ cargo run --manifest-path xezim-parser/Cargo.toml -- --dump-ast design.sv # AST
 cargo run --manifest-path xezim-parser/Cargo.toml -- --dump-json design.sv # JSON
 ```
 
-Tests live next to code (`#[cfg(test)] mod tests` in `src/value.rs`,
+Group integration cases under `tests/<suite>/` and register each file with
+`mod <name>;` in that directory's `main.rs`. The parser follows the same
+layout. Run one module with `cargo test --test hierarchy generate_scope_array_queries`.
+Keep a separate executable for tests that require process isolation, such as
+environment overrides and self-invocation.
+
+Unit tests live next to code (`#[cfg(test)] mod tests` in `src/value.rs`,
 `src/packed_value.rs`, `src/sdf/mod.rs`, `src/stdout_sink.rs`, `src/bits2.rs`,
 `xezim-parser/src/tests.rs`). Because behavior is only observable through the
 `xezim` simulator, most parser/elaborator work is validated from the `xezim`

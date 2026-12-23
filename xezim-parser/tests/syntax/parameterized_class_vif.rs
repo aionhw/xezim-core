@@ -14,7 +14,7 @@ use sv_parser::{
 
 #[test]
 fn named_parameterized_class_vif_reproducer() {
-    let source = include_str!("fixtures/parameterized_class_vif.sv");
+    let source = include_str!("../fixtures/parameterized_class_vif.sv");
     let result = parse(source);
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     let Description::Class(class) = &result.source.descriptions[1] else {
