@@ -128,3 +128,28 @@ fn inherited_cast_size_shadows_wildcard_typedefs() {
     )
     .expect("the inherited localparam supplies the cast size");
 }
+
+#[test]
+fn module_instance_parameters_size_class_property_declarations() {
+    let module = elaborate(r#"
+module worker #(parameter int W = 4);
+  localparam int L = W * 2;
+  class C #(int K = 2);
+    logic [W-1:0] value;
+    logic [L-1:0] values [2];
+    static logic [W+K-1:0] shared_value;
+  endclass
+  C c;
+endmodule
+module top;
+  worker a();
+  worker #(8) b();
+endmodule
+"#).expect("module classes elaborate");
+    for (scope, width) in [("a", 4), ("b", 8)] {
+        let class = &module.classes[&format!("{scope}.C")];
+        assert_eq!(class.properties["value"].width, width);
+        assert_eq!(class.array_properties["values"].2, width * 2);
+        assert_eq!(class.properties["shared_value"].width, width + 2);
+    }
+}

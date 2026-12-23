@@ -81,3 +81,13 @@ fn wildcard_shadowing_keeps_the_existing_declaration_order_rule() {
     );
     assert!(foreign.is_empty());
 }
+
+#[test]
+fn importing_a_subroutine_keeps_other_package_members_in_their_package() {
+    let (wildcard, foreign) = shadows(
+        "package p; int value; function int read_value(); return value; endfunction endpackage \
+         module top; import p::read_value; int value; endmodule",
+    );
+    assert!(wildcard.is_empty());
+    assert_eq!(foreign, ["value".to_string()].into_iter().collect());
+}
