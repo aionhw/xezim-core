@@ -5806,9 +5806,6 @@ fn generate(
                 .map(PortStateValue::Voltage)
         }
     };
-    let state_is_off = |supply: &str, state: &str| {
-        matches!(port_state_value(supply, state), Some(PortStateValue::Off))
-    };
     let supply_is_off = |rail: &str| {
         if model.partial_on_translation == Some(false) {
             format!("({rail} === 1'b0 || ({rail} === 1'b1 && {rail}_partial))")
