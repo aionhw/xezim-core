@@ -4278,8 +4278,9 @@ fn supply_operand_net_with(
 /// for that value. Supports `==`, `!=`, `&&`, `||`, `!` and parentheses, which
 /// is the shape IEEE 1801 power-state expressions use.
 /// Rewrite every `` `{STATE, VOLTAGE} `` value in a power-state expression to
-/// its state name. The voltage only documents the rail value the state implies,
-/// so it is not part of the four-state predicate.
+/// `STATE@VOLTAGE`, keeping the voltage as a predicate operand. IEEE 1801 §6.5
+/// defines the second expression form as specifying both supply state and
+/// voltage; a missing voltage is a don't-care, but a specified one must match.
 fn normalize_state_values(expr: &str) -> String {
     let mut out = String::new();
     let mut chars = expr.chars().peekable();
@@ -4307,7 +4308,12 @@ fn normalize_state_values(expr: &str) -> String {
                 _ => inner.push(d),
             }
         }
-        out.push_str(inner.split(',').next().unwrap_or("").trim());
+        let mut parts = inner.split(',');
+        out.push_str(parts.next().unwrap_or("").trim());
+        if let Some(voltage) = parts.next() {
+            out.push('@');
+            out.push_str(voltage.trim());
+        }
     }
     out
 }
@@ -4318,8 +4324,8 @@ fn supply_expr_predicate(
     condition: &impl Fn(&str, &str) -> Result<String, String>,
 ) -> Result<String, String> {
     // A supply value may be written as a bare state name, as `{STATE, VOLTAGE}`
-    // or as a backticked `{STATE, VOLTAGE}`; the voltage does not change which
-    // state is meant (IEEE 1801 §6.5).
+    // or as a backticked `{STATE, VOLTAGE}`. The latter is normalized to
+    // `STATE@VOLTAGE` so the condition can check the voltage too (IEEE 1801 §6.5).
     let expr = &normalize_state_values(expr);
     let mut tokens: Vec<String> = Vec::new();
     let chars: Vec<char> = expr.chars().collect();
@@ -5540,9 +5546,16 @@ fn generate(
             resolve_upf_name(supply, None, nets.iter().map(|net| (net.as_str(), net.clone())))
         })
     };
-    let state_voltage = |supply: &str, state: &str| -> Option<f64> {
+    // IEEE 1801 §6.4: `off` is a symbolic port state, distinct from a
+    // declared state at 0.0 V (a ground rail at FULL_ON is 0.0 V).
+    #[derive(Clone, Copy)]
+    enum PortStateValue {
+        Off,
+        Voltage(f64),
+    }
+    let port_state_value = |supply: &str, state: &str| -> Option<PortStateValue> {
         if state.eq_ignore_ascii_case("off") {
-            return Some(0.0);
+            return Some(PortStateValue::Off);
         }
         let states = resolve_upf_name(
             supply,
@@ -5551,12 +5564,18 @@ fn generate(
         )?;
         let value = states.iter().find(|(name, _)| name == state)?.1.trim();
         if value.eq_ignore_ascii_case("off") {
-            Some(0.0)
+            Some(PortStateValue::Off)
         } else {
-            value.parse::<f64>().ok().filter(|v| v.is_finite())
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(PortStateValue::Voltage)
         }
     };
-    let state_is_off = |supply: &str, state: &str| state_voltage(supply, state) == Some(0.0);
+    let state_is_off = |supply: &str, state: &str| {
+        matches!(port_state_value(supply, state), Some(PortStateValue::Off))
+    };
     let supply_is_off = |rail: &str| {
         if model.partial_on_translation == Some(false) {
             format!("({rail} === 1'b0 || ({rail} === 1'b1 && {rail}_partial))")
@@ -5587,19 +5606,21 @@ fn generate(
                         } else {
                             s
                         };
-                        let Some(voltage) = state_voltage(supply, entry) else {
+                        let Some(value) = port_state_value(supply, entry) else {
                             resolved = false;
                             break;
                         };
                         // IEEE 1801 §6.14/§6.46: a PST state matches the port
-                        // states declared by add_port_state. `set_partial_on_translation`
+                        // states declared by add_port_state. `off` is the rail
+                        // being down; a declared 0.0 V state is a rail that is
+                        // on at 0.0 V (a ground net). `set_partial_on_translation`
                         // only translates PARTIAL_ON for *power state* evaluation
-                        // (§6.46), not for PST port-state matching: a PARTIAL_ON
-                        // rail is neither the declared OFF nor its FULL_ON voltage.
-                        terms.push(if voltage == 0.0 {
-                            format!("({q} === 1'b0)")
-                        } else {
-                            format!("({q} === 1'b1 && !{q}_partial && {q}_v == {voltage:?})")
+                        // (§6.46), not for PST port-state matching.
+                        terms.push(match value {
+                            PortStateValue::Off => format!("({q} === 1'b0)"),
+                            PortStateValue::Voltage(voltage) => format!(
+                                "({q} === 1'b1 && !{q}_partial && {q}_v == {voltage:?})"
+                            ),
                         });
                         if !touched.contains(&net) {
                             touched.push(net.clone());
@@ -5676,12 +5697,37 @@ fn generate(
         } else {
             sup(net)
         };
-        if state_is_off(net, value) || value.trim().parse::<f64>().is_ok_and(|v| v == 0.0) {
+        // `{STATE, VOLTAGE}` is normalized to `STATE@VOLTAGE`. An explicit
+        // voltage or a declared port-state voltage must match; a bare state
+        // name with no voltage is a don't-care (IEEE 1801 §6.5).
+        let (state, explicit) = value
+            .split_once('@')
+            .map(|(state, voltage)| (state, voltage.parse::<f64>().ok()))
+            .unwrap_or((value, None));
+        let declared = port_state_value(net, state);
+        let voltage = explicit.or_else(|| match declared {
+            Some(PortStateValue::Voltage(v)) => Some(v),
+            _ => None,
+        }).or_else(|| state.parse::<f64>().ok());
+        if state.eq_ignore_ascii_case("off") || matches!(declared, Some(PortStateValue::Off)) {
             supply_is_off(&g)
-        } else if value.eq_ignore_ascii_case("partial_on") {
+        } else if state.eq_ignore_ascii_case("partial_on") {
             format!("({g} === 1'b1 && {g}_partial)")
-        } else if value.eq_ignore_ascii_case("full_on") && model.partial_on_translation != Some(true) {
-            format!("({g} === 1'b1 && !{g}_partial)")
+        } else if state.eq_ignore_ascii_case("full_on")
+            && model.partial_on_translation != Some(true)
+        {
+            voltage.map_or_else(
+                || format!("({g} === 1'b1 && !{g}_partial)"),
+                |v| format!("({g} === 1'b1 && !{g}_partial && {g}_v == {v:?})"),
+            )
+        } else if let Some(v) = voltage {
+            if state.eq_ignore_ascii_case("full_on")
+                && model.partial_on_translation == Some(true)
+            {
+                format!("({g} === 1'b1 && {g}_v == {v:?})")
+            } else {
+                format!("({g} === 1'b1 && !{g}_partial && {g}_v == {v:?})")
+            }
         } else {
             format!("({g} === 1'b1)")
         }
@@ -5691,7 +5737,9 @@ fn generate(
     struct CompiledStates {
         object: String,
         domain: bool,
-        states: Vec<(String, String, bool)>,
+        // name, activation predicate, -illegal, and the -supply_expr predicate
+        // to check when both expression forms are present (IEEE 1801 §9.3.2).
+        states: Vec<(String, String, bool, Option<String>)>,
         complete: bool,
         unresolved: Vec<String>,
     }
@@ -5709,7 +5757,8 @@ fn generate(
             let mut states = Vec::new();
             let mut unresolved = Vec::new();
             for (state, decl) in &object.states {
-                let mut conds: Vec<String> = Vec::new();
+                let mut supply_pred: Option<String> = None;
+                let mut logic_pred: Option<String> = None;
                 let mut failed = false;
                 if let Some(expr) = &decl.supply_expr {
                     let operand = |reference: &str| {
@@ -5726,7 +5775,7 @@ fn generate(
                         Ok::<String, String>(supply_condition(qualified, net, value))
                     };
                     match supply_expr_predicate(expr, &operand, &condition) {
-                        Ok(predicate) => conds.push(predicate),
+                        Ok(predicate) => supply_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
                             failed = true;
@@ -5744,6 +5793,7 @@ fn generate(
                         )
                     };
                     let condition = |object: &str, state: &str| {
+                        let state = state.split('@').next().unwrap_or(state);
                         set_preds
                             .get(&(object.to_string(), state.to_string()))
                             .cloned()
@@ -5752,7 +5802,7 @@ fn generate(
                             })
                     };
                     match supply_expr_predicate(expr, &operand, &condition) {
-                        Ok(predicate) => conds.push(predicate),
+                        Ok(predicate) => logic_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
                             failed = true;
@@ -5762,9 +5812,12 @@ fn generate(
                 // §6.5.1: `A.S` is the conjunction of `O == A` and the
                 // expression of `A.S`.
                 if let Some(abstract_state) = refinement_of(state) {
-                    match set_preds.get(&(object.object.clone(), abstract_state.to_string())) {
-                        Some(predicate) => conds.insert(0, predicate.clone()),
-                        None => {
+                    let preds = logic_pred.as_mut().or(supply_pred.as_mut());
+                    match (preds, set_preds.get(&(object.object.clone(), abstract_state.to_string()))) {
+                        (Some(predicate), Some(abstract_pred)) => {
+                            *predicate = format!("({abstract_pred}) && ({predicate})");
+                        }
+                        _ => {
                             unresolved.push(format!(
                                 "{state} (refines '{abstract_state}', which is not an earlier state of the same object)"
                             ));
@@ -5772,17 +5825,26 @@ fn generate(
                         }
                     }
                 }
-                if failed || conds.is_empty() {
-                    if !failed {
-                        unresolved.push(format!("{state} (no expression to evaluate)"));
+                // §9.3.2: with both expression forms the logic expression
+                // decides whether the state is active, and a false supply
+                // expression is an error rather than an extra conjunct.
+                let (condition, mismatch) = match (logic_pred, supply_pred) {
+                    (Some(logic), supply) => (logic, supply),
+                    (None, Some(supply)) => (supply, None),
+                    (None, None) => {
+                        if !failed {
+                            unresolved.push(format!("{state} (no expression to evaluate)"));
+                        }
+                        continue;
                     }
+                };
+                if failed {
                     continue;
                 }
-                let condition = conds.join(" && ");
                 if !decl.illegal {
                     set_preds.insert((object.object.clone(), state.clone()), condition.clone());
                 }
-                states.push((state.clone(), condition, decl.illegal));
+                states.push((state.clone(), condition, decl.illegal, mismatch));
             }
             if !states.is_empty() || !unresolved.is_empty() {
                 out.push(CompiledStates {
@@ -5805,7 +5867,8 @@ fn generate(
             let mut states = Vec::new();
             let mut unresolved = Vec::new();
             for (state, decl) in &object.states {
-                let mut conds: Vec<String> = Vec::new();
+                let mut supply_pred: Option<String> = None;
+                let mut logic_pred: Option<String> = None;
                 let mut failed = false;
                 if let Some(expr) = &decl.supply_expr {
                     let operand = |reference: &str| supply_operand_net(model, domain, reference, &net_of);
@@ -5813,7 +5876,7 @@ fn generate(
                         Ok::<String, String>(supply_condition(qualified, net, value))
                     };
                     match supply_expr_predicate(expr, &operand, &condition) {
-                        Ok(predicate) => conds.push(predicate),
+                        Ok(predicate) => supply_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
                             failed = true;
@@ -5831,6 +5894,7 @@ fn generate(
                     };
                     let operand = |reference: &str| Some(key_of(reference));
                     let condition = |object: &str, state: &str| -> Result<String, String> {
+                        let state = state.split('@').next().unwrap_or(state);
                         set_preds
                             .get(&(object.to_string(), state.to_string()))
                             .or_else(|| domain_preds.get(&(object.to_string(), state.to_string())))
@@ -5840,7 +5904,7 @@ fn generate(
                             })
                     };
                     match supply_expr_predicate(expr, &operand, &condition) {
-                        Ok(predicate) => conds.push(predicate),
+                        Ok(predicate) => logic_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
                             failed = true;
@@ -5848,9 +5912,12 @@ fn generate(
                     }
                 }
                 if let Some(abstract_state) = refinement_of(state) {
-                    match domain_preds.get(&(object.object.clone(), abstract_state.to_string())) {
-                        Some(predicate) => conds.insert(0, predicate.clone()),
-                        None => {
+                    let preds = logic_pred.as_mut().or(supply_pred.as_mut());
+                    match (preds, domain_preds.get(&(object.object.clone(), abstract_state.to_string()))) {
+                        (Some(predicate), Some(abstract_pred)) => {
+                            *predicate = format!("({abstract_pred}) && ({predicate})");
+                        }
+                        _ => {
                             unresolved.push(format!(
                                 "{state} (refines '{abstract_state}', which is not an earlier state of the same object)"
                             ));
@@ -5858,17 +5925,23 @@ fn generate(
                         }
                     }
                 }
-                if failed || conds.is_empty() {
-                    if !failed {
-                        unresolved.push(format!("{state} (-power_expr only)"));
+                let (condition, mismatch) = match (logic_pred, supply_pred) {
+                    (Some(logic), supply) => (logic, supply),
+                    (None, Some(supply)) => (supply, None),
+                    (None, None) => {
+                        if !failed {
+                            unresolved.push(format!("{state} (-power_expr only)"));
+                        }
+                        continue;
                     }
+                };
+                if failed {
                     continue;
                 }
-                let condition = conds.join(" && ");
                 if !decl.illegal {
                     domain_preds.insert((object.object.clone(), state.clone()), condition.clone());
                 }
-                states.push((state.clone(), condition, decl.illegal));
+                states.push((state.clone(), condition, decl.illegal, mismatch));
             }
             if !states.is_empty() || !unresolved.is_empty() {
                 out.push(CompiledStates {
@@ -5887,7 +5960,7 @@ fn generate(
         .iter()
         .map(|net| {
             let g = sup(net);
-            format!("{g} or {g}_partial")
+            format!("{g} or {g}_partial or {g}_v")
         })
         .collect::<Vec<_>>()
         .join(" or ");
@@ -5916,14 +5989,24 @@ fn generate(
         // the initial value of a variable, so compute once at #0 as well (the
         // same pattern the domain and isolation processes use).
         let mut ps_body = String::new();
-        for (k, (_, condition, _)) in object.states.iter().enumerate() {
+        for (k, (_, condition, _, _)) in object.states.iter().enumerate() {
             ps_body.push_str(&format!("    upf_ps_act__{index}_{k} = ({condition});\n"));
+        }
+        // §9.3.2: when both expression forms are present, the logic expression
+        // decides activity; a false supply expression is an error.
+        for (k, (state, _, _, mismatch)) in object.states.iter().enumerate() {
+            if let Some(supply) = mismatch {
+                ps_body.push_str(&format!(
+                    "    if (upf_ps_act__{index}_{k} && !({supply})) $error(\"[UPF] Time: %0t, power state '{s}' of '{name}': supply expression is false while its logic expression is true (IEEE 1801 §9.3.2)\", $time);\n",
+                    s = sv_str(state)
+                ));
+            }
         }
         let legal: Vec<usize> = object
             .states
             .iter()
             .enumerate()
-            .filter(|(_, (_, _, illegal))| !*illegal)
+            .filter(|(_, (_, _, illegal, _))| !*illegal)
             .map(|(k, _)| k)
             .collect();
         let counted = if legal.is_empty() {
@@ -5936,7 +6019,7 @@ fn generate(
                 .join(" + ")
         };
         ps_body.push_str(&format!("    upf_ps_cnt__{index} = {counted};\n"));
-        for (k, (state, _, illegal)) in object.states.iter().enumerate() {
+        for (k, (state, _, illegal, _)) in object.states.iter().enumerate() {
             if !*illegal {
                 continue;
             }
@@ -5975,7 +6058,7 @@ fn generate(
                 " else begin\n      upf_ps_best__{index} = -1;\n      upf_ps_deep__{index} = \"\";\n"
             ));
             for k in &legal {
-                let (state, _, _) = &object.states[*k];
+                let (state, _, _, _) = &object.states[*k];
                 let dots = state.matches('.').count();
                 ps_body.push_str(&format!(
                     "      if (upf_ps_act__{index}_{k} && {dots} > upf_ps_best__{index}) begin upf_ps_best__{index} = {dots}; upf_ps_deep__{index} = \"{}\"; end\n",
@@ -5984,7 +6067,7 @@ fn generate(
             }
             ps_body.push_str(&format!("      upf_ps_chain__{index} = 1'b1;\n"));
             for k in &legal {
-                let (state, _, _) = &object.states[*k];
+                let (state, _, _, _) = &object.states[*k];
                 ps_body.push_str(&format!(
                     "      if (upf_ps_act__{index}_{k} && upf_ps_deep__{index} != \"{}\" && !UPF::upf_refines(upf_ps_deep__{index}, \"{}\")) upf_ps_chain__{index} = 1'b0;\n",
                     sv_str(state),
@@ -6487,14 +6570,14 @@ add_pst_state OFF -pst ok_pst -state {off ZeroVolt}
         );
         assert!(
             glue.items.contains(
-                "if ((upf__VDD === 1'b1 && !upf__VDD_partial && upf__VDD_v == 1.0) && (upf__VSS === 1'b0)) begin"
+                "if ((upf__VDD === 1'b1 && !upf__VDD_partial && upf__VDD_v == 1.0) && (upf__VSS === 1'b1 && !upf__VSS_partial && upf__VSS_v == 0.0)) begin"
             ),
             "ON state predicate:\n{}",
             glue.items
         );
         assert!(
             glue.items
-                .contains("if ((upf__VDD === 1'b0) && (upf__VSS === 1'b0)) begin"),
+                .contains("if ((upf__VDD === 1'b0) && (upf__VSS === 1'b1 && !upf__VSS_partial && upf__VSS_v == 0.0)) begin"),
             "OFF state predicate:\n{}",
             glue.items
         );
@@ -6511,7 +6594,7 @@ add_pst_state OFF -pst ok_pst -state {off ZeroVolt}
         );
         assert!(
             glue.package.contains(
-                "if ((top.upf__VDD === 1'b1 && !top.upf__VDD_partial && top.upf__VDD_v == 1.0) && (top.upf__VSS === 1'b0)) return \"ON\";"
+                "if ((top.upf__VDD === 1'b1 && !top.upf__VDD_partial && top.upf__VDD_v == 1.0) && (top.upf__VSS === 1'b1 && !top.upf__VSS_partial && top.upf__VSS_v == 0.0)) return \"ON\";"
             ),
             "package predicate must use the top-scoped nets:\n{}",
             glue.package
@@ -8925,6 +9008,84 @@ add_power_state PD2 -update -state {{SLEEP -supply_expr {{power == OFF}}}}
                 glue.items
             );
         }
+    }
+
+    /// IEEE 1801 §6.5: a specified voltage is part of a supply expression,
+    /// and §9.3.2 gives the logic expression priority when both forms are
+    /// present. A false supply expression is an error, not an extra conjunct.
+    #[test]
+    fn power_state_voltage_and_expression_priority_are_modelled() {
+        let upf = "set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+add_power_state SS -state {LOW -supply_expr {power == `{FULL_ON, 0.8}}} -state {HIGH -supply_expr {power == `{FULL_ON, 1.0}}}
+add_power_state SS -state {BOTH -supply_expr {power == OFF} -logic_expr {SS == HIGH}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.items
+                .contains("upf_ps_act__0_0 = ((upf__VDD === 1'b1 && !upf__VDD_partial && upf__VDD_v == 0.8));"),
+            "0.8 V state must check the voltage:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items
+                .contains("upf_ps_act__0_1 = ((upf__VDD === 1'b1 && !upf__VDD_partial && upf__VDD_v == 1.0));"),
+            "1.0 V state must check the voltage:\n{}",
+            glue.items
+        );
+        // The third state's activation comes from the logic expression alone.
+        assert!(
+            glue.items.contains(
+                "upf_ps_act__0_2 = ((upf__VDD === 1'b1 && !upf__VDD_partial && upf__VDD_v == 1.0));"
+            ),
+            "logic expression must decide activity:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("supply expression is false while its logic expression is true"),
+            "a false supply expression must be reported as an error:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.4: `off` and a declared 0.0 V state are distinct. A ground
+    /// rail at FULL_ON is on at 0.0 V, so a PST state naming it must not match
+    /// a powered-down rail.
+    #[test]
+    fn zero_volt_port_state_is_not_off() {
+        let upf = "set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+add_port_state VSS -state {ZERO 0.0}
+add_port_state VSS -state {OFF off}
+create_pst PST -supplies {VSS}
+add_pst_state GROUND_ON -pst PST -state {ZERO}
+add_pst_state GROUND_OFF -pst PST -state {OFF}
+create_supply_set SS -function {ground VSS}
+add_power_state SS -state {GND -supply_expr {ground == ZERO}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.items.contains(
+                "if ((upf__VSS === 1'b1 && !upf__VSS_partial && upf__VSS_v == 0.0))"
+            ),
+            "0.0 V state must match an on rail at 0.0 V:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("upf__VSS === 1'b0"),
+            "the off state must still match a powered-down rail:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains(
+                "upf_ps_act__0_0 = ((upf__VSS === 1'b1 && !upf__VSS_partial && upf__VSS_v == 0.0));"
+            ),
+            "supply expression must use a declared 0.0 V port state:\n{}",
+            glue.items
+        );
     }
 
     /// IEEE 1801 §6.23: re-creating a PST with the same name should be flagged
