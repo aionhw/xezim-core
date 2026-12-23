@@ -675,6 +675,7 @@ pub(super) fn rewrite_expr_impl<'a>(
                     for seg in &hier.path[1..] {
                         acc = Expression::new(
                             ExprKind::MemberAccess(Box::new(MemberAccessData {
+                                scoped: seg.scoped,
                                 expr: Box::new(acc),
                                 member: seg.name.clone(),
                             })),
@@ -1010,6 +1011,7 @@ pub(super) fn rewrite_expr_impl<'a>(
             if keep {
                 return Cow::Owned(Expression::new(
                     ExprKind::MemberAccess(Box::new(MemberAccessData {
+                        scoped: bx_member_access.scoped,
                         expr: Box::new(rewritten_base.into_owned()),
                         member: member.clone(),
                     })),
@@ -1034,6 +1036,7 @@ pub(super) fn rewrite_expr_impl<'a>(
                         }
                     }
                     hier.path.push(HierPathSegment {
+                        scoped: bx_member_access.scoped,
                         name: member.clone(),
                         selects: Vec::new(),
                     });
@@ -1048,6 +1051,7 @@ pub(super) fn rewrite_expr_impl<'a>(
                     }
                 }
                 _ => ExprKind::MemberAccess(Box::new(MemberAccessData {
+                    scoped: bx_member_access.scoped,
                     expr: Box::new(rewritten_base.into_owned()),
                     member: member.clone(),
                 })),
@@ -1454,6 +1458,7 @@ fn rescope_expr(
         ExprKind::MemberAccess(bx_member_access1) => {
             let (base, member) = (&bx_member_access1.expr, &bx_member_access1.member);
             ExprKind::MemberAccess(Box::new(MemberAccessData {
+                scoped: bx_member_access1.scoped,
                 expr: bx(base),
                 member: member.clone(),
             }))

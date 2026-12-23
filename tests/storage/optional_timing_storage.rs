@@ -25,6 +25,7 @@ fn ident(name: &str) -> Expression {
                     span,
                 },
                 selects: Vec::new(),
+                scoped: false,
             }],
             span,
             cached_signal_id: SignalCache::default(),

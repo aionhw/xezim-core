@@ -95,6 +95,7 @@ impl<'a> Parser<'a> {
                     ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(lval),
                         member,
+                        scoped: false,
                     })),
                     self.span_from(s),
                 );
@@ -114,6 +115,7 @@ impl<'a> Parser<'a> {
                     ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(lval),
                         member,
+                        scoped: true,
                     })),
                     self.span_from(s),
                 );
@@ -663,6 +665,7 @@ impl<'a> Parser<'a> {
                         ExprKind::MemberAccess(Box::new(MemberAccessData {
                             expr: Box::new(lhs),
                             member,
+                            scoped: false,
                         })),
                         self.span_from(start),
                     );
@@ -719,6 +722,7 @@ impl<'a> Parser<'a> {
                         ExprKind::MemberAccess(Box::new(MemberAccessData {
                             expr: Box::new(lhs),
                             member,
+                            scoped: false,
                         })),
                         self.span_from(start),
                     );
@@ -751,29 +755,12 @@ impl<'a> Parser<'a> {
                     ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(lhs),
                         member,
+                        scoped: true,
                     })),
                     self.span_from(start),
                 );
                 if self.at(TokenKind::Hash) && self.peek_kind() == TokenKind::LParen {
-                    self.bump(); // #
-                    self.bump(); // (
-                    self.check_param_list_form();
-                    let mut depth = 1;
-                    let mut text = String::new();
-                    while depth > 0 && !self.at(TokenKind::Eof) {
-                        match self.current_kind() {
-                            TokenKind::LParen => depth += 1,
-                            TokenKind::RParen => depth -= 1,
-                            _ => {}
-                        }
-                        if depth > 0 {
-                            if !text.is_empty() {
-                                text.push(' ');
-                            }
-                            text.push_str(&self.current_text());
-                        }
-                        self.bump();
-                    }
+                    let text = self.parse_hash_param_text();
                     member_expr = Expression::new(
                         ExprKind::Specialization(Box::new(SpecializationData {
                             base: Box::new(member_expr),
@@ -1876,6 +1863,7 @@ impl<'a> Parser<'a> {
                     path: vec![HierPathSegment {
                         name: id,
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span: self.span_from(start),
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1918,27 +1906,10 @@ impl<'a> Parser<'a> {
                 // can key per-specialization statics (PURE_SV_LRM); shape is
                 // unchanged for dispatch (the simulator strips it).
                 let mut spec_text: Option<String> = None;
-                if self.eat(TokenKind::Hash).is_some() {
-                    if self.eat(TokenKind::LParen).is_some() {
-                        self.check_param_list_form();
-                        let mut depth = 1;
-                        let mut text = String::new();
-                        while depth > 0 && !self.at(TokenKind::Eof) {
-                            if self.at(TokenKind::LParen) {
-                                depth += 1;
-                            } else if self.at(TokenKind::RParen) {
-                                depth -= 1;
-                            }
-                            if depth > 0 {
-                                if !text.is_empty() {
-                                    text.push(' ');
-                                }
-                                text.push_str(&self.current_text());
-                            }
-                            self.bump();
-                        }
-                        spec_text = Some(text);
-                    }
+                if self.at(TokenKind::Hash) && self.peek_kind() == TokenKind::LParen {
+                    spec_text = Some(self.parse_hash_param_text());
+                } else {
+                    self.eat(TokenKind::Hash);
                 }
                 // §18.17.7: a production's value variable has no lexical target.
                 let bound = match self.rs_values.contains(&id.name) {
@@ -1951,6 +1922,7 @@ impl<'a> Parser<'a> {
                     path: vec![HierPathSegment {
                         name: id,
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span: self.span_from(start),
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -2174,6 +2146,7 @@ impl<'a> Parser<'a> {
                     path: vec![HierPathSegment {
                         name: name_id,
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span: self.span_from(start),
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -2922,6 +2895,7 @@ impl<'a> Parser<'a> {
                             span,
                         },
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span,
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -3166,6 +3140,7 @@ impl<'a> Parser<'a> {
         let mut path = vec![HierPathSegment {
             name: id,
             selects: Vec::new(),
+            scoped: false,
         }];
 
         loop {
@@ -3175,6 +3150,7 @@ impl<'a> Parser<'a> {
                 path.push(HierPathSegment {
                     name: member,
                     selects: Vec::new(),
+                    scoped: false,
                 });
             } else if self.at(TokenKind::DoubleColon) {
                 self.bump();
@@ -3193,6 +3169,7 @@ impl<'a> Parser<'a> {
                 path.push(HierPathSegment {
                     name: member,
                     selects: Vec::new(),
+                    scoped: true,
                 });
             } else if self.at(TokenKind::LBracket) {
                 // Peek after the balanced bracket
@@ -3258,6 +3235,7 @@ impl<'a> Parser<'a> {
                     path: vec![HierPathSegment {
                         name: id,
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span: self.span_from(start),
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -3280,6 +3258,7 @@ impl<'a> Parser<'a> {
             path: vec![HierPathSegment {
                 name: id,
                 selects: Vec::new(),
+                scoped: false,
             }],
             span: self.span_from(start),
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -3296,6 +3275,7 @@ impl<'a> Parser<'a> {
                     ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(res),
                         member,
+                        scoped: false,
                     })),
                     self.span_from(start),
                 );
@@ -3306,6 +3286,7 @@ impl<'a> Parser<'a> {
                     ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(res),
                         member,
+                        scoped: true,
                     })),
                     self.span_from(start),
                 );
@@ -3352,6 +3333,7 @@ impl<'a> Parser<'a> {
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(count),
                     member,
+                    scoped: true,
                 })),
                 self.span_from(start),
             );

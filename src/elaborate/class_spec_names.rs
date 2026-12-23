@@ -373,7 +373,7 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
         // §8.25.1: a type named through a class specialization
         // (`extends holder#(box#(PX)::item_t)`), spelled as written; the
         // simulator folds the specialization's arguments.
-        // NB: this shape is handled by the `MemberAccess { expr, member }`
+        // NB: this shape is handled by the `MemberAccess { expr, member, .. }`
         // arm above — `expr_to_arg_string` and `expr_to_arg_string_inner`
         // are the same function, so a specialization base renders the same
         // `#(...)::member` spelling here. The dedicated arm below would be

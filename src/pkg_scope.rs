@@ -1650,6 +1650,7 @@ fn ident_expr(name: String, span: crate::ast::Span) -> Expression {
             path: vec![HierPathSegment {
                 name: crate::ast::Identifier { name, span },
                 selects: Vec::new(),
+                scoped: false,
             }],
             span,
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1962,6 +1963,7 @@ impl Rw<'_> {
             ExprKind::MemberAccess(Box::new(MemberAccessData {
                 expr: Box::new(ident_expr(p, span)),
                 member,
+                scoped: true,
             })),
             span,
         );
@@ -2467,6 +2469,7 @@ impl Rw<'_> {
             ExprKind::MemberAccess(Box::new(MemberAccessData {
                 expr: Box::new(ident_expr(pkg, span)),
                 member,
+                scoped: true,
             })),
             span,
         ))
@@ -2605,6 +2608,7 @@ impl Rw<'_> {
                             ExprKind::MemberAccess(Box::new(MemberAccessData {
                                 expr: Box::new(ident_expr(p, span)),
                                 member,
+                                scoped: true,
                             })),
                             span,
                         );
@@ -3573,6 +3577,7 @@ impl Rw<'_> {
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(ident_expr(p, span)),
                     member,
+                    scoped: true,
                 })),
                 span,
             );

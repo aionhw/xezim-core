@@ -509,6 +509,7 @@ impl<'a> Parser<'a> {
                 path: vec![HierPathSegment {
                     name: id,
                     selects: Vec::new(),
+                    scoped: false,
                 }],
                 span,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),

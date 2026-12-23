@@ -66,6 +66,7 @@ impl<'a> Parser<'a> {
         let mut path = vec![crate::ast::expr::HierPathSegment {
             name: root.clone(),
             selects: Vec::new(),
+            scoped: false,
         }];
         loop {
             if self.at(TokenKind::Dot) {
@@ -74,6 +75,7 @@ impl<'a> Parser<'a> {
                 path.push(crate::ast::expr::HierPathSegment {
                     name: id,
                     selects: Vec::new(),
+                    scoped: false,
                 });
             } else if self.at(TokenKind::LBracket) {
                 self.bump();
@@ -111,7 +113,8 @@ impl<'a> Parser<'a> {
             )
         };
         let e = if call {
-            let method = path.pop().expect("a path of two segments or more").name;
+            let method_seg = path.pop().expect("a path of two segments or more");
+            let (method, method_scoped) = (method_seg.name, method_seg.scoped);
             let receiver_span = crate::ast::Span {
                 start,
                 end: method.span.start.saturating_sub(1).max(start),
@@ -120,6 +123,7 @@ impl<'a> Parser<'a> {
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(ident(path, receiver_span)),
                     member: method,
+                    scoped: method_scoped,
                 })),
                 span,
             );

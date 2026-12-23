@@ -388,6 +388,7 @@ pub(super) fn member_ref_expr(base: &Expression, member: &Identifier) -> Express
             segs.push(HierPathSegment {
                 name: member.clone(),
                 selects: Vec::new(),
+                scoped: false,
             });
             return Expression::new(
                 ExprKind::Ident(Box::new(HierarchicalIdentifier {
@@ -407,6 +408,7 @@ pub(super) fn member_ref_expr(base: &Expression, member: &Identifier) -> Express
         ExprKind::MemberAccess(Box::new(MemberAccessData {
             expr: Box::new(base.clone()),
             member: member.clone(),
+            scoped: false,
         })),
         base.span,
     )

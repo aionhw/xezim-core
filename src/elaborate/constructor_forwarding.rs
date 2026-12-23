@@ -141,6 +141,7 @@ fn ident(path: &[&str], span: crate::ast::Span) -> Expression {
                         span,
                     },
                     selects: Vec::new(),
+                    scoped: false,
                 })
                 .collect(),
             span,

@@ -2584,6 +2584,7 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                 return const_fn_call_member(call, &path, params, elab, depth, expr.span);
             }
             rebuild(ExprKind::MemberAccess(Box::new(MemberAccessData {
+                scoped: bx_member_access9.scoped,
                 expr: Box::new(sub(base)?),
                 member: member.clone(),
             })))

@@ -15,6 +15,7 @@ pub(super) fn specialized_receiver(
     if let ExprKind::MemberAccess(bx_member_access) = &e.kind {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
         Expression::new(
             ExprKind::MemberAccess(Box::new(MemberAccessData {
+                scoped: bx_member_access.scoped,
                 expr: Box::new(specialized_receiver(
                     expr,
                     prefix,
@@ -172,6 +173,7 @@ pub(super) fn receiver(dt: &DataType) -> Option<Expression> {
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(expr),
                     member: name.clone(),
+                    scoped: true,
                 })),
                 name.span,
             )

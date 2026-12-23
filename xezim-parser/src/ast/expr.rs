@@ -189,6 +189,9 @@ pub struct InsideData {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MemberAccessData {
+    /// §8.23: this access uses scope resolution instead of a dot.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub scoped: bool,
     pub expr: Box<Expression>,
     pub member: Identifier,
 }
@@ -561,4 +564,9 @@ impl std::fmt::Debug for HierarchicalIdentifier {
 pub struct HierPathSegment {
     pub name: Identifier,
     pub selects: Vec<Expression>,
+    /// §8.23/§26.3: this segment was joined to the previous one by the
+    /// scope-resolution operator (`C::seqs`), not `.` (`C.seqs`); see
+    /// `ExprKind::MemberAccess::scoped`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub scoped: bool,
 }

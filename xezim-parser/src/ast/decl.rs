@@ -307,6 +307,7 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
                             ExprKind::MemberAccess(Box::new(MemberAccessData {
                                 expr: Box::new(base),
                                 member: seg.name,
+                                scoped: seg.scoped,
                             })),
                             span,
                         ),
@@ -1483,6 +1484,7 @@ impl PortConnection {
                 path: vec![super::expr::HierPathSegment {
                     name: actual.clone(),
                     selects: Vec::new(),
+                    scoped: false,
                 }],
                 span: actual.span,
                 cached_signal_id: Default::default(),

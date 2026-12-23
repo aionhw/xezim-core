@@ -321,6 +321,7 @@ pub(super) fn make_dotted_ident_expr(name: &str) -> Expression {
                     span: Span::dummy(),
                 },
                 selects: Vec::new(),
+                scoped: false,
             })
             .collect();
     }
@@ -338,6 +339,7 @@ pub(super) fn make_ident_expr(name: &str) -> Expression {
                     span: Span::dummy(),
                 },
                 selects: Vec::new(),
+                scoped: false,
             }],
             span: Span::dummy(),
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -843,6 +845,7 @@ pub(super) fn upward_scope_rewrite(
     let template = HierPathSegment {
         name: new_hier.path[0].name.clone(),
         selects: Vec::new(),
+        scoped: false,
     };
     let segment = |name: &str| {
         let mut s = template.clone();

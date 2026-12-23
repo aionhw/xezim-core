@@ -64,6 +64,7 @@ pub fn rename_process_shadowed_locals(
                                 span: d.name.span,
                             },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span: d.name.span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),

@@ -442,7 +442,8 @@ pub use value::Value;
 ///         v0x9f: trireg charge decay and compact UDP definition tables.
 ///         v0xa0: retain the clocking argument of future sampled value functions (§16.9.4).
 ///         v0x9c: class parameter/localparam declared types (`param_types`, §6.19).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa1";
+///         v0xa5: preserve scope resolution on path segments and member access (§8.23).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa5";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -4150,6 +4151,7 @@ fn parse_and_elaborate(
                                 span,
                             },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -4163,6 +4165,7 @@ fn parse_and_elaborate(
                                 span,
                             )),
                             member,
+                            scoped: true,
                         })),
                         span,
                     );

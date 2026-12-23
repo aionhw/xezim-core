@@ -186,6 +186,7 @@ impl<'a> Parser<'a> {
                         path: vec![crate::ast::expr::HierPathSegment {
                             name: crate::ast::Identifier { name, span },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),

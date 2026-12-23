@@ -427,6 +427,7 @@ impl<'a> Parser<'a> {
                                 path: vec![crate::ast::expr::HierPathSegment {
                                     name: id,
                                     selects: Vec::new(),
+                                    scoped: false,
                                 }],
                                 span: sp,
                                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -517,6 +518,7 @@ impl<'a> Parser<'a> {
             path: vec![crate::ast::expr::HierPathSegment {
                 name: id,
                 selects: Vec::new(),
+                scoped: false,
             }],
             span: sp,
             cached_signal_id: crate::ast::cache::SignalCache::new(None),

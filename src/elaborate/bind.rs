@@ -2288,6 +2288,7 @@ impl<'a> Binder<'a> {
                 Ok(name) => path.push(crate::ast::expr::HierPathSegment {
                     name: name.clone(),
                     selects: Vec::new(),
+                    scoped: false,
                 }),
                 Err(index) => path.last_mut()?.selects.push(index.clone()),
             }

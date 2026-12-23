@@ -178,6 +178,34 @@ impl<'a> Parser<'a> {
         self.diagnostics.push(Diagnostic::error(msg, span));
     }
 
+    /// Consume a `#( … )` parameter value list — the current token is
+    /// `#` and the next is `(` — and return its canonical text: the
+    /// tokens space-joined, as a `Specialization` node carries it so the
+    /// simulator can key per-specialization statics (§8.25). Nested
+    /// parentheses (a nested `#(…)` argument) are balanced, not parsed.
+    pub(super) fn parse_hash_param_text(&mut self) -> String {
+        self.bump(); // #
+        self.bump(); // (
+        self.check_param_list_form();
+        let mut depth = 1;
+        let mut text = String::new();
+        while depth > 0 && !self.at(TokenKind::Eof) {
+            match self.current_kind() {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth > 0 {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&self.current_text());
+            }
+            self.bump();
+        }
+        text
+    }
+
     /// A.4.1.1: a parameter value list is all ordered or all named, and a
     /// comma must be followed by another assignment. Call just past `#(`.
     /// This only looks ahead, so each caller reads the list its own way.
