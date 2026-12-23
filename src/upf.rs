@@ -39,6 +39,7 @@
 //! module's supply state hierarchically) and processes appended to the TOP
 //! module (switch/domain state, corruption, isolation, messages). Everything
 //! downstream is ordinary elaboration and simulation.
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -922,6 +923,24 @@ const VERSIONED_OPTIONS: &[VersionedOption] = &[
         last: Some(StdVersion::new(3, 0)),
         note: "renamed -isolation_supply in IEEE 1801-2018 (UPF 3.1)",
     },
+    // IEEE 1801-2013 §6.49 spells the retention supply option
+    // `-retention_supply_set`; IEEE 1801-2015 §6.49 shortens it to
+    // `-retention_supply`, kept in 1801-2018 §6.50. Both name a supply
+    // set or supply set handle.
+    VersionedOption {
+        command: "set_retention",
+        option: "retention_supply_set",
+        first: StdVersion::new(1, 0),
+        last: Some(StdVersion::new(2, 1)),
+        note: "-retention_supply in IEEE 1801-2015 (UPF 3.0)",
+    },
+    VersionedOption {
+        command: "set_retention",
+        option: "retention_supply",
+        first: StdVersion::new(3, 0),
+        last: None,
+        note: "-retention_supply_set in IEEE 1801-2013 (UPF 2.1)",
+    },
 ];
 
 /// The options each modelled command has in IEEE 1801-2015, with the clause
@@ -1468,7 +1487,9 @@ impl Model {
         let supply_known =
             |supply: &str| supply.is_empty() || known_supplies.iter().any(|k| same_name(k, supply));
         let port_state_known = |supply: &str, state: &str| {
-            state.eq_ignore_ascii_case("off")
+            // IEEE 1801 §6.6: `*` is a don't-care port state in add_pst_state.
+            state == "*"
+                || state.eq_ignore_ascii_case("off")
                 || self.port_states.iter().any(|(s, states)| {
                     same_name(s, supply) && states.iter().any(|(name, _)| name == state)
                 })
@@ -2437,7 +2458,27 @@ fn parse_upf_file(
                         .map(|e| model.scoped(e))
                         .collect(),
                     disabled: a.flags.iter().any(|f| f == "no_retention"),
-                    supply_set: a.opts.get("retention_supply").map(|v| model.scoped(v)),
+                    // IEEE 1801 §6.49/§6.50: the option names a supply set or
+                    // a supply set handle (e.g. `PD.primary`), not a supply net.
+                    // UPF 2.1 spells it `-retention_supply_set`; UPF 3.0+
+                    // spells it `-retention_supply`. A declared revision
+                    // selects exactly one spelling; without `upf_version`
+                    // both are accepted (1801-2015 syntax first).
+                    supply_set: (if cmd == "set_retention" {
+                        match model.std_version {
+                            Some(v) if v < StdVersion::new(3, 0) => {
+                                a.opts.get("retention_supply_set")
+                            }
+                            Some(_) => a.opts.get("retention_supply"),
+                            None => a
+                                .opts
+                                .get("retention_supply")
+                                .or_else(|| a.opts.get("retention_supply_set")),
+                        }
+                    } else {
+                        None
+                    })
+                    .map(|v| model.resolve_supply_set(v).unwrap_or_else(|| model.scoped(v))),
                     power: a.opts.get("retention_power_net").map(|v| model.scoped(v)),
                     ground: a.opts.get("retention_ground_net").map(|v| model.scoped(v)),
                     save,
@@ -2568,6 +2609,9 @@ fn parse_upf_file(
                 });
             }
             "add_port_state" => {
+                // IEEE 1801 §6.4: `add_port_state` may be issued repeatedly
+                // for the same supply port, adding states incrementally.
+                let key = model.scoped(&name);
                 let mut states = Vec::new();
                 let mut i = 0;
                 while i + 1 < words.len() {
@@ -2582,7 +2626,11 @@ fn parse_upf_file(
                         i += 1;
                     }
                 }
-                model.port_states.push((model.scoped(&name), states));
+                if let Some((_, existing)) = model.port_states.iter_mut().find(|(s, _)| *s == key) {
+                    existing.extend(states);
+                } else {
+                    model.port_states.push((key, states));
+                }
             }
             "create_pst" => {
                 let key = model.scoped(&name);
@@ -4452,6 +4500,45 @@ fn supply_expr_predicate(
     Ok(predicate)
 }
 
+/// Length of a Verilog numeric literal starting at `chars[i]`, such as
+/// `1'b1`, `2'b10`, `32'hff`, `'0` or `1'bx`. Control expressions in UPF
+/// (§6.22) are HDL Boolean expressions, so these are constants, not control
+/// port names.
+fn sv_literal_len(chars: &[char], i: usize) -> Option<usize> {
+    let mut j = i;
+    while j < chars.len() && chars[j].is_ascii_digit() {
+        j += 1;
+    }
+    let has_size = j > i;
+    if j < chars.len() && chars[j] == '\'' {
+        j += 1;
+        if j < chars.len() && matches!(chars[j], 's' | 'S') {
+            j += 1;
+        }
+        let base = *chars.get(j)?;
+        if !has_size && matches!(base, '0' | '1' | 'x' | 'X' | 'z' | 'Z') {
+            return Some(j + 1 - i);
+        }
+        if !matches!(base, 'b' | 'B' | 'o' | 'O' | 'd' | 'D' | 'h' | 'H') {
+            return None;
+        }
+        j += 1;
+        let start = j;
+        while j < chars.len()
+            && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | 'x' | 'X' | 'z' | 'Z' | '?'))
+        {
+            j += 1;
+        }
+        return (j > start).then_some(j - i);
+    }
+    has_size.then_some(j - i)
+}
+
+fn is_sv_literal(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    sv_literal_len(&chars, 0) == Some(chars.len())
+}
+
 /// Translate a UPF `-on_state` boolean (`!ctrl_alu_sd`, `a && !b`) into SV,
 /// mapping control port names to their hierarchical signals.
 fn bool_expr(
@@ -4465,7 +4552,10 @@ fn bool_expr(
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if c.is_alphanumeric() || c == '_' {
+        if let Some(len) = sv_literal_len(&chars, i) {
+            out.extend(&chars[i..i + len]);
+            i += len;
+        } else if c.is_alphanumeric() || c == '_' {
             let mut j = i + 1;
             while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
                 j += 1;
@@ -5606,6 +5696,14 @@ fn generate(
                         } else {
                             s
                         };
+                        if !touched.contains(&net) {
+                            touched.push(net.clone());
+                        }
+                        // IEEE 1801 §6.6: `*` is a don't-care entry for that
+                        // supply, so it contributes no predicate term.
+                        if entry == "*" {
+                            continue;
+                        }
                         let Some(value) = port_state_value(supply, entry) else {
                             resolved = false;
                             break;
@@ -5622,13 +5720,13 @@ fn generate(
                                 "({q} === 1'b1 && !{q}_partial && {q}_v == {voltage:?})"
                             ),
                         });
-                        if !touched.contains(&net) {
-                            touched.push(net.clone());
-                        }
                     }
                 }
                 if resolved {
-                    states.push((state.clone(), terms.join(" && ")));
+                    states.push((
+                        state.clone(),
+                        if terms.is_empty() { "1'b1".to_string() } else { terms.join(" && ") },
+                    ));
                 }
             }
             if !states.is_empty() {
@@ -5657,8 +5755,11 @@ fn generate(
         chain.push_str(&format!(
             "    end else begin\n      if (upf_pst__{index} != -1) begin\n        upf_pst__{index} = -1;\n        $display(\"[UPF] Time: %0t, PST '{name}' state UNDETERMINED\", $time);\n      end\n    end\n"
         ));
+        // IEEE 1801 §9.3: the PST state is defined at time 0 from the initial
+        // supply states. An `always @(sensitivity)` alone never fires for the
+        // initial variable values, so evaluate once at #0 as well.
         items.push_str(&format!(
-            "  int upf_pst__{index} = -1;\n  always @({sensitivity}) begin\n{chain}  end\n"
+            "  int upf_pst__{index} = -1;\n  initial begin\n    #0;\n{chain}  end\n  always @({sensitivity}) begin\n{chain}  end\n"
         ));
     }
     for p in &model.psts {
@@ -5743,6 +5844,10 @@ fn generate(
         complete: bool,
         unresolved: Vec<String>,
     }
+    // IEEE 1801 §6.5.2: a -logic_expr may reference control signals directly
+    // (e.g. `enable == 1'b1`). Collect them so the power-state process is
+    // sensitive to them as well as to the supply nets.
+    let logic_signals = RefCell::new(Vec::<String>::new());
     let compile_states = |qualified: bool| -> Vec<CompiledStates> {
         let mut out: Vec<CompiledStates> = Vec::new();
         let mut set_preds: HashMap<(String, String), String> = HashMap::new();
@@ -5789,17 +5894,26 @@ fn generate(
                         Some(
                             model
                                 .resolve_supply_set(reference)
-                                .unwrap_or_else(|| model.scoped(reference)),
+                                .unwrap_or_else(|| hier(reference)),
                         )
                     };
                     let condition = |object: &str, state: &str| {
                         let state = state.split('@').next().unwrap_or(state);
-                        set_preds
-                            .get(&(object.to_string(), state.to_string()))
-                            .cloned()
-                            .ok_or_else(|| {
-                                format!("no power state '{state}' is declared on '{object}'")
-                            })
+                        if let Some(pred) = set_preds.get(&(object.to_string(), state.to_string())) {
+                            return Ok(pred.clone());
+                        }
+                        // §6.5.2: `enable == 1'b1` compares a control signal
+                        // against a literal, not a power state name.
+                        if is_sv_literal(state)
+                            && !model.state_objects.iter().any(|o| o.object == object)
+                        {
+                            let mut signals = logic_signals.borrow_mut();
+                            if !signals.iter().any(|s| s == object) {
+                                signals.push(object.to_string());
+                            }
+                            return Ok(format!("({object} == {state})"));
+                        }
+                        Err(format!("no power state '{state}' is declared on '{object}'"))
                     };
                     match supply_expr_predicate(expr, &operand, &condition) {
                         Ok(predicate) => logic_pred = Some(predicate),
@@ -5884,24 +5998,35 @@ fn generate(
                     }
                 }
                 if let Some(expr) = &decl.logic_expr {
-                    let key_of = |reference: &str| -> String {
+                    let key_of = |reference: &str| -> Option<String> {
                         let scope = object.object.rsplit_once('/').map(|(scope, _)| scope);
-                        model.resolve_supply_set_in(reference, scope).unwrap_or_else(|| {
-                            model.domain_named(reference, scope)
-                                .map(|d| d.name.clone())
-                                .unwrap_or_else(|| model.scoped(reference))
-                        })
+                        model
+                            .resolve_supply_set_in(reference, scope)
+                            .or_else(|| model.domain_named(reference, scope).map(|d| d.name.clone()))
                     };
-                    let operand = |reference: &str| Some(key_of(reference));
+                    let operand = |reference: &str| {
+                        Some(key_of(reference).unwrap_or_else(|| hier(reference)))
+                    };
                     let condition = |object: &str, state: &str| -> Result<String, String> {
                         let state = state.split('@').next().unwrap_or(state);
-                        set_preds
+                        if let Some(pred) = set_preds
                             .get(&(object.to_string(), state.to_string()))
                             .or_else(|| domain_preds.get(&(object.to_string(), state.to_string())))
-                            .cloned()
-                            .ok_or_else(|| {
-                                format!("no power state '{state}' is declared on '{object}'")
-                            })
+                        {
+                            return Ok(pred.clone());
+                        }
+                        // §6.5.2: a logic expression may also test a control
+                        // signal against a literal (`enable == 1'b1`).
+                        if is_sv_literal(state)
+                            && !model.state_objects.iter().any(|o| o.object == object)
+                        {
+                            let mut signals = logic_signals.borrow_mut();
+                            if !signals.iter().any(|s| s == object) {
+                                signals.push(object.to_string());
+                            }
+                            return Ok(format!("({object} == {state})"));
+                        }
+                        Err(format!("no power state '{state}' is declared on '{object}'"))
                     };
                     match supply_expr_predicate(expr, &operand, &condition) {
                         Ok(predicate) => logic_pred = Some(predicate),
@@ -5956,14 +6081,15 @@ fn generate(
         out
     };
     let compiled = compile_states(false);
-    let sensitivity = nets
+    let mut sense: Vec<String> = nets
         .iter()
         .map(|net| {
             let g = sup(net);
             format!("{g} or {g}_partial or {g}_v")
         })
-        .collect::<Vec<_>>()
-        .join(" or ");
+        .collect();
+    sense.extend(logic_signals.into_inner());
+    let sensitivity = sense.join(" or ");
     let mut emitted: Vec<String> = Vec::new();
     for object in &compiled {
         for entry in &object.unresolved {
@@ -9153,6 +9279,207 @@ add_power_state SS -state {GND -supply_expr {ground == ZERO}}
         assert!(
             r.contains("upf_version 4.0 (IEEE 1801-2024 (UPF 4.0))"),
             "4.0 must map to the 1801-2024 revision:\n{r}"
+        );
+    }
+
+    /// IEEE 1801 §6.4/§6.6: `add_port_state` may be repeated for the same
+    /// supply port, and `*` in `add_pst_state` is a don't-care entry.
+    #[test]
+    fn pst_dont_care_and_incremental_port_states_are_modelled() {
+        let upf = "set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+add_port_state VDD -state {HI 1.0}
+add_port_state VDD -state {LO off}
+add_port_state VSS -state {ZERO 0.0}
+create_pst PST -supplies {VDD VSS}
+add_pst_state OFFLINE -pst PST -state {LO ZERO}
+add_pst_state ON -pst PST -state {HI ZERO}
+add_pst_state ANY_VDD -pst PST -state {* ZERO}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("undeclared port state"),
+            "all port states and * must be accepted:\n{report}"
+        );
+        assert!(
+            glue.items.contains(
+                "if ((upf__VDD === 1'b0) && (upf__VSS === 1'b1 && !upf__VSS_partial && upf__VSS_v == 0.0)) begin"
+            ),
+            "the second add_port_state command must contribute LO:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains(
+                "end else if ((upf__VSS === 1'b1 && !upf__VSS_partial && upf__VSS_v == 0.0)) begin"
+            ),
+            "* must contribute no predicate term:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.package.contains("return \"ANY_VDD\";"),
+            "the don't-care state must be queryable:\n{}",
+            glue.package
+        );
+    }
+
+    /// IEEE 1801 §9.3: the current PST state is defined at time 0, before any
+    /// supply transition.
+    #[test]
+    fn pst_state_is_initialized_at_time_zero() {
+        let upf = "set_design_top top
+create_supply_net VDD
+add_port_state VDD -state {HI 1.0}
+add_port_state VDD -state {LO off}
+create_pst PST -supplies {VDD}
+add_pst_state OFFLINE -pst PST -state {LO}
+add_pst_state ON -pst PST -state {HI}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.items.contains("int upf_pst__0 = -1;\n  initial begin\n    #0;\n"),
+            "PST state must be evaluated at #0:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("PST 'PST' state 'OFFLINE'"),
+            "the initial OFFLINE state must be reported:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.5.2: a -logic_expr may test a control signal against a
+    /// literal (`enable == 1'b1`), not only object == power_state.
+    #[test]
+    fn logic_expr_control_signal_comparison_is_evaluated() {
+        let upf = "set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_set SS -function {power VDD}
+add_power_state SS -state {ON -supply_expr {power == FULL_ON}}
+add_power_state PD -domain -state {ACTIVE -logic_expr {clk == 1'b1}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("no power state '1'b1'"),
+            "a control literal must not be treated as a power state:\n{report}"
+        );
+        assert!(
+            glue.items.contains("upf_ps_act__1_0 = ((clk == 1'b1));"),
+            "the control comparison must activate the state:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("always @(") && glue.items.contains(" or clk) begin"),
+            "the power-state process must be sensitive to clk:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.49/§6.50: `-retention_supply_set` is the UPF 2.1 spelling
+    /// and `-retention_supply` is the UPF 3.0+ spelling; both accept a
+    /// supply-set handle such as `PD.primary`. A declared revision selects
+    /// only the spelling defined by that revision.
+    #[test]
+    fn retention_supply_is_checked_and_resolved_by_revision() {
+        let run = |version: &str, option: &str| {
+            let upf = format!(
+                "set_design_top top
+upf_version {version}
+create_power_domain PD -elements {{.}}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_set SS -function {{power VDD}} -function {{ground VSS}}
+associate_supply_set SS -handle {{PD.primary}}
+set_retention RET -domain PD -{option} PD.primary -save_signal {{clk posedge}} -restore_signal {{clk negedge}}
+"
+            );
+            glue_for(DESIGN, "top", &upf, None)
+        };
+
+        let old = run("2.1", "retention_supply_set");
+        let report = old.report.join("\n");
+        assert!(
+            !report.contains("option -retention_supply_set is not part of"),
+            "UPF 2.1 must accept -retention_supply_set:\n{report}"
+        );
+        assert!(
+            !report.contains("supply set 'SS' referenced by retention"),
+            "a supply-set handle must resolve:\n{report}"
+        );
+        assert!(
+            !old.items.contains("always @(1'b0)"),
+            "the retention backup supply must resolve to a real rail:\n{}",
+            old.items
+        );
+
+        let old_wrong = run("2.1", "retention_supply");
+        let report = old_wrong.report.join("\n");
+        assert!(
+            report.contains(
+                "'set_retention' RET: option -retention_supply is not part of IEEE 1801-2013 (UPF 2.1)"
+            ),
+            "the 3.0 spelling must be rejected for 2.1:\n{report}"
+        );
+        assert!(
+            !old_wrong.items.contains("always @(1'b0)"),
+            "an out-of-revision option must not be applied:\n{}",
+            old_wrong.items
+        );
+
+        let new = run("3.1", "retention_supply");
+        let report = new.report.join("\n");
+        assert!(
+            !report.contains("option -retention_supply is not part of"),
+            "UPF 3.1 must accept -retention_supply:\n{report}"
+        );
+        assert!(
+            !report.contains("supply set 'SS' referenced by retention"),
+            "a supply-set handle must resolve:\n{report}"
+        );
+        assert!(
+            !new.items.contains("always @(1'b0)"),
+            "the retention backup supply must resolve to a real rail:\n{}",
+            new.items
+        );
+
+        let new_wrong = run("3.1", "retention_supply_set");
+        let report = new_wrong.report.join("\n");
+        assert!(
+            report.contains(
+                "'set_retention' RET: option -retention_supply_set is not part of IEEE 1801-2018 (UPF 3.1)"
+            ),
+            "the 2.1 spelling must be rejected for 3.1:\n{report}"
+        );
+        assert!(
+            !new_wrong.items.contains("always @(1'b0)"),
+            "an out-of-revision option must not be applied:\n{}",
+            new_wrong.items
+        );
+    }
+
+    /// IEEE 1801 §6.22: an -on_state Boolean expression is an HDL expression,
+    /// so sized literals such as `1'b1` are constants, not control ports.
+    #[test]
+    fn power_switch_boolean_literal_is_not_a_control_port() {
+        let upf = "set_design_top top
+create_supply_net VDD
+create_supply_net VDD_SW
+create_power_switch SW -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {en clk} -on_state {on vin {1'b1}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            !glue.report.iter().any(|r| r.contains("unknown control port")),
+            "a numeric literal must not be reported as a control port:\n{:?}",
+            glue.report
+        );
+        assert!(
+            glue.items.contains("else if ((1'b1) === 1'b1) begin"),
+            "the literal must appear intact in the generated switch:\n{}",
+            glue.items
         );
     }
 
