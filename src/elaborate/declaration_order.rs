@@ -174,7 +174,7 @@ pub(super) fn check_module_use_before_decl(
                     self.pattern(pattern, scope);
                 }
                 ExprKind::Binary {
-                    op: BinaryOp::LogAnd,
+                    op: BinaryOp::LogAnd | BinaryOp::CondAnd,
                     left,
                     right,
                 } => {
@@ -1718,7 +1718,7 @@ pub(super) fn check_module_use_before_decl(
             }
             ExprKind::Paren(e) => condition_bindings(e, names),
             ExprKind::Binary {
-                op: BinaryOp::LogAnd,
+                op: BinaryOp::LogAnd | BinaryOp::CondAnd,
                 left,
                 right,
             } => {

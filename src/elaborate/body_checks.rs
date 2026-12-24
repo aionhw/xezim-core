@@ -188,6 +188,14 @@ fn add_construct_bound_names(s: &Statement, locals: &mut HashSet<String>) {
                     }
                     _ => return,
                 } },
+                // §12.6.2 / §12.6.3: `matches` pattern bindings are local to
+                // subsequent `&&&` clauses and the true-arm / consequent.
+                ExprKind::Matches { pattern, .. } => {
+                    let mut bound = Vec::new();
+                    collect_pattern_bindings(pattern, &mut bound);
+                    locals.extend(bound);
+                    return;
+                }
                 _ => return,
             };
             for a in args {

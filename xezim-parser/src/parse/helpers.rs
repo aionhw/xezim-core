@@ -110,6 +110,21 @@ impl<'a> Parser<'a> {
             .unwrap_or(TokenKind::Eof)
     }
 
+    /// True when the current position sits on the 3-character `&&&` predicate
+    /// conjunction operator (IEEE 1800-2023 §12.6.2, §12.6.3), which the
+    /// scanner tokenizes as adjacent `LogAnd` (`&&`) + `BitAnd` (`&`) with no
+    /// intervening whitespace. Distinguished from `a && &b` by contiguous spans.
+    pub(super) fn at_cond_and(&self) -> bool {
+        if !self.at(TokenKind::LogAnd) {
+            return false;
+        }
+        let Some(next) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        next.kind == TokenKind::BitAnd
+            && self.current_span().end == self.token_span(next).start
+    }
+
     /// The lexer represents the stand-alone apostrophe of a cast as an
     /// integer-literal token, distinct from based and unbased literals.
     pub(super) fn followed_by_cast_quote(&self) -> bool {

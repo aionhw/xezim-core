@@ -1343,6 +1343,12 @@ pub struct InitialConstruct {
     /// binder.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub label_decls: Vec<super::binding::Bound>,
+    /// §24.3: true when this `initial` comes from a `program` nested inside a
+    /// `module` (lowered to a `GenerateRegion` so its names share the module
+    /// scope, while its `initial` procedures still belong to the Reactive
+    /// region).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_program: bool,
 }
 
 #[derive(Debug, Clone)]

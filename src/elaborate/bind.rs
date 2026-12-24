@@ -2403,6 +2403,19 @@ impl<'a> Binder<'a> {
                 }
             }
             ExprKind::Unary { operand, .. } => self.expr(operand),
+            ExprKind::Binary {
+                op: crate::ast::expr::BinaryOp::CondAnd,
+                left,
+                right,
+            } => {
+                // §12.6.2 / §12.6.3: bindings from earlier `&&&` clauses hide
+                // outer declarations in the remaining clauses.
+                self.expr(left);
+                let mark = self.hidden.len();
+                self.condition_patterns(left);
+                self.expr(right);
+                self.hidden.truncate(mark);
+            }
             ExprKind::Binary { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);

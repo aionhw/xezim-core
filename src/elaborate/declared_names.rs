@@ -453,12 +453,11 @@ fn collect_stmt_declared_names_in(
             else_stmt,
             ..
         } => {
-            // §12.6.2: `if (e matches tagged Valid .n)` declares `n`.
-            if let ExprKind::Matches { pattern, .. } = &condition.kind {
-                let mut bound = Vec::new();
-                collect_pattern_bindings(pattern, &mut bound);
-                out.extend(bound);
-            }
+            // §12.6.2: `if (cond_predicate)` declares pattern bindings from
+            // `matches` / `&&&`-chained clauses.
+            let mut bound = Vec::new();
+            collect_cond_predicate_bindings(condition, &mut bound);
+            out.extend(bound);
             collect_stmt_declared_names_in(then_stmt, out, params);
             if let Some(e) = else_stmt {
                 collect_stmt_declared_names_in(e, out, params);

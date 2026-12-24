@@ -444,7 +444,8 @@ pub use value::Value;
 ///         v0x9c: class parameter/localparam declared types (`param_types`, §6.19).
 ///         v0xa5: preserve scope resolution on path segments and member access (§8.23).
 ///         v0xa6: specify path pulse limits and styles (§30.7).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa6";
+///         v0xa7: chained predicates and nested program initials (§12.6, §24.3).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa7";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of

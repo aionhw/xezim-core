@@ -459,7 +459,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 BinaryOp::BitXor => l.bitwise_xor(&r),
                 BinaryOp::BitXnor => l.bitwise_xor(&r).bitwise_not(),
                 BinaryOp::LogOr => l.logic_or(&r),
-                BinaryOp::LogAnd => l.logic_and(&r),
+                BinaryOp::LogAnd | BinaryOp::CondAnd => l.logic_and(&r),
                 // §11.4.7 logical implication / equivalence in constant exprs.
                 BinaryOp::LogImplies => l.logic_impl(&r),
                 BinaryOp::LogEquiv => l.logic_equiv(&r),

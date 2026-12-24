@@ -8403,7 +8403,8 @@ pub(super) fn inline_instantiation_items(
                             // §24.3: the initial blocks of an instantiated
                             // program run in the reactive region, like those
                             // of a top-level program.
-                            if matches!(sub_mod, Definition::Program(_))
+                            if (matches!(sub_mod, Definition::Program(_))
+                                || matches!(sub_item, ModuleItem::InitialConstruct(ic) if ic.is_program))
                                 && matches!(sub_item, ModuleItem::InitialConstruct(_))
                             {
                                 elab.program_initial_blocks.push(pending.materialize());

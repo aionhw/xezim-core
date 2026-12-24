@@ -440,6 +440,10 @@ pub enum BinaryOp {
     /// `disable iff (guard) property`: `left` is the guard, `right` the
     /// property (§16.12).
     SvaDisableIff,
+    /// §12.6.2 / §12.6.3: `cond_predicate` sequential-conjunction operator
+    /// `&&&` joining pattern-matching / Boolean filter clauses in `if` and
+    /// conditional (`?:`) predicates.
+    CondAnd,
 }
 
 /// `HierarchicalIdentifier::root` of a §18.7.1 `local::name` reference.

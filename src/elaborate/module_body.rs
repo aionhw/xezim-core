@@ -5007,10 +5007,15 @@ pub fn elaborate_module_with_defs(
                 if elab.default_automatic {
                     stmt_rewrite::stamp_automatic_var_decls(&mut stmt);
                 }
-                elab.initial_blocks.push(InitialBlock {
+                let block = InitialBlock {
                     stmt,
                     scope: ic.gen_scope.clone(),
-                });
+                };
+                if ic.is_program {
+                    elab.program_initial_blocks.push(block);
+                } else {
+                    elab.initial_blocks.push(block);
+                }
             }
             // LRM §16.5: module-level `assert/assume/cover property (…)`.
             // Previously the elaborator ignored AssertionItem entirely,
