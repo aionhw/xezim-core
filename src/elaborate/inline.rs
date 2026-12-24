@@ -1457,7 +1457,8 @@ fn inline_instantiations_inner(
         block.stmt = rewrite_root(&block.stmt);
     }
     crate::oom_trace::checkpoint("inline.root_always.ready", &[]);
-    for (index, block) in elab.initial_blocks.iter_mut().enumerate() {
+    let initial = elab.initial_blocks.iter_mut().chain(&mut elab.program_initial_blocks);
+    for (index, block) in initial.enumerate() {
         crate::oom_trace::checkpoint("inline.root_initial", &[("block_index", index)]);
         block.stmt = rewrite_root(&block.stmt);
     }

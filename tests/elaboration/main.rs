@@ -16,4 +16,5 @@ mod repeat_elaboration_same_thread;
 mod shallow_copy_source_names;
 mod tolerance_bounds_wide;
 mod unit_subroutine_usage_675;
+mod nested_program_checks;
 mod write_target_census;

@@ -420,7 +420,7 @@ pub(super) fn validate_driver_conflicts(
     for ab in &elab.always_blocks {
         add_procedural_writer(elab, &mut writers, &ab.stmt, always_writer_kind(ab.kind), &mut next);
     }
-    for ib in elab.initial_blocks.iter().chain(&elab.final_blocks) {
+    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks).chain(&elab.final_blocks) {
         // A synthesized unpacked declaration initializer has the same
         // single-writer exemption as a scalar declaration initializer.
         let kind = if synthetic_decl_init_name(&ib.stmt).is_some() {
@@ -540,7 +540,7 @@ pub(crate) fn validate_inlined_procedural_drivers(elab: &ElaboratedModule) -> Re
             add_procedural_writer(elab, &mut writers, &p.stmt, always_writer_kind(p.kind), &mut next);
         }
     }
-    for p in elab.initial_blocks.iter().chain(&elab.final_blocks) {
+    for p in elab.initial_blocks.iter().chain(&elab.program_initial_blocks).chain(&elab.final_blocks) {
         if scopes.contains(p.scope.as_str()) && synthetic_decl_init_name(&p.stmt).is_none() {
             add_procedural_writer(elab, &mut writers, &p.stmt, WriterKind::Other, &mut next);
         }

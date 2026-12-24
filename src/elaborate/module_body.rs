@@ -5474,7 +5474,7 @@ pub fn elaborate_module_with_defs(
             }
         }
         let mut out = HashSet::default();
-        for ib in &elab.initial_blocks {
+        for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
             collect_block_labels(&ib.stmt, &mut out);
         }
         for ab in &elab.always_blocks {
@@ -5482,7 +5482,7 @@ pub fn elaborate_module_with_defs(
         }
         out
     };
-    for ib in &elab.initial_blocks {
+    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
         validate_stmt_idents(&ib.stmt, &elab, &mut block_labels.clone(), &mut HashSet::default())?;
     }
     for ab in &elab.always_blocks {
@@ -5505,7 +5505,7 @@ pub fn elaborate_module_with_defs(
     // block has an illegal re-assignment.
     if !elab.const_decl_inits.is_empty() {
         let mut write_block_count: HashMap<String, usize> = HashMap::default();
-        for ib in &elab.initial_blocks {
+        for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
             let mut s = HashSet::default();
             collect_written_idents(&ib.stmt, &mut s);
             for n in s {

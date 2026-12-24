@@ -462,7 +462,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
             ));
         }
     }
-    for ib in &elab.initial_blocks {
+    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
         let mut loop_vars = HashSet::default();
         collect_stmt_declared_types(&ib.stmt, &mut locals);
