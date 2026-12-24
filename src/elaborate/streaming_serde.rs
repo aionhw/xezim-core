@@ -294,6 +294,7 @@ impl Serialize for ElaboratedModule {
             collected_defparams: _,
             seeded_defparams: _,
             unmatched_defparams: _,
+            illegal_defparam: _,
             bind_sites: _,
             param_index: _,
             out_of_class_constraints,
