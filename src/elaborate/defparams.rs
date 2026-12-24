@@ -412,22 +412,26 @@ pub(super) fn names_unnamed_generate_block(items: &[ModuleItem], head: &str) -> 
 /// name — a rooted or multi-segment reference, or `.` member access. The
 /// RHS shall be a constant expression of numbers and parameters of the
 /// declaring module; a package-qualified name (`pkg::member`, `::`) is not
-/// hierarchical.
-pub(super) fn hier_name_in_rhs(e: &Expression) -> bool {
+/// hierarchical, and neither is a field of one of `params` (`CFG.width`,
+/// §7.2).
+pub(super) fn hier_name_in_rhs(e: &Expression, params: &HashMap<String, Value>) -> bool {
+    /// The first name of a select chain.
+    fn head(e: &Expression) -> Option<&str> {
+        match &e.kind {
+            ExprKind::Ident(h) if h.root.is_none() => h.path.first().map(|s| s.name.name.as_str()),
+            ExprKind::MemberAccess(m) => head(&m.expr),
+            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => head(expr),
+            _ => None,
+        }
+    }
     let mut found = false;
     for_each_sub_expr(e, &mut |sub| {
-        if found {
-            return;
-        }
-        match &sub.kind {
-            ExprKind::Ident(h) => {
-                if h.root.is_some() || h.path.len() > 1 {
-                    found = true;
-                }
-            }
-            ExprKind::MemberAccess(m) if !m.scoped => found = true,
-            _ => {}
-        }
+        let dotted = match &sub.kind {
+            ExprKind::Ident(h) => h.root.is_some() || h.path.len() > 1,
+            ExprKind::MemberAccess(m) => !m.scoped,
+            _ => false,
+        };
+        found |= dotted && !head(sub).is_some_and(|name| params.contains_key(name));
     });
     found
 }

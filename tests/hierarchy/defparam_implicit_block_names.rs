@@ -63,3 +63,24 @@ fn defparam_into_a_program_instance() {
     let e = elaborate(&[pr, t]).err().expect("must be rejected");
     assert!(e.contains("parameter of a program instance"), "{e}");
 }
+
+/// §23.10.1, §7.2: a field of a structure parameter of the declaring module
+/// is a constant of that module, not a hierarchical name.
+#[test]
+fn defparam_set_from_a_field_of_a_structure_parameter() {
+    const CFG: &str = "typedef struct packed { int w; struct packed { int d; } n; } cfg_t;\n";
+    let body = "c u (); c v (); defparam u.A = C.w + 1; defparam v.A = C.n.d; endmodule\n";
+    let own = format!("module t; localparam cfg_t C = '{{w: 7, n: '{{d: 3}}}}; {body}");
+    let m = elaborate(&[CFG, CHILD, &own]).expect("must elaborate");
+    assert_eq!((param(&m, "u.A"), param(&m, "v.A")), (Some(8), Some(3)));
+    let port = format!(
+        "module m #(cfg_t C = '0) (); {body}\
+         module t; m #(.C('{{w: 7, n: '{{d: 3}}}})) x (); endmodule\n"
+    );
+    let m = elaborate(&[CFG, CHILD, &port]).expect("must elaborate");
+    assert_eq!((param(&m, "x.u.A"), param(&m, "x.v.A")), (Some(8), Some(3)));
+    // A parameter of an instance is still named hierarchically.
+    let hier = "module t; c u (); c v (); defparam u.A = v.A; endmodule\n";
+    let e = elaborate(&[CHILD, hier]).err().expect("must be rejected");
+    assert!(e.contains("a hierarchical name is not allowed"), "{e}");
+}
