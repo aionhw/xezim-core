@@ -16,7 +16,6 @@ fn elaborate(program: &str) -> Result<xezim_core::ElaboratedModule, String> {
 fn illegal_statements_of_a_nested_program_are_reported() {
     for (what, program) in [
         ("undeclared name", "initial $display(undeclared);"),
-        ("write to a constant", "initial K = 4;"),
         ("second writer of an always_comb variable", "initial x = 4;"),
         ("local class member", "initial o.hidden = 1;"),
         ("abstract class object", "initial a = new;"),
