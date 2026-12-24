@@ -18,6 +18,7 @@ mod const_fn_package_body_calls;
 mod const_fn_same_name_modules;
 mod const_function_block_local_shadow;
 mod defparam_generate_blocks;
+mod defparam_implicit_block_names;
 mod defparam_named_generate_region;
 mod duplicate_class_definition;
 mod duplicate_package_definition;

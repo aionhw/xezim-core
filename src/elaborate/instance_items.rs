@@ -84,6 +84,11 @@ pub(super) fn inline_instantiation_items(
                 .extend(assignments.iter().map(|a| a.name.name.clone()));
         }
     }
+    // §23.10.1: which pending defparams matched an instance of this scope.
+    // One that matches nothing names no parameter of the design (an
+    // unindexed instance array, an out-of-range element, a generate branch
+    // that did not elaborate) and is an error, not a silent drop.
+    let mut dp_matched = vec![false; defparams.len()];
     for item in items {
         let item_floor = *items_end;
         *items_end = (*items_end).max(match item {
@@ -1257,13 +1262,14 @@ pub(super) fn inline_instantiation_items(
                 let inst_segs: Vec<&str> = hi.name.name.split('.').collect();
                 let n_inst = inst_segs.len();
                 let mut sub_defparams: Vec<PendingDefparam> = Vec::new();
-                for dp in defparams {
+                for (di, dp) in defparams.iter().enumerate() {
                     let path = &dp.path;
                     if path.len() <= n_inst
                         || !path[..n_inst].iter().zip(&inst_segs).all(|(a, b)| a == b)
                     {
                         continue;
                     }
+                    dp_matched[di] = true;
                     let rest = &path[n_inst..];
                     if rest.len() == 1 {
                         // Targets a parameter of this instance directly. The
@@ -8634,6 +8640,22 @@ pub(super) fn inline_instantiation_items(
                 }
                 restore_local_typedefs(elab, hidden_parent_typedefs);
             }
+        }
+    }
+    // §23.10.1: a pending defparam that matched no instance of this scope
+    // names no parameter of the design and is an error, not a silent drop.
+    for (di, dp) in defparams.iter().enumerate() {
+        if !dp_matched[di] {
+            return Err(span_error(
+                elab,
+                dp.span,
+                &format!(
+                    "defparam '{}' names no instance or parameter at this scope; a \
+                     defparam target shall name a parameter of an elaborated instance \
+                     (IEEE 1800-2023 §23.10.1)",
+                    dp.path.join("."),
+                ),
+            ));
         }
     }
     Ok(())

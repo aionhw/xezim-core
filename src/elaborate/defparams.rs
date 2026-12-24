@@ -269,6 +269,15 @@ pub(super) fn upward_defparams(
             }
         }
         for (inst, dn) in children(def.items()) {
+            // §23.10/§27: a definition that (directly or mutually)
+            // instantiates itself at module scope elaborates an unbounded
+            // hierarchy — the inliner's depth cap rejects it. Walking those
+            // cycles here revisits the same definitions forever (issue
+            // #635: B1/C1/B7 hung in this loop), so stop at the first
+            // repeat of a definition already on the chain.
+            if chain.contains(&dn) {
+                continue;
+            }
             if reaches(&dn, definitions, &candidates, &mut memo) {
                 let mut np = path.clone();
                 np.push(inst);
@@ -286,9 +295,155 @@ pub(super) fn upward_defparams(
 /// isn't a plain hierarchical identifier (bit-selects etc. are not valid
 /// defparam targets). The last segment is the parameter name.
 pub(super) fn defparam_path_segments(e: &Expression) -> Option<Vec<String>> {
+    defparam_path_segments_in(e, &HashMap::default())
+}
+
+/// §23.10.1: the generate-block scope each `defparam` of `items` sits in
+/// lexically, keyed by the LHS span: "" for module scope, else the dotted
+/// block labels from the definition root. A bare `generate` region is
+/// transparent — its items are module scope (§27.1) — and a directly
+/// nested branch is not a scope (§27.5).
+pub(super) fn defparam_gen_scopes(items: &[ModuleItem], out: &mut HashMap<(u32, u32), String>) {
+    fn joined(prefix: &str, scope: &str) -> String {
+        if prefix.is_empty() {
+            scope.to_string()
+        } else {
+            format!("{prefix}.{scope}")
+        }
+    }
+    fn walk(items: &[ModuleItem], prefix: &str, out: &mut HashMap<(u32, u32), String>) {
+        for it in items {
+            match it {
+                ModuleItem::Defparam(assigns) => {
+                    for (lhs, _) in assigns {
+                        out.insert((lhs.span.start, lhs.span.end), prefix.to_string());
+                    }
+                }
+                ModuleItem::GenerateRegion(r) => walk(&r.items, prefix, out),
+                ModuleItem::GenerateIf(g) => {
+                    for (bi, (_, items)) in g.branches.iter().enumerate() {
+                        if g.branch_direct.get(bi) == Some(&true) {
+                            walk(items, prefix, out);
+                            continue;
+                        }
+                        let label = g.branch_labels.get(bi).and_then(|l| l.as_ref());
+                        let scope = gen_scope_name(label, &g.implicit_name);
+                        walk(items, &joined(prefix, &scope), out);
+                    }
+                }
+                ModuleItem::GenerateFor(g) => {
+                    let scope = gen_scope_name(g.name.as_ref(), &g.implicit_name);
+                    walk(&g.items, &joined(prefix, &scope), out);
+                }
+                ModuleItem::GenerateCase(g) => {
+                    for arm in &g.arms {
+                        if arm.direct {
+                            walk(&arm.items, prefix, out);
+                            continue;
+                        }
+                        let scope = gen_scope_name(arm.label.as_ref(), &g.implicit_name);
+                        walk(&arm.items, &joined(prefix, &scope), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(items, "", out);
+}
+
+/// §27.6: whether `head` is the implicit `genblk<n>` name of an unnamed
+/// generate block of `items` — a block whose scope is reachable from the
+/// module root by that name alone (a bare `generate` region is
+/// transparent, §27.1, and a directly nested branch is not a scope,
+/// §27.5). An unnamed generate block has no name that can be used in a
+/// hierarchical name, so a defparam headed with it is an error; a block
+/// the source explicitly labels `genblk1` stays usable.
+pub(super) fn names_unnamed_generate_block(items: &[ModuleItem], head: &str) -> bool {
+    fn walk(items: &[ModuleItem], head: &str) -> bool {
+        for it in items {
+            match it {
+                ModuleItem::GenerateRegion(r) => {
+                    if walk(&r.items, head) {
+                        return true;
+                    }
+                }
+                ModuleItem::GenerateIf(g) => {
+                    for (bi, (_, items)) in g.branches.iter().enumerate() {
+                        if g.branch_direct.get(bi) == Some(&true) {
+                            if walk(items, head) {
+                                return true;
+                            }
+                            continue;
+                        }
+                        let label = g.branch_labels.get(bi).and_then(|l| l.as_ref());
+                        if label.is_none() && g.implicit_name == head {
+                            return true;
+                        }
+                    }
+                }
+                ModuleItem::GenerateFor(g) => {
+                    if g.name.is_none() && g.implicit_name == head {
+                        return true;
+                    }
+                }
+                ModuleItem::GenerateCase(g) => {
+                    for arm in &g.arms {
+                        if arm.direct {
+                            if walk(&arm.items, head) {
+                                return true;
+                            }
+                            continue;
+                        }
+                        if arm.label.is_none() && g.implicit_name == head {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    walk(items, head)
+}
+
+/// §23.10.1: whether a defparam right-hand side contains a hierarchical
+/// name — a rooted or multi-segment reference, or `.` member access. The
+/// RHS shall be a constant expression of numbers and parameters of the
+/// declaring module; a package-qualified name (`pkg::member`, `::`) is not
+/// hierarchical.
+pub(super) fn hier_name_in_rhs(e: &Expression) -> bool {
+    let mut found = false;
+    for_each_sub_expr(e, &mut |sub| {
+        if found {
+            return;
+        }
+        match &sub.kind {
+            ExprKind::Ident(h) => {
+                if h.root.is_some() || h.path.len() > 1 {
+                    found = true;
+                }
+            }
+            ExprKind::MemberAccess(m) if !m.scoped => found = true,
+            _ => {}
+        }
+    });
+    found
+}
+
+/// `defparam_path_segments` with the DECLARING scope's parameters: an
+/// array-element index (`l[K]`) is folded with them (§23.10.1), so a
+/// parameterized index selects the element the declaring instance names.
+/// Unlike the legacy wrapper this accepts single-segment paths: a bare `P`
+/// targets the declaring scope's own parameter.
+pub(super) fn defparam_path_segments_in(
+    e: &Expression,
+    params: &HashMap<String, Value>,
+) -> Option<Vec<String>> {
     // `u.sub.PARAM` parses as a MemberAccess chain (`.` is member access),
     // and a bare `u` (or a whole path) as an Ident — handle both.
-    fn walk(e: &Expression, out: &mut Vec<String>) -> bool {
+    fn walk(e: &Expression, params: &HashMap<String, Value>, out: &mut Vec<String>) -> bool {
         match &e.kind {
             ExprKind::Ident(bx_ident) => { let h = &**bx_ident;
                 for seg in &h.path {
@@ -300,7 +455,7 @@ pub(super) fn defparam_path_segments(e: &Expression) -> Option<Vec<String>> {
                 true
             }
             ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
-                walk(expr, out) && {
+                walk(expr, params, out) && {
                     out.push(member.name.clone());
                     true
                 }
@@ -309,10 +464,10 @@ pub(super) fn defparam_path_segments(e: &Expression) -> Option<Vec<String>> {
             // elements `u[<j>]` (ai_expand_instances), so fold the constant
             // index into the preceding segment to match that instance name.
             ExprKind::Index { expr, index } => {
-                if !walk(expr, out) {
+                if !walk(expr, params, out) {
                     return false;
                 }
-                let idx = eval_const_expr(index, &HashMap::default());
+                let idx = eval_const_expr(index, params);
                 match out.last_mut() {
                     Some(last) => {
                         *last = format!("{}[{}]", last, idx);
@@ -325,11 +480,365 @@ pub(super) fn defparam_path_segments(e: &Expression) -> Option<Vec<String>> {
         }
     }
     let mut segs = Vec::new();
-    if walk(e, &mut segs) && segs.len() >= 2 {
+    if walk(e, params, &mut segs) && !segs.is_empty() {
         Some(segs)
     } else {
         None
     }
+}
+
+/// §23.10.1: resolve the upward/absolute/self defparams the pass
+/// collected at their declaring instances against the now-complete
+/// scope tree. Each becomes a root-scope pending defparam the next pass
+/// applies where the declaring scope's parameters are known. Returns
+/// `true` when a seed was added or its value changed, so the elaboration
+/// driver loops to a fixed point (and errors out on a defparam cycle).
+/// A defparam whose head names no visible scope, or that sits in or under
+/// a generate block / array of instances and targets a parameter outside
+/// that hierarchy, is an error (§23.10.1).
+pub(crate) fn resolve_collected_defparams(
+    elab: &mut ElaboratedModule,
+    seeds: &mut Vec<PendingDefparam>,
+) -> Result<bool, String> {
+    let collected = std::mem::take(&mut elab.collected_defparams);
+    if collected.is_empty() {
+        return Ok(false);
+    }
+    let scopes = elab.upward_scopes.borrow();
+    let mut changed = false;
+    for dp in collected {
+        let Some((resolved, origin)) = resolve_defparam_target(&scopes, &dp.at, &dp.path) else {
+            return Err(span_error_of(
+                elab,
+                dp.span,
+                &dp.owner,
+                &format!(
+                    "defparam '{}' names no instance or generate block visible from its \
+                     scope ('{}' is not declared); a defparam target shall be a \
+                     hierarchical name of a parameter (IEEE 1800-2023 §23.10.1)",
+                    dp.path.join("."),
+                    dp.path[0],
+                ),
+            ));
+        };
+        // §27.6: the head is the implicit `genblk<n>` name of an unnamed
+        // generate block of an enclosing scope. Such a name exists only for
+        // external interfaces — it is no name that can be used in a
+        // hierarchical name, so the defparam is an error.
+        if origin == HeadOrigin::ImplicitBlock {
+            return Err(span_error_of(
+                elab,
+                dp.span,
+                &dp.owner,
+                &format!(
+                    "defparam '{}' heads with '{}', the implicit name of an unnamed generate block; an unnamed generate block has no name that can be used in a hierarchical name (IEEE 1800-2023 §27.6)",
+                    dp.path.join("."),
+                    dp.path[0],
+                ),
+            ));
+        }
+        // §23.10.1: a defparam in a hierarchy in or under a generate block
+        // instance or an array of instances shall not change a parameter
+        // value outside that hierarchy. Exempted: a head that names a
+        // generate-block label of an enclosing instance's scope — the path
+        // climbs out of the declaring hierarchy to an ancestor generate
+        // block before descending (`defparam g.l.P` written inside a
+        // sibling instance, `g` the parent's block). That shape is accepted
+        // (the legal pack relies on it), while the
+        // same walk with an instance head keeps the restriction.
+        let via_ancestor_label = origin == HeadOrigin::AncestorLabel;
+        let hierarchy = declaring_hierarchy(&scopes, &dp.at, &dp.own_gen_scope);
+        if !via_ancestor_label && !inside_hierarchy(&resolved, &hierarchy) {
+            return Err(span_error_of(
+                elab,
+                dp.span,
+                &dp.owner,
+                &format!(
+                    "defparam '{}' targets a parameter outside the generate block / \
+                     array of instances it is declared in ('{}'); a defparam in or \
+                     under such a hierarchy may only change parameters inside it \
+                     (IEEE 1800-2023 §23.10.1)",
+                    dp.path.join("."),
+                    hierarchy.join("."),
+                ),
+            ));
+        }
+        match seeds.iter_mut().find(|s| {
+            s.span == dp.span && s.owner == dp.owner && s.path == resolved
+        }) {
+            Some(s) => {
+                if s.value != dp.value {
+                    s.value = dp.value;
+                    changed = true;
+                }
+            }
+            None => {
+                seeds.push(PendingDefparam {
+                    path: resolved,
+                    value: dp.value,
+                    span: dp.span,
+                    owner: dp.owner,
+                });
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        // §23.10.1: of two defparams writing the same parameter, the one
+        // later in the source text wins — the application takes the last.
+        seeds.sort_by_key(|s| (s.span.start, s.span.end));
+    }
+    Ok(changed)
+}
+
+/// §23.10.1: the innermost hierarchy a defparam declared at instance `at`
+/// (with `own_gen_scope` inside its own definition) may change parameters
+/// in: the generate block the statement sits in lexically, the declaring
+/// instance itself when it is an element of an array of instances, else
+/// the innermost generate block enclosing that instance. Empty =
+/// unrestricted (module scope, not under any block).
+fn declaring_hierarchy(scopes: &UpwardScopes, at: &str, own_gen_scope: &str) -> Vec<String> {
+    let at_segs: Vec<String> = at
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    // The statement's own generate block, rooted at its declaring instance.
+    if !own_gen_scope.is_empty() {
+        let mut out = at_segs;
+        out.extend(own_gen_scope.split('.').map(String::from));
+        return out;
+    }
+    // The declaring instance is an element of an array of instances.
+    if at_segs.last().is_some_and(|s| s.contains('[')) {
+        return at_segs;
+    }
+    // The innermost generate block enclosing the declaring instance: an
+    // instantiation inside a nested scope of its parent definition's tree
+    // sits under that block (`m.g[0].c` is under `m.g[0]`).
+    let mut cur = at;
+    while let Some(parent) = scopes.parents.get(cur) {
+        if parent.scope != parent.tree.root {
+            let key = parent.tree.key(parent.scope, "", &parent.indices);
+            let mut out: Vec<String> = parent
+                .path
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            out.extend(key.trim_end_matches('.').split('.').map(String::from));
+            return out;
+        }
+        cur = &parent.path;
+    }
+    Vec::new()
+}
+
+/// Whether the root-relative `target` is strictly inside `hierarchy` (an
+/// empty hierarchy is the whole design). A generate-for block is compared
+/// by its base name: the static declaring scope records `g`, the resolved
+/// target `g[0]`, and both name the same block.
+pub(super) fn inside_hierarchy(target: &[String], hierarchy: &[String]) -> bool {
+    hierarchy.is_empty()
+        || (target.len() > hierarchy.len()
+            && hierarchy.iter().zip(target).all(|(h, t)| {
+                // A static block label can omit the index. Once the
+                // declaring scope names an element, siblings are outside it.
+                h == t || (!h.contains('[') && t.split('[').next() == Some(h.as_str()))
+            }))
+}
+
+#[test]
+fn defparam_hierarchy_keeps_concrete_indices() {
+    // §23.10.1: a concrete array element is a distinct hierarchy.
+    let target = ["g[1]".into(), "u[0]".into(), "P".into()];
+    assert!(inside_hierarchy(&target, &["g".into()]));
+    assert!(inside_hierarchy(&target, &["g[1]".into(), "u[0]".into()]));
+    assert!(!inside_hierarchy(&target, &["g[0]".into()]));
+    assert!(!inside_hierarchy(&target, &["g[1]".into(), "u[1]".into()]));
+}
+
+/// How the head of a collected defparam resolved (§23.10.1, §27.6).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadOrigin {
+    /// An object at or under the declaring instance — its own parameter, a
+    /// definition name, a bind child, a top instance, or an instance of an
+    /// enclosing scope: the §23.10.1 hierarchy restriction applies.
+    AtOrUnder,
+    /// A generate-block label of an enclosing instance's scope: the path
+    /// leaves the declaring hierarchy upward through an ancestor generate
+    /// block before descending (`defparam g.l.P` written inside a sibling
+    /// instance, where `g` is the parent's generate block — the legal-pack
+    /// F6 shape), rather than naming an object at or
+    /// under the declaring instance.
+    AncestorLabel,
+    /// The implicit `genblk<n>` name of an unnamed generate block: an
+    /// unnamed block has no name that can be used in a hierarchical name
+    /// (§27.6), so the defparam is an error.
+    ImplicitBlock,
+}
+
+/// §23.8/§23.10.1: the root-relative target of the defparam `path` written
+/// in the instance at `at`, resolved like any hierarchical name: the head
+/// names an instance (or instance-array element) or generate-block label of
+/// an enclosing definition — searched from the declaring instantiation's own
+/// generate scope outward — the definition name of an enclosing instance, or
+/// a top-level instance named from the root. [`HeadOrigin`] records how the
+/// head resolved, for the §23.10.1 hierarchy restriction and the §27.6
+/// implicit-name rule.
+fn resolve_defparam_target(
+    scopes: &UpwardScopes,
+    at: &str,
+    path: &[String],
+) -> Option<(Vec<String>, HeadOrigin)> {
+    fn join(prefix: &str, segs: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = prefix
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        out.extend(segs.iter().cloned());
+        out
+    }
+    // A single segment targets the declaring scope's own parameter.
+    if path.len() == 1 {
+        return Some((join(at, path), HeadOrigin::AtOrUnder));
+    }
+    // The definition name of the declaring instance itself.
+    if scopes.defs.get(at).is_some_and(|d| **d == *path[0]) {
+        return Some((join(at, &path[1..]), HeadOrigin::AtOrUnder));
+    }
+    // Enclosing instances, nearest first (§23.8 step a). The definition that
+    // contains the declaring instantiation records its scopes in a tree: the
+    // instantiation's own generate block first, then outward to the module
+    // root. `tree.key` renders the generate scopes on the way out (`g.l`,
+    // `gf[0].gi.l`); an instance-array element carries its index (`l[1]`).
+    let mut cur = at;
+    while let Some(parent) = scopes.parents.get(cur) {
+        let mut scope = Some(parent.scope);
+        while let Some(s) = scope {
+            let sc = &parent.tree.scopes[s.0 as usize];
+            let decl_kind = |name: &str| {
+                sc.by_name
+                    .get(name)
+                    .map(|&d| parent.tree.decls[d.0 as usize].kind)
+            };
+            // An array element `l[1]` is declared under its base name.
+            let head = decl_kind(&path[0])
+                .map(|k| (path[0].clone(), k))
+                .or_else(|| match split_instance_index(&path[0]) {
+                    (base, Some(idx)) => {
+                        decl_kind(base).map(|k| (format!("{base}[{idx}]"), k))
+                    }
+                    _ => None,
+                })
+                .filter(|(_, k)| {
+                    matches!(
+                        *k,
+                        crate::ast::binding::DeclKind::Instance
+                            | crate::ast::binding::DeclKind::Label
+                    )
+                });
+            if let Some((h, kind)) = head {
+                let key = parent.tree.key(s, &h, &parent.indices);
+                let mut out = join(&parent.path, &[]);
+                out.extend(key.split('.').map(String::from));
+                out.extend(path[1..].iter().cloned());
+                // §27.6: the implicit `genblk<n>` name of an unnamed
+                // generate block is declared in its scope like a label, but
+                // is no name that can be used in a hierarchical name — the
+                // block's own scope in the tree carries `label: None`. A
+                // block the source explicitly labels `genblk1` (or a named
+                // statement block of that name) stays usable.
+                if matches!(kind, crate::ast::binding::DeclKind::Label) {
+                    let (base, _) = split_instance_index(&h);
+                    if parent.tree.scopes[s.0 as usize].children.iter().any(|c| {
+                        let child = &parent.tree.scopes[c.0 as usize];
+                        child.seg.as_deref() == Some(base)
+                            && matches!(
+                                child.kind,
+                                crate::scope_tree::ScopeKind::Generate { label: None, .. }
+                            )
+                    }) {
+                        return Some((out, HeadOrigin::ImplicitBlock));
+                    }
+                }
+                // A generate-block label of this enclosing scope: the target
+                // hangs off an ancestor generate block, not off an object at
+                // or under the declaring instance.
+                let origin = if matches!(kind, crate::ast::binding::DeclKind::Label) {
+                    HeadOrigin::AncestorLabel
+                } else {
+                    HeadOrigin::AtOrUnder
+                };
+                return Some((out, origin));
+            }
+            scope = sc.parent;
+        }
+        // A child the definition's own tree does not declare: a bind pulled
+        // an instance into this scope (§23.11), and it was recorded as a
+        // child path at inlining time.
+        if let Some(resolved) = child_prefix(scopes, &parent.path, path) {
+            return Some((resolved, HeadOrigin::AtOrUnder));
+        }
+        // §23.8 step b): the head names the definition of the enclosing
+        // instance — the path continues below that instance.
+        if scopes
+            .defs
+            .get(&*parent.path)
+            .is_some_and(|d| **d == *path[0])
+        {
+            return Some((join(&parent.path, &path[1..]), HeadOrigin::AtOrUnder));
+        }
+        cur = &parent.path;
+    }
+    // The root scope: a top instance (the multi-top wrapper's child), or
+    // the root's own definition name.
+    child_prefix(scopes, "", path)
+        .map(|resolved| (resolved, HeadOrigin::AtOrUnder))
+        .or_else(|| {
+            scopes
+                .defs
+                .get("")
+                .filter(|d| ***d == *path[0])
+                .map(|_| (path[1..].to_vec(), HeadOrigin::AtOrUnder))
+        })
+}
+
+/// The base name and array index of an instance segment: `l[1]` → (`l`,
+/// `Some(1)`); a plain segment has no index.
+fn split_instance_index(seg: &str) -> (&str, Option<i64>) {
+    if let Some(open) = seg.find('[') {
+        if let Some(idx) = seg[open + 1..]
+            .strip_suffix(']')
+            .and_then(|i| i.parse::<i64>().ok())
+        {
+            return (&seg[..open], Some(idx));
+        }
+    }
+    (seg, None)
+}
+
+/// The root-relative `path` when its head names a child instance of the
+/// scope `parent`: a generate-scoped child's leaf (`g.l`, `l[1]`) spans
+/// several of `path`'s segments, and the parameter name follows them.
+fn child_prefix(scopes: &UpwardScopes, parent: &str, path: &[String]) -> Option<Vec<String>> {
+    for child in scopes.children.get(parent)?.iter() {
+        let leaf = UpwardScopes::child_leaf(parent, child);
+        let segs: Vec<&str> = leaf.split('.').collect();
+        if path.len() > segs.len()
+            && path[..segs.len()].iter().map(|s| s.as_str()).eq(segs.iter().copied())
+        {
+            let mut out: Vec<String> = parent
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            out.extend(path.iter().cloned());
+            return Some(out);
+        }
+    }
+    None
 }
 
 /// §6.18/§23.10: a submodule VARIABLE declared with one of the module's own
