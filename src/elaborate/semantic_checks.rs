@@ -1293,6 +1293,9 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                             inner.to_mut().insert(d.name.name.clone(), value);
                         }
                     }
+                    // §23.9: a variable hides an outer block's parameter of the
+                    // same name (§6.20.1), and a variable is no constant bound
+                    // (§11.5.1).
                     if let StatementKind::VarDecl { declarators, .. } = &x.kind {
                         for d in declarators {
                             if inner.contains_key(&d.name.name) {
