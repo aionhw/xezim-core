@@ -915,6 +915,7 @@ pub(super) fn validate_class_usage(
             elab: &ElaboratedModule,
             name: &str,
             seen: &mut HashSet<String>,
+            hidden: &HashSet<String>,
             out: &mut HashMap<String, String>,
         ) -> Result<(), String> {
             if !seen.insert(name.to_string()) {
@@ -924,6 +925,9 @@ pub(super) fn validate_class_usage(
                 return Ok(());
             };
             for (mname, m) in iface.methods.iter() {
+                if hidden.contains(mname) {
+                    continue;
+                }
                 let ret = match &m.kind {
                     ClassMethodKind::Function(f)
                     | ClassMethodKind::PureVirtual(f)
@@ -962,16 +966,24 @@ pub(super) fn validate_class_usage(
                 sub.push(ext.split('#').next().unwrap_or(ext));
             }
             sub.extend(iface.implements.iter().map(|i| i.as_str()));
+            // §8.26.6.1. A redeclaration hides ancestors only on this
+            // inheritance path. A sibling may still expose those methods.
+            let mut hidden = hidden.clone();
+            hidden.extend(iface.methods.keys().cloned());
             for b in sub {
-                gather_methods(elab, b, seen, out)?;
+                gather_methods(elab, b, seen, &hidden, out)?;
             }
+            seen.remove(name);
             Ok(())
         }
         let mut seen_methods: HashMap<String, String> = HashMap::default();
+        let mut hidden = HashSet::default();
+        if cls.is_interface {
+            hidden.extend(cls.methods.keys().cloned());
+        }
         for base in bases {
             let mut seen_classes = HashSet::default();
-            if let Err(mname) = gather_methods(elab, base, &mut seen_classes, &mut seen_methods)
-                && !(cls.is_interface && cls.methods.contains_key(&mname))
+            if let Err(mname) = gather_methods(elab, base, &mut seen_classes, &hidden, &mut seen_methods)
             {
                 return Err(format!(
                     "Class '{}' has conflicting return types for inherited method '{}' (IEEE 1800-2023 §8.26.6.1)",

@@ -236,7 +236,7 @@ fn conditional_drivers(
     let span = rhs.span;
     let (name, indexed) = array_target(elab, &lhs)?;
     let mut parts = Conditional::default();
-    let choice = parts.collect(&rhs, &mut Path::new());
+    let choice = parts.collect(super::nettypes::unmarked_driver(&rhs)?, &mut Path::new());
 
     let declared = elab.var_decl_types.get(&name);
     let members = declared.and_then(|ty| match resolve_typedef_chain(ty, &elab.typedef_types) {
@@ -314,9 +314,18 @@ fn conditional_drivers(
         span,
     };
     let mut out: Vec<ContinuousAssignment> = Vec::new();
-    let hide = |selectors: &mut Selectors, value: Expression, out: &mut Vec<_>| {
+    // §5.6. Generated signals must never replace a user identifier.
+    let mut next = serial;
+    let mut hide = |selectors: &mut Selectors, value: Expression, out: &mut Vec<_>| {
         let i = selectors.names.len();
-        selectors.names.push(format!("{name}$arraysel{}", serial + i));
+        loop {
+            let candidate = format!("{name}$arraysel{next}");
+            next += 1;
+            if !elab.signals.contains_key(&candidate) && !elab.arrays.contains_key(&candidate) {
+                selectors.names.push(candidate);
+                break;
+            }
+        }
         let mut target = selectors.read(i);
         target.span = lhs.span;
         out.push(ContinuousAssignment::plain_scoped(target, value, ca.rhs_parent_scoped()));
@@ -377,6 +386,15 @@ fn conditional_drivers(
             .into_iter();
         for cell in element {
             let value = rebuild_pattern_tree(&cell.shape, &mut values);
+            // §10.3.4. Only the element drivers inherit the strength.
+            let value = match &rhs.kind {
+                ExprKind::SystemCall(call) if super::nettypes::is_strength_marker(&call.name) => {
+                    let mut marker = call.clone();
+                    marker.args[0] = value;
+                    Expression::new(ExprKind::SystemCall(marker), span)
+                }
+                _ => value,
+            };
             out.push(ContinuousAssignment::with_same_metadata(cell.target.clone(), value, ca));
         }
     }
@@ -390,7 +408,8 @@ pub fn lower_array_conditionals(elab: &mut ElaboratedModule) {
     if elab.arrays.is_empty() && elab.unpacked_decl_dims.is_empty() {
         return;
     }
-    let selects = |e: &Expression| matches!(peel_parens(e).kind, ExprKind::Conditional { .. });
+    let selects = |e: &Expression| super::nettypes::unmarked_driver(e)
+        .is_some_and(|v| matches!(peel_parens(v).kind, ExprKind::Conditional { .. }));
     if elab.pending_cont_assign.iter().any(|p| selects(&p.rhs_source)) {
         for p in std::mem::take(&mut elab.pending_cont_assign) {
             if selects(&p.rhs_source) && array_target(elab, &p.materialize_lhs()).is_some() {

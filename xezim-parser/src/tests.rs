@@ -1650,6 +1650,9 @@ fn keyword_table_partition_against_verilog_2005() {
         "wire", "wor", "xnor", "xor",
     ];
     let kind = |word: &str, file: &str| Lexer::new_for_file(word, Some(file)).tokenize()[0].kind;
+    // §22.14. The token-dump API must follow the file language too.
+    assert_eq!(crate::tokenize_for_file("int", Some("dut.v"))[0].kind, TokenKind::Identifier);
+    assert_eq!(crate::tokenize_for_file("int", Some("dut.sv"))[0].kind, TokenKind::KwInt);
     for word in FREED {
         assert_eq!(
             kind(word, "dut.v"),

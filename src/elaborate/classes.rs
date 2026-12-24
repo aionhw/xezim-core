@@ -668,8 +668,10 @@ pub(super) fn fold_packed_dims_with(
         for (i, d) in dims.iter().enumerate() {
             if let PackedDimension::Range { left, right, span } = d
                 && pred(left, right)
-                && (const_eval_i64_with_params(left, None).is_none()
-                    || const_eval_i64_with_params(right, None).is_none())
+                // §23.10. Evaluation without a table can see a parent's
+                // snapshot. Only literal bounds are independent of scope.
+                && !(matches!(left.kind, ExprKind::Number(_))
+                    && matches!(right.kind, ExprKind::Number(_)))
                 && let (Some(l), Some(r)) = (
                     const_eval_i64_with_params(left, Some(params)),
                     const_eval_i64_with_params(right, Some(params)),

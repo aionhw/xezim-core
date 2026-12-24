@@ -303,7 +303,7 @@ fn unwrap_braces(text: &str) -> String {
 /// take it as their value; the rest are flags. Positional words are kept.
 struct Args {
     positional: Vec<String>,
-    opts: HashMap<String, String>,
+    opts: std::collections::BTreeMap<String, String>,
     flags: Vec<String>,
 }
 
@@ -1035,7 +1035,7 @@ fn declare_supply_states(model: &mut Model, name: &str, words: &[String]) {
 fn parse_args(words: &[String]) -> Args {
     let mut a = Args {
         positional: Vec::new(),
-        opts: HashMap::new(),
+        opts: Default::default(),
         flags: Vec::new(),
     };
     let mut i = 0;
@@ -2097,7 +2097,7 @@ struct Model {
     ports: Vec<(String, String)>,
     low_supply_connections: HashMap<String, String>,
     high_supply_connections: HashMap<String, String>,
-    logic_connections: HashMap<String, String>,
+    logic_connections: std::collections::BTreeMap<String, String>,
     /// IEEE 1801 §6.18 `create_logic_net` / `create_logic_port`: declared
     /// connection points that model interconnect, not a runtime effect.
     logic_nets: Vec<String>,
@@ -3769,7 +3769,7 @@ fn parse_upf_file(
                     }
                     _ => {}
                 }
-                model.pmu_cells.push(PmuCellDefinition { kind: cmd.clone(), cells, options: a.opts.clone(), flags: a.flags.clone() });
+                model.pmu_cells.push(PmuCellDefinition { kind: cmd.clone(), cells, options: a.opts.clone().into_iter().collect(), flags: a.flags.clone() });
             }
             "map_power_switch" | "map_power_switch_cell" | "map_repeater_cell" | "map_retention_cell"
             | "map_isolation_cell" | "map_level_shifter_cell" | "use_interface_cell" => {
@@ -8699,6 +8699,18 @@ pub(crate) fn inject_with_isolation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn option_diagnostics_have_stable_order() {
+        let words: Vec<String> = "-bogus6 w -bogus3 x -bogus5 z -bogus4 y"
+            .split_whitespace().map(String::from).collect();
+        let args = parse_args(&words);
+        let warnings = option_warnings("create_power_domain", "PD", &args, &words, None);
+        assert_eq!(warnings.len(), 4);
+        for (i, warning) in warnings.iter().enumerate() {
+            assert!(warning.contains(&format!("-bogus{}", i + 3)), "{warnings:?}");
+        }
+    }
 
     /// Glue for `design` (top `top`) under the UPF text `upf`, with the
     /// scope override `top_override` (`--upf-top`).

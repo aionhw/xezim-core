@@ -2117,14 +2117,14 @@ fn is_concat_lvalue(lhs: &Expression) -> bool {
 }
 
 /// The value of a driver without its drive-strength marker.
-fn unmarked_driver(rhs: &Expression) -> Option<&Expression> {
+pub(super) fn unmarked_driver(rhs: &Expression) -> Option<&Expression> {
     match &rhs.kind {
         ExprKind::SystemCall(bx_system_call) if is_strength_marker(&bx_system_call.name) => bx_system_call.args.first(),
         _ => Some(rhs),
     }
 }
 
-fn is_strength_marker(name: &str) -> bool {
+pub(super) fn is_strength_marker(name: &str) -> bool {
     matches!(name, "$__drive" | "$__weak" | "$__pull" | "$__supply")
 }
 

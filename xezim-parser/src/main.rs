@@ -107,7 +107,7 @@ fn main() {
                     continue;
                 }
             };
-            let tokens = tokenize(&content);
+            let tokens = tokenize_for_file(&content, Some(file));
             for tok in &tokens {
                 println!(
                     "{:?} {:?} @ {}..{}",

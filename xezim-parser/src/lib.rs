@@ -676,9 +676,14 @@ pub fn parse_multi(sources: &[&str]) -> ParseResult {
 
 /// Tokenize a SystemVerilog source string (lex only, no parsing).
 pub fn tokenize(source: &str) -> Vec<lexer::OwnedToken> {
+    tokenize_for_file(source, None)
+}
+
+/// §22.14. Match the parser's initial keyword set for this file.
+pub fn tokenize_for_file(source: &str, file: Option<&str>) -> Vec<lexer::OwnedToken> {
     let mut pp = preprocessor::Preprocessor::new();
     let processed = pp.preprocess(source);
-    lexer::Lexer::new(&processed).tokenize().to_owned_tokens()
+    lexer::Lexer::new_for_file(&processed, file).tokenize().to_owned_tokens()
 }
 
 /// Preprocess a SystemVerilog source string (macro expansion, include handling).

@@ -1219,6 +1219,10 @@ fn ai_slice_conn(
     cx: AiCtx<'_>,
 ) -> crate::ast::decl::PortConnection {
     use crate::ast::decl::PortConnection as PC;
+    // §7.6, §23.3.3.5. Pair unpacked dimensions by position and size.
+    let same_shape = |a: &[(i64, i64)], b: &[(i64, i64)]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(&(l, r), &(x, y))| l.abs_diff(r) == x.abs_diff(y))
+    };
     let unpacked_shapes = cx.unpacked;
     let expr: std::borrow::Cow<'_, Expression> = match conn {
         PC::Ordered(Some(e)) => std::borrow::Cow::Borrowed(e),
@@ -1239,7 +1243,7 @@ fn ai_slice_conn(
             if let Some(actual) = unpacked_shapes.get(actual_name) {
                 let rank = instance_dims.len();
                 if actual.len() == formal.len() + rank
-                    && actual[rank..] == *formal
+                    && same_shape(&actual[rank..], formal)
                     && actual[..rank]
                         .iter()
                         .zip(instance_dims)
@@ -1267,7 +1271,7 @@ fn ai_slice_conn(
     // instance, `bus[2 +: 4]`.
     if let ExprKind::RangeSelect(rs) = &expr.kind
         && let Some(dims) = cx.unpacked_view(&rs.expr)
-        && dims[1..] == *port_shape.unwrap_or_default()
+        && same_shape(&dims[1..], port_shape.unwrap_or_default())
         && ai_part_count(rs, cx.params) == Some(n)
     {
         let descends = Some(dims[0].0 > dims[0].1);
