@@ -562,7 +562,7 @@ pub(super) fn prepare_root_module_items<'a>(
     local_params: &HashMap<String, Value>,
     typedef_widths: &HashMap<String, u32>,
     has_root_binds: bool,
-) -> RootPreparedItems<'a> {
+) -> Result<RootPreparedItems<'a>, String> {
     let raw_items: &'a [ModuleItem] = match source_def {
         Definition::Module(m) => &m.items,
         Definition::Interface(i) => &i.items,
@@ -584,7 +584,7 @@ pub(super) fn prepare_root_module_items<'a>(
         if !has_generates && !has_instance_arrays(raw_items) && !has_root_binds && !is_auto {
             std::borrow::Cow::Borrowed(raw_items)
         } else {
-            let mut items = collect_effective_items(raw_items, local_params);
+            let mut items = collect_effective_items(raw_items, local_params)?;
             if is_auto {
                 stamp_automatic_items(&mut items);
             }
@@ -812,12 +812,12 @@ pub(super) fn prepare_root_module_items<'a>(
         }
     }
 
-    RootPreparedItems {
+    Ok(RootPreparedItems {
         interface_array_bounds,
         effective_items,
         local_typedefs,
         local_names: std::rc::Rc::new(local_names),
-    }
+    })
 }
 
 pub(super) fn prepare_module_items(
@@ -827,7 +827,7 @@ pub(super) fn prepare_module_items(
     typedef_widths: &HashMap<String, u32>,
     cache: &mut InlineCache,
     param_scope: &param_scope::ParamScope,
-) -> Rc<PreparedModuleItems> {
+) -> Result<Rc<PreparedModuleItems>, String> {
     // §6.20 / §23.10 (#721): these items retain symbolic ranges and
     // initializers until instance elaboration. Preparing them again for each
     // parameter value only clones and compares the same syntax. Keep this
@@ -851,7 +851,7 @@ pub(super) fn prepare_module_items(
         });
     if let Some(prepared) = cache_key.as_ref().and_then(|(k, _)| cache.prepared.get(k)) {
         note_prep_lookup(true, 0);
-        return Rc::clone(prepared);
+        return Ok(Rc::clone(prepared));
     }
     note_prep_lookup(false, cache_key.as_ref().map_or(0, |(_, bytes)| *bytes));
 
@@ -866,7 +866,7 @@ pub(super) fn prepare_module_items(
         }
     }
 
-    let mut effective_items = collect_effective_items(source_def.items(), local_params);
+    let mut effective_items = collect_effective_items(source_def.items(), local_params)?;
     if matches!(source_def.lifetime(), Some(Lifetime::Automatic)) {
         stamp_automatic_items(&mut effective_items);
     }
@@ -1311,7 +1311,7 @@ pub(super) fn prepare_module_items(
             ],
         );
     }
-    prepared
+    Ok(prepared)
 }
 
 /// The canonical copy of a freshly prepared body: an equal body of the same
@@ -1551,7 +1551,7 @@ mod prepared_process_ownership_tests {
             for width in [4, 9, 4] {
                 let params = HashMap::from_iter([("W".into(), Value::from_u64(width, 32))]);
                 bodies.push(prepare_module_items(definitions["leaf"], &definitions,
-                    &params, &HashMap::default(), &mut cache, &scope));
+                    &params, &HashMap::default(), &mut cache, &scope).unwrap());
             }
             assert_eq!(cache.len(), expected, "{body}");
             assert_eq!(Rc::ptr_eq(&bodies[0], &bodies[1]), expected == 1, "{body}");
@@ -1588,7 +1588,7 @@ mod prepared_process_ownership_tests {
                 ("SEL".into(), Value::from_u64(sel, 32)),
             ]);
             prepare_module_items(definitions["leaf"], &definitions, &params,
-                &HashMap::default(), &mut cache, &scope)
+                &HashMap::default(), &mut cache, &scope).unwrap()
         };
         let a = prepare(1, 0);
         let b = prepare(2, 0);
@@ -1647,7 +1647,8 @@ mod prepared_process_ownership_tests {
             &HashMap::default(),
             &mut cache,
             &scope,
-        );
+        )
+        .unwrap();
         assert!(prepared.local_names.contains("boot"));
         assert!(prepared.local_names.contains("drive"));
         assert!(prepared.body_driven_ports.contains("y"));
@@ -1706,7 +1707,8 @@ mod prepared_process_ownership_tests {
             &HashMap::default(),
             &mut cache,
             &scope,
-        );
+        )
+        .unwrap();
         assert!(Rc::ptr_eq(&prepared, &hit));
         assert_eq!(cache.len(), 1);
         // §23.11: resolved binds mutate a private prepared wrapper using

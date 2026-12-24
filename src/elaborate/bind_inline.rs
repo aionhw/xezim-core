@@ -949,7 +949,7 @@ pub(super) fn inline_bound_items(
             &elab.typedefs,
             cache,
             param_scope,
-        );
+        )?;
         if scope.local_names.is_none() {
             scope.local_names = Some(Rc::clone(&prepared.local_names));
             if !prepared.local_typedefs.is_empty() {
@@ -1300,7 +1300,7 @@ pub(super) fn inline_module_items(
             local_params,
             &elab.typedefs,
             has_binds,
-        );
+        )?;
         for (name, bounds) in &root.interface_array_bounds {
             elab.unpacked_decl_dims
                 .insert(cat2(prefix, name), vec![*bounds]);
@@ -1315,7 +1315,7 @@ pub(super) fn inline_module_items(
             &elab.typedefs,
             cache,
             param_scope,
-        );
+        )?;
         for (name, bounds) in &prepared_source.interface_array_bounds {
             elab.unpacked_decl_dims
                 .insert(cat2(prefix, name), vec![*bounds]);

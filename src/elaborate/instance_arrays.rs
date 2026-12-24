@@ -1,15 +1,27 @@
 use super::*;
 
+/// The items of a module body with its generate constructs expanded. A loop
+/// that does not end is an error (§27.4).
 pub(super) fn collect_effective_items(
     items: &[ModuleItem],
     params: &HashMap<String, Value>,
-) -> Vec<ModuleItem> {
+) -> Result<Vec<ModuleItem>, String> {
+    expand_generates(items, params, true)
+}
+
+/// `collect_effective_items`; unless `strict`, a loop that does not end is
+/// left out, for callers whose `params` may not hold its bound yet.
+pub(super) fn expand_generates(
+    items: &[ModuleItem],
+    params: &HashMap<String, Value>,
+    strict: bool,
+) -> Result<Vec<ModuleItem>, String> {
     let mut result = Vec::new();
     for item in items {
         match item {
             ModuleItem::GenerateRegion(gr) => {
                 // A generate region is NOT a scope (§27.3).
-                result.extend(collect_effective_items(&gr.items, params));
+                result.extend(expand_generates(&gr.items, params, strict)?);
             }
             ModuleItem::GenerateIf(gi) => {
                 let mut matched = false;
@@ -21,7 +33,7 @@ pub(super) fn collect_effective_items(
                     if take {
                         // §27.5: a directly nested branch is not a scope.
                         if gi.branch_direct.get(bi) == Some(&true) {
-                            result.extend(collect_effective_items(branch_items, params));
+                            result.extend(expand_generates(branch_items, params, strict)?);
                             break;
                         }
                         // All branches of one if-chain share the construct's
@@ -31,7 +43,7 @@ pub(super) fn collect_effective_items(
                         // The same `g.x` keys as the direct path
                         // (see elaborate_generate_if).
                         let scoped_items = rename_decls_in_iter(branch_items, &scope);
-                        let mut inner = collect_effective_items(&scoped_items, params);
+                        let mut inner = expand_generates(&scoped_items, params, strict)?;
                         prefix_gen_scope(&mut inner, &scope, None);
                         result.extend(inner);
                         matched = true;
@@ -63,11 +75,11 @@ pub(super) fn collect_effective_items(
                 }
                 // §27.5: a directly nested arm is not a scope.
                 if let Some(arm) = chosen.filter(|arm| arm.direct) {
-                    result.extend(collect_effective_items(&arm.items, params));
+                    result.extend(expand_generates(&arm.items, params, strict)?);
                 } else if let Some(arm) = chosen {
                     let scope = gen_scope_name(arm.label.as_ref(), &gc.implicit_name);
                     let arm_items = rename_decls_in_iter(&arm.items, &scope);
-                    let mut inner = collect_effective_items(&arm_items, params);
+                    let mut inner = expand_generates(&arm_items, params, strict)?;
                     prefix_gen_scope(&mut inner, &scope, None);
                     result.extend(inner);
                 }
@@ -80,19 +92,13 @@ pub(super) fn collect_effective_items(
                 // fifo_entry_vld stuck at X and the AXI request path
                 // permanently stalled — see openc910 hello_world bringup.
                 let mut local_params = params.clone();
-                let mut i = generate_for_start(gf, &local_params);
-                let limit = 10000;
-                let mut iters = 0;
-                while iters < limit {
-                    // §27.4: generated instances use the same signed genvar
-                    // value as the direct elaboration path.
-                    let mut gv = Value::from_u64(i as u64 as u32 as u64, 32);
-                    gv.is_signed = true;
-                    local_params.insert(gf.var.clone(), gv);
-                    let cond_val = eval_const_expr(&gf.cond, &local_params);
-                    if cond_val == 0 {
-                        break;
-                    }
+                let values = match generate_for_values(gf, &mut local_params) {
+                    Ok(values) => values,
+                    Err(e) if strict => return Err(e),
+                    Err(_) => continue,
+                };
+                for i in values {
+                    local_params.insert(gf.var.clone(), genvar_value(i));
                     let subst = substitute_genvar_in_items(&gf.items, &gf.var, i);
                     // Rename signals declared inside the for-body so each
                     // iteration gets its own unique copy. Without this, two
@@ -104,43 +110,15 @@ pub(super) fn collect_effective_items(
                         i
                     );
                     let subst = rename_decls_in_iter(&subst, &scope);
-                    let mut inner = collect_effective_items(&subst, &local_params);
+                    let mut inner = expand_generates(&subst, &local_params, strict)?;
                     prefix_gen_scope(&mut inner, &scope, Some(i));
                     result.extend(inner);
-                    match &gf.incr.kind {
-                        ExprKind::Unary {
-                            op: UnaryOp::PostIncr,
-                            ..
-                        }
-                        | ExprKind::Unary {
-                            op: UnaryOp::PreIncr,
-                            ..
-                        } => i += 1,
-                        ExprKind::Unary {
-                            op: UnaryOp::PostDecr,
-                            ..
-                        }
-                        | ExprKind::Unary {
-                            op: UnaryOp::PreDecr,
-                            ..
-                        } => i -= 1,
-                        _ => {
-                            let new_val = eval_const_expr(&gf.incr, &local_params) as i64;
-                            if new_val == i {
-                                i += 1;
-                            } else {
-                                i = new_val;
-                            }
-                        }
-                    }
-                    iters += 1;
                 }
-                local_params.remove(&gf.var);
             }
             other => result.push(other.clone()),
         }
     }
-    result
+    Ok(result)
 }
 
 pub(super) fn is_interface_type(dt: &DataType, definitions: &HashMap<String, Definition>) -> bool {
@@ -1890,7 +1868,7 @@ mod generated_instance_tests {
             let crate::ast::Description::Module(module) = &descs[0] else {
                 panic!("missing top");
             };
-            let items = collect_effective_items(&module.items, &HashMap::default());
+            let items = collect_effective_items(&module.items, &HashMap::default()).unwrap();
             let names: Vec<_> = items
                 .iter()
                 .flat_map(|item| match item {

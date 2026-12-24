@@ -26,6 +26,7 @@ mod extern_package_alias;
 mod fork_formal_scope;
 mod generate_array_params;
 mod generate_child_label_ref;
+mod generate_for_iterations;
 mod generate_genvar_local_width;
 mod generate_localparam_packed_pattern;
 mod generate_package_qualified_param;

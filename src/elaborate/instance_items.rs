@@ -2838,7 +2838,7 @@ pub(super) fn inline_instantiation_items(
                     &elab.typedefs,
                     cache,
                     param_scope,
-                );
+                )?;
                 iprof_since("prepare_module_items", __tp);
                 if !inherited_constants.is_empty() {
                     let mut declared = HashSet::default();

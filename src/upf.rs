@@ -4922,7 +4922,9 @@ impl<'a> Design<'a> {
         module_scope: bool,
         visit: &mut impl FnMut(&'a ModuleItem, &str, &UpfParams),
     ) {
-        use crate::elaborate::{const_eval_i64_with_params as fold, generate_for_next};
+        use crate::elaborate::{
+            GENERATE_FOR_LIMIT, const_eval_i64_with_params as fold, generate_for_next,
+        };
         let mut locals = None;
         for item in items {
             let params = locals.as_ref().unwrap_or(inherited);
@@ -4977,7 +4979,7 @@ impl<'a> Design<'a> {
                         None => gf.init_val,
                     };
                     let name = gf.name.as_deref().unwrap_or(&gf.implicit_name);
-                    for _ in 0..10_000 {
+                    for _ in 0..GENERATE_FOR_LIMIT {
                         iteration.insert(gf.var.clone(), signed_value(index, 32));
                         if !fold(&gf.cond, Some(&iteration)).is_some_and(|v| v != 0) {
                             break;
