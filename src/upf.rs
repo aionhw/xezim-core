@@ -6116,7 +6116,7 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
                 sv_str(&pathname)
             ));
             if let Some(current) = emitted.iter().position(|name| name == upf_name).map(|index| {
-                format!("(top.upf_ps__{index} == \"{}\")", sv_str(&state))
+                format!("({top_name}.upf_ps__{index} == \"{}\")", sv_str(&state))
             }) {
                 int_cases.push_str(&format!(
                     "      {}: return {current};\n",
@@ -6129,7 +6129,7 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
     for domain in &model.domains {
         let object = &domain.name;
         let current = emitted.iter().position(|name| name == object).map(|index| {
-            format!("top.upf_ps__{index}")
+            format!("{top_name}.upf_ps__{index}")
         });
         let names = model
             .state_objects
@@ -6140,7 +6140,7 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
         add_object("upfPowerDomain", object, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
     }
     for group in &model.state_groups {
-        let current = emitted.iter().position(|name| name == group).map(|index| format!("top.upf_ps__{index}"));
+        let current = emitted.iter().position(|name| name == group).map(|index| format!("{top_name}.upf_ps__{index}"));
         let names = model
             .state_objects
             .iter()
@@ -6150,7 +6150,7 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
         add_object("upfPowerStateGroup", group, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
     }
     for supply in model.supply_sets.keys() {
-        let current = emitted.iter().position(|name| name == supply).map(|index| format!("top.upf_ps__{index}"));
+        let current = emitted.iter().position(|name| name == supply).map(|index| format!("{top_name}.upf_ps__{index}"));
         let names = model
             .state_objects
             .iter()
@@ -6170,7 +6170,7 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
     }
     for net_name in &model.nets {
         let id = add_object("upfSupplyNet", net_name, None, Vec::new(), &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
-        let native = format!("top.upf__{}", mangle(net_name));
+        let native = format!("{top_name}.upf__{}", mangle(net_name));
         real_cases.push_str(&format!(
             "      {}: return {native}_v;\n",
             id * 1000 + VOLTAGE
@@ -12699,6 +12699,16 @@ upf_query_object_properties PD UPF_POWER_STATES
         ] {
             assert!(glue.package.contains(text), "missing {text}:\n{}", glue.package);
         }
+        // Information-model functions must bind to the actual design root.
+        let renamed = glue_for(
+            &DESIGN.replace("module top;", "module bench;"),
+            "bench",
+            &upf.replace("set_design_top top", "set_design_top bench"),
+            None,
+        );
+        assert!(renamed.package.contains("bench.upf__VDD_v"));
+        assert!(renamed.package.contains("bench.upf_ps__0"));
+        assert!(!renamed.package.contains("top.upf"));
         let report = glue.report.join("\n");
         assert!(report.contains("query_upf 'PD': result {PD}"));
         assert!(report.contains("upf_query_object_type 'PD': result upfPowerDomain"));
