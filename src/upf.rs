@@ -1597,6 +1597,14 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
         &[],
     ),
     (
+        "query_upf",
+        "6.48",
+        &["object_type", "transitive", "non_leaf", "leaf_only", "regexp", "exact", "ignore_case"],
+    ),
+    ("upf_query_object_type", "A.12.1", &[]),
+    ("upf_query_object_pathname", "A.12.1", &[]),
+    ("upf_query_object_properties", "A.12.1", &[]),
+    (
         "upf_version",
         "6.54",
         &[],
@@ -2050,6 +2058,8 @@ struct Model {
     simstate_behaviors: Vec<SimstateBehavior>,
     /// IEEE 1801 §6.54: named lists usable from retention element selectors.
     retention_element_lists: HashMap<String, Vec<String>>,
+    /// Values returned by Tcl information-model query commands.
+    query_results: Vec<String>,
     partial_on_translation: Option<bool>,
     switches: Vec<Switch>,
     isolations: Vec<Isolation>,
@@ -3712,6 +3722,69 @@ fn parse_upf_file(
                         .warnings
                         .push(format!("add_pst_state: unknown PST '{}'", pst)),
                 }
+            }
+            "query_upf" => {
+                let object_type = a.opts.get("object_type").map(String::as_str).unwrap_or("");
+                let scoped = model.scoped(&name);
+                let mut matches = Vec::new();
+                let mut add = |class: &str, object: &String| {
+                    if (object_type.is_empty() || object_type == class)
+                        && (name.is_empty() || name == "*" || *object == scoped)
+                    {
+                        matches.push(object.clone());
+                    }
+                };
+                for object in &model.domains { add("upfPowerDomain", &object.name); }
+                for object in &model.state_groups { add("upfPowerStateGroup", object); }
+                for object in model.supply_sets.keys() { add("upfSupplySet", object); }
+                for object in &model.psts { add("upfPowerStateTable", &object.name); }
+                for object in &model.nets { add("upfSupplyNet", object); }
+                matches.sort();
+                model.query_results.push(format!(
+                    "query_upf '{}': result {{{}}}",
+                    name,
+                    matches.join(" ")
+                ));
+            }
+            "upf_query_object_type" | "upf_query_object_pathname" => {
+                let object = model.scoped(&name);
+                let class = if model.domains.iter().any(|candidate| candidate.name == object) {
+                    Some("upfPowerDomain")
+                } else if model.state_groups.contains(&object) {
+                    Some("upfPowerStateGroup")
+                } else if model.supply_sets.contains_key(&object) {
+                    Some("upfSupplySet")
+                } else if model.psts.iter().any(|candidate| candidate.name == object) {
+                    Some("upfPowerStateTable")
+                } else if model.nets.contains(&object) {
+                    Some("upfSupplyNet")
+                } else {
+                    None
+                };
+                if let Some(class) = class {
+                    if cmd == "upf_query_object_type" {
+                        model.query_results.push(format!("upf_query_object_type '{name}': result {class}"));
+                    } else {
+                        model.query_results.push(format!(
+                            "upf_query_object_pathname '{name}': result /{}/{}",
+                            model.design_top.as_deref().unwrap_or("top"),
+                            object.trim_start_matches('/')
+                        ));
+                    }
+                } else {
+                    model.warnings.push(format!("{cmd}: unknown UPF object '{name}'"));
+                }
+            }
+            "upf_query_object_properties" => {
+                let property = a.positional.get(1).map(String::as_str).unwrap_or("");
+                let supported = matches!(
+                    property,
+                    "UPF_NAME" | "UPF_CREATION_SCOPE" | "UPF_CURRENT_VALUE" | "UPF_POWER_STATES" | "UPF_VOLTAGE"
+                );
+                model.query_results.push(format!(
+                    "upf_query_object_properties '{name}' {property}: {}",
+                    if supported { "property is available through the HDL information model" } else { "unsupported property" }
+                ));
             }
             other => {
                 if !other.starts_with("query_") {
@@ -5750,6 +5823,205 @@ struct Glue {
     isolated_ports: crate::hasher::HashSet<String>,
 }
 
+/// IEEE 1801-2024 Annex A.12/A.12.1: a compact native HDL information
+/// model. Handles are stable integers, so object properties and iterator
+/// state work without a simulator-specific class ABI.
+fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) -> String {
+    const NAME: i64 = 1;
+    const CREATION_SCOPE: i64 = 2;
+    const CURRENT_VALUE: i64 = 3;
+    const VOLTAGE: i64 = 11;
+    let mut objects: Vec<(i64, &str, String, String)> = Vec::new();
+    let mut states: Vec<(i64, i64, String, String)> = Vec::new();
+    let mut type_cases = String::new();
+    let mut path_cases = String::new();
+    let mut string_cases = String::new();
+    let mut real_cases = String::new();
+    let mut int_cases = String::new();
+    let mut state_counts = String::new();
+    let mut next_id = 1000_i64;
+    let mut add_object = |class: &'static str,
+                          upf_name: &str,
+                          current: Option<String>,
+                          state_names: Vec<String>,
+                          objects: &mut Vec<(i64, &'static str, String, String)>,
+                          states: &mut Vec<(i64, i64, String, String)>,
+                          type_cases: &mut String,
+                          path_cases: &mut String,
+                          string_cases: &mut String,
+                          int_cases: &mut String,
+                          state_counts: &mut String| {
+        let id = next_id;
+        next_id += 1000;
+        let pathname = format!("/{}/{}", top_name, upf_name.trim_start_matches('/'));
+        objects.push((id, class, upf_name.to_string(), pathname.clone()));
+        type_cases.push_str(&format!("      {id}: return {class};\n"));
+        path_cases.push_str(&format!("      {id}: return \"{}\";\n", sv_str(&pathname)));
+        string_cases.push_str(&format!(
+            "      {}: return \"{}\";\n      {}: return \"{}\";\n",
+            id * 1000 + NAME,
+            sv_str(upf_name),
+            id * 1000 + CREATION_SCOPE,
+            sv_str(&format!("/{top_name}"))
+        ));
+        if let Some(current) = current {
+            string_cases.push_str(&format!(
+                "      {}: return {current};\n",
+                id * 1000 + CURRENT_VALUE
+            ));
+        }
+        state_counts.push_str(&format!(
+            "      {}: upf_iter_count = {};\n",
+            id,
+            state_names.len()
+        ));
+        for (index, state) in state_names.into_iter().enumerate() {
+            let handle = id * 100 + index as i64 + 1;
+            states.push((id, handle, state.clone(), upf_name.to_string()));
+            type_cases.push_str(&format!("      {handle}: return upfPowerState;\n"));
+            path_cases.push_str(&format!(
+                "      {handle}: return \"{}::{}\";\n",
+                sv_str(&pathname),
+                sv_str(&state)
+            ));
+            string_cases.push_str(&format!(
+                "      {}: return \"{}\";\n      {}: return \"{}\";\n",
+                handle * 1000 + NAME,
+                sv_str(&state),
+                handle * 1000 + CREATION_SCOPE,
+                sv_str(&pathname)
+            ));
+            if let Some(current) = emitted.iter().position(|name| name == upf_name).map(|index| {
+                format!("(top.upf_ps__{index} == \"{}\")", sv_str(&state))
+            }) {
+                int_cases.push_str(&format!(
+                    "      {}: return {current};\n",
+                    handle * 1000 + CURRENT_VALUE
+                ));
+            }
+        }
+        id
+    };
+    for domain in &model.domains {
+        let object = &domain.name;
+        let current = emitted.iter().position(|name| name == object).map(|index| {
+            format!("top.upf_ps__{index}")
+        });
+        let names = model
+            .state_objects
+            .iter()
+            .find(|candidate| candidate.object == *object)
+            .map(|object| object.states.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_else(Vec::new);
+        add_object("upfPowerDomain", object, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
+    }
+    for group in &model.state_groups {
+        let current = emitted.iter().position(|name| name == group).map(|index| format!("top.upf_ps__{index}"));
+        let names = model
+            .state_objects
+            .iter()
+            .find(|candidate| candidate.object == *group)
+            .map(|object| object.states.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_else(Vec::new);
+        add_object("upfPowerStateGroup", group, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
+    }
+    for supply in model.supply_sets.keys() {
+        let current = emitted.iter().position(|name| name == supply).map(|index| format!("top.upf_ps__{index}"));
+        let names = model
+            .state_objects
+            .iter()
+            .find(|candidate| candidate.object == *supply)
+            .map(|object| object.states.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_else(Vec::new);
+        add_object("upfSupplySet", supply, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
+    }
+    for pst in &model.psts {
+        let names = pst.states.iter().map(|(name, _)| name.clone()).collect();
+        let current = pst
+            .supplies
+            .iter()
+            .all(|supply| model.nets.contains(supply))
+            .then(|| format!("UPF::get_pst_state(\"{}\")", sv_str(&pst.name)));
+        add_object("upfPowerStateTable", &pst.name, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
+    }
+    for net_name in &model.nets {
+        let id = add_object("upfSupplyNet", net_name, None, Vec::new(), &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
+        let native = format!("top.upf__{}", mangle(net_name));
+        real_cases.push_str(&format!(
+            "      {}: return {native}_v;\n",
+            id * 1000 + VOLTAGE
+        ));
+        string_cases.push_str(&format!(
+            "      {}: return $sformatf(\"%0.6f\", {native}_v);\n",
+            id * 1000 + CURRENT_VALUE
+        ));
+    }
+    let _ = objects;
+    let _ = states;
+    format!(r#"
+  typedef longint upfHandleT;
+  typedef enum int {{ upfPowerDomain = 1, upfPowerStateGroup = 2, upfSupplySet = 3, upfPowerStateTable = 4, upfSupplyNet = 5, upfPowerState = 6 }} upfClassIdE;
+  typedef enum int {{ UPF_NAME = 1, UPF_CREATION_SCOPE = 2, UPF_CURRENT_VALUE = 3, UPF_POWER_STATES = 10, UPF_VOLTAGE = 11 }} upfPropertyIdE;
+  const upfHandleT upf_null = 0;
+  longint upf_iter_cursor[longint];
+  function automatic upfClassIdE upf_query_object_type(upfHandleT handle);
+    case (handle)
+{type_cases}      default: begin $error("[UPF] invalid object handle %0d", handle); return upfClassIdE'(0); end
+    endcase
+  endfunction
+  function automatic string upf_query_object_pathname(upfHandleT handle);
+    case (handle)
+{path_cases}      default: begin $error("[UPF] invalid object handle %0d", handle); return ""; end
+    endcase
+  endfunction
+  function automatic bit upf_object_in_class(upfHandleT handle, upfClassIdE class_id);
+    return upf_query_object_type(handle) == class_id;
+  endfunction
+  function automatic upfHandleT upf_query_object_properties(upfHandleT handle, upfPropertyIdE property_id);
+    upfHandleT property_handle;
+    property_handle = handle * 1000 + property_id;
+    if (property_id == UPF_POWER_STATES) begin
+      property_handle = 900000000 + property_handle * 100;
+      upf_iter_cursor[property_handle] = 0;
+    end
+    return property_handle;
+  endfunction
+  function automatic string upf_get_value_str(upfHandleT property_handle);
+    case (property_handle)
+{string_cases}      default: begin $error("[UPF] invalid or non-string property handle %0d", property_handle); return ""; end
+    endcase
+  endfunction
+  function automatic int upf_get_value_int(upfHandleT property_handle);
+    case (property_handle)
+{int_cases}      default: begin $error("[UPF] invalid or non-integer property handle %0d", property_handle); return 0; end
+    endcase
+  endfunction
+  function automatic real upf_get_value_real(upfHandleT property_handle);
+    case (property_handle)
+{real_cases}      default: begin $error("[UPF] invalid or non-real property handle %0d", property_handle); return 0.0; end
+    endcase
+  endfunction
+  function automatic upfHandleT upf_iter_get_next(upfHandleT iter_handle);
+    longint object_handle;
+    longint cursor;
+    longint upf_iter_count;
+    if (!upf_iter_cursor.exists(iter_handle)) begin
+      $error("[UPF] invalid iterator handle %0d", iter_handle);
+      return upf_null;
+    end
+    object_handle = ((iter_handle - 900000000) / 100) / 1000;
+    cursor = upf_iter_cursor[iter_handle];
+    upf_iter_count = 0;
+    case (object_handle)
+{state_counts}      default: upf_iter_count = 0;
+    endcase
+    if (cursor >= upf_iter_count) return upf_null;
+    upf_iter_cursor[iter_handle] = cursor + 1;
+    return object_handle * 100 + cursor + 1;
+  endfunction
+"#)
+}
+
 fn generate(
     model: &Model,
     design: &Design,
@@ -5987,7 +6259,7 @@ fn generate(
     };
 
     let mut items = String::new();
-    let mut report = Vec::new();
+    let mut report = model.query_results.clone();
     items.push_str("  // ---- IEEE 1801 power intent (generated by xezim from UPF) ----\n");
     for n in &nets {
         let name = &supply_names[n.as_str()];
@@ -7977,6 +8249,7 @@ fn generate(
             sv_str(&known_domains.join(", "))
         ));
     }
+    pkg.push_str(&information_model_package(model, top_name, &emitted));
     pkg.push_str("endpackage\n");
 
     report.insert(
@@ -12044,5 +12317,40 @@ set_retention RET -domain PD -elements {REG_LIST} -retention_supply RET_SS -save
         let report = glue.report.join("\n");
         assert!(!report.contains("restore_period_condition' is parsed but has no effect"));
         assert!(!report.contains("exclude_elements' is parsed but has no effect"));
+    }
+
+    /// Annex A.12/A.12.1 and the Tcl query interface expose the same object
+    /// names, types and power-state lists as the native HDL information model.
+    #[test]
+    fn information_model_handles_properties_iterators_and_tcl_queries() {
+        let upf = r#"
+set_design_top top
+upf_version 4.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+add_power_state PD -domain -state {ON -logic_expr {clk}} -state {OFF -logic_expr {!clk}}
+query_upf PD -object_type upfPowerDomain
+upf_query_object_type PD
+upf_query_object_pathname PD
+upf_query_object_properties PD UPF_POWER_STATES
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        for text in [
+            "typedef longint upfHandleT",
+            "function automatic upfClassIdE upf_query_object_type",
+            "function automatic string upf_get_value_str",
+            "function automatic upfHandleT upf_iter_get_next",
+            "UPF_POWER_STATES",
+            "upf_iter_cursor",
+        ] {
+            assert!(glue.package.contains(text), "missing {text}:\n{}", glue.package);
+        }
+        let report = glue.report.join("\n");
+        assert!(report.contains("query_upf 'PD': result {PD}"));
+        assert!(report.contains("upf_query_object_type 'PD': result upfPowerDomain"));
+        assert!(report.contains("upf_query_object_pathname 'PD': result /top/PD"));
+        assert!(report.contains("property is available through the HDL information model"));
     }
 }
