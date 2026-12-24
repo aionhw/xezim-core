@@ -13,6 +13,7 @@
 //!   - CELL/INSTANCE hierarchy
 
 use crate::hasher::HashMap;
+use std::sync::Arc;
 
 /// A parsed SDF delay file.
 #[derive(Debug, Clone)]
@@ -34,14 +35,15 @@ pub struct SdfCell {
     pub skipped: Vec<String>,
 }
 
-/// A single delay specification.
+/// A single delay specification. A netlist's file has millions of these, and
+/// most repeat the text of another, so the parts are shared.
 #[derive(Debug, Clone)]
 pub enum SdfDelay {
     /// IOPATH: one input and output, with an output transition delay list.
     IoPath {
-        input: SdfTimingPort,
-        output: String,
-        values: Vec<DelayTriple>,
+        input: Arc<SdfTimingPort>,
+        output: Arc<str>,
+        values: Arc<Vec<DelayTriple>>,
         increment: bool,
         ifnone: bool,
     },
@@ -49,9 +51,9 @@ pub enum SdfDelay {
     /// name only the load: their `source` is empty, standing for every
     /// source on the net (IEEE 1800-2023 §32.4.4).
     Interconnect {
-        source: String,
-        dest: String,
-        values: Vec<DelayTriple>,
+        source: Arc<str>,
+        dest: Arc<str>,
+        values: Arc<Vec<DelayTriple>>,
         increment: bool,
     },
     /// PATHPULSE / PATHPULSEPERCENT: the reject and error limits of the
@@ -60,17 +62,17 @@ pub enum SdfDelay {
     /// to the reject limit. `percent` values are percentages of each path
     /// delay.
     PathPulse {
-        input: String,
-        output: String,
-        values: Vec<DelayTriple>,
+        input: Arc<str>,
+        output: Arc<str>,
+        values: Arc<Vec<DelayTriple>>,
         percent: bool,
     },
     /// TIMINGCHECK entry (`SETUP`, `HOLD`, `SETUPHOLD`, ...) with its ports
     /// in SDF order and its limit values; an empty `()` value is `None`.
     TimingCheck {
-        kind: String,
-        ports: Vec<SdfTimingPort>,
-        values: Vec<Option<DelayTriple>>,
+        kind: &'static str,
+        ports: Arc<Vec<SdfTimingPort>>,
+        values: Arc<Vec<Option<DelayTriple>>>,
     },
 }
 
@@ -128,6 +130,80 @@ impl DelaySelect {
             DelaySelect::Max => triple.max,
         }
     }
+}
+
+/// An SDF file whose cells name instances of the design by full path, with the
+/// value to take from each triple and the scale to simulation ticks.
+#[derive(Debug, Clone)]
+pub struct ResolvedSdf {
+    pub cells: Vec<SdfCell>,
+    scale: f64,
+    select: DelaySelect,
+}
+
+impl ResolvedSdf {
+    /// `sim_timescale` is the simulation tick in seconds.
+    pub fn new(sdf: SdfFile, sim_timescale: f64, select: DelaySelect) -> Self {
+        Self {
+            scale: sdf.timescale / sim_timescale,
+            cells: sdf.cells,
+            select,
+        }
+    }
+
+    /// The selected value of `t` in ticks; `None` leaves the delay alone.
+    pub fn ticks(&self, t: &DelayTriple) -> Option<i64> {
+        self.select
+            .pick(t)
+            .map(|n| (n * self.scale).round() as i64)
+    }
+
+    /// The PATHPULSE and PATHPULSEPERCENT limits, in file order.
+    pub fn pulse_limits(&self) -> Vec<SdfPulseLimit> {
+        self.cells
+            .iter()
+            .flat_map(|cell| cell.delays.iter().map(move |delay| (cell, delay)))
+            .filter_map(|(cell, delay)| pulse_limit(cell, delay, self.scale, self.select))
+            .collect()
+    }
+}
+
+/// The limits of `delay` if it is a PATHPULSE or PATHPULSEPERCENT of `cell`.
+fn pulse_limit(
+    cell: &SdfCell,
+    delay: &SdfDelay,
+    scale: f64,
+    select: DelaySelect,
+) -> Option<SdfPulseLimit> {
+    let SdfDelay::PathPulse {
+        input,
+        output,
+        values,
+        percent,
+    } = delay
+    else {
+        return None;
+    };
+    let pick = |v: Option<&DelayTriple>| {
+        let v = select.pick(v?)?;
+        Some(if *percent { v } else { (v * scale).round() })
+    };
+    let reject = pick(values.first());
+    let error = if values.len() > 1 { pick(values.get(1)) } else { reject };
+    let qualified = |t: &str| {
+        if t.is_empty() || cell.instance.is_empty() {
+            t.to_owned()
+        } else {
+            format!("{}.{t}", cell.instance)
+        }
+    };
+    Some(SdfPulseLimit {
+        instance: cell.instance.clone(),
+        input: qualified(input),
+        output: qualified(output),
+        limits: [reject, error],
+        percent: *percent,
+    })
 }
 
 /// Annotated delays for simulation: maps (signal_id) → delay in simulation time units.
@@ -206,6 +282,21 @@ struct SdfParser<'a> {
     input: &'a str,
     pos: usize,
     divider: char,
+    /// The parts read so far, by their source text.
+    names: HashMap<&'a str, Arc<str>>,
+    inputs: HashMap<&'a str, Arc<SdfTimingPort>>,
+    delay_lists: HashMap<&'a str, Arc<Vec<DelayTriple>>>,
+    check_ports: HashMap<&'a str, Arc<Vec<SdfTimingPort>>>,
+    check_limits: HashMap<&'a str, Arc<Vec<Option<DelayTriple>>>>,
+}
+
+/// The part made from `text`, made only the first time the text is seen.
+fn shared<'a, T: ?Sized>(
+    seen: &mut HashMap<&'a str, Arc<T>>,
+    text: &'a str,
+    part: impl Into<Arc<T>>,
+) -> Arc<T> {
+    Arc::clone(seen.entry(text).or_insert_with(|| part.into()))
 }
 
 impl<'a> SdfParser<'a> {
@@ -214,6 +305,11 @@ impl<'a> SdfParser<'a> {
             input,
             pos: 0,
             divider: '.',
+            names: HashMap::default(),
+            inputs: HashMap::default(),
+            delay_lists: HashMap::default(),
+            check_ports: HashMap::default(),
+            check_limits: HashMap::default(),
         }
     }
 
@@ -368,6 +464,10 @@ impl<'a> SdfParser<'a> {
                                 "." => '.',
                                 _ => return Err(format!("SDF: invalid DIVIDER '{divider}'")),
                             };
+                            // The same text may now name another path.
+                            self.names.clear();
+                            self.inputs.clear();
+                            self.check_ports.clear();
                             self.expect_char(')')?;
                         }
                         "DATE" | "VENDOR" | "PROGRAM" | "VERSION" | "VOLTAGE" | "PROCESS"
@@ -492,6 +592,7 @@ impl<'a> SdfParser<'a> {
             }
         }
 
+        cell.delays.shrink_to_fit();
         Ok(cell)
     }
 
@@ -533,6 +634,7 @@ impl<'a> SdfParser<'a> {
                 }
                 Some('(') => {
                     self.pos += 1;
+                    let start = self.pos;
                     let kw = self.read_token();
                     match kw.as_str() {
                         "IOPATH" | "COND" | "CONDELSE" => {
@@ -551,7 +653,9 @@ impl<'a> SdfParser<'a> {
                             }
                             let mut input = self.parse_timing_port()?;
                             input.cond = cond;
-                            let output = self.read_path();
+                            let text = &self.input[start..self.pos];
+                            let input = shared(&mut self.inputs, text, input);
+                            let output = self.read_shared_path();
                             let values = self.parse_delay_list()?;
                             if kw != "IOPATH" {
                                 self.expect_char(')')?;
@@ -565,8 +669,8 @@ impl<'a> SdfParser<'a> {
                             });
                         }
                         "INTERCONNECT" => {
-                            let source = self.read_path();
-                            let dest = self.read_path();
+                            let source = self.read_shared_path();
+                            let dest = self.read_path().into();
                             let values = self.parse_delay_list()?;
                             cell.delays.push(SdfDelay::Interconnect {
                                 source,
@@ -578,10 +682,10 @@ impl<'a> SdfParser<'a> {
                         // §32.4.4: an interconnect delay to the load port from
                         // every source on its net.
                         "PORT" | "NETDELAY" => {
-                            let dest = self.read_path();
+                            let dest = self.read_path().into();
                             let values = self.parse_delay_list()?;
                             cell.delays.push(SdfDelay::Interconnect {
-                                source: String::new(),
+                                source: "".into(),
                                 dest,
                                 values,
                                 increment,
@@ -593,12 +697,12 @@ impl<'a> SdfParser<'a> {
                         // or of every path of the cell when it names none.
                         "PATHPULSE" | "PATHPULSEPERCENT" => {
                             self.skip_ws();
-                            let (mut input, mut output) = (String::new(), String::new());
+                            let (mut input, mut output): (Arc<str>, Arc<str>) = ("".into(), "".into());
                             if self.peek() != Some('(') {
-                                input = self.read_path();
+                                input = self.read_shared_path();
                                 self.skip_ws();
                                 if self.peek() != Some('(') {
-                                    output = self.read_path();
+                                    output = self.read_shared_path();
                                 }
                             }
                             let values = self.parse_delay_list()?;
@@ -620,14 +724,14 @@ impl<'a> SdfParser<'a> {
                                 cell.skipped.push(kw);
                                 self.skip_to_close_paren();
                             } else {
-                                let output = self.read_path();
+                                let output = self.read_shared_path();
                                 let values = self.parse_delay_list()?;
                                 cell.delays.push(SdfDelay::IoPath {
-                                    input: SdfTimingPort {
+                                    input: Arc::new(SdfTimingPort {
                                         port: String::new(),
                                         edge: None,
                                         cond: None,
-                                    },
+                                    }),
                                     output,
                                     values,
                                     increment,
@@ -673,6 +777,15 @@ impl<'a> SdfParser<'a> {
             .collect()
     }
 
+    /// A path that other entries are likely to name too.
+    fn read_shared_path(&mut self) -> Arc<str> {
+        self.skip_ws();
+        let start = self.pos;
+        let path = self.read_path();
+        let text = &self.input[start..self.pos];
+        shared(&mut self.names, text, path)
+    }
+
     fn read_iopath_condition(&mut self) -> Result<String, String> {
         self.skip_ws();
         if self.peek() == Some('"') {
@@ -699,9 +812,10 @@ impl<'a> SdfParser<'a> {
         Err(format!("SDF: COND without IOPATH at pos {start}"))
     }
 
-    fn parse_delay_list(&mut self) -> Result<Vec<DelayTriple>, String> {
+    fn parse_delay_list(&mut self) -> Result<Arc<Vec<DelayTriple>>, String> {
         let mut values = Vec::new();
         self.skip_ws();
+        let start = self.pos;
         while self.peek().is_some_and(|c| c != ')') {
             let start = self.pos;
             // IEEE 1497 §5 retain_def: `(RETAIN rvalue_list)` may precede the
@@ -720,6 +834,7 @@ impl<'a> SdfParser<'a> {
             }
             self.skip_ws();
         }
+        let text = &self.input[start..self.pos];
         self.expect_char(')')?;
         if !matches!(values.len(), 1 | 2 | 3 | 6 | 12) {
             return Err(format!(
@@ -727,7 +842,8 @@ impl<'a> SdfParser<'a> {
                 values.len()
             ));
         }
-        Ok(values)
+        values.shrink_to_fit();
+        Ok(shared(&mut self.delay_lists, text, values))
     }
 
     /// `(TIMINGCHECK tchk ...)`: each check's ports and values; trailing
@@ -742,20 +858,32 @@ impl<'a> SdfParser<'a> {
                 }
                 Some('(') => {
                     self.pos += 1;
-                    let kind = self.read_token().to_ascii_uppercase();
-                    let (n_ports, n_values) = match kind.as_str() {
-                        "SETUP" | "HOLD" | "RECOVERY" | "REMOVAL" | "SKEW" => (2, 1),
-                        "SETUPHOLD" | "RECREM" | "NOCHANGE" => (2, 2),
-                        "WIDTH" | "PERIOD" => (1, 1),
+                    let (kind, n_ports, n_values) = match self
+                        .read_token()
+                        .to_ascii_uppercase()
+                        .as_str()
+                    {
+                        "SETUP" => ("SETUP", 2, 1),
+                        "HOLD" => ("HOLD", 2, 1),
+                        "RECOVERY" => ("RECOVERY", 2, 1),
+                        "REMOVAL" => ("REMOVAL", 2, 1),
+                        "SKEW" => ("SKEW", 2, 1),
+                        "SETUPHOLD" => ("SETUPHOLD", 2, 2),
+                        "RECREM" => ("RECREM", 2, 2),
+                        "NOCHANGE" => ("NOCHANGE", 2, 2),
+                        "WIDTH" => ("WIDTH", 1, 1),
+                        "PERIOD" => ("PERIOD", 1, 1),
                         _ => {
                             self.skip_to_close_paren();
                             continue;
                         }
                     };
+                    let ports_start = self.pos;
                     let mut ports = Vec::with_capacity(n_ports);
                     for _ in 0..n_ports {
                         ports.push(self.parse_timing_port()?);
                     }
+                    let start = self.pos;
                     let mut values = Vec::with_capacity(n_values);
                     for _ in 0..n_values {
                         self.skip_ws();
@@ -766,7 +894,15 @@ impl<'a> SdfParser<'a> {
                             Some(self.parse_delay_value()?)
                         });
                     }
+                    let end = self.pos;
+                    let text = &self.input[start..end];
+                    let values = shared(&mut self.check_limits, text, values);
+                    // An SCOND or CCOND after the limits is part of the ports.
                     self.timing_check_conditions(&mut ports);
+                    let conditioned = self.input[end..self.pos].contains('(');
+                    let ports_end = if conditioned { self.pos } else { start };
+                    let text = &self.input[ports_start..ports_end];
+                    let ports = shared(&mut self.check_ports, text, ports);
                     self.skip_to_close_paren();
                     cell.delays.push(SdfDelay::TimingCheck {
                         kind,
@@ -965,7 +1101,7 @@ pub fn annotate_sdf(sdf: &SdfFile, sim_timescale: f64, delay_select: DelaySelect
                     ifnone,
                 } => {
                     let dst = name(&cell.instance, output);
-                    let mut input = input.clone();
+                    let mut input = SdfTimingPort::clone(input);
                     // An empty input (DEVICE) stands for every input.
                     if !input.port.is_empty() {
                         input.port = name(&cell.instance, &input.port);
@@ -1009,29 +1145,9 @@ pub fn annotate_sdf(sdf: &SdfFile, sim_timescale: f64, delay_select: DelaySelect
                             ifnone: false,
                         });
                 }
-                SdfDelay::PathPulse {
-                    input,
-                    output,
-                    values,
-                    percent,
-                } => {
-                    let pick = |v: Option<&DelayTriple>| {
-                        let v = delay_select.pick(v?)?;
-                        Some(if *percent { v } else { (v * scale).round() })
-                    };
-                    let reject = pick(values.first());
-                    let error = if values.len() > 1 { pick(values.get(1)) } else { reject };
-                    let qualified = |t: &str| {
-                        if t.is_empty() { String::new() } else { name(&cell.instance, t) }
-                    };
-                    annotation.pulse_limits.push(SdfPulseLimit {
-                        instance: cell.instance.clone(),
-                        input: qualified(input),
-                        output: qualified(output),
-                        limits: [reject, error],
-                        percent: *percent,
-                    });
-                }
+                SdfDelay::PathPulse { .. } => annotation
+                    .pulse_limits
+                    .extend(pulse_limit(cell, delay, scale, delay_select)),
                 SdfDelay::TimingCheck {
                     kind,
                     ports,
@@ -1040,8 +1156,8 @@ pub fn annotate_sdf(sdf: &SdfFile, sim_timescale: f64, delay_select: DelaySelect
                     annotation.timing_limits.push(SdfTimingLimit {
                         cell_type: cell.cell_type.clone(),
                         instance: cell.instance.clone(),
-                        kind: kind.clone(),
-                        ports: ports.clone(),
+                        kind: kind.to_string(),
+                        ports: ports.to_vec(),
                         limits: values
                             .iter()
                             .map(|v| {
@@ -1103,7 +1219,7 @@ mod tests {
         } = &sdf.cells[0].delays[0]
         {
             assert_eq!(input.port, "A");
-            assert_eq!(output, "Y");
+            assert_eq!(&**output, "Y");
             assert!((values[0].typ.unwrap() - 0.1).abs() < 1e-9);
             assert!((values[1].typ.unwrap() - 0.08).abs() < 1e-9);
         } else {
@@ -1206,8 +1322,8 @@ mod tests {
         assert_eq!(sdf.cells[0].instance, "g.u[0].b");
         match &sdf.cells[0].delays[1] {
             SdfDelay::Interconnect { source, dest, .. } => {
-                assert_eq!(source, "u1.X");
-                assert_eq!(dest, "g.u[0].b.A");
+                assert_eq!(&**source, "u1.X");
+                assert_eq!(&**dest, "g.u[0].b.A");
             }
             other => panic!("expected Interconnect, got {other:?}"),
         }
