@@ -420,7 +420,7 @@ pub(super) fn hier_name_in_rhs(e: &Expression, params: &HashMap<String, Value>) 
         match &e.kind {
             ExprKind::Ident(h) if h.root.is_none() => h.path.first().map(|s| s.name.name.as_str()),
             ExprKind::MemberAccess(m) => head(&m.expr),
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => head(expr),
+            ExprKind::Index { expr, .. } => head(expr),
             _ => None,
         }
     }
