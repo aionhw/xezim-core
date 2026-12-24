@@ -269,6 +269,15 @@ pub(super) fn upward_defparams(
             }
         }
         for (inst, dn) in children(def.items()) {
+            // §23.10/§27: a definition that (directly or mutually)
+            // instantiates itself at module scope elaborates an unbounded
+            // hierarchy — the inliner's depth cap rejects it. Walking those
+            // cycles here revisits the same definitions forever (issue
+            // #635: B1/C1/B7 hung in this loop), so stop at the first
+            // repeat of a definition already on the chain.
+            if chain.contains(&dn) {
+                continue;
+            }
             if reaches(&dn, definitions, &candidates, &mut memo) {
                 let mut np = path.clone();
                 np.push(inst);
