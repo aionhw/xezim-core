@@ -1547,7 +1547,8 @@ pub(super) fn cat2(a: &str, b: &str) -> String {
 /// per-instance parameter fixpoint expands a module body several times and
 /// looks only at its parameter and typedef declarations). Generate-produced
 /// items are the same owned values the cloning walk yields, in the same
-/// order.
+/// order. `params` may be incomplete, so a loop that does not end with them
+/// is left out rather than reported.
 /// Do `items`, at any generate depth and in every branch, declare a
 /// parameter, a localparam or a typedef?
 pub(super) fn items_declare_params_or_typedefs(items: &[ModuleItem]) -> bool {
@@ -1584,7 +1585,8 @@ pub(super) fn collect_effective_items_ref<'a>(
                 ModuleItem::GenerateIf(_)
                 | ModuleItem::GenerateCase(_)
                 | ModuleItem::GenerateFor(_) => out.extend(
-                    collect_effective_items(std::slice::from_ref(item), params)
+                    expand_generates(std::slice::from_ref(item), params, false)
+                        .unwrap_or_default()
                         .into_iter()
                         .map(std::borrow::Cow::Owned),
                 ),

@@ -31,6 +31,67 @@ pub(crate) fn generate_for_next(gf: &GenerateFor, i: i64, params: &HashMap<Strin
     }
 }
 
+/// The most iterations a generate loop may have: a bound on a loop whose
+/// condition never becomes false, well above a real design's largest loop.
+pub(crate) const GENERATE_FOR_LIMIT: usize = 1 << 20;
+
+/// §27.4: the genvar's value in each iteration of `gf`. The loop header alone
+/// decides them, so an endless loop is found before any body is elaborated:
+/// a genvar value may not repeat, and `GENERATE_FOR_LIMIT` bounds the rest.
+/// `params` is used to hold the genvar and is left as it was.
+pub(super) fn generate_for_values(
+    gf: &GenerateFor,
+    params: &mut HashMap<String, Value>,
+) -> Result<Vec<i64>, String> {
+    let saved = params.get(&gf.var).cloned();
+    let mut i = generate_for_start(gf, params);
+    let mut values = Vec::new();
+    // Each value follows from the one before, so a repeated value is a cycle:
+    // compare with a mark that moves up at each power of two (Brent).
+    let (mut mark, mut next_mark) = (None, 1);
+    let result = loop {
+        // A genvar is a signed integer: a down-counting loop
+        // (`for (i = 3; i >= 0; i--)`) must see -1 as negative, not
+        // 0xFFFFFFFF, or the condition never goes false (ivtest br_gh568).
+        params.insert(gf.var.clone(), genvar_value(i));
+        if eval_const_expr(&gf.cond, params) == 0 {
+            break Ok(());
+        }
+        if mark == Some(i) {
+            break Err(format!(
+                "generate-for loop repeats the value {i} of genvar '{}' \
+                 (IEEE 1800-2023 \u{a7}27.4)",
+                gf.var
+            ));
+        }
+        if values.len() == GENERATE_FOR_LIMIT {
+            break Err(format!(
+                "generate-for loop for genvar '{}' exceeded {GENERATE_FOR_LIMIT} iterations \
+                 without its condition becoming false (IEEE 1800-2023 \u{a7}27.4)",
+                gf.var
+            ));
+        }
+        values.push(i);
+        if values.len() == next_mark {
+            mark = Some(i);
+            next_mark *= 2;
+        }
+        i = generate_for_next(gf, i, params);
+    };
+    match saved {
+        Some(v) => params.insert(gf.var.clone(), v),
+        None => params.remove(&gf.var),
+    };
+    result.map(|()| values)
+}
+
+/// §27.4: a genvar's value as the implicit localparam of its iteration.
+pub(super) fn genvar_value(i: i64) -> Value {
+    let mut v = Value::from_u64(i as u64 as u32 as u64, 32);
+    v.is_signed = true;
+    v
+}
+
 /// §27.5: a generate-if/-case condition may be a user constant-function call
 /// (`if (has_neighbor(r, dir))`). `is_const_expr` rejects a Call and
 /// `eval_const_expr` reads one as 0, so fold the calls to literals first —
@@ -184,22 +245,11 @@ pub(super) fn elaborate_generate_for(
     all_defs: Option<&HashMap<String, Definition>>,
 ) -> Result<(), String> {
     let var = &gf.var;
-    let mut i = generate_for_start(gf, &elab.parameters);
+    let values = generate_for_values(gf, &mut elab.parameters)?;
     let trace = elab_trace_enabled();
     let mut iter_count = 0u32;
-    let mut hit_cap = true;
-    for _ in 0..10000 {
-        // §27.4: a genvar is a signed integer — a down-counting loop
-        // (`for (i = 3; i >= 0; i--)`) must see -1 as negative, not
-        // 0xFFFFFFFF, or the condition never goes false (ivtest br_gh568).
-        let mut gv = Value::from_u64(i as u64 as u32 as u64, 32);
-        gv.is_signed = true;
-        elab.set_param(line!(), var.clone(), gv);
-        let cond_val = eval_const_expr(&gf.cond, &elab.parameters);
-        if cond_val == 0 {
-            hit_cap = false;
-            break;
-        }
+    for i in values {
+        elab.set_param(line!(), var.clone(), genvar_value(i));
         // Rename per-iteration declarations so each iteration owns a fresh
         // copy. Without this, two iterations both declare e.g. `valid_q` and
         // the elaborator's flat signal table flags a duplicate.
@@ -234,16 +284,8 @@ pub(super) fn elaborate_generate_for(
             );
         }
         iter_count += 1;
-        i = generate_for_next(gf, i, &elab.parameters);
     }
     elab.remove_param(var);
-    if hit_cap {
-        return Err(format!(
-            "generate-for loop for genvar '{}' exceeded 10000 iterations \
-             without its condition becoming false (IEEE 1800-2017 \u{a7}27.4)",
-            var
-        ));
-    }
     // §27.4: bounds must be elaboration-time constants. An unresolvable
     // name in the condition made it evaluate 0 and the whole loop silently
     // elaborated ZERO iterations — hardware vanished without a diagnostic.

@@ -50,6 +50,7 @@ fn with_leaf(
                 cache,
                 &scope,
             )
+            .unwrap()
         };
         let written = prepare();
         let inlined = prepare();
