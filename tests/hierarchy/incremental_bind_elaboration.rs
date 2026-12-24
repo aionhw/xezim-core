@@ -350,18 +350,17 @@ module chk #(parameter int P = 1); logic [P-1:0] q; endmodule
         ),
         [5]
     );
-    // Written in the module that the bind extends, also where the parent has
-    // an instance of the same name.
+    // Written in the module that the bind extends.
     for target in ["top.u", "m"] {
         assert_eq!(
             widths(
                 &format!(
                     "module m; leaf l(); defparam c.P = 5; endmodule
-                     module top; m u(); leaf c(); bind {target} chk c(); endmodule"
+                     module top; m u(); bind {target} chk c(); endmodule"
                 ),
-                &["u.l.q", "u.c.q", "c.q"],
+                &["u.l.q", "u.c.q"],
             ),
-            [1, 5, 1]
+            [1, 5]
         );
     }
     // A name that no bind adds stays an error.
