@@ -1153,6 +1153,22 @@ struct Retention {
     save_condition: Option<String>,
     restore_condition: Option<String>,
     retention_condition: Option<String>,
+    /// IEEE 1801-2024 §6.53: continuous power-down and restore-period gates.
+    powerdown_period_condition: Option<String>,
+    restore_period_condition: Option<String>,
+}
+
+/// IEEE 1801 §6.56 `set_simstate_behavior`. Rules select models and/or
+/// instances; `-domain` is retained only as a compatibility extension for the
+/// old xezim subset and is expanded to that domain's elements.
+#[derive(Debug, Clone)]
+struct SimstateBehavior {
+    behavior: String,
+    lib: Option<String>,
+    models: Vec<String>,
+    elements: Vec<String>,
+    exclude_elements: Vec<String>,
+    domain: Option<String>,
 }
 
 /// IEEE 1801 §6.45 `set_level_shifter`. The subset keeps level shifters
@@ -1592,6 +1608,7 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
             "domain",
             "elements",
             "exclude_elements",
+            "applies_to",
             "retention_supply",
             "no_retention",
             "save_signal",
@@ -1599,6 +1616,11 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
             "save_condition",
             "restore_condition",
             "retention_condition",
+            "save_event_condition",
+            "restore_event_condition",
+            "powerdown_period_condition",
+            "restore_period_condition",
+            "async_set_reset_effect",
             "use_retention_as_primary",
             "parameters",
             "instance",
@@ -1640,6 +1662,11 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
             "instance",
             "update",
         ],
+    ),
+    (
+        "set_retention_elements",
+        "6.54",
+        &["elements", "applies_to"],
     ),
     (
         "set_retention_control",
@@ -1949,11 +1976,9 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
             "use_retention_as_primary",
             "parameters",
             "instance",
-            "exclude_elements",
             // IEEE 1801-2024 §6.53: targets and async set/reset behaviour
             // are published options this four-state subset does not model.
             "applies_to",
-            "restore_period_condition",
             "async_set_reset_effect",
         ],
     ),
@@ -2022,7 +2047,9 @@ struct Model {
     state_groups: Vec<String>,
     /// IEEE 1801-2015 §6.7 and legacy §6.24: legal/illegal state transitions.
     state_transitions: Vec<StateTransitionSet>,
-    simstate_behaviors: Vec<(String, Option<String>)>,
+    simstate_behaviors: Vec<SimstateBehavior>,
+    /// IEEE 1801 §6.54: named lists usable from retention element selectors.
+    retention_element_lists: HashMap<String, Vec<String>>,
     partial_on_translation: Option<bool>,
     switches: Vec<Switch>,
     isolations: Vec<Isolation>,
@@ -2458,14 +2485,36 @@ impl Model {
                 }
             }
         }
-        // IEEE 1801 §6.52: the behaviour applies to a declared domain.
-        for (behavior, domain) in &self.simstate_behaviors {
-            if let Some(domain) = domain
+        // IEEE 1801 §6.56: simstate behavior applies to models and instances,
+        // not to a power domain. Keep the old -domain extension loadable while
+        // diagnosing an unknown domain and enforcing the published behavior.
+        for rule in &self.simstate_behaviors {
+            if !matches!(
+                rule.behavior.as_str(),
+                "ENABLE" | "SIMSTATE_ONLY" | "PORT_CORR_ONLY" | "DISABLE"
+            ) {
+                self.warnings.push(format!(
+                    "set_simstate_behavior '{}': expected ENABLE, SIMSTATE_ONLY, PORT_CORR_ONLY or DISABLE",
+                    rule.behavior
+                ));
+            }
+            if let Some(domain) = &rule.domain
                 && !self.domains.iter().any(|d| same_name(&d.name, domain))
             {
                 self.warnings.push(format!(
                     "set_simstate_behavior '{}': unknown power domain '{}'",
-                    behavior, domain
+                    rule.behavior, domain
+                ));
+            }
+            if !rule.exclude_elements.is_empty()
+                && rule.models.is_empty()
+                && rule.elements.is_empty()
+                && rule.lib.is_none()
+                && rule.domain.is_none()
+            {
+                self.warnings.push(format!(
+                    "set_simstate_behavior '{}': -exclude_elements requires -models, -elements or -lib",
+                    rule.behavior
                 ));
             }
         }
@@ -3109,12 +3158,28 @@ fn parse_upf_file(
                 }
             }
             "set_simstate_behavior" => {
-                // IEEE 1801 §6.52: policy for how a domain's state is
-                // corrupted; only the metadata is kept.
-                model.simstate_behaviors.push((
-                    name.clone(),
-                    a.opts.get("domain").map(|d| model.scoped(d)),
-                ));
+                model.simstate_behaviors.push(SimstateBehavior {
+                    behavior: name.clone(),
+                    lib: a.opts.get("lib").cloned(),
+                    models: lst("models"),
+                    elements: lst("elements")
+                        .iter()
+                        .map(|element| model.scoped(element))
+                        .collect(),
+                    exclude_elements: lst("exclude_elements")
+                        .iter()
+                        .map(|element| model.scoped(element))
+                        .collect(),
+                    domain: a.opts.get("domain").map(|domain| model.scoped(domain)),
+                });
+            }
+            "set_retention_elements" => {
+                let key = model.scoped(&name);
+                let elements = lst("elements")
+                    .iter()
+                    .map(|element| model.scoped(element))
+                    .collect();
+                model.retention_element_lists.insert(key, elements);
             }
             "set_port_attributes" | "set_design_attributes" => {
                 model
@@ -3461,14 +3526,12 @@ fn parse_upf_file(
                         V4_0,
                     )
                     .map(str::to_owned),
-                    retention_condition: option_spelling(
-                        &a,
-                        model.std_version,
-                        "retention_condition",
-                        "powerdown_period_condition",
-                        V4_0,
-                    )
-                    .map(str::to_owned),
+                    retention_condition: a.opts.get("retention_condition").cloned(),
+                    powerdown_period_condition: a
+                        .opts
+                        .get("powerdown_period_condition")
+                        .cloned(),
+                    restore_period_condition: a.opts.get("restore_period_condition").cloned(),
                 };
                 let control = cmd == "set_retention_control";
                 if (control || a.flags.iter().any(|f| f == "update"))
@@ -3505,6 +3568,12 @@ fn parse_upf_file(
                     }
                     if strategy.retention_condition.is_some() {
                         existing.retention_condition = strategy.retention_condition;
+                    }
+                    if strategy.powerdown_period_condition.is_some() {
+                        existing.powerdown_period_condition = strategy.powerdown_period_condition;
+                    }
+                    if strategy.restore_period_condition.is_some() {
+                        existing.restore_period_condition = strategy.restore_period_condition;
                     }
                 } else if control {
                     model.warnings.push(format!(
@@ -3702,14 +3771,18 @@ fn unpacked_elem_names_with_params(
     Some(names)
 }
 
+#[derive(Clone)]
 struct CorruptSignal {
     path: String,
+    /// HDL model that declared this storage, used by §6.56 behavior rules.
+    model: String,
     value: CorruptValue,
     indices: Vec<ArrayIndex>,
     snapshot_width: u32,
     retention_storage: bool,
 }
 
+#[derive(Clone)]
 enum CorruptValue {
     Scalar(&'static str),
     Sequence,
@@ -3827,6 +3900,7 @@ fn corrupt_decl<'a>(
     scope: TypedefScope<'a>,
     params: Option<&UpfParams>,
     path: &str,
+    model: &str,
     dims: &[UnpackedDimension],
     dt: Option<&'a DataType>,
     skip: &[String],
@@ -3880,6 +3954,7 @@ fn corrupt_decl<'a>(
         if !out.iter().any(|signal| signal.path == path) {
             out.push(CorruptSignal {
                 path: path.to_string(),
+                model: model.to_string(),
                 value,
                 indices: indices.to_vec(),
                 snapshot_width: 0,
@@ -3908,6 +3983,7 @@ fn corrupt_decl<'a>(
                     scope,
                     params,
                     &element,
+                    model,
                     rest_dims,
                     dt,
                     skip,
@@ -3929,6 +4005,7 @@ fn corrupt_decl<'a>(
                 scope,
                 params,
                 &resolved_path,
+                model,
                 rest_dims,
                 dt,
                 skip,
@@ -3950,6 +4027,7 @@ fn corrupt_decl<'a>(
                     declaring_scope,
                     params,
                     path,
+                    model,
                     &td.dimensions,
                     Some(&td.data_type),
                     skip,
@@ -3985,6 +4063,7 @@ fn corrupt_decl<'a>(
                             scope,
                             params,
                             &field,
+                            model,
                             &decl.dimensions,
                             Some(&member.data_type),
                             skip,
@@ -4006,6 +4085,7 @@ fn corrupt_decl<'a>(
     if !out.iter().any(|signal| signal.path == path) {
         out.push(CorruptSignal {
             path: path.to_string(),
+            model: model.to_string(),
             value: CorruptValue::Scalar(value),
             indices: indices.to_vec(),
             snapshot_width: dt.map_or(1, |dt| design.snapshot_width(scope, dt, params, 0)),
@@ -4120,6 +4200,35 @@ fn within_element(signal: &str, element: &str) -> bool {
     element.is_empty()
         || signal == element
         || signal.strip_prefix(element).is_some_and(|tail| tail.starts_with(['.', '[']))
+}
+
+/// Expand §6.54 named retention lists before hierarchical include/exclude
+/// selection. A bounded recursion keeps a malformed cyclic list loadable.
+fn expand_retention_selectors(
+    elements: &[String],
+    lists: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    fn expand(
+        element: &str,
+        lists: &HashMap<String, Vec<String>>,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        if let Some(elements) = lists.get(element)
+            && depth <= lists.len()
+        {
+            for element in elements {
+                expand(element, lists, depth + 1, out);
+            }
+        } else if !out.iter().any(|existing| existing == element) {
+            out.push(element.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for element in elements {
+        expand(element, lists, 0, &mut out);
+    }
+    out
 }
 
 /// Whether `child` is a strict hierarchical descendant of `parent` in the
@@ -4792,6 +4901,7 @@ impl<'a> Design<'a> {
             TypedefScope::Module(m),
             None,
             path,
+            &m.name.name,
             dims,
             dt,
             &[],
@@ -4813,6 +4923,7 @@ impl<'a> Design<'a> {
     ) -> Vec<CorruptSignal> {
         let make_target = |path: String| CorruptSignal {
             path: format!("{path}{select}"),
+            model: String::new(),
             value: CorruptValue::Scalar("'x"),
             indices: Vec::new(),
             snapshot_width: 1,
@@ -4867,6 +4978,7 @@ impl<'a> Design<'a> {
                 TypedefScope::Module(module),
                 Some(params),
                 &path,
+                &module.name.name,
                 dims,
                 Some(data_type),
                 &[],
@@ -4964,6 +5076,7 @@ impl<'a> Design<'a> {
                     TypedefScope::Module(m),
                     Some(params),
                     &path,
+                    &m.name.name,
                     dims,
                     dt,
                     skip,
@@ -5082,6 +5195,9 @@ impl<'a> Design<'a> {
         // Driven signals can still be corrupted while power is off. Once
         // power returns their drivers compute the value (IEEE 1801 §6.49).
         for target in &mut out[first_target..] {
+            if target.model.is_empty() {
+                target.model = m.name.name.clone();
+            }
             let path = &target.path;
             if driven.contains(path)
                 || path
@@ -5685,6 +5801,67 @@ fn generate(
             format!("{}{}", scope_dot, r)
         }
     };
+    // IEEE 1801 §6.56: element rules are more specific than model rules,
+    // which in turn are more specific than library/global defaults. Dynamic
+    // array selectors stay as simulation predicates until their indices run.
+    let mut behavior_rules = model.simstate_behaviors.clone();
+    for rule in &mut behavior_rules {
+        if let Some(domain) = &rule.domain
+            && let Some(domain) = model.domains.iter().find(|d| d.name == *domain)
+        {
+            rule.elements.extend(domain.elements.iter().cloned());
+            rule.exclude_elements.extend(domain.exclude_elements.iter().cloned());
+        }
+    }
+    let simstate_enabled = |target: &CorruptSignal| -> String {
+        let mut selected = "1'b1".to_string();
+        let mut precedence = -1;
+        for rule in &behavior_rules {
+            let model_matches = rule.models.is_empty()
+                || rule.models.iter().any(|name| *name == target.model);
+            let lib_matches = rule.lib.as_ref().is_none_or(|lib| {
+                target.model.strip_prefix(lib).is_some_and(|tail| tail.starts_with('.'))
+            });
+            if !model_matches || !lib_matches {
+                continue;
+            }
+            let includes: Vec<String> = rule.elements.iter().map(|e| hier(e)).collect();
+            let excludes: Vec<String> = rule.exclude_elements.iter().map(|e| hier(e)).collect();
+            let included = if includes.is_empty() {
+                Some("1'b1".to_string())
+            } else {
+                target.matches_any(&includes)
+            };
+            let Some(included) = included else { continue };
+            if target.matches_any(&excludes).as_deref() == Some("1'b1") {
+                continue;
+            }
+            let included = match target.matches_any(&excludes) {
+                Some(excluded) => format!("(({included}) && !({excluded}))"),
+                None => included,
+            };
+            let specificity = if !includes.is_empty() {
+                3
+            } else if !rule.models.is_empty() {
+                2
+            } else if rule.lib.is_some() {
+                1
+            } else {
+                0
+            };
+            if specificity >= precedence {
+                precedence = specificity;
+                selected = if matches!(rule.behavior.as_str(), "ENABLE" | "SIMSTATE_ONLY") {
+                    included
+                } else if included == "1'b1" {
+                    "1'b0".to_string()
+                } else {
+                    format!("!({included})")
+                };
+            }
+        }
+        selected
+    };
     let slash_path = |rel: &str| -> String {
         let mut p = format!("/{}", top_name);
         for s in &scope_path {
@@ -5961,8 +6138,13 @@ fn generate(
             } else {
                 r.elements.clone()
             };
+            let selected = expand_retention_selectors(&selected, &model.retention_element_lists);
+            let excluded = expand_retention_selectors(
+                &r.exclude_elements,
+                &model.retention_element_lists,
+            );
             let includes: Vec<_> = selected.iter().map(|e| hier(e)).collect();
-            let excludes: Vec<_> = r.exclude_elements.iter().map(|e| hier(e)).collect();
+            let excludes: Vec<_> = excluded.iter().map(|e| hier(e)).collect();
             (r, includes, excludes)
         })
         .collect();
@@ -6364,6 +6546,18 @@ fn generate(
     items.push_str(&latch_decls);
 
     // Power domains: state, corruption, messages.
+    struct RuntimeTarget {
+        signal: CorruptSignal,
+        retained: String,
+        enabled: String,
+    }
+    struct RuntimeDomain {
+        name: String,
+        supply_set: String,
+        pd: String,
+        targets: Vec<RuntimeTarget>,
+    }
+    let mut runtime_domains: Vec<RuntimeDomain> = Vec::new();
     let mut snapshot_index = 0;
     for dom in &model.domains {
         let ss = dom.primary_supply_set.as_deref().and_then(|k| {
@@ -6416,6 +6610,7 @@ fn generate(
         }
         let mut targets = Vec::new();
         let mut ret_targets = Vec::new();
+        let mut runtime_targets = Vec::new();
         for e in &dom.elements {
             let segs: Vec<String> = e
                 .split('/')
@@ -6457,6 +6652,10 @@ fn generate(
         // -no_retention override positive selections.
         let mut corruptible_count = 0;
         for target in &targets {
+            let enabled = simstate_enabled(target);
+            if enabled == "1'b0" {
+                continue;
+            }
             let selected_by = |includes: &[String], excludes: &[String]| {
                 let include = target.matches_any(includes)?;
                 let exclude = target.matches_any(excludes);
@@ -6469,6 +6668,9 @@ fn generate(
             let strategies: Vec<_> = retention
                 .iter()
                 .filter(|(rule, _, _)| rule.domain == dom.name)
+                // IEEE 1801 §6.53: even an explicitly selected net or
+                // combinational variable does not infer a retention element.
+                .filter(|_| target.retention_storage)
                 .filter_map(|(rule, i, e)| Some((*rule, selected_by(i, e)?)))
                 .collect();
             let disabled = strategies
@@ -6494,37 +6696,67 @@ fn generate(
             let retained = if kept.is_empty() {
                 "1'b0".into()
             } else {
-                format!(
-                    "!({veto}) && ({})",
-                    kept.iter()
-                        .map(|(_, c)| *c)
-                        .collect::<Vec<_>>()
-                        .join(" || ")
-                )
+                let selected = kept
+                    .iter()
+                    .map(|(rule, condition)| {
+                        rule.powerdown_period_condition.as_deref().map_or_else(
+                            || (*condition).to_string(),
+                            |gate| {
+                                format!(
+                                    "({condition}) && ({})",
+                                    scope_expression(gate, &hier)
+                                )
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                if veto == "1'b0" && selected == "1'b1" {
+                    "1'b1".to_string()
+                } else {
+                    format!("!({veto}) && ({selected})")
+                }
             };
+            runtime_targets.push(RuntimeTarget {
+                signal: target.clone(),
+                retained: retained.clone(),
+                enabled: enabled.clone(),
+            });
             let scalar = matches!(target.value, CorruptValue::Scalar(_));
             if target.indices.is_empty() {
                 if kept.is_empty() {
                     corruptible_count += 1;
-                    forces.push_str(&target.corruption_statement(None));
-                    collection_watches.push_str(&target.collection_watch(None));
+                    let guard = (enabled != "1'b1").then_some(enabled.as_str());
+                    forces.push_str(&target.corruption_statement(guard));
+                    collection_watches.push_str(&target.collection_watch(guard));
                 } else if scalar {
                     ret_targets.push(target.path.clone());
                     let hold = format!("force {0} = {0}", target.path);
-                    holds.push_str(&target.statement(&hold, None));
+                    let guard = (retained != "1'b1").then_some(retained.as_str());
+                    holds.push_str(&target.statement(&hold, guard));
+                    if retained != "1'b1" {
+                        forces.push_str(
+                            &target.corruption_statement(Some(&format!("!({retained})"))),
+                        );
+                    }
                 } else {
                     // IEEE 1801 §9.7: a strategy retains the selected storage,
                     // so a selected queue, dynamic array or associative array
                     // is exempt from the power-down emptying rather than being
                     // saved into a scalar snapshot.
                     ret_targets.push(target.path.clone());
+                    if retained != "1'b1" {
+                        let corrupt = target.corruption_statement(Some(&format!("!({retained})")));
+                        forces.push_str(&corrupt);
+                        collection_watches.push_str(&target.collection_watch(Some(&format!("!({retained})"))));
+                    }
                 }
                 if scalar {
                     releases.push_str(&target.statement(&format!("release {}", target.path), None));
                 }
             } else {
                 corruptible_count += 1;
-                let corrupt = format!("!({excluded}) && !({retained})");
+                let corrupt = format!("({enabled}) && !({excluded}) && !({retained})");
                 forces.push_str(&target.corruption_statement(Some(&corrupt)));
                 collection_watches.push_str(&target.collection_watch(Some(&corrupt)));
                 if scalar {
@@ -6579,6 +6811,17 @@ fn generate(
                             .map(|c| scope_expression(c, &hier)),
                         &retention_condition,
                     );
+                    let restore_condition = match (
+                        restore_condition,
+                        rule.restore_period_condition.as_deref(),
+                    ) {
+                        (Some(event), Some(period)) => Some(format!(
+                            "({event}) && ({})",
+                            scope_expression(period, &hier)
+                        )),
+                        (None, Some(period)) => Some(scope_expression(period, &hier)),
+                        (event, None) => event,
+                    };
                     items.push_str(&retention_snapshot(
                         target,
                         guard.as_deref(),
@@ -6608,6 +6851,15 @@ fn generate(
             "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else if ({pd}__startup_done) begin\n      if ($time != 0) begin\n{iso}{hold}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    #0;\n    {pd}__startup_done = 1;\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
             pd = pd, d = dom.name, rel = releases, frc = forces, iso = iso_checks.concat(), hold = holds
         ));
+        runtime_domains.push(RuntimeDomain {
+            name: dom.name.clone(),
+            supply_set: model
+                .resolve_supply_set(&format!("{}.primary", dom.name))
+                .or_else(|| dom.primary_supply_set.clone())
+                .unwrap_or_default(),
+            pd: pd.clone(),
+            targets: runtime_targets,
+        });
         report.push(format!(
             "power domain {}: elements [{}], power {}, ground {}, {} corruptible signals{}",
             dom.name,
@@ -7368,6 +7620,100 @@ fn generate(
         items.push_str(&format!(
             "  initial begin\n    #0;\n{ps_body}  end\n  always @({sensitivity}) begin\n{ps_body}  end\n"
         ));
+        if object.kind == StateKind::SupplySet
+            && let Some(declared) = model
+                .state_objects
+                .iter()
+                .find(|candidate| candidate.object == object.object)
+            && declared.states.iter().any(|(_, decl)| decl.simstate.is_some())
+        {
+            let simstate = format!("upf_simstate__{index}");
+            items.push_str(&format!("  string {simstate} = \"UNSPECIFIED\";\n"));
+            let mut cases = String::new();
+            for (state, decl) in &declared.states {
+                if let Some(value) = &decl.simstate {
+                    let value = if value == "NOT_NORMAL" { "CORRUPT" } else { value };
+                    cases.push_str(&format!(
+                        "      if (upf_ps__{index} == \"{}\") {simstate} = \"{value}\";\n",
+                        sv_str(state)
+                    ));
+                }
+            }
+            items.push_str(&format!(
+                "  always @(upf_ps__{index}) begin\n    {simstate} = \"UNSPECIFIED\";\n    if (upf_ps__{index} == \"ON\") {simstate} = \"NORMAL\";\n    if (upf_ps__{index} == \"OFF\" || upf_ps__{index} == \"ERROR\") {simstate} = \"CORRUPT\";\n{cases}  end\n"
+            ));
+            for domain in runtime_domains
+                .iter()
+                .filter(|domain| domain.supply_set == object.object)
+            {
+                let mut releases = String::new();
+                let mut corrupt = String::new();
+                let mut activity = String::new();
+                let mut state_activity = String::new();
+                let mut monitors = Vec::new();
+                for target in &domain.targets {
+                    let guard = format!(
+                        "({}) && !({})",
+                        target.enabled, target.retained
+                    );
+                    if matches!(target.signal.value, CorruptValue::Scalar(_)) {
+                        releases.push_str(&target.signal.statement(
+                            &format!("release {}", target.signal.path),
+                            Some(&guard),
+                        ));
+                    }
+                    corrupt.push_str(&target.signal.corruption_statement(Some(&guard)));
+                    activity.push_str(&target.signal.corruption_statement(Some(&guard)));
+                    if target.signal.retention_storage {
+                        state_activity.push_str(&target.signal.corruption_statement(Some(&guard)));
+                    }
+                    let monitor = target.signal.indices.first().map_or_else(
+                        || target.signal.path.clone(),
+                        |index| index.array.clone(),
+                    );
+                    if !monitors.contains(&monitor) {
+                        monitors.push(monitor);
+                    }
+                }
+                // A simstate change releases only this layer's force while the
+                // domain itself is powered. A simultaneously powered-down
+                // domain keeps ownership of its own corruption.
+                items.push_str(&format!(
+                    "  always @({simstate}) begin\n    if ({pd}) begin\n{releases}    end\n    if ({pd} && {simstate} == \"CORRUPT\") begin\n{corrupt}    end\n  end\n",
+                    pd = domain.pd
+                ));
+                for target in &domain.targets {
+                    let monitor = target.signal.indices.first().map_or_else(
+                        || target.signal.path.clone(),
+                        |index| index.array.clone(),
+                    );
+                    let guard = format!("({}) && !({})", target.enabled, target.retained);
+                    let change = target.signal.corruption_statement(Some(&guard));
+                    items.push_str(&format!(
+                        "  always @({monitor}) begin\n    if ({pd} && {simstate} == \"CORRUPT_ON_CHANGE\") begin\n{change}    end\n  end\n",
+                        pd = domain.pd
+                    ));
+                    if target.signal.retention_storage {
+                        items.push_str(&format!(
+                            "  always @({monitor}) begin\n    if ({pd} && {simstate} == \"CORRUPT_STATE_ON_CHANGE\") begin\n{change}    end\n  end\n",
+                            pd = domain.pd
+                        ));
+                    }
+                }
+                if !monitors.is_empty() {
+                    let sensitivity = monitors.join(" or ");
+                    items.push_str(&format!(
+                        "  always @({sensitivity}) begin\n    if ({pd} && {simstate} == \"CORRUPT_ON_ACTIVITY\") begin\n{activity}    end\n    if ({pd} && {simstate} == \"CORRUPT_STATE_ON_ACTIVITY\") begin\n{state_activity}    end\n  end\n",
+                        pd = domain.pd
+                    ));
+                }
+                report.push(format!(
+                    "simstate {} on {}: NORMAL/CORRUPT, change/activity and state-only corruption evaluated for {}",
+                    object.object, domain.name,
+                    domain.targets.len()
+                ));
+            }
+        }
         report.push(format!(
             "power state {} ({}): {} state(s) evaluated, {}{}",
             object.object,
@@ -7470,14 +7816,32 @@ fn generate(
                 .unwrap_or("an unlisted revision")
         ));
     }
-    for (behavior, domain) in &model.simstate_behaviors {
+    for rule in &model.simstate_behaviors {
+        let mut selectors = Vec::new();
+        if !rule.models.is_empty() {
+            selectors.push(format!("models [{}]", rule.models.join(", ")));
+        }
+        if !rule.elements.is_empty() {
+            selectors.push(format!("elements [{}]", rule.elements.join(", ")));
+        }
+        if let Some(domain) = &rule.domain {
+            selectors.push(format!("domain {domain} (compatibility selector)"));
+        }
+        if let Some(lib) = &rule.lib {
+            selectors.push(format!("lib {lib}"));
+        }
         report.push(format!(
-            "simstate behavior {}{}: metadata (no runtime effect)",
-            behavior,
-            domain
-                .as_ref()
-                .map(|d| format!(" on {d}"))
-                .unwrap_or_default()
+            "simstate behavior {}{}: applied to internal corruption{}",
+            rule.behavior,
+            selectors
+                .is_empty()
+                .then(String::new)
+                .unwrap_or_else(|| format!(" on {}", selectors.join(", "))),
+            if rule.behavior == "PORT_CORR_ONLY" {
+                "; hard-macro pin attributes remain report-only"
+            } else {
+                ""
+            }
         ));
     }
     if !model.logic_nets.is_empty() || !model.logic_ports.is_empty() {
@@ -8233,10 +8597,10 @@ set_level_shifter ls -domain PD -elements {.} -input_supply VDD -output_supply V
         );
     }
 
-    /// IEEE 1801 §6.54/§6.52/§6.24: version, simstate behaviour and port-state
-    /// metadata are validated and reported rather than dropped or guessed.
+    /// IEEE 1801 §6.54/§6.56/§6.4: version, simstate behavior and port states
+    /// are validated and the behavior is applied to the selected HDL model.
     #[test]
-    fn version_simstate_and_port_state_metadata_are_validated() {
+    fn version_simstate_and_port_state_are_validated() {
         let valid = "
 set_design_top top
 upf_version 3.1
@@ -8245,7 +8609,7 @@ create_supply_net VDD
 create_supply_net VSS
 set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
 add_port_state VDD -state {HV 1.0}
-set_simstate_behavior CORRUPT_STATE_ON_CHANGE -domain PD
+set_simstate_behavior ENABLE -models {top}
 ";
         let glue = glue_for(DESIGN, "top", valid, None);
         let report = glue.report.join("\n");
@@ -8254,8 +8618,8 @@ set_simstate_behavior CORRUPT_STATE_ON_CHANGE -domain PD
             "version metadata missing:\n{report}"
         );
         assert!(
-            report.contains("simstate behavior CORRUPT_STATE_ON_CHANGE on PD: metadata"),
-            "simstate metadata missing:\n{report}"
+            report.contains("simstate behavior ENABLE on models [top]: applied to internal corruption"),
+            "simstate runtime behavior missing:\n{report}"
         );
 
         let invalid = "
@@ -11599,5 +11963,86 @@ add_state_transition DUAL -transition {ambiguous -from {A} -to {B}}
             report.contains("add_state_transition 'DUAL': unknown or ambiguous power-state object 'DUAL'"),
             "an omitted selector must not choose arbitrarily between same-named objects:\n{report}"
         );
+    }
+
+    /// IEEE 1801 §5.9/§6.5: supply-set simstates drive immediate, change,
+    /// activity and state-only corruption instead of remaining metadata.
+    #[test]
+    fn supply_set_simstates_emit_all_runtime_modes() {
+        let upf = r#"
+set_design_top top
+upf_version 4.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+add_supply_state VDD -state {OFF off} -state {FULL 1.0} -state {LOW {FULL_ON 0.8}}
+add_power_state PD.primary -supply -state {RUN -supply_expr {power == `{FULL_ON, 1.0}} -simstate NORMAL} -state {LOW -supply_expr {power == `{FULL_ON, 0.8}} -simstate CORRUPT_STATE_ON_CHANGE} -state {ACTIVE -supply_expr {power == `{PARTIAL_ON, 0.6}} -simstate CORRUPT_STATE_ON_ACTIVITY} -state {OFF -supply_expr {power == OFF} -simstate CORRUPT}
+set_simstate_behavior ENABLE -models {top}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        for mode in [
+            "CORRUPT",
+            "CORRUPT_ON_CHANGE",
+            "CORRUPT_ON_ACTIVITY",
+            "CORRUPT_STATE_ON_CHANGE",
+            "CORRUPT_STATE_ON_ACTIVITY",
+            "NORMAL",
+        ] {
+            assert!(glue.items.contains(mode), "missing {mode}:\n{}", glue.items);
+        }
+        assert!(glue.items.contains("string upf_simstate__0"));
+        assert!(glue.items.contains("release "));
+        let report = glue.report.join("\n");
+        assert!(report.contains("simstate PD.primary on PD: NORMAL/CORRUPT"));
+        assert!(!report.contains("metadata (no runtime effect)"));
+    }
+
+    /// §6.56 DISABLE selects HDL models, not power domains. A disabled model
+    /// contributes no internal corruption targets; the old domain spelling is
+    /// still diagnosed as a non-standard extension by revision checking.
+    #[test]
+    fn simstate_behavior_disable_selects_hdl_models() {
+        let upf = r#"
+set_design_top top
+upf_version 3.1
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_simstate_behavior DISABLE -models {top}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(report.contains("power domain PD:") && report.contains("1 corruptible signals"), "{report}");
+        assert!(report.contains("simstate behavior DISABLE on models [top]: applied"));
+        assert!(!glue.items.contains("force q") && !glue.items.contains("force clk"));
+        assert!(glue.items.contains("force u_b.q"), "a child model needs its own DISABLE rule:\n{}", glue.items);
+    }
+
+    /// §6.54 named lists feed hierarchical retention selection. Only state
+    /// storage is retained; 2024 power-down and restore-period conditions are
+    /// separate gates rather than aliases for the legacy event condition.
+    #[test]
+    fn retention_named_lists_state_storage_and_period_conditions() {
+        let upf = r#"
+set_design_top top
+upf_version 4.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+create_supply_set RET_SS -function {power VDD} -function {ground VSS}
+set_retention_elements REG_LIST -elements {q out}
+set_retention RET -domain PD -elements {REG_LIST} -retention_supply RET_SS -save_signal {save high} -restore_signal {restore low} -powerdown_period_condition {allow_ret} -restore_period_condition {allow_restore}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(glue.items.contains("= q;"), "q must be snapshotted:\n{}", glue.items);
+        assert!(!glue.items.contains("= out;"), "a net is not a retention element:\n{}", glue.items);
+        assert!(glue.items.contains("allow_ret"), "power-down period gate missing:\n{}", glue.items);
+        assert!(glue.items.contains("allow_restore"), "restore period gate missing:\n{}", glue.items);
+        let report = glue.report.join("\n");
+        assert!(!report.contains("restore_period_condition' is parsed but has no effect"));
+        assert!(!report.contains("exclude_elements' is parsed but has no effect"));
     }
 }
