@@ -2,8 +2,9 @@
 //! written as a module item, as Verilog-2001 code does inside
 //! `generate ... endgenerate`, is the generate block `g`; its label was
 //! dropped, so `defparam g.u.P` matched nothing. A defparam whose first
-//! name is declared nowhere in the design now gets a warning instead of
-//! being dropped without a message.
+//! name is declared nowhere in the design is an error: its target shall be
+//! a hierarchical name of a parameter (it was once dropped without a
+//! message, then only warned).
 
 fn elaborate(src: &str) -> xezim_core::ElaboratedModule {
     xezim_core::parse_and_elaborate_multi(
@@ -34,21 +35,24 @@ endmodule
 }
 
 #[test]
-fn defparam_naming_no_scope_warns() {
-    xezim_core::elab_diag_capture_begin();
-    let m = elaborate(
-        r#"
+fn defparam_naming_no_scope_errors() {
+    let e = xezim_core::parse_and_elaborate_multi(
+        &[r#"
 module b; parameter P = 1; endmodule
 module top;
   b u();
   defparam u.P = 3;
   defparam nosuch.P = 5;
 endmodule
-"#,
-    );
-    let diags = xezim_core::elab_diag_capture_take();
-    assert_eq!(m.parameters.get("u.P").and_then(|v| v.to_i64()), Some(3));
-    let warned: Vec<&String> = diags.iter().filter(|d| d.contains("defparam '")).collect();
-    assert_eq!(warned.len(), 1, "{diags:?}");
-    assert!(warned[0].contains("defparam 'nosuch.P'"), "{diags:?}");
+"#
+        .to_string()],
+        Some("top"),
+        &[],
+        &["t.v".to_string()],
+        &[],
+    )
+    .err()
+    .expect("must be rejected");
+    assert!(e.contains("defparam 'nosuch.P'"), "{e}");
+    assert!(e.contains("names no instance or generate block"), "{e}");
 }

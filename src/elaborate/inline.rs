@@ -1207,6 +1207,13 @@ fn inline_instantiations_inner(
     warn_unresolvable_defparams(&module_name, definitions, elab);
     let mut root_defparams = absolute_defparams(&module_name, definitions, &top_params);
     root_defparams.extend(upward_defparams(&module_name, definitions));
+    // §23.10.1: defparams a previous pass resolved from the collected
+    // upward/absolute/self ones — re-seeded here so a rebuild pass applies
+    // them with the declaring scopes' parameters known.
+    root_defparams.extend(elab.seeded_defparams.iter().cloned());
+    // §23.10.1: of two defparams writing the same parameter, the one later
+    // in the source text wins — the application takes the last entry.
+    root_defparams.sort_by_key(|d| (d.span.start, d.span.end));
     // §23.10/§26.3: the snapshot is held once; each scope takes from it only
     // the entries its definition can name (#740). Include single-pass
     // `unit_module_binds` so parameterized bound instantiations see all

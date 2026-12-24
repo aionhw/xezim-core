@@ -4704,7 +4704,13 @@ fn parse_and_elaborate(
         &top_level_binds,
         &mut |elab| bind_resolver.resolve_step(elab),
     )?;
-    if !rebuild {
+    // §23.10.1: resolve the upward/absolute/self defparams the pass
+    // collected at their declaring instances against the now-complete
+    // scope tree. Each becomes a root-scope pending defparam the next pass
+    // applies where the declaring scope's parameters are known.
+    let mut defparam_seeds: Vec<elaborate::PendingDefparam> = Vec::new();
+    let defparam_rebuild = elaborate::resolve_collected_defparams(&mut elab, &mut defparam_seeds)?;
+    if !rebuild && !defparam_rebuild {
         for target in &bind_resolver.unresolved {
             log_eprintln(&format!(
                 "[elab] no bind target instance '{}'; bind ignored",
@@ -4728,9 +4734,17 @@ fn parse_and_elaborate(
             drop(elab);
             release_free_memory();
             oom_trace::checkpoint("bind_rebuild.memory_released", &[("rebuild_pass", pass + 1)]);
+            // §23.10.1: a single-segment resolved defparam targets the top's
+            // own parameter, so apply it as a header override this pass.
+            let mut pass_params = params.clone();
+            for seed in &defparam_seeds {
+                if seed.path.len() == 1 {
+                    pass_params.insert(seed.path[0].clone(), seed.value.clone());
+                }
+            }
             elab = elaborate::elaborate_module_with_defs(
                 elab_def,
-                &params,
+                &pass_params,
                 Some(&def_refs),
                 &top_level_imports,
                 &top_level_lets,
@@ -4742,14 +4756,46 @@ fn parse_and_elaborate(
             elab.modules_without_timescale = without_timescale;
             elab.timeunit_exp = unit;
             elab.timeprecision_exp = precision;
+            // §23.10.1: re-seed the resolved defparams so this pass applies
+            // them as the root scope's pending defparams. A single-segment
+            // seed targets the top's own parameter and is applied as the
+            // header override built above, not as a pending defparam.
+            elab.seeded_defparams = defparam_seeds
+                .iter()
+                .filter(|s| s.path.len() > 1)
+                .cloned()
+                .collect();
             elaborate::inline_instantiations_with_isolation(&mut elab, &def_refs, &isolated_ports)?;
-            if !resolve_instance_binds(&mut elab, &top_level_binds, &unit_bind_params)? {
+            let mut again =
+                resolve_instance_binds(&mut elab, &top_level_binds, &unit_bind_params)?;
+            if elaborate::resolve_collected_defparams(&mut elab, &mut defparam_seeds)? {
+                again = true;
+            }
+            if !again {
                 break;
             }
             if pass == 63 {
-                return Err("bind hierarchy does not converge (§23.11)".into());
+                return Err(
+                    "bind/defparam hierarchy does not converge (§23.11/§23.10.1)".into(),
+                );
             }
         }
+    }
+    // §23.10.1: a pending defparam that still names no instance below a flat
+    // leaf after the bind/defparam fixed point is a dangling target — no
+    // later pass can pull the sub-instance it names into the leaf.
+    if let Some((scope, dp)) = elab.flat_leaf_defparams.first() {
+        return Err(elaborate::span_error_of(
+            &elab,
+            dp.span,
+            &dp.owner,
+            &format!(
+                "defparam '{}' names no instance or parameter below '{}'; it has no \
+                 sub-instances (IEEE 1800-2023 §23.10.1)",
+                dp.path.join("."),
+                scope,
+            ),
+        ));
     }
     elaborate::validate_inlined_procedural_drivers(&elab)?;
     elab_phase("inline instantiations", &mut phase_t);

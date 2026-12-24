@@ -1078,6 +1078,75 @@ pub(super) fn inline_bound_items(
     res
 }
 
+/// IEEE 1800-2023 §25.3 (Syntax 25-1) / Syntax 27-1 note 35: within an
+/// interface_declaration it shall only be legal for a generate_item to be
+/// an interface_or_generate_item. The module_or_generate_item members that
+/// are not interface_or_generate_items are the module, gate and UDP
+/// instantiations and the `defparam` (parameter_override); an interface
+/// (§25.6) or program instantiation is a module_common_item and stays
+/// legal. The walk flattens generate constructs because the note governs
+/// generate_items, so it reaches every branch of the body.
+fn check_interface_generate_items(
+    elab: &ElaboratedModule,
+    source_def: Definition,
+    definitions: &HashMap<String, Definition>,
+) -> Result<(), String> {
+    fn flat_items<'a>(items: &'a [ModuleItem], out: &mut Vec<&'a ModuleItem>) {
+        for it in items {
+            match it {
+                ModuleItem::GenerateRegion(gr) => flat_items(&gr.items, out),
+                ModuleItem::GenerateFor(gf) => flat_items(&gf.items, out),
+                ModuleItem::GenerateIf(gi) => {
+                    for (_, b) in &gi.branches {
+                        flat_items(b, out);
+                    }
+                }
+                ModuleItem::GenerateCase(gc) => {
+                    for arm in &gc.arms {
+                        flat_items(&arm.items, out);
+                    }
+                }
+                _ => out.push(it),
+            }
+        }
+    }
+    let mut items = Vec::new();
+    flat_items(source_def.items(), &mut items);
+    for it in items {
+        let (span, what) = match it {
+            ModuleItem::ModuleInstantiation(mi) => match definitions.get(&mi.module_name.name) {
+                Some(Definition::Module(_)) => {
+                    (mi.span, format!("module instantiation of '{}'", mi.module_name.name))
+                }
+                Some(Definition::Udp(_)) => {
+                    (mi.span, format!("UDP instantiation of '{}'", mi.module_name.name))
+                }
+                // An interface (§25.6) or program instantiation is a
+                // module_common_item — legal in an interface body. An
+                // unresolved name keeps its normal unknown-definition
+                // diagnostic from the instantiation walk.
+                _ => continue,
+            },
+            ModuleItem::GateInstantiation(gi) => (gi.span, "gate instantiation".to_string()),
+            ModuleItem::Defparam(dps) => match dps.first() {
+                Some((lhs, _)) => (lhs.span, "defparam".to_string()),
+                None => continue,
+            },
+            _ => continue,
+        };
+        return Err(span_error(
+            elab,
+            span,
+            &format!(
+                "{} inside interface '{}' is not allowed: within an interface_declaration it shall only be legal for a generate_item to be an interface_or_generate_item (IEEE 1800-2023 §25.3, Syntax 27-1 note 35)",
+                what,
+                source_def.name()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inline_module_items(
     elab: &mut ElaboratedModule,
@@ -1105,6 +1174,12 @@ pub(super) fn inline_module_items(
     param_scope: &param_scope::ParamScope,
     mut bind_state: Option<&mut BindWorklistState>,
 ) -> Result<ModuleInlineMeta, String> {
+    // IEEE 1800-2023 §25.3 / Syntax 27-1 note 35: an interface body may
+    // only hold interface_or_generate_items — module/gate/UDP
+    // instantiations and defparams are module_or_generate_items.
+    if matches!(source_def, Definition::Interface(_)) {
+        check_interface_generate_items(elab, source_def, definitions)?;
+    }
     if let Some(binds) = cache.unit_module_binds.get(source_def.name()) {
         elab.resolved_binds
             .insert(prefix.trim_end_matches('.').to_string(), binds.clone());
@@ -1158,12 +1233,16 @@ pub(super) fn inline_module_items(
     // This body's signals and processes were already elaborated by its
     // caller. A flat leaf has no hierarchy work left, so avoid preparing a
     // second owned copy of its items. Binds and generate constructs still
-    // need the complete preparation and active-scope handling below.
+    // need the complete preparation and active-scope handling below. A
+    // `defparam` needs it too (§23.10.1): its path is resolved against this
+    // scope's children or upward through the enclosing ones, and its RHS is
+    // evaluated with this scope's parameters.
     let has_hierarchy_work = source_def.items().iter().any(|item| {
         matches!(
             item,
             ModuleItem::ModuleInstantiation(_)
                 | ModuleItem::Bind(_)
+                | ModuleItem::Defparam(_)
                 | ModuleItem::GenerateRegion(_)
                 | ModuleItem::GenerateIf(_)
                 | ModuleItem::GenerateCase(_)
@@ -1174,6 +1253,16 @@ pub(super) fn inline_module_items(
         .get(prefix.trim_end_matches('.'))
         .is_some_and(|binds| !binds.is_empty());
     if !has_hierarchy_work {
+        // §23.10.1: a pending defparam propagated into this scope targets an
+        // instance below it — a flat leaf has none. A bind can still pull
+        // sub-instances into the leaf in a later pass, so the drop is only
+        // recorded here; the driver errors for a record that survives the
+        // bind/defparam fixed point.
+        elab.flat_leaf_defparams.extend(
+            pending_defparams
+                .iter()
+                .map(|dp| (prefix.trim_end_matches('.').to_string(), dp.clone())),
+        );
         for pd in source_def
             .params()
             .iter()
@@ -1347,21 +1436,133 @@ pub(super) fn inline_module_items(
         .collect();
     // Collect defparams: those propagated in from a parent scope, plus this
     // module's own `defparam` items (RHS evaluated in THIS scope, §23.10.1).
+    // A path whose head names one of THIS scope's instances — a
+    // generate-scoped or array-element child spans several segments — is
+    // applied downward as before; any other path (a sibling of an enclosing
+    // scope, a top named from the root, or this scope's own parameter) is
+    // recorded for `resolve_collected_defparams` against the completed
+    // scope tree once the pass ends.
     let mut defparams: Vec<PendingDefparam> = pending_defparams.to_vec();
+    // §23.10.1: the generate block each own defparam sits in lexically (a
+    // bare `generate` region is transparent), for the rule that a defparam
+    // in or under a generate block may only change parameters inside it.
+    let mut gen_scopes: HashMap<(u32, u32), String> = HashMap::default();
+    defparam_gen_scopes(source_def.items(), &mut gen_scopes);
     for it in effective_items_slice {
         if let ModuleItem::Defparam(assigns) = it {
             for (lhs, rhs) in assigns {
-                if let Some(path) = defparam_path_segments(lhs) {
-                    defparams.push(PendingDefparam {
-                        path,
-                        value: eval_const_expr_val(rhs, local_params),
-                        span: lhs.span,
-                        owner: source_def.name().to_string(),
+                if let Some(path) = defparam_path_segments_in(lhs, local_params) {
+                    // §23.10.1: the RHS shall be a constant expression of
+                    // numbers and parameters of this module — a hierarchical
+                    // name on the right of a defparam is an error.
+                    if hier_name_in_rhs(rhs) {
+                        return Err(span_error(
+                            elab,
+                            lhs.span,
+                            "defparam right-hand side shall be a constant expression of \
+                             numbers and parameters of the declaring module; a \
+                             hierarchical name is not allowed (IEEE 1800-2023 §23.10.1)",
+                        ));
+                    }
+                    let own_gen_scope = gen_scopes
+                        .get(&(lhs.span.start, lhs.span.end))
+                        .cloned()
+                        .unwrap_or_default();
+                    // §27.6: the head names the implicit `genblk<n>` of one
+                    // of THIS module's own unnamed generate blocks — the
+                    // flattened sibling instance names carry it, so the path
+                    // would apply downward. An unnamed generate block has no
+                    // name that can be used in a hierarchical name, so the
+                    // defparam is an error; a block the source explicitly
+                    // labels `genblk1` stays usable. Skipped when the head is
+                    // the synthesized block prefix of a defparam written
+                    // inside the block itself (`defparam l.P` in an unnamed
+                    // block becomes `genblk1.l.P` above): that is no
+                    // hierarchical name through the implicit label.
+                    let own_scope_head = own_gen_scope.split('.').next().unwrap_or_default();
+                    let prefixed_with_own_scope = !own_scope_head.is_empty()
+                        && path.first().is_some_and(|p| p.as_str() == own_scope_head);
+                    if path.len() > 1
+                        && !prefixed_with_own_scope
+                        && names_unnamed_generate_block(source_def.items(), &path[0])
+                    {
+                        return Err(span_error(
+                            elab,
+                            lhs.span,
+                            &format!(
+                                "defparam '{}' heads with '{}', the implicit name of an unnamed generate block; an unnamed generate block has no name that can be used in a hierarchical name (IEEE 1800-2023 §27.6)",
+                                path.join("."),
+                                path[0],
+                            ),
+                        ));
+                    }
+                    let downward = sibling_inst_names.iter().any(|n| {
+                        let segs: Vec<&str> = n.split('.').collect();
+                        path.len() > segs.len()
+                            && path[..segs.len()]
+                                .iter()
+                                .map(|s| s.as_str())
+                                .eq(segs.iter().copied())
                     });
+                    if downward {
+                        // §23.10.1: a defparam inside a generate block may
+                        // only change parameters inside that block — its
+                        // downward target leaves the block.
+                        if !own_gen_scope.is_empty() {
+                            let hierarchy: Vec<String> = prefix
+                                .trim_end_matches('.')
+                                .split('.')
+                                .filter(|s| !s.is_empty())
+                                .chain(own_gen_scope.split('.'))
+                                .map(String::from)
+                                .collect();
+                            let target: Vec<String> = prefix
+                                .trim_end_matches('.')
+                                .split('.')
+                                .filter(|s| !s.is_empty())
+                                .chain(path.iter().map(|s| s.as_str()))
+                                .map(String::from)
+                                .collect();
+                            if !inside_hierarchy(&target, &hierarchy) {
+                                return Err(span_error(
+                                    elab,
+                                    lhs.span,
+                                    &format!(
+                                        "defparam '{}' targets a parameter outside the \
+                                         generate block it is declared in ('{}'); a \
+                                         defparam in or under a generate block may only \
+                                         change parameters inside it (IEEE 1800-2023 \
+                                         §23.10.1)",
+                                        path.join("."),
+                                        hierarchy.join("."),
+                                    ),
+                                ));
+                            }
+                        }
+                        defparams.push(PendingDefparam {
+                            path,
+                            value: eval_const_expr_val(rhs, local_params),
+                            span: lhs.span,
+                            owner: source_def.name().to_string(),
+                        });
+                    } else {
+                        elab.collected_defparams.push(CollectedDefparam {
+                            at: prefix.trim_end_matches('.').to_string(),
+                            path,
+                            value: eval_const_expr_val(rhs, local_params),
+                            span: lhs.span,
+                            owner: source_def.name().to_string(),
+                            own_gen_scope,
+                        });
+                    }
                 }
             }
         }
     }
+    // §23.10.1: of two defparams writing the same parameter, the one later
+    // in the source text wins — the application below takes the last entry,
+    // so a propagated-in defparam and an own one merge by source position.
+    defparams.sort_by_key(|d| (d.span.start, d.span.end));
     // End offset of the process/instance items seen so far (see
     // `ElabInstance::src_pos`).
     let mut items_end = 0usize;
