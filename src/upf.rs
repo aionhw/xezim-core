@@ -4077,6 +4077,8 @@ struct CorruptSignal {
     indices: Vec<ArrayIndex>,
     snapshot_width: u32,
     retention_storage: bool,
+    /// Whole continuous assignment from a local variable, e.g. assign q = r.
+    pass_through: Option<String>,
 }
 
 #[derive(Clone)]
@@ -4256,6 +4258,7 @@ fn corrupt_decl<'a>(
                 indices: indices.to_vec(),
                 snapshot_width: 0,
                 retention_storage: true,
+                pass_through: None,
             });
         }
         return;
@@ -4387,6 +4390,7 @@ fn corrupt_decl<'a>(
             indices: indices.to_vec(),
             snapshot_width: dt.map_or(1, |dt| design.snapshot_width(scope, dt, params, 0)),
             retention_storage: true,
+            pass_through: None,
         });
     }
 }
@@ -5225,6 +5229,7 @@ impl<'a> Design<'a> {
             indices: Vec::new(),
             snapshot_width: 1,
             retention_storage: false,
+            pass_through: None,
         };
         let Some((instance_scope, _)) = instance.rsplit_once('.') else {
             let path = Self::child_path(owner_path, actual);
@@ -5437,8 +5442,11 @@ impl<'a> Design<'a> {
                     }
                 }
                 ModuleItem::ContinuousAssign(assign) => {
-                    for (lhs, _) in &assign.assignments {
-                        visit_targets(lhs, &mut |name| continuous.push((scope.to_owned(), name)));
+                    for (lhs, rhs) in &assign.assignments {
+                        let source = whole_name(lhs).and_then(|_| whole_name(rhs));
+                        visit_targets(lhs, &mut |name| {
+                            continuous.push((scope.to_owned(), name, source.clone()));
+                        });
                     }
                 }
                 ModuleItem::PortDeclaration(pd) if pd.direction == PortDirection::Output => {
@@ -5475,12 +5483,17 @@ impl<'a> Design<'a> {
                 _ => {}
             }
         });
-        for (mut scope, name) in continuous {
+        let mut sources = HashMap::new();
+        for (mut scope, name, source) in continuous {
+            let source = source.map(|name| Self::child_path(&Self::child_path(prefix, &scope), &name));
             let root = name.split('.').next().unwrap_or(&name);
             loop {
                 let qualified_scope = Self::child_path(prefix, &scope);
                 if declared.contains(&Self::child_path(&qualified_scope, root)) {
-                    driven.insert(Self::child_path(&qualified_scope, &name));
+                    let path = Self::child_path(&qualified_scope, &name);
+                    // Multiple drivers are not a transparent connection.
+                    sources.entry(path.clone()).and_modify(|s| *s = None).or_insert(source);
+                    driven.insert(path);
                     break;
                 }
                 if scope.is_empty() {
@@ -5502,6 +5515,9 @@ impl<'a> Design<'a> {
                     .any(|(end, _)| driven.contains(&path[..end]))
             {
                 target.retention_storage = false;
+                if let Some(source) = sources.remove(path) {
+                    target.pass_through = source;
+                }
             }
         }
     }
@@ -7155,6 +7171,10 @@ fn generate(
         // §6.50 limits a strategy to its own domain and makes
         // -no_retention override positive selections.
         let mut corruptible_count = 0;
+        let storage: crate::hasher::HashSet<_> = targets.iter()
+            .filter(|t| t.retention_storage && t.indices.is_empty())
+            .map(|t| t.path.as_str())
+            .collect();
         for target in &targets {
             let enabled = simstate_enabled(target);
             if enabled == "1'b0" {
@@ -7169,12 +7189,20 @@ fn generate(
                     None => Some(include),
                 }
             };
+            // §6.53: never snapshot a driven output as storage. When a
+            // strategy covers both ends of a direct assignment, leave the
+            // output driven by its held register instead of forcing it to X.
+            let source = target.pass_through.as_deref().filter(|p| storage.contains(p));
             let strategies: Vec<_> = retention
                 .iter()
                 .filter(|(rule, _, _)| rule.domain == dom.name)
-                // IEEE 1801 §6.53: even an explicitly selected net or
-                // combinational variable does not infer a retention element.
-                .filter(|_| target.retention_storage)
+                .filter(|(rule, includes, excludes)| {
+                    target.retention_storage || source.is_some_and(|path| {
+                        let matches = |list: &[String]| list.iter().any(|e| within_element(path, e));
+                        matches(includes) && !matches(excludes) && (rule.disabled ||
+                            !retention.iter().any(|(r, i, e)| r.disabled && r.domain == dom.name && matches(i) && !matches(e)))
+                    })
+                })
                 .filter_map(|(rule, i, e)| Some((*rule, selected_by(i, e)?)))
                 .collect();
             let disabled = strategies
@@ -7233,7 +7261,7 @@ fn generate(
                     let guard = (enabled != "1'b1").then_some(enabled.as_str());
                     forces.push_str(&target.corruption_statement(guard));
                     collection_watches.push_str(&target.collection_watch(guard));
-                } else if scalar {
+                } else if scalar && target.retention_storage {
                     ret_targets.push(target.path.clone());
                     let hold = format!("force {0} = {0}", target.path);
                     let guard = (retained != "1'b1").then_some(retained.as_str());
@@ -7244,10 +7272,8 @@ fn generate(
                         );
                     }
                 } else {
-                    // IEEE 1801 §9.7: a strategy retains the selected storage,
-                    // so a selected queue, dynamic array or associative array
-                    // is exempt from the power-down emptying rather than being
-                    // saved into a scalar snapshot.
+                    // §9.7: collections and transparent connections are
+                    // exempt from corruption without an independent snapshot.
                     ret_targets.push(target.path.clone());
                     if retained != "1'b1" {
                         let corrupt = target.corruption_statement(Some(&format!("!({retained})")));
@@ -10065,6 +10091,7 @@ set_domain_supply_net PD_SW -primary_power_net VDD_SW -primary_ground_net VSS
 set_retention ret0 -domain PD_SW -elements {u_ret}
 ";
         let glue = glue_for(design, "tb", upf, Some("/tb/u"));
+        assert!(!glue.items.contains("force u.u_ret.q ="), "{}", glue.items);
         assert!(
             !glue.items.contains("force u.u_ret.r = 'x;"),
             "retained r must not be corrupted:\n{}",
