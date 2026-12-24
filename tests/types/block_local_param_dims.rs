@@ -347,6 +347,7 @@ fn block_parameters_bound_a_part_select() {
         "initial $display(d[n:0]);",
         "initial begin begin localparam HI = 3; end $display(d[HI:0]); end",
         "initial begin localparam LO = 0; $display(d[n:LO]); end",
+        "initial begin localparam HI = 3; begin int HI; $display(d[HI:0]); end end",
     ] {
         assert!(elaborate(body).is_err(), "{body} is accepted");
     }

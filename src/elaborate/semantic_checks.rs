@@ -1293,6 +1293,13 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                             inner.to_mut().insert(d.name.name.clone(), value);
                         }
                     }
+                    if let StatementKind::VarDecl { declarators, .. } = &x.kind {
+                        for d in declarators {
+                            if inner.contains_key(&d.name.name) {
+                                inner.to_mut().remove(&d.name.name);
+                            }
+                        }
+                    }
                     walk_stmt(x, elab, &inner)?;
                 }
                 Ok(())
