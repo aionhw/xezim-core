@@ -8283,29 +8283,17 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                     if let ModuleItem::SpecifyBlock(sb) = sub_item {
-                        // Delays evaluate in the INSTANCE's parameter scope:
-                        // a specparam-valued delay (`(a => y) = tpd;`) read
-                        // the flat map, missed its bare name and became 0.
-                        let delay_vals: Vec<Vec<u64>> = sb
-                            .paths
-                            .iter()
-                            .map(|p| {
-                                p.delays
-                                    .iter()
-                                    .chain(&p.pulse_limits)
-                                    .map(|d| eval_const_expr(d, &sub_merged_params))
-                                    .collect()
-                            })
-                            .collect();
-                        elaborate_module_paths(elab, &sb.paths, &delay_vals, &|e| {
-                            rewrite_expr(
-                                e,
-                                &inst_prefix,
-                                &rewrite_port_map,
-                                &prepared_sub.local_names,
-                                &sub_interface_map,
-                            )
-                        });
+                        if let BodySource::Specify(source) = body_src {
+                            let values = source.values(sb, &sub_merged_params);
+                            elaborate_specify(
+                                elab,
+                                sb,
+                                source,
+                                values,
+                                Some(&pend_ctx),
+                                sub_mod_name,
+                            );
+                        }
                         // §15.6 delayed nets: drive `delayed_net = source` as a
                         // zero-delay continuous assign in the instance scope so
                         // the cell's functional clock/data path (which reads
@@ -8328,55 +8316,6 @@ pub(super) fn inline_instantiation_items(
                             );
                             elab.continuous_assigns
                                 .push(ContinuousAssignment::plain(lhs, rhs));
-                        }
-                        if !sb.timing_checks.is_empty() {
-                            let scope = inst_prefix.strip_suffix('.').unwrap_or(&inst_prefix);
-                            let timing_consts: Vec<Vec<Option<i64>>> = sb
-                                .timing_checks
-                                .iter()
-                                .map(|tc| {
-                                    let limits = timing_check_limit_args(&tc.name);
-                                    let flags = timing_check_flag_args(&tc.name);
-                                    tc.args
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, a)| {
-                                            let a = a.as_ref()?;
-                                            if !limits.contains(&i) && !flags.contains(&i) {
-                                                return None;
-                                            }
-                                            let v = eval_const_expr_val(
-                                                &a.expr,
-                                                &sub_merged_params,
-                                            );
-                                            if v.is_real {
-                                                let f = v.to_f64();
-                                                f.is_finite().then(|| f.round() as i64)
-                                            } else if v.has_xz() {
-                                                None
-                                            } else {
-                                                v.to_i64()
-                                            }
-                                        })
-                                        .collect()
-                                })
-                                .collect();
-                            elaborate_timing_checks(
-                                elab,
-                                &sb.timing_checks,
-                                scope,
-                                sub_mod_name,
-                                &timing_consts,
-                                &|e| {
-                                    rewrite_expr(
-                                        e,
-                                        &inst_prefix,
-                                        &rewrite_port_map,
-                                        &prepared_sub.local_names,
-                                        &sub_interface_map,
-                                    )
-                                },
-                            );
                         }
                     }
                     if let ModuleItem::AliasDecl(terms) = sub_item

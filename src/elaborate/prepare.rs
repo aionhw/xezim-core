@@ -10,6 +10,7 @@ pub(super) enum BodySource {
     NetInits(Vec<(std::rc::Rc<Expression>, std::rc::Rc<Expression>)>),
     Always(AlwaysKind, std::rc::Rc<Statement>, String),
     Initial(std::rc::Rc<Statement>, String),
+    Specify(std::rc::Rc<SpecifySource>),
     Other,
 }
 
@@ -1207,6 +1208,9 @@ pub(super) fn prepare_module_items(
                         .map(|(l, r)| (std::rc::Rc::new(l), std::rc::Rc::new(r)))
                         .collect(),
                 ),
+                ModuleItem::SpecifyBlock(sb) => {
+                    BodySource::Specify(Rc::new(SpecifySource::new(sb)))
+                }
                 ModuleItem::NetDeclaration(nd) => BodySource::NetInits(
                     nd.declarators
                         .iter()
@@ -1400,7 +1404,10 @@ impl serde::Serialize for PreparedView<'_> {
                         BodySource::Initial(stmt, scope) => {
                             seq.serialize_element(&(4u8, stmt, scope))?
                         }
-                        BodySource::Other => seq.serialize_element(&5u8)?,
+                        // Copied from the specify block in `effective_items`.
+                        BodySource::Specify(_) | BodySource::Other => {
+                            seq.serialize_element(&5u8)?
+                        }
                     }
                 }
                 seq.end()

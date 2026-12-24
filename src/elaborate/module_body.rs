@@ -5207,22 +5207,10 @@ pub fn elaborate_module_with_defs(
                 }
             }
             ModuleItem::SpecifyBlock(sb) => {
-                // Evaluate delays against `&elab.parameters` (read-only)
-                // before the `&mut` borrow, so no whole-table clone is needed.
-                let delay_vals: Vec<Vec<u64>> = {
-                    let params = &elab.parameters;
-                    sb.paths
-                        .iter()
-                        .map(|p| {
-                            p.delays
-                                .iter()
-                                .chain(&p.pulse_limits)
-                                .map(|d| eval_const_expr(d, params))
-                                .collect()
-                        })
-                        .collect()
-                };
-                elaborate_module_paths(&mut elab, &sb.paths, &delay_vals, &|e| e.clone());
+                let source = SpecifySource::new(sb);
+                let values = source.values(sb, &elab.parameters);
+                let def_name = elab.name.clone();
+                elaborate_specify(&mut elab, sb, &source, values, None, &def_name);
                 // §15.6 delayed nets: `assign delayed_net = source` (zero delay)
                 // so a top-level cell's functional path through them works.
                 for (delayed, source) in &sb.delayed_nets {
@@ -5230,46 +5218,6 @@ pub fn elaborate_module_with_defs(
                         make_ident_expr(delayed),
                         make_ident_expr(source),
                     ));
-                }
-                if !sb.timing_checks.is_empty() {
-                    let timing_consts: Vec<Vec<Option<i64>>> = {
-                        let params = &elab.parameters;
-                        sb.timing_checks
-                            .iter()
-                            .map(|tc| {
-                                let limits = timing_check_limit_args(&tc.name);
-                                let flags = timing_check_flag_args(&tc.name);
-                                tc.args
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, a)| {
-                                        let a = a.as_ref()?;
-                                        if !limits.contains(&i) && !flags.contains(&i) {
-                                            return None;
-                                        }
-                                        let v = eval_const_expr_val(&a.expr, params);
-                                        if v.is_real {
-                                            let f = v.to_f64();
-                                            f.is_finite().then(|| f.round() as i64)
-                                        } else if v.has_xz() {
-                                            None
-                                        } else {
-                                            v.to_i64()
-                                        }
-                                    })
-                                    .collect()
-                            })
-                            .collect()
-                    };
-                    let def_name = elab.name.clone();
-                    elaborate_timing_checks(
-                        &mut elab,
-                        &sb.timing_checks,
-                        "",
-                        &def_name,
-                        &timing_consts,
-                        &|e| e.clone(),
-                    );
                 }
             }
             ModuleItem::ModuleInstantiation(inst) => {
