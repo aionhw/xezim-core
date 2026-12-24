@@ -1191,6 +1191,42 @@ struct LevelShifter {
 }
 
 #[derive(Debug, Clone)]
+struct Repeater {
+    name: String,
+    domain: String,
+    elements: Vec<String>,
+    exclude_elements: Vec<String>,
+    supply_set: String,
+    source: Option<String>,
+    sink: Option<String>,
+    applies_to: Option<String>,
+}
+
+/// IEEE 1801 clause 7 library metadata. Keeping the options, rather than only
+/// cell names, lets mapping validation check cell type and implementation
+/// constraints without pretending to replace a Liberty reader.
+#[derive(Debug, Clone)]
+struct PmuCellDefinition {
+    kind: String,
+    cells: Vec<String>,
+    options: HashMap<String, String>,
+    flags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CellMapping {
+    kind: String,
+    names: Vec<String>,
+    domain: Option<String>,
+    elements: Vec<String>,
+    exclude_elements: Vec<String>,
+    lib_cells: Vec<String>,
+    lib_cell_type: Option<String>,
+    lib_model_name: Option<String>,
+    port_map: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
 struct RetentionEvent {
     signal: String,
     edge: &'static str,
@@ -1452,6 +1488,14 @@ const VERSIONED_OPTIONS: &[VersionedOption] = &[
         "use -retention_supply (legacy in IEEE 1801-2018 (UPF 3.1), Annex D.2.3.9)"),
     VersionedOption::new("set_retention", "retention_ground_net", V3_1, None, OptionStatus::Legacy,
         "use -retention_supply (legacy in IEEE 1801-2018 (UPF 3.1), Annex D.2.3.9)"),
+    VersionedOption::new("set_repeater", "repeater_supply_set", V2_1, Some(V2_1), OptionStatus::Current,
+        "-repeater_supply in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("set_repeater", "repeater_supply", V3_0, None, OptionStatus::Current,
+        "-repeater_supply_set in IEEE 1801-2013 (UPF 2.1)"),
+    VersionedOption::new("set_repeater", "use_equivalence", V2_1, Some(V3_0), OptionStatus::Current,
+        "-use_functional_equivalence in IEEE 1801-2018 (UPF 3.1)"),
+    VersionedOption::new("set_repeater", "use_functional_equivalence", V3_1, None, OptionStatus::Current,
+        "-use_equivalence in IEEE 1801-2015 (UPF 3.0)"),
 ];
 
 /// The options each modelled command has in IEEE 1801-2015, with the clause
@@ -1716,6 +1760,24 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
             "update",
         ],
     ),
+    (
+        "set_repeater",
+        "6.48",
+        &["domain", "elements", "exclude_elements", "source", "sink", "use_equivalence", "use_functional_equivalence", "applies_to", "applies_to_boundary", "repeater_supply", "repeater_supply_set", "name_prefix", "name_suffix", "instance", "update"],
+    ),
+    ("map_power_switch", "6.34", &["lib_cells", "port_map"]),
+    ("map_power_switch_cell", "6.34", &["domain", "lib_cells", "port_map"]),
+    ("map_repeater_cell", "6.35", &["domain", "elements", "exclude_elements", "lib_cells"]),
+    ("map_retention_cell", "6.36", &["domain", "elements", "exclude_elements", "lib_cells", "lib_cell_type", "lib_model_name", "port_map"]),
+    ("map_isolation_cell", "6.30", &["domain", "lib_cells", "port_map"]),
+    ("map_level_shifter_cell", "6.31", &["domain", "lib_cells", "port_map"]),
+    ("use_interface_cell", "6.59", &["strategy", "domain", "lib_cells", "port_map"]),
+    ("define_always_on_cell", "7.2", &["cells", "power", "ground", "power_switchable", "ground_switchable", "isolated_pins", "enable"]),
+    ("define_diode_clamp", "7.3", &["cells", "data_pins", "type", "power", "ground"]),
+    ("define_isolation_cell", "7.4", &["cells", "power", "ground", "enable", "clamp_cell", "pin_groups", "no_enable", "always_on_pins", "aux_enables", "power_switchable", "ground_switchable", "valid_location", "non_dedicated"]),
+    ("define_level_shifter_cell", "7.5", &["cells", "input_voltage_range", "output_voltage_range", "ground_input_voltage_range", "ground_output_voltage_range", "direction", "input_power_pin", "output_power_pin", "input_ground_pin", "output_ground_pin", "ground", "power", "enable", "pin_groups", "valid_location", "bypass_enable", "multi_stage"]),
+    ("define_power_switch_cell", "7.6", &["cells", "type", "stage_1_enable", "stage_1_output", "stage_2_enable", "stage_2_output", "power_switchable", "power", "ground_switchable", "ground", "always_on_pins", "gate_bias_pin"]),
+    ("define_retention_cell", "7.7", &["cells", "power", "ground", "cell_type", "always_on_pins", "restore_function", "save_function", "restore_check", "save_check", "retention_check", "hold_check", "always_on_components", "power_switchable", "ground_switchable"]),
 ];
 
 /// Options published inside an `add_power_state -state {...}` block
@@ -2065,6 +2127,9 @@ struct Model {
     isolations: Vec<Isolation>,
     retentions: Vec<Retention>,
     level_shifters: Vec<LevelShifter>,
+    repeaters: Vec<Repeater>,
+    pmu_cells: Vec<PmuCellDefinition>,
+    cell_mappings: Vec<CellMapping>,
     port_states: Vec<(String, Vec<(String, String)>)>,
     /// IEEE 1801-2015 §6.8: supply-object states. Separate from port states
     /// because this command additionally permits `{PARTIAL_ON voltage}`.
@@ -2291,6 +2356,14 @@ impl Model {
                         set, isolation.name
                     ));
                 }
+            }
+        }
+        for repeater in &self.repeaters {
+            if !set_known(self, &repeater.supply_set) {
+                self.warnings.push(format!(
+                    "supply set '{}' referenced by repeater strategy '{}' is not created",
+                    repeater.supply_set, repeater.name
+                ));
             }
         }
         for retention in &self.retentions {
@@ -3601,6 +3674,157 @@ fn parse_upf_file(
                 } else {
                     model.retentions.push(strategy);
                 }
+            }
+            "set_repeater" => {
+                if model.std_version.is_some_and(|v| v < V2_1) {
+                    model.warnings.push(format!(
+                        "set_repeater '{name}': command is not part of IEEE 1801-2009; added in IEEE 1801-2013 (UPF 2.1)"
+                    ));
+                    continue;
+                }
+                let domain = a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default();
+                if !model.domains.iter().any(|d| d.name == domain) {
+                    model.warnings.push(format!("set_repeater '{name}': unknown power domain '{domain}'"));
+                    continue;
+                }
+                if let Some(value) = a.opts.get("applies_to")
+                    && !matches!(value.as_str(), "inputs" | "outputs" | "both")
+                {
+                    model.warnings.push(format!("set_repeater '{name}': invalid -applies_to '{value}'"));
+                }
+                let supply = option_spelling(&a, model.std_version, "repeater_supply_set", "repeater_supply", V3_0)
+                    .map(|v| model.resolve_supply_set(v).unwrap_or_else(|| model.scoped(v)))
+                    .unwrap_or_else(|| format!("{domain}.primary"));
+                let mut strategy = Repeater {
+                    name: model.scoped(&name), domain: domain.clone(),
+                    elements: lst("elements").iter().map(|e| model.scoped(e)).collect(),
+                    exclude_elements: lst("exclude_elements").iter().map(|e| model.scoped(e)).collect(),
+                    supply_set: supply,
+                    source: a.opts.get("source").cloned(), sink: a.opts.get("sink").cloned(),
+                    applies_to: a.opts.get("applies_to").cloned(),
+                };
+                if a.flags.iter().any(|f| f == "update") {
+                    if let Some(old) = model.repeaters.iter_mut().find(|r| r.name == strategy.name && r.domain == strategy.domain) {
+                        old.elements.append(&mut strategy.elements);
+                        old.exclude_elements.append(&mut strategy.exclude_elements);
+                        old.supply_set = strategy.supply_set;
+                    } else {
+                        model.warnings.push(format!("set_repeater '{name}': -update names no existing strategy"));
+                    }
+                } else if model.repeaters.iter().any(|r| r.name == strategy.name && r.domain == strategy.domain) {
+                    model.warnings.push(format!("set_repeater '{name}': duplicate strategy; use -update"));
+                } else {
+                    model.repeaters.push(strategy);
+                }
+            }
+            "define_always_on_cell" | "define_diode_clamp" | "define_isolation_cell"
+            | "define_level_shifter_cell" | "define_power_switch_cell" | "define_retention_cell" => {
+                if model.std_version.is_some_and(|v| v < V2_1) {
+                    model.warnings.push(format!("{cmd}: power-management cell definitions were added in IEEE 1801-2013 (UPF 2.1)"));
+                    continue;
+                }
+                let cells = lst("cells");
+                if cells.is_empty() {
+                    model.warnings.push(format!("{cmd}: -cells must not be empty"));
+                }
+                match cmd.as_str() {
+                    "define_diode_clamp" => {
+                        let kind = a.opts.get("type").map(String::as_str).unwrap_or("power");
+                        if !matches!(kind, "power" | "ground" | "both") {
+                            model.warnings.push(format!("{cmd}: invalid -type '{kind}'"));
+                        }
+                        if a.opts.get("power").is_none() && a.opts.get("ground").is_none() {
+                            model.warnings.push(format!("{cmd}: at least one of -power/-ground is required"));
+                        }
+                    }
+                    "define_power_switch_cell" => {
+                        let kind = a.opts.get("type").map(String::as_str).unwrap_or("");
+                        if !matches!(kind, "header" | "footer") {
+                            model.warnings.push(format!("{cmd}: -type must be header or footer"));
+                        }
+                        let header = a.opts.contains_key("power") && a.opts.contains_key("power_switchable");
+                        let footer = a.opts.contains_key("ground") && a.opts.contains_key("ground_switchable");
+                        if header == footer || (kind == "header" && !header) || (kind == "footer" && !footer) {
+                            model.warnings.push(format!("{cmd}: supply pins do not match the declared switch type"));
+                        }
+                    }
+                    "define_isolation_cell" => {
+                        let modes = ["enable", "pin_groups", "no_enable"].iter().filter(|o| a.opts.contains_key(**o)).count();
+                        if modes != 1 { model.warnings.push(format!("{cmd}: exactly one of -enable/-pin_groups/-no_enable is required")); }
+                        if let Some(clamp) = a.opts.get("clamp_cell") {
+                            if (clamp == "high" && a.opts.contains_key("ground")) || (clamp == "low" && a.opts.contains_key("power")) {
+                                model.warnings.push(format!("{cmd}: incompatible supply for -clamp_cell {clamp}"));
+                            }
+                        }
+                    }
+                    "define_level_shifter_cell" => {
+                        if a.opts.contains_key("input_voltage_range") != a.opts.contains_key("output_voltage_range")
+                            || a.opts.contains_key("ground_input_voltage_range") != a.opts.contains_key("ground_output_voltage_range")
+                        { model.warnings.push(format!("{cmd}: input and output voltage ranges must be paired")); }
+                    }
+                    "define_retention_cell" => {
+                        if a.opts.get("save_function").is_some() && a.opts.get("save_function") == a.opts.get("restore_function") {
+                            model.warnings.push(format!("{cmd}: save and restore functions must not be identical"));
+                        }
+                    }
+                    _ => {}
+                }
+                model.pmu_cells.push(PmuCellDefinition { kind: cmd.clone(), cells, options: a.opts.clone(), flags: a.flags.clone() });
+            }
+            "map_power_switch" | "map_power_switch_cell" | "map_repeater_cell" | "map_retention_cell"
+            | "map_isolation_cell" | "map_level_shifter_cell" | "use_interface_cell" => {
+                let names = if cmd == "use_interface_cell" { lst("strategy") } else { a.positional.clone() };
+                if names.is_empty() { model.warnings.push(format!("{cmd}: no strategy or switch names specified")); }
+                let lib_cells = lst("lib_cells");
+                let lib_cell_type = a.opts.get("lib_cell_type").cloned();
+                let lib_model_name = a.opts.get("lib_model_name").cloned();
+                if lib_cells.is_empty() && lib_cell_type.is_none() && lib_model_name.is_none() {
+                    model.warnings.push(format!("{cmd} {}: at least one implementation cell, cell type or model is required", names.join(" ")));
+                }
+                let domain = a.opts.get("domain").map(|d| model.scoped(d));
+                if let Some(domain) = &domain && !model.domains.iter().any(|d| d.name == *domain) {
+                    model.warnings.push(format!("{cmd}: unknown power domain '{domain}'"));
+                }
+                for target in &names {
+                    let target = model.scoped(target);
+                    let exists = match cmd.as_str() {
+                        "map_power_switch" | "map_power_switch_cell" => model.switches.iter().any(|s| s.name == target),
+                        "map_repeater_cell" => model.repeaters.iter().any(|r| r.name == target && domain.as_ref().is_none_or(|d| *d == r.domain)),
+                        "map_retention_cell" => model.retentions.iter().any(|r| r.name == target && domain.as_ref().is_none_or(|d| *d == r.domain)),
+                        "map_isolation_cell" => model.isolations.iter().any(|s| s.name == target),
+                        "map_level_shifter_cell" => model.level_shifters.iter().any(|s| s.name == target),
+                        "use_interface_cell" => model.isolations.iter().any(|s| s.name == target) || model.level_shifters.iter().any(|s| s.name == target),
+                        _ => true,
+                    };
+                    if !exists { model.warnings.push(format!("{cmd}: strategy or switch '{target}' does not exist")); }
+                }
+                let required_kind = match cmd.as_str() {
+                    "map_power_switch" | "map_power_switch_cell" => Some("define_power_switch_cell"),
+                    "map_retention_cell" => Some("define_retention_cell"),
+                    "map_isolation_cell" => Some("define_isolation_cell"),
+                    "map_level_shifter_cell" | "use_interface_cell" => None,
+                    _ => None,
+                };
+                for cell in &lib_cells {
+                    let definition = model.pmu_cells.iter().find(|d| d.cells.contains(cell) && required_kind.is_none_or(|k| d.kind == k));
+                    if required_kind.is_some() && definition.is_none() {
+                        model.warnings.push(format!("{cmd}: cell '{cell}' has no compatible UPF power-management definition"));
+                    }
+                    if let (Some(wanted), Some(def)) = (&lib_cell_type, definition)
+                        && def.options.get("cell_type") != Some(wanted)
+                    { model.warnings.push(format!("{cmd}: cell '{cell}' does not have retention type '{wanted}'")); }
+                }
+                let port_map_words = a.opts.get("port_map").map(|v| v.split(|c: char| c.is_whitespace() || c == '{' || c == '}')
+                    .filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
+                let port_map = port_map_words.chunks_exact(2)
+                    .map(|p| (p[0].clone(), p[1].clone())).collect::<Vec<_>>();
+                if port_map_words.len() % 2 != 0 {
+                    model.warnings.push(format!("{cmd}: -port_map must contain port/net pairs"));
+                }
+                model.cell_mappings.push(CellMapping { kind: cmd.clone(), names, domain,
+                    elements: lst("elements").iter().map(|e| model.scoped(e)).collect(),
+                    exclude_elements: lst("exclude_elements").iter().map(|e| model.scoped(e)).collect(),
+                    lib_cells, lib_cell_type, lib_model_name, port_map });
             }
             "set_level_shifter" => {
                 // IEEE 1801 §6.45: -no_shift is mutually exclusive with the
@@ -6204,6 +6428,14 @@ fn generate(
         }
     }
 
+    for repeater in &model.repeaters {
+        if let Some(set) = model.supply_sets.get(&repeater.supply_set) {
+            for net in [set.power.as_ref(), set.ground.as_ref()].into_iter().flatten() {
+                if !nets.contains(net) { nets.push(net.clone()); }
+            }
+        }
+    }
+
     let mut glue_names = crate::hasher::HashSet::default();
     let supply_names: HashMap<_, _> = nets
         .iter()
@@ -8149,6 +8381,53 @@ fn generate(
     } else {
         supply_paths.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ")
     };
+    // IEEE 1801 §9.9: a repeater is logically transparent, but its output
+    // follows the simstate of the repeater supply set. Explicit strategies
+    // select ports; an empty element list means the complete upper interface.
+    let mut repeater_targets = crate::hasher::HashSet::default();
+    for repeater in &model.repeaters {
+        report.push(format!("repeater {} on {}: supply {} source {} sink {}", repeater.name, repeater.domain, repeater.supply_set, repeater.source.as_deref().unwrap_or("any"), repeater.sink.as_deref().unwrap_or("any")));
+        let Some(domain) = model.domains.iter().find(|d| d.name == repeater.domain) else { continue };
+        let domain_path = if domain.scope.is_empty() { Vec::new() } else { domain.scope.split('/').map(str::to_owned).collect() };
+        let domain_module = design.module_at(top, &domain_path).map(|(m, _)| m).unwrap_or(scope_mod);
+        let mut candidates = repeater.elements.clone();
+        if candidates.is_empty() {
+            if repeater.applies_to.as_deref() != Some("outputs") {
+                candidates.extend(Design::input_ports(domain_module).iter().map(|p| if domain.scope.is_empty() { p.clone() } else { format!("{}/{p}", domain.scope) }));
+            }
+            if repeater.applies_to.as_deref() != Some("inputs") {
+                candidates.extend(Design::output_ports(domain_module).iter().map(|p| if domain.scope.is_empty() { p.clone() } else { format!("{}/{p}", domain.scope) }));
+            }
+        }
+        candidates.retain(|p| !repeater.exclude_elements.contains(p));
+        for candidate in candidates {
+            if !repeater_targets.insert(candidate.clone()) { continue; }
+            let target = hier(&candidate);
+            let Some(set) = model.supply_sets.get(&repeater.supply_set) else { continue };
+            let mut rails = Vec::new();
+            let mut on = Vec::new();
+            for net in [set.power.as_ref(), set.ground.as_ref()].into_iter().flatten() {
+                rails.push(sup(net)); on.push(fully_on(net));
+            }
+            if rails.is_empty() { continue; }
+            let block = mangle(&format!("{}_{candidate}", repeater.name));
+            items.push_str(&format!(
+                "  always @({}) begin : upf_repeater__{block}\n    if (!({})) force {target} = 'x; else release {target};\n  end\n",
+                rails.join(" or "), on.join(" && ")
+            ));
+        }
+    }
+    for mapping in &model.cell_mappings {
+        report.push(format!(
+            "{} {}: domain {} cells {{{}}} type {} model {} elements {} excludes {} port-map entries {}",
+            mapping.kind, mapping.names.join(" "), mapping.domain.as_deref().unwrap_or("-"), mapping.lib_cells.join(" "),
+            mapping.lib_cell_type.as_deref().unwrap_or("-"), mapping.lib_model_name.as_deref().unwrap_or("-"), mapping.elements.len(), mapping.exclude_elements.len(), mapping.port_map.len()
+        ));
+    }
+    for definition in &model.pmu_cells {
+        report.push(format!("{}: cells {{{}}} ({} options)", definition.kind, definition.cells.join(" "), definition.options.len() + definition.flags.len()));
+    }
+
     let mut pkg = String::new();
     pkg.push_str("package UPF;\n");
     pkg.push_str(
@@ -8539,6 +8818,79 @@ add_pst_state OFF -pst ok_pst -state {off ZeroVolt}
             "report:\n{:?}",
             glue.report
         );
+    }
+
+    #[test]
+    fn repeater_and_power_management_cells_form_a_runtime_mapping_closure() {
+        let design = "
+module top(input logic a, output logic y);
+  logic en, save, restore;
+  assign y = a;
+endmodule";
+        let upf = "
+upf_version 3.1
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+create_supply_net VDD_SW -domain PD
+set_domain_supply_net PD -primary_power_net VDD_SW -primary_ground_net VSS
+create_power_switch SW -domain PD -input_supply_port {in VDD} -output_supply_port {out VDD_SW} -control_port {ctrl en} -on_state {on in {en}}
+set_isolation ISO -domain PD -elements {y} -isolation_signal en -isolation_sense high -clamp_value 0
+set_level_shifter LS -domain PD -rule both
+set_retention RET -domain PD -retention_supply PD.primary -save_signal {save posedge} -restore_signal {restore negedge}
+set_repeater REP -domain PD -elements {y} -repeater_supply PD.primary
+create_supply_set REP_SS -function {power VDD} -function {ground VSS}
+set_repeater REP -domain PD -elements {y} -repeater_supply REP_SS -update
+define_always_on_cell -cells {AO1} -power VDD -ground VSS -power_switchable VDD_SW -ground_switchable VSS
+define_diode_clamp -cells {DIO1} -data_pins {Y} -type power -power VDD -ground VSS
+define_isolation_cell -cells {ISO1} -power VDD -ground VSS -enable EN
+define_level_shifter_cell -cells {LS1} -input_power_pin A -output_power_pin Y -input_ground_pin A -output_ground_pin Y
+define_power_switch_cell -cells {SW1} -type header -stage_1_enable {EN} -stage_1_output {OUT} -power_switchable VDD_SW -power VDD
+define_retention_cell -cells {RET1} -power VDD -ground VSS -cell_type {flop} -save_function {SAVE} -restore_function {RESTORE}
+map_power_switch SW -lib_cells {SW1} -port_map {{ctrl ctrl} {in in} {out out}}
+map_repeater_cell REP -domain PD -lib_cells {AO1}
+map_retention_cell RET -domain PD -lib_cells {RET1} -lib_cell_type flop -port_map {{save save} {restore restore}}
+map_isolation_cell ISO -domain PD -lib_cells {ISO1}
+map_level_shifter_cell LS -domain PD -lib_cells {LS1}
+use_interface_cell -strategy ISO -domain PD -lib_cells {ISO1}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(!glue.report.iter().any(|r| r.contains("not created") || r.contains("does not exist") || r.contains("must")), "unexpected PMU validation error: {:?}", glue.report);
+        assert!(glue.items.contains("upf_repeater__REP_y"), "{}", glue.items);
+        assert!(glue.items.contains("force y = 'x"), "{}", glue.items);
+        assert!(glue.items.contains("(upf__VDD === 1'b1 && !upf__VDD_partial) && (upf__VSS === 1'b1 && !upf__VSS_partial)"), "{}", glue.items);
+        assert_eq!(glue.report.iter().filter(|r| r.starts_with("define_")).count(), 6);
+        assert_eq!(glue.report.iter().filter(|r| r.starts_with("map_") || r.starts_with("use_interface_cell")).count(), 6);
+    }
+
+    #[test]
+    fn power_management_cell_definitions_reject_inconsistent_constraints() {
+        let upf = "
+upf_version 3.0
+define_power_switch_cell -cells {BAD_SW} -type header -power_switchable VDD_SW -power VDD -ground_switchable VSS -ground VSS
+define_isolation_cell -cells {BAD_ISO} -power VDD -ground VSS
+define_retention_cell -cells {BAD_RET} -save_function {CLK} -restore_function {CLK}
+map_power_switch UNKNOWN -lib_cells {NOT_DEFINED}
+";
+        let report = glue_for("module top; endmodule", "top", upf, None).report;
+        assert!(report.iter().any(|w| w.contains("supply pins do not match")));
+        assert!(report.iter().any(|w| w.contains("exactly one of -enable")));
+        assert!(report.iter().any(|w| w.contains("must not be identical")));
+        assert!(report.iter().any(|w| w.contains("UNKNOWN' does not exist")));
+        assert!(report.iter().any(|w| w.contains("no compatible UPF power-management definition")));
+    }
+
+    #[test]
+    fn repeater_and_cell_definitions_are_rejected_for_upf_2009() {
+        let upf = "
+upf_version 2.0
+set_repeater REP -domain PD -repeater_supply_set SS
+define_always_on_cell -cells {AO1} -power VDD -ground VSS
+";
+        let report = glue_for("module top; endmodule", "top", upf, None).report;
+        assert!(report.iter().any(|w| w.contains("not part of IEEE 1801-2009")));
+        assert!(report.iter().any(|w| w.contains("definitions were added in IEEE 1801-2013")));
     }
 
     /// A PST whose supplies cannot be resolved reports the states instead of
