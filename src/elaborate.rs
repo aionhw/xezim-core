@@ -3430,12 +3430,13 @@ pub struct ElaboratedModule {
     /// are known.
     #[serde(skip)]
     pub(crate) seeded_defparams: Vec<PendingDefparam>,
-    /// §23.10.1: pending defparams that reached a flat leaf while inlining.
-    /// A bind can still pull sub-instances into the leaf in a later pass, so
-    /// the drop is only recorded; the driver errors for a record that
-    /// survives the bind/defparam fixed point.
+    /// §23.10.1: the pending defparams that matched no instance of the scope
+    /// they name (an unindexed instance array, an out-of-range element, a
+    /// generate branch that did not elaborate). A bind can still add the
+    /// instance, so the driver errors only for a record that survives the
+    /// bind/defparam fixed point.
     #[serde(skip)]
-    pub(crate) flat_leaf_defparams: Vec<(String, PendingDefparam)>,
+    pub(crate) unmatched_defparams: Vec<(String, PendingDefparam)>,
     /// Active declarations collected in their elaborated lexical scopes.
     #[serde(skip)]
     pub bind_sites: Vec<(String, crate::ast::decl::BindDirective)>,
@@ -4011,7 +4012,7 @@ impl ElaboratedModule {
             resolved_binds: HashMap::default(),
             collected_defparams: Vec::new(),
             seeded_defparams: Vec::new(),
-            flat_leaf_defparams: Vec::new(),
+            unmatched_defparams: Vec::new(),
             bind_sites: Vec::new(),
             param_index: Default::default(),
             out_of_class_constraints: HashSet::default(),

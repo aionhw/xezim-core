@@ -4782,19 +4782,18 @@ fn parse_and_elaborate(
             }
         }
     }
-    // §23.10.1: a pending defparam that still names no instance below a flat
-    // leaf after the bind/defparam fixed point is a dangling target — no
-    // later pass can pull the sub-instance it names into the leaf.
-    if let Some((scope, dp)) = elab.flat_leaf_defparams.first() {
+    // §23.10.1: a pending defparam that still matches no instance after the
+    // bind/defparam fixed point names no parameter of the design.
+    if let Some((_, dp)) = elab.unmatched_defparams.first() {
         return Err(elaborate::span_error_of(
             &elab,
             dp.span,
             &dp.owner,
             &format!(
-                "defparam '{}' names no instance or parameter below '{}'; it has no \
-                 sub-instances (IEEE 1800-2023 §23.10.1)",
+                "defparam '{}' names no instance or parameter at this scope; a \
+                 defparam target shall name a parameter of an elaborated instance \
+                 (IEEE 1800-2023 §23.10.1)",
                 dp.path.join("."),
-                scope,
             ),
         ));
     }
