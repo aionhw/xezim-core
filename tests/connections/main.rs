@@ -15,6 +15,7 @@ mod function_fork_delay_timescale;
 mod generate_implicit_port_connections;
 mod import_sized_dimension_895;
 mod inlined_unpacked_struct_output_port;
+mod input_concat_selects;
 mod input_port_actual_formal_state;
 mod input_port_packed_shape_subst;
 mod input_port_variable_driven_below;
