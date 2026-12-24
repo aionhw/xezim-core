@@ -1119,8 +1119,11 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
     use crate::ast::expr::{ExprKind, Expression, RangeKind};
     use crate::ast::stmt::{Statement, StatementKind};
 
-    fn bound_is_const(e: &Expression, elab: &ElaboratedModule) -> bool {
-        const_eval_i64_with_params(e, Some(&elab.parameters)).is_some()
+    /// The value of a constant expression; `locals` holds the parameters
+    /// that the enclosing blocks declare (§6.20.1).
+    fn const_value(e: &Expression, elab: &ElaboratedModule, locals: &HashMap<String, Value>) -> Option<i64> {
+        let env = ParamEnv::Overlay { base: &elab.parameters, top: locals };
+        const_eval_i64_with_params_env(e, Some(&env))
     }
     /// The rule applies to a PACKED vector only. A queue, dynamic, unpacked
     /// or associative array, and a string, take variable slice bounds
@@ -1144,18 +1147,18 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
             || elab.string_signals.contains(n))
             && elab.signals.contains_key(n)
     }
-    fn walk_expr(e: &Expression, elab: &ElaboratedModule) -> Result<(), String> {
+    fn walk_expr(e: &Expression, elab: &ElaboratedModule, locals: &HashMap<String, Value>) -> Result<(), String> {
         match &e.kind {
             ExprKind::RangeSelect(bx_range_select2) => {let (expr, kind, left, right) = (&bx_range_select2.expr, &bx_range_select2.kind, &bx_range_select2.left, &bx_range_select2.right);
-                walk_expr(expr, elab)?;
-                walk_expr(left, elab)?;
-                walk_expr(right, elab)?;
+                walk_expr(expr, elab, locals)?;
+                walk_expr(left, elab, locals)?;
+                walk_expr(right, elab, locals)?;
                 if !packed_base(expr, elab) {
                     return Ok(());
                 }
                 match kind {
                     RangeKind::Constant => {
-                        if !bound_is_const(left, elab) || !bound_is_const(right, elab) {
+                        if const_value(left, elab, locals).is_none() || const_value(right, elab, locals).is_none() {
                             return Err(span_error(
                                 elab,
                                 e.span,
@@ -1166,7 +1169,7 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                         }
                     }
                     RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                        if !bound_is_const(right, elab) {
+                        if const_value(right, elab, locals).is_none() {
                             return Err(span_error(
                                 elab,
                                 e.span,
@@ -1178,73 +1181,73 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                 }
                 Ok(())
             }
-            ExprKind::Unary { operand, .. } => walk_expr(operand, elab),
+            ExprKind::Unary { operand, .. } => walk_expr(operand, elab, locals),
             ExprKind::Binary { left, right, .. } => {
-                walk_expr(left, elab)?;
-                walk_expr(right, elab)
+                walk_expr(left, elab, locals)?;
+                walk_expr(right, elab, locals)
             }
             ExprKind::Conditional {
                 condition,
                 then_expr,
                 else_expr,
             } => {
-                walk_expr(condition, elab)?;
-                walk_expr(then_expr, elab)?;
-                walk_expr(else_expr, elab)
+                walk_expr(condition, elab, locals)?;
+                walk_expr(then_expr, elab, locals)?;
+                walk_expr(else_expr, elab, locals)
             }
-            ExprKind::Concatenation(v) => v.iter().try_for_each(|x| walk_expr(x, elab)),
+            ExprKind::Concatenation(v) => v.iter().try_for_each(|x| walk_expr(x, elab, locals)),
             ExprKind::Replication(bx_replication1) => {let (count, exprs) = (&bx_replication1.count, &bx_replication1.exprs);
-                walk_expr(count, elab)?;
-                exprs.iter().try_for_each(|x| walk_expr(x, elab))
+                walk_expr(count, elab, locals)?;
+                exprs.iter().try_for_each(|x| walk_expr(x, elab, locals))
             }
             ExprKind::Call(bx_call2) => {let (func, args) = (&bx_call2.func, &bx_call2.args);
-                walk_expr(func, elab)?;
-                args.iter().try_for_each(|x| walk_expr(x, elab))
+                walk_expr(func, elab, locals)?;
+                args.iter().try_for_each(|x| walk_expr(x, elab, locals))
             }
-            ExprKind::SystemCall(bx_system_call1) => { let args = &bx_system_call1.args; args.iter().try_for_each(|x| walk_expr(x, elab)) },
+            ExprKind::SystemCall(bx_system_call1) => { let args = &bx_system_call1.args; args.iter().try_for_each(|x| walk_expr(x, elab, locals)) },
             ExprKind::Inside(bx_inside1) => {let (expr, ranges) = (&bx_inside1.expr, &bx_inside1.ranges);
-                walk_expr(expr, elab)?;
-                ranges.iter().try_for_each(|x| walk_expr(x, elab))
+                walk_expr(expr, elab, locals)?;
+                ranges.iter().try_for_each(|x| walk_expr(x, elab, locals))
             }
-            ExprKind::MemberAccess(bx_member_access4) => { let expr = &bx_member_access4.expr; walk_expr(expr, elab) },
+            ExprKind::MemberAccess(bx_member_access4) => { let expr = &bx_member_access4.expr; walk_expr(expr, elab, locals) },
             ExprKind::Index { expr, index } => {
-                walk_expr(expr, elab)?;
-                walk_expr(index, elab)
+                walk_expr(expr, elab, locals)?;
+                walk_expr(index, elab, locals)
             }
             ExprKind::Range(a, b) => {
-                walk_expr(a, elab)?;
-                walk_expr(b, elab)
+                walk_expr(a, elab, locals)?;
+                walk_expr(b, elab, locals)
             }
-            ExprKind::Paren(x) => walk_expr(x, elab),
+            ExprKind::Paren(x) => walk_expr(x, elab, locals),
             _ => Ok(()),
         }
     }
-    fn walk_stmt(st: &Statement, elab: &ElaboratedModule) -> Result<(), String> {
+    fn walk_stmt(st: &Statement, elab: &ElaboratedModule, locals: &HashMap<String, Value>) -> Result<(), String> {
         match &st.kind {
             StatementKind::BlockingAssign { lvalue, rvalue }
             | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
-                walk_expr(lvalue, elab)?;
-                walk_expr(rvalue, elab)
+                walk_expr(lvalue, elab, locals)?;
+                walk_expr(rvalue, elab, locals)
             }
-            StatementKind::Expr(e) => walk_expr(e, elab),
+            StatementKind::Expr(e) => walk_expr(e, elab, locals),
             StatementKind::If {
                 condition,
                 then_stmt,
                 else_stmt,
                 ..
             } => {
-                walk_expr(condition, elab)?;
-                walk_stmt(then_stmt, elab)?;
+                walk_expr(condition, elab, locals)?;
+                walk_stmt(then_stmt, elab, locals)?;
                 if let Some(e) = else_stmt {
-                    walk_stmt(e, elab)?;
+                    walk_stmt(e, elab, locals)?;
                 }
                 Ok(())
             }
             StatementKind::Case { expr, items, .. } => {
-                walk_expr(expr, elab)?;
+                walk_expr(expr, elab, locals)?;
                 for it in items {
-                    it.patterns.iter().try_for_each(|x| walk_expr(x, elab))?;
-                    walk_stmt(&it.stmt, elab)?;
+                    it.patterns.iter().try_for_each(|x| walk_expr(x, elab, locals))?;
+                    walk_stmt(&it.stmt, elab, locals)?;
                 }
                 Ok(())
             }
@@ -1255,46 +1258,62 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                 ..
             } => {
                 if let Some(c) = condition {
-                    walk_expr(c, elab)?;
+                    walk_expr(c, elab, locals)?;
                 }
-                step.iter().try_for_each(|x| walk_expr(x, elab))?;
-                walk_stmt(body, elab)
+                step.iter().try_for_each(|x| walk_expr(x, elab, locals))?;
+                walk_stmt(body, elab, locals)
             }
             StatementKind::Foreach { array, body, .. } => {
-                walk_expr(array, elab)?;
-                walk_stmt(body, elab)
+                walk_expr(array, elab, locals)?;
+                walk_stmt(body, elab, locals)
             }
             StatementKind::While { condition, body }
             | StatementKind::DoWhile { body, condition } => {
-                walk_expr(condition, elab)?;
-                walk_stmt(body, elab)
+                walk_expr(condition, elab, locals)?;
+                walk_stmt(body, elab, locals)
             }
             StatementKind::Repeat { count, body } => {
-                walk_expr(count, elab)?;
-                walk_stmt(body, elab)
+                walk_expr(count, elab, locals)?;
+                walk_stmt(body, elab, locals)
             }
             StatementKind::Forever { body } | StatementKind::ForeverTail { body } => {
-                walk_stmt(body, elab)
+                walk_stmt(body, elab, locals)
             }
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-                stmts.iter().try_for_each(|x| walk_stmt(x, elab))
+                let mut inner = std::borrow::Cow::Borrowed(locals);
+                for x in stmts {
+                    if let StatementKind::ParamDecl { declarators, .. } = &x.kind {
+                        for d in declarators {
+                            // Any value will do for one that can't be folded
+                            // here: the declaration makes it a constant.
+                            let init = d.init.as_ref();
+                            let v = init.and_then(|e| const_value(e, elab, &inner)).unwrap_or(1);
+                            let mut value = Value::from_u64(v as u64, 64);
+                            value.is_signed = true;
+                            inner.to_mut().insert(d.name.name.clone(), value);
+                        }
+                    }
+                    walk_stmt(x, elab, &inner)?;
+                }
+                Ok(())
             }
-            StatementKind::TimingControl { stmt, .. } => walk_stmt(stmt, elab),
+            StatementKind::TimingControl { stmt, .. } => walk_stmt(stmt, elab, locals),
             _ => Ok(()),
         }
     }
+    let locals = &HashMap::default();
     for ca in &elab.continuous_assigns {
-        walk_expr(&ca.lhs_expr(), elab)?;
-        walk_expr(&ca.rhs_expr(), elab)?;
+        walk_expr(&ca.lhs_expr(), elab, locals)?;
+        walk_expr(&ca.rhs_expr(), elab, locals)?;
     }
     for ab in &elab.always_blocks {
-        walk_stmt(&ab.stmt, elab)?;
+        walk_stmt(&ab.stmt, elab, locals)?;
     }
     for pa in &elab.pending_always {
-        walk_stmt(&pa.source, elab)?;
+        walk_stmt(&pa.source, elab, locals)?;
     }
     for ib in elab.initial_blocks.iter().chain(elab.final_blocks.iter()) {
-        walk_stmt(&ib.stmt, elab)?;
+        walk_stmt(&ib.stmt, elab, locals)?;
     }
     Ok(())
 }
