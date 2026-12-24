@@ -504,9 +504,9 @@ impl<'a> Parser<'a> {
     /// Whether the `specparam` declaration here has a §30.7.1 `PATHPULSE$`
     /// entry, which `parse_parameter_declaration` cannot read.
     pub(super) fn at_pulse_specparam(&self) -> bool {
+        // Not `iter().skip(pos)`: the tokens of earlier items are released.
         self.tokens
-            .iter()
-            .skip(self.pos)
+            .iter_from(self.pos)
             .take_while(|t| !matches!(t.kind, TokenKind::Semicolon | TokenKind::Eof))
             .any(|t| {
                 t.kind == TokenKind::Identifier && self.tokens.text(t).starts_with("PATHPULSE$")
