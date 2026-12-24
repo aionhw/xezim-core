@@ -1240,6 +1240,8 @@ fn inline_instantiations_inner(
             kept_bound_ports: false,
         })
     });
+    // The blocks of an instantiated program follow, already rewritten.
+    let own_programs = elab.program_initial_blocks.len();
     let top_meta = inline_module_items(
         elab,
         top_def,
@@ -1457,7 +1459,8 @@ fn inline_instantiations_inner(
         block.stmt = rewrite_root(&block.stmt);
     }
     crate::oom_trace::checkpoint("inline.root_always.ready", &[]);
-    let initial = elab.initial_blocks.iter_mut().chain(&mut elab.program_initial_blocks);
+    let programs = elab.program_initial_blocks.iter_mut().take(own_programs);
+    let initial = elab.initial_blocks.iter_mut().chain(programs);
     for (index, block) in initial.enumerate() {
         crate::oom_trace::checkpoint("inline.root_initial", &[("block_index", index)]);
         block.stmt = rewrite_root(&block.stmt);
