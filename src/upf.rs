@@ -1097,11 +1097,62 @@ struct SupplySet {
     ground: Option<String>,
 }
 
+/// IEEE 1801-2024 §6.23 `-switch_type`. A coarse-grain switch drives its
+/// output supply port; a fine-grain switch exists in the HDL and is described
+/// by `-instances`, so it has no output supply port to drive here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchType {
+    CoarseGrain,
+    FineGrain,
+    Both,
+}
+
+impl SwitchType {
+    /// IEEE 1801-2015 (UPF 3.0) introduced `-switch_type` and the fine-grain
+    /// switch; IEEE 1801-2013 and IEEE 1801-2009 describe coarse-grain
+    /// switches only.
+    fn is_specified(version: Option<StdVersion>) -> bool {
+        version.is_none_or(|version| version >= V3_0)
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "coarse_grain" => Some(Self::CoarseGrain),
+            "fine_grain" => Some(Self::FineGrain),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    /// Whether the switch model supplies an output net that the four-state
+    /// simulation drives.
+    fn drives_output(self) -> bool {
+        !matches!(self, Self::FineGrain)
+    }
+}
+
+/// The clause that defines `create_power_switch` in each revision: §6.20 in
+/// IEEE 1801-2009, §6.18 in IEEE 1801-2013, §6.22 in IEEE 1801-2015 and
+/// IEEE 1801-2018, and §6.23 in IEEE 1801-2024. The switch rules are the same
+/// content in every revision, only renumbered.
+fn switch_clause(version: Option<StdVersion>) -> &'static str {
+    match version {
+        Some(version) if version < V2_1 => "6.20",
+        Some(version) if version < V3_0 => "6.18",
+        Some(version) if version < V4_0 => "6.22",
+        _ => "6.23",
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Switch {
     name: String,
     #[expect(dead_code, reason = "retain parsed UPF metadata for model extensions")]
     domain: Option<String>,
+    switch_type: SwitchType,
+    /// IEEE 1801-2024 §6.23 `-instances`: hierarchical names of the leaf cells
+    /// that implement a fine-grain switch.
+    instances: Vec<String>,
     inputs: Vec<(String, String)>,
     output: (String, String),
     controls: Vec<(String, String)>,
@@ -1418,6 +1469,14 @@ const VERSIONED_OPTIONS: &[VersionedOption] = &[
     // ---- create_power_switch / create_supply_net (§6.23/§6.25 in 2024) ----
     VersionedOption::new("create_power_switch", "domain", V4_0, None, OptionStatus::Legacy,
         "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.8"),
+    VersionedOption::new("create_power_switch", "switch_type", V3_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2015 (UPF 3.0); earlier revisions describe coarse-grain switches only"),
+    VersionedOption::new("create_power_switch", "instances", V3_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2015 (UPF 3.0); earlier revisions describe coarse-grain switches only"),
+    VersionedOption::new("create_power_switch", "instance", V2_1, Some(V2_1), OptionStatus::Current,
+        "-instances in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("create_power_switch", "update", V2_1, None, OptionStatus::Current,
+        "added in IEEE 1801-2013 (UPF 2.1)"),
     VersionedOption::new("create_supply_net", "domain", V4_0, None, OptionStatus::Legacy,
         "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.9"),
 
@@ -1581,6 +1640,7 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
             "ack_delay",
             "error_state",
             "domain",
+            "instance",
             "instances",
             "update",
         ],
@@ -1970,19 +2030,13 @@ fn command_status_warnings(command: &str, name: &str, version: StdVersion) -> Ve
 /// so a reader is never left believing they were applied.
 const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
     (
-        // IEEE 1801 §6.22: the subset resolves switch supply contributions
-        // but does not model switch acknowledgements, device granularity,
-        // explicit supply-set references, instance binding or command
+        // IEEE 1801 §6.22: the subset resolves switch supply contributions,
+        // enforces the `-switch_type` rules and keeps `-instances` as the
+        // description of a fine-grain switch, but does not model switch
+        // acknowledgements, explicit supply-set references or command
         // refinement. These are accepted and reported, not applied.
         "create_power_switch",
-        &[
-            "switch_type",
-            "supply_set",
-            "ack_port",
-            "ack_delay",
-            "instances",
-            "update",
-        ],
+        &["supply_set", "ack_port", "ack_delay", "update"],
     ),
     (
         // IEEE 1801 §6.24/§6.20: these are published options that this four-
@@ -2599,6 +2653,57 @@ impl Model {
                     "set_simstate_behavior '{}': -exclude_elements requires -models, -elements or -lib",
                     rule.behavior
                 ));
+            }
+        }
+        // IEEE 1801-2024 §6.23: `-switch_type` selects the switch model.
+        // coarse_grain (the default) and both describe an abstract switch that
+        // drives an output supply port, so that port is required; fine_grain
+        // describes switches implemented in the HDL, so `-instances` is
+        // required and an output supply port is ignored. The fine-grain rules
+        // only exist once the revision defines the option (UPF 3.0 onward).
+        let clause = switch_clause(self.std_version);
+        // IEEE 1801-2015 (UPF 3.0) made -output_supply_port optional because a
+        // fine-grain switch has none; IEEE 1801-2013 and IEEE 1801-2009 list it
+        // as a required part of the syntax.
+        let switch_type_defined = SwitchType::is_specified(self.std_version);
+        for switch in &self.switches {
+            let has_output = !switch.output.0.is_empty();
+            match switch.switch_type {
+                SwitchType::CoarseGrain | SwitchType::Both => {
+                    if !has_output {
+                        let message = if switch_type_defined {
+                            format!(
+                                "'create_power_switch' {}: -switch_type {} requires -output_supply_port (IEEE 1801 §{clause})",
+                                switch.name,
+                                if switch.switch_type == SwitchType::Both {
+                                    "both"
+                                } else {
+                                    "coarse_grain"
+                                }
+                            )
+                        } else {
+                            format!(
+                                "'create_power_switch' {}: -output_supply_port is required (IEEE 1801 §{clause})",
+                                switch.name
+                            )
+                        };
+                        self.warnings.push(message);
+                    }
+                }
+                SwitchType::FineGrain => {
+                    if switch.instances.is_empty() {
+                        self.warnings.push(format!(
+                            "'create_power_switch' {}: -switch_type fine_grain requires -instances (IEEE 1801 §{clause})",
+                            switch.name
+                        ));
+                    }
+                    if has_output {
+                        self.warnings.push(format!(
+                            "'create_power_switch' {}: -output_supply_port is ignored for -switch_type fine_grain (IEEE 1801 §{clause})",
+                            switch.name
+                        ));
+                    }
+                }
             }
         }
         // IEEE 1801 §6.54: `upf_version` is "<major>.<minor>" and the
@@ -3281,6 +3386,29 @@ fn parse_upf_file(
                 let mut on_states = Vec::new();
                 let mut off_states = Vec::new();
                 let mut error_states = Vec::new();
+                let mut instances = Vec::new();
+                // IEEE 1801 §6.23: `-switch_type` defaults to coarse_grain.
+                // IEEE 1801-2015 (UPF 3.0) introduced the option; an earlier
+                // revision is reported by option_warnings and keeps the
+                // coarse-grain model, so a 2.x file is never switched by an
+                // option its revision does not define.
+                let mut switch_type_warning = None;
+                let switch_type = match a.opts.get("switch_type") {
+                    Some(_) if !SwitchType::is_specified(model.std_version) => {
+                        SwitchType::CoarseGrain
+                    }
+                    None => SwitchType::CoarseGrain,
+                    Some(value) => match SwitchType::parse(value) {
+                        Some(kind) => kind,
+                        None => {
+                            switch_type_warning = Some(format!(
+                                "'create_power_switch' {name}: -switch_type {value} is not one of fine_grain, coarse_grain, both (IEEE 1801 §{}); coarse_grain is assumed",
+                                switch_clause(model.std_version)
+                            ));
+                            SwitchType::CoarseGrain
+                        }
+                    },
+                };
                 // Repeated -control_port/-on_state/-off_state may appear:
                 // parse_args keeps only the last value per key, so rescan the
                 // raw words to collect every one (IEEE 1801 §6.22).
@@ -3326,14 +3454,39 @@ fn parse_upf_file(
                             }
                             i += 2;
                         }
+                        // IEEE 1801 §6.23: `-instances` is not repeatable, but
+                        // an empty string is a legal entry and means the cell
+                        // was optimized away. IEEE 1801-2013 spells the option
+                        // `-instance` and IEEE 1801-2015 renamed it; a spelling
+                        // the declared revision does not define is reported by
+                        // option_warnings and does not fill the instance list.
+                        "-instances" | "-instance" => {
+                            let defined = if words[i] == "-instance" {
+                                model.std_version.is_none_or(|v| v < V3_0)
+                            } else {
+                                model.std_version.is_none_or(|v| v >= V3_0)
+                            };
+                            for instance in list(&words[i + 1]) {
+                                if defined && !instance.is_empty() {
+                                    instances.push(model.scoped(&instance));
+                                }
+                            }
+                            i += 2;
+                        }
                         _ => i += 1,
                     }
+                }
+                let output = pair(lst("output_supply_port"));
+                if let Some(warning) = switch_type_warning {
+                    model.warnings.push(warning);
                 }
                 model.switches.push(Switch {
                     name: model.scoped(&name),
                     domain: a.opts.get("domain").map(|d| model.scoped(d)),
+                    switch_type,
+                    instances,
                     inputs,
-                    output: pair(lst("output_supply_port")),
+                    output,
                     controls,
                     on_states,
                     off_states,
@@ -6445,6 +6598,10 @@ fn generate(
     }
     let mut switched = crate::hasher::HashSet::default();
     for sw in &model.switches {
+        // IEEE 1801-2024 §6.23: a fine-grain switch drives no supply net.
+        if !sw.switch_type.drives_output() {
+            continue;
+        }
         for (port, net) in sw.inputs.iter().chain(std::iter::once(&sw.output)) {
             let net = switch_supply_net(sw, port, net);
             let net = supply_aliases.get(&net).cloned().unwrap_or(net);
@@ -6551,6 +6708,18 @@ fn generate(
     // result. A known true expression cannot hide an unknown control or a
     // conflicting contribution from a different input.
     for sw in &model.switches {
+        // IEEE 1801-2024 §6.23: a fine-grain switch has no supply port of its
+        // own; the leaf cells named by -instances implement the switching, so
+        // there is nothing for the four-state model to drive.
+        if !sw.switch_type.drives_output() {
+            report.push(format!(
+                "power switch {}: fine grain, implemented by {} instance(s): {}",
+                sw.name,
+                sw.instances.len(),
+                sw.instances.join(",")
+            ));
+            continue;
+        }
         let output = switch_supply_net(sw, &sw.output.0, &sw.output.1);
         let inputs: Vec<_> = sw
             .inputs
@@ -6587,6 +6756,9 @@ fn generate(
 
         let mut contributions = String::new();
         let mut enabled = Vec::new();
+        // Expressions that are known (not x/z) let the anonymous-error report
+        // distinguish a real control combination from an undriven control.
+        let mut known = Vec::new();
         for (port, expr, partial) in &sw.on_states {
             let Some((_, net)) = inputs.iter().find(|(input, _)| *input == port) else {
                 warnings.push(format!(
@@ -6603,22 +6775,58 @@ fn generate(
                 format!("{input}_partial")
             };
             enabled.push(format!("(({expr}) === 1'b1)"));
+            known.push(format!("!({unknown})"));
             contributions.push_str(&format!(
                 "    if (({input} !== 1'b0) && ({unknown})) invalid = 1;\n    else if (({expr}) === 1'b1) begin\n      if ({input} !== 1'b0 && {input} !== 1'b1) invalid = 1;\n      else if ({input} === 1'b1) begin\n        if (conducting && voltage != {input}_v) invalid = 1;\n        voltage = {input}_v;\n        conducting = 1;\n        if (!({partial})) full_on = 1;\n      end\n    end\n"
             ));
         }
         let output_id = sup(&output);
         let switch_name = sv_str(&sw.name);
+        let mut errors = Vec::new();
         for expr in &sw.error_states {
-            let (expr, _) = bool_expr(expr, &ctrl, &mut warnings);
+            let (expr, unknown) = bool_expr(expr, &ctrl, &mut warnings);
+            known.push(format!("!({unknown})"));
+            errors.push(format!("(({expr}) === 1'b1)"));
             contributions.push_str(&format!("    if (({expr}) === 1'b1) invalid = 1;\n"));
+        }
+        let mut offs = Vec::new();
+        for expr in &sw.off_states {
+            let (off, unknown) = bool_expr(expr, &ctrl, &mut warnings);
+            known.push(format!("!({unknown})"));
+            offs.push(off);
         }
         if !enabled.is_empty() {
             let on = enabled.join(" || ");
-            for expr in &sw.off_states {
-                let (off, _) = bool_expr(expr, &ctrl, &mut warnings);
+            for off in &offs {
                 contributions.push_str(&format!(
                     "    if (({on}) && (({off}) === 1'b1)) begin\n      invalid = 1;\n      $error(\"[UPF] Time: %0t, power switch '{switch_name}': off_state is True while an on_state is also True (IEEE 1801-2018 6.22)\", $time);\n    end\n",
+                ));
+            }
+        }
+        // IEEE 1801-2024 §6.23: with an explicit -off_state the on, on_partial,
+        // off and error states must cover every control combination; any other
+        // combination is an anonymous error state, and an error state makes the
+        // output supply undetermined. Without -off_state the off state defaults
+        // to the complement, so every combination is covered. The rule is in
+        // all five revisions - 2009 states it for the on, off and error states,
+        // on_partial was added in 2013 - so the guard is not version gated.
+        if !sw.off_states.is_empty() {
+            let covered: Vec<String> = enabled
+                .iter()
+                .cloned()
+                .chain(offs.iter().map(|off| format!("(({off}) === 1'b1)")))
+                .chain(errors.iter().cloned())
+                .collect();
+            if !covered.is_empty() {
+                let known_all = if known.is_empty() {
+                    "1'b1".to_string()
+                } else {
+                    known.join(" && ")
+                };
+                let clause = switch_clause(model.std_version);
+                contributions.push_str(&format!(
+                    "    if (!({})) begin\n      invalid = 1;\n      if ({known_all}) $error(\"[UPF] Time: %0t, power switch '{switch_name}': control state is not covered by any on, on_partial, off or error state (IEEE 1801 §{clause} anonymous error state)\", $time);\n    end\n",
+                    covered.join(" || ")
                 ));
             }
         }
@@ -10186,6 +10394,172 @@ create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout V
             glue.items
         );
     }
+    /// IEEE 1801-2024 §6.23: "All states not covered by the on, on_partial, off
+    /// and error states are anonymous error states." An error state makes the
+    /// switch output undetermined; before this change an uncovered control
+    /// combination silently powered the domain down.
+    #[test]
+    fn uncovered_control_state_is_an_anonymous_error_state() {
+        let design = "
+module top;
+  logic clk = 0;
+  logic en = 0;
+  logic [3:0] q = 4'h5;
+endmodule
+";
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch SW1 -input_supply_port {vin VDD} -output_supply_port {vout VDD_SW} -control_port {a clk} -control_port {b en} -on_state {ON vin {a & b}} -off_state {OFF {!a & !b}}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert!(
+            glue.items.contains("anonymous error state"),
+            "an uncovered control combination must be an error state:\n{}",
+            glue.items
+        );
+        // The guard is the complement of the union of on, off and error
+        // states, which is what makes the output undetermined.
+        assert!(
+            glue.items.contains("if (!(((clk & en) === 1'b1)"),
+            "the guard must OR every declared state expression:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("((!clk & !en) === 1'b1)"),
+            "the declared off_state must take part in the coverage guard:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801-2024 §6.23: `-switch_type` selects the switch model and
+    /// constrains the other options; it is no longer parsed-and-ignored.
+    #[test]
+    fn switch_type_rules_are_checked() {
+        let upf = "
+set_design_top top
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch FG -switch_type fine_grain -input_supply_port {vin VDD} -control_port {a clk} -on_state {ON vin {a}}
+create_power_switch CG -input_supply_port {vin VDD} -control_port {a clk} -on_state {ON vin {a}}
+create_power_switch BO -switch_type both -output_supply_port {vout VDD_SW} -input_supply_port {vin VDD} -control_port {a clk} -on_state {ON vin {a}}
+create_power_switch FI -switch_type fine_grain -instances {u_sw0 u_sw1} -output_supply_port {vout VDD_SW} -input_supply_port {vin VDD} -control_port {a clk} -on_state {ON vin {a}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("fine_grain requires -instances"),
+            "a fine-grain switch without -instances must be reported:\n{report}"
+        );
+        assert!(
+            report.contains("-output_supply_port is ignored for -switch_type fine_grain"),
+            "a fine-grain switch must ignore its output supply port:\n{report}"
+        );
+        assert!(
+            report.contains("coarse_grain requires -output_supply_port"),
+            "a coarse-grain switch without an output supply port must be reported:\n{report}"
+        );
+        // The fine-grain switch is implemented in the HDL: no glue drives it.
+        assert!(
+            report.contains("fine grain, implemented by 0 instance(s)"),
+            "a fine-grain switch must be described by its instances:\n{report}"
+        );
+        assert!(
+            report.contains("fine grain, implemented by 2 instance(s): u_sw0,u_sw1"),
+            "the instance list must be kept for the switch description:\n{report}"
+        );
+        // `both` is a legal coarse-grain model when the output port exists.
+        assert!(
+            !report.contains("switch_type both requires"),
+            "a coarse-grain switch with an output port is legal:\n{report}"
+        );
+    }
+
+    /// IEEE 1801-2015 (UPF 3.0) introduced `-switch_type` and `-instances`.
+    /// A file that declares an earlier revision must keep the coarse-grain
+    /// model — the switch still drives its output — and the options it may not
+    /// use are reported against its own revision.
+    #[test]
+    fn switch_type_does_not_change_an_earlier_revision() {
+        let upf = "
+set_design_top top
+upf_version 2.1
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_SW
+create_power_switch FG -switch_type fine_grain -output_supply_port {vout VDD_SW} -input_supply_port {vin VDD} -control_port {a clk} -on_state {ON vin {a}} -instance {u_sw0}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("option -switch_type is not part of IEEE 1801-2013 (UPF 2.1)"),
+            "a 2.1 file may not use -switch_type:\n{report}"
+        );
+        // IEEE 1801-2013 spells the option -instance, so it is legal here and
+        // must not be reported as unknown.
+        assert!(
+            !report.contains("option -instance is not part of"),
+            "-instance belongs to IEEE 1801-2013:\n{report}"
+        );
+        // The fine-grain rules do not exist in 2.1, and the switch is modelled
+        // as the coarse-grain switch the revision describes.
+        assert!(
+            !report.contains("fine_grain requires -instances")
+                && !report.contains("-output_supply_port is ignored"),
+            "fine-grain rules must not apply to a 2.1 file:\n{report}"
+        );
+        assert!(
+            report.contains("power switch FG: VDD -> VDD_SW"),
+            "the 2.1 switch must still drive its output:\n{report}"
+        );
+    }
+
+    /// IEEE 1801-2013 lists `-output_supply_port` as required and IEEE
+    /// 1801-2015 made it optional for fine-grain switches, so the message a
+    /// 2.1 file gets must name the syntax rule, not `-switch_type`.
+    #[test]
+    fn missing_output_port_message_follows_the_revision() {
+        let upf = "
+set_design_top top
+upf_version 2.1
+create_supply_net VDD
+create_supply_net VSS
+create_power_switch CG -input_supply_port {vin VDD} -control_port {a clk} -on_state {ON vin {a}}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("'create_power_switch' CG: -output_supply_port is required (IEEE 1801 §6.18)"),
+            "a 2.1 file is told the port is required:\n{report}"
+        );
+    }
+
+    /// IEEE 1801-2018 renamed `-instance` to `-instances`; the old spelling is
+    /// reported and does not satisfy the fine-grain instance requirement.
+    #[test]
+    fn earlier_instance_spelling_is_reported_from_upf_3_0_on() {
+        let upf = "
+set_design_top top
+upf_version 3.0
+create_supply_net VDD
+create_supply_net VSS
+create_power_switch FG -switch_type fine_grain -input_supply_port {vin VDD} -control_port {a clk} -on_state {ON vin {a}} -instance {u_sw0}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("option -instance is not part of IEEE 1801-2015 (UPF 3.0)"),
+            "-instance is not the 3.0 spelling:\n{report}"
+        );
+        assert!(
+            report.contains("fine_grain requires -instances"),
+            "the reported spelling must not satisfy -instances:\n{report}"
+        );
+    }
+
     /// IEEE 1801 §4.4: the corrupt value of a state element or net is the
     /// HDL's default initial value for its type. For an unpacked array (or a
     /// typedef'd array type) that is an array of X — every element must be
@@ -11013,11 +11387,15 @@ set_retention_control ret0 -domain PD -save_signal {en high} -element typoBAD3
         );
         assert!(
             report.contains(
-                "'create_power_switch' SW: -switch_type is parsed but has no effect in this subset"
-            ) && report.contains(
                 "'create_power_switch' SW: -ack_port is parsed but has no effect in this subset"
             ),
             "listed but unmodelled switch options must be reported:\n{report}"
+        );
+        // IEEE 1801-2024 §6.23: -switch_type is now acted on, so it must not be
+        // reported as having no effect.
+        assert!(
+            !report.contains("-switch_type is parsed but has no effect"),
+            "-switch_type is modelled and must not be reported as unmodelled:\n{report}"
         );
         assert!(
             !report.contains("-on_state is not an option")
