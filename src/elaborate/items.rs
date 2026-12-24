@@ -1314,10 +1314,15 @@ pub(super) fn elaborate_items(
                 if elab.default_automatic {
                     stmt_rewrite::stamp_automatic_var_decls(&mut stmt);
                 }
-                elab.initial_blocks.push(InitialBlock {
+                let block = InitialBlock {
                     stmt,
                     scope: ic.gen_scope.clone(),
-                });
+                };
+                if ic.is_program {
+                    elab.program_initial_blocks.push(block);
+                } else {
+                    elab.initial_blocks.push(block);
+                }
             }
             // Mirror the AssertionItem hoist in elaborate_module_with_defs
             // so module-level `assert/assume/cover property (…)` inside

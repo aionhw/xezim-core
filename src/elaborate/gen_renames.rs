@@ -634,6 +634,7 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
                 span: ic.span,
                 gen_scope: ic.gen_scope.clone(),
                 label_decls: ic.label_decls.clone(),
+                is_program: ic.is_program,
             }))
         }
         // §27.4/§16.14.1: assertion predicates and actions refer to this
@@ -1470,6 +1471,7 @@ pub(super) fn assertion_item_in_gen_scope(item: &mut ModuleItem, scope: &str) {
                 span,
                 gen_scope: scope.to_string(),
                 label_decls: Vec::new(),
+                is_program: false,
             }));
         }
     }

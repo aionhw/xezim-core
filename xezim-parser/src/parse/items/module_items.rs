@@ -117,7 +117,8 @@ impl<'a> Parser<'a> {
             // the module scope, which is exactly the sharing the LRM prescribes
             // for the common testbench-in-module form.
             TokenKind::KwProgram => {
-                let prog = self.parse_program_declaration();
+                let mut prog = self.parse_program_declaration();
+                mark_program_initials(&mut prog.items);
                 Some(ModuleItem::GenerateRegion(GenerateRegion {
                     items: prog.items,
                     span: prog.span,
@@ -418,6 +419,7 @@ impl<'a> Parser<'a> {
                     span: self.span_from(start),
                     gen_scope: String::new(),
                     label_decls: Vec::new(),
+                    is_program: false,
                 })))
             }
             TokenKind::KwFinal => {
@@ -1814,6 +1816,31 @@ impl<'a> Parser<'a> {
                 })),
                 span,
             )));
+        }
+    }
+}
+
+/// §24.3: mark every `initial` construct inside a nested `program` block so
+/// elaboration routes it to `program_initial_blocks` (Reactive region) even
+/// though the nested `program` is lowered to a `GenerateRegion` to share its
+/// enclosing module scope.
+fn mark_program_initials(items: &mut [ModuleItem]) {
+    for item in items {
+        match item {
+            ModuleItem::InitialConstruct(ic) => ic.is_program = true,
+            ModuleItem::GenerateRegion(gr) => mark_program_initials(&mut gr.items),
+            ModuleItem::GenerateIf(gi) => {
+                for (_, branch_items) in &mut gi.branches {
+                    mark_program_initials(branch_items);
+                }
+            }
+            ModuleItem::GenerateCase(gc) => {
+                for arm in &mut gc.arms {
+                    mark_program_initials(&mut arm.items);
+                }
+            }
+            ModuleItem::GenerateFor(gf) => mark_program_initials(&mut gf.items),
+            _ => {}
         }
     }
 }
