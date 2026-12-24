@@ -200,6 +200,16 @@ pub(crate) fn check_defparam(
     if REDEFINED_MODULES.with(|r| r.borrow().contains(child)) {
         return Ok(());
     }
+    // A defparam shall not change a parameter of a program instance: the
+    // reference tools reject the target outright (issue #635 N21), and
+    // xezim follows — a program's parameters are set by its instance's
+    // parameter override list alone.
+    if kind == "program" {
+        let message = format!(
+            "defparam cannot override '{param}' of program '{child}' — a defparam shall not change a parameter of a program instance (IEEE 1800-2023 §23.10.1); --no-strict accepts it"
+        );
+        return Err(span_error_of(elab, span, owner, &message));
+    }
     let message = if !overridable_param_slots(def.params(), def.items()).contains(&param) {
         let local = if is_local_body_parameter(def, param) {
             ": a parameter declared in the body of a module with a parameter port list \

@@ -4,7 +4,8 @@
 //! the block or inside a sibling instance whose head resolves in an
 //! ancestor. A block the source explicitly labels `genblk1` keeps the name
 //! usable, and a `defparam` written inside an unnamed block still reaches
-//! the block's own instances (issue #635).
+//! the block's own instances. A `defparam` into a program instance is
+//! rejected outright (issue #635).
 
 fn elaborate(sources: &[&str]) -> Result<xezim_core::ElaboratedModule, String> {
     let names: Vec<String> = (0..sources.len()).map(|i| format!("f{i}.sv")).collect();
@@ -52,4 +53,13 @@ fn defparam_in_a_sibling_instance_headed_with_the_parents_block_label() {
     let t = "module t; int y; if (1) begin : g c u (y); end d s (); endmodule\n";
     let m = elaborate(&[CHILD, d, t]).expect("must elaborate");
     assert_eq!(param(&m, "g.u.A"), Some(9));
+}
+
+#[test]
+fn defparam_into_a_program_instance() {
+    let pr = "program pr #(parameter int P = 1) (input int x); \
+              initial $display(\"%0d\", P); endprogram\n";
+    let t = "module t; int y; pr u (y); defparam u.P = 5; endmodule\n";
+    let e = elaborate(&[pr, t]).err().expect("must be rejected");
+    assert!(e.contains("parameter of a program instance"), "{e}");
 }
