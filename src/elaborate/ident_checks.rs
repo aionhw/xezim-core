@@ -885,6 +885,7 @@ fn validate_expr_idents_as(
         Some(format!("{}[{}].{}", h.path[0].name.name, idx, member.name))
     }
 
+    let outer_span = expr.span;
     match &expr.kind {
         ExprKind::Ident(bx_ident4)
             // Only check plain identifiers for now (hierarchical might be valid across modules)
@@ -1021,7 +1022,11 @@ fn validate_expr_idents_as(
                     if !is_indexable_collection {
                         if let Some(sig) = elab.signals.get(nm) {
                             if sig.is_real {
-                                return Err(format!("Bit-select of real variable '{}' is not allowed", sig.name));
+                                return Err(span_error(
+                                    elab,
+                                    outer_span,
+                                    &format!("Bit-select of real variable '{}' is not allowed", sig.name),
+                                ));
                             }
                         }
                     }
@@ -1031,7 +1036,11 @@ fn validate_expr_idents_as(
                 if hier.path.len() == 1 {
                     if let Some(sig) = elab.signals.get(&hier.path[0].name.name) {
                         if sig.is_real {
-                            return Err(format!("Real variable '{}' cannot be used as bit-select index", sig.name));
+                            return Err(span_error(
+                                elab,
+                                outer_span,
+                                &format!("Real variable '{}' cannot be used as bit-select index", sig.name),
+                            ));
                         }
                     }
                 }
@@ -1048,7 +1057,11 @@ fn validate_expr_idents_as(
                 if hier.path.len() == 1 {
                     if let Some(sig) = elab.signals.get(&hier.path[0].name.name) {
                         if sig.is_real {
-                            return Err(format!("Part-select of real variable '{}' is not allowed", sig.name));
+                            return Err(span_error(
+                                elab,
+                                outer_span,
+                                &format!("Part-select of real variable '{}' is not allowed", sig.name),
+                            ));
                         }
                     }
                 }

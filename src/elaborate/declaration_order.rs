@@ -20,7 +20,7 @@ pub(super) fn check_module_use_before_decl(
     all_defs: Option<&HashMap<String, Definition>>,
     top_level_imports: &[ImportDeclaration],
     design_has_classes: bool,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<(String, Span)>) {
     #[derive(Clone, Default)]
     struct Scope {
         declared: DeclaredModuleNames,
@@ -40,8 +40,9 @@ pub(super) fn check_module_use_before_decl(
     struct Check<'a, 'b> {
         data: HashSet<String>,
         found: HashSet<String>,
-        /// Let names referenced before their declaration point.
-        let_fwd: HashSet<String>,
+        /// Let names referenced before their declaration point, and the span
+        /// of one such reference (for a file:line:col diagnostic).
+        let_fwd: HashMap<String, Span>,
         defs: Option<&'a HashMap<String, Definition<'b>>>,
         root_items: &'b [ModuleItem],
         top_imports: &'a [ImportDeclaration],
@@ -114,7 +115,7 @@ pub(super) fn check_module_use_before_decl(
         }
     }
     impl<'a, 'b> Check<'a, 'b> {
-        fn name(&mut self, name: &str, scope: &Scope) {
+        fn name(&mut self, name: &str, span: Option<Span>, scope: &Scope) {
             if crate::sv_parser::strip_unit_scope_name(name).is_some() {
                 return;
             }
@@ -133,8 +134,10 @@ pub(super) fn check_module_use_before_decl(
                 && !scope.lets.contains(name)
                 && !scope.locals.contains(name)
                 && !scope.declared.contains(name)
+                && !self.let_fwd.contains_key(name)
             {
-                self.let_fwd.insert(name.to_string());
+                let sp = span.unwrap_or_else(|| Span::new(0, 0));
+                self.let_fwd.insert(name.to_string(), sp);
             }
         }
 
@@ -146,14 +149,14 @@ pub(super) fn check_module_use_before_decl(
                     // $unit::x/pkg::x and this/super have their own scopes.
                     if let Some(first) = h.path.first() {
                         if h.root.is_none() {
-                            self.name(&first.name.name, scope);
+                            self.name(&first.name.name, Some(first.name.span), scope);
                         } else if h.root.as_deref() == Some(LOCAL_SCOPE_ROOT) {
                             let mut caller = scope.clone();
                             if let Some(locals) = &scope.constraint_caller {
                                 caller.locals = locals.clone();
                             }
                             caller.unknown_constraint_scope = false;
-                            self.name(&first.name.name, &caller);
+                            self.name(&first.name.name, Some(first.name.span), &caller);
                         }
                     }
                     for s in h.path.iter().flat_map(|s| &s.selects) {
@@ -261,7 +264,7 @@ pub(super) fn check_module_use_before_decl(
                             // forward-referenceable function/task) is still a
                             // declaration-order check target.
                             if let Some(first) = h.path.first() {
-                                self.name(&first.name.name, scope);
+                                self.name(&first.name.name, Some(first.name.span), scope);
                             }
                             for s in &h.path[0].selects {
                                 self.expr(s, scope);
@@ -504,7 +507,7 @@ pub(super) fn check_module_use_before_decl(
         }
         fn event(&mut self, ev: &EventControl, scope: &Scope) {
             match ev {
-                EventControl::Identifier(id) => self.name(&id.name, scope),
+                EventControl::Identifier(id) => self.name(&id.name, Some(id.span), scope),
                 EventControl::HierIdentifier(e) => self.expr(e, scope),
                 EventControl::EventExpr(evs) => {
                     for ev in evs {
@@ -740,14 +743,14 @@ pub(super) fn check_module_use_before_decl(
                     if let Some(e) = target {
                         self.expr(e, scope);
                     } else {
-                        self.name(&name.name, scope);
+                        self.name(&name.name, Some(name.span), scope);
                     }
                 }
                 K::WaitOrder {
                     events, pass, fail, ..
                 } => {
                     for id in events {
-                        self.expr(&crate::ast::stmt::wait_order_event(id), scope);
+                        self.name(&id.name, Some(id.span), scope);
                     }
                     for s in [pass, fail].into_iter().flatten() {
                         self.stmt(s, scope);
@@ -856,7 +859,7 @@ pub(super) fn check_module_use_before_decl(
                     ..
                 } => {
                     for id in before.iter().chain(after) {
-                        self.name(&id.name, scope);
+                        self.name(&id.name, Some(id.span), scope);
                     }
                     for e in before_paths.iter().chain(after_paths) {
                         self.expr(e, scope);
@@ -1033,7 +1036,7 @@ pub(super) fn check_module_use_before_decl(
                     }
                     CovergroupItem::Cross(c) => {
                         for id in &c.items {
-                            self.name(&id.name, &inner);
+                            self.name(&id.name, Some(id.span), &inner);
                         }
                         if let Some(e) = &c.iff_guard {
                             self.expr(e, &inner);
@@ -1066,13 +1069,13 @@ pub(super) fn check_module_use_before_decl(
                         PortConnection::Ordered(Some(e))
                         | PortConnection::Named { expr: Some(e), .. } => self.expr(e, scope),
                         PortConnection::NamedIdent { actual, .. } => {
-                            self.name(&actual.name, scope)
+                            self.name(&actual.name, Some(actual.span), scope)
                         }
                         PortConnection::Named {
                             name,
                             expr: None,
                             implicit: true,
-                        } => self.name(&name.name, scope),
+                        } => self.name(&name.name, Some(name.span), scope),
                         _ => {}
                     }
                 }
@@ -1303,13 +1306,13 @@ pub(super) fn check_module_use_before_decl(
                             if let Some(e) = &p.expr {
                                 self.expr(e, scope);
                             } else {
-                                self.name(&p.name.name, scope);
+                                self.name(&p.name.name, Some(p.name.span), scope);
                             }
                         }
                     }
                     ModuleItem::ClockingDeclaration(c) => {
                         if let Some(id) = &c.clock_signal {
-                            self.name(&id.name, scope);
+                            self.name(&id.name, Some(id.span), scope);
                         }
                         for e in [&c.default_input_skew, &c.default_output_skew]
                             .into_iter()
@@ -1321,7 +1324,7 @@ pub(super) fn check_module_use_before_decl(
                             if let Some(e) = &s.bound_to {
                                 self.expr(e, scope);
                             } else {
-                                self.name(&s.name.name, scope);
+                                self.name(&s.name.name, Some(s.name.span), scope);
                             }
                             if let Some(e) = &s.skew {
                                 self.expr(e, scope);
@@ -1337,7 +1340,7 @@ pub(super) fn check_module_use_before_decl(
                     ModuleItem::SpecifyBlock(s) => {
                         for p in &s.paths {
                             for id in p.srcs.iter().chain(&p.dsts) {
-                                self.name(&id.name, scope);
+                                self.name(&id.name, Some(id.span), scope);
                             }
                             if let Some(e) = &p.cond {
                                 self.expr(e, scope);
@@ -1902,7 +1905,7 @@ pub(super) fn check_module_use_before_decl(
     let mut check = Check {
         data,
         found: HashSet::default(),
-        let_fwd: HashSet::default(),
+        let_fwd: HashMap::default(),
         defs: all_defs,
         root_items: module.items(),
         top_imports: top_level_imports,
@@ -1955,8 +1958,8 @@ pub(super) fn check_module_use_before_decl(
         }
     }
     check.items(module.items(), &mut scope);
-    let mut fwd: Vec<String> = check.let_fwd.into_iter().collect();
-    fwd.sort();
+    let mut fwd: Vec<(String, Span)> = check.let_fwd.into_iter().collect();
+    fwd.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out: Vec<String> = check.found.into_iter().collect();
     out.sort();
     (out, fwd)
@@ -2342,12 +2345,13 @@ pub(crate) fn validate_module_data_declarations(
         // before its declaration point in the enclosing scope. Report the
         // first one as a hard error (no relax toggle: ordering is not a
         // soft data-ordering matter).
-        if let Some(name) = let_fwd.first() {
+        if let Some((name, span)) = let_fwd.first() {
             return Err(format!(
-                "Forward reference to let declaration '{}' in module '{}' is illegal \
+                "{}: error: Forward reference to let declaration '{}' in module '{}' is illegal \
                  (IEEE 1800-2023 §23.11.1: a let construct is visible only from its \
                  declaration point onward).\n  \
                  fix: move the let declaration ahead of its first use.",
+                published_span_location(*span),
                 name,
                 definition.name()
             ));
