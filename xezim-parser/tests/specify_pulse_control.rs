@@ -84,3 +84,18 @@ fn pulse_styles_belong_to_the_outputs_they_name() {
     assert!(sb.paths[1].pulse_styles.is_empty());
     assert!(sb.paths[1].pulse_limits.is_empty());
 }
+
+/// The tokens of earlier module items are released while a long module is
+/// parsed; the look-ahead for `PATHPULSE$` started from the first token and
+/// panicked in a specify block more than 4096 tokens into the source.
+#[test]
+fn a_specparam_far_into_the_source_is_read() {
+    let wires: String = (0..3000).map(|i| format!("wire w{i};\n")).collect();
+    let src = format!(
+        "module m(input a, output y);\n{wires}specify\n\
+         specparam T = 3;\nspecparam PATHPULSE$ = (1, 2), U = 4;\n(a => y) = T;\n\
+         endspecify\nendmodule\n"
+    );
+    let (_, names) = specify(&src);
+    assert_eq!(names, ["T", "U"]);
+}
