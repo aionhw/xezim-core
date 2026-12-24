@@ -5419,6 +5419,10 @@ impl<'a> Design<'a> {
                             &Self::child_path(prefix, scope),
                             &d.name.name,
                         ));
+                        // IEEE 1800 §6.7. A net initializer is a continuous driver.
+                        if let Some(rhs) = &d.init {
+                            continuous.push((scope.to_owned(), d.name.name.to_string(), whole_name(rhs)));
+                        }
                         push_decl(
                             params,
                             scope,
@@ -6203,6 +6207,9 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
   typedef enum int {{ upfPowerDomain = 1, upfPowerStateGroup = 2, upfSupplySet = 3, upfPowerStateTable = 4, upfSupplyNet = 5, upfPowerState = 6 }} upfClassIdE;
   typedef enum int {{ UPF_NAME = 1, UPF_CREATION_SCOPE = 2, UPF_CURRENT_VALUE = 3, UPF_POWER_STATES = 10, UPF_VOLTAGE = 11 }} upfPropertyIdE;
   const upfHandleT upf_null = 0;
+  // Each traversal owns a cursor, even for the same object and property.
+  longint upf_iter_serial = 0;
+  longint upf_iter_object[longint];
   longint upf_iter_cursor[longint];
   function automatic upfClassIdE upf_query_object_type(upfHandleT handle);
     case (handle)
@@ -6221,7 +6228,9 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
     upfHandleT property_handle;
     property_handle = handle * 1000 + property_id;
     if (property_id == UPF_POWER_STATES) begin
-      property_handle = 900000000 + property_handle * 100;
+      upf_iter_serial = upf_iter_serial + 1;
+      property_handle = 64'd4294967296 + upf_iter_serial;
+      upf_iter_object[property_handle] = handle;
       upf_iter_cursor[property_handle] = 0;
     end
     return property_handle;
@@ -6246,16 +6255,22 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
     longint cursor;
     longint upf_iter_count;
     if (!upf_iter_cursor.exists(iter_handle)) begin
+      if (iter_handle > 64'd4294967296 && iter_handle <= 64'd4294967296 + upf_iter_serial)
+        return upf_null;
       $error("[UPF] invalid iterator handle %0d", iter_handle);
       return upf_null;
     end
-    object_handle = ((iter_handle - 900000000) / 100) / 1000;
+    object_handle = upf_iter_object[iter_handle];
     cursor = upf_iter_cursor[iter_handle];
     upf_iter_count = 0;
     case (object_handle)
 {state_counts}      default: upf_iter_count = 0;
     endcase
-    if (cursor >= upf_iter_count) return upf_null;
+    if (cursor >= upf_iter_count) begin
+      upf_iter_cursor.delete(iter_handle);
+      upf_iter_object.delete(iter_handle);
+      return upf_null;
+    end
     upf_iter_cursor[iter_handle] = cursor + 1;
     return object_handle * 100 + cursor + 1;
   endfunction
@@ -7171,10 +7186,30 @@ fn generate(
         // §6.50 limits a strategy to its own domain and makes
         // -no_retention override positive selections.
         let mut corruptible_count = 0;
-        let storage: crate::hasher::HashSet<_> = targets.iter()
-            .filter(|t| t.retention_storage && t.indices.is_empty())
-            .map(|t| t.path.as_str())
-            .collect();
+        // §6.53. Propagate storage identity through single-driver aliases.
+        // Start only at storage so cycles without a source stay corruptible.
+        let mut storage = HashMap::new();
+        let mut aliases = HashMap::<&str, Vec<&str>>::new();
+        let mut pending = Vec::new();
+        for t in &targets {
+            if !t.indices.is_empty() {
+                continue;
+            }
+            let path = t.path.as_str();
+            if t.retention_storage {
+                pending.push((path, path));
+            } else if let Some(source) = t.pass_through.as_deref() {
+                aliases.entry(source).or_default().push(path);
+            }
+        }
+        while let Some((path, root)) = pending.pop() {
+            if let Some(outputs) = aliases.remove(path) {
+                for output in outputs {
+                    storage.insert(output, root);
+                    pending.push((output, root));
+                }
+            }
+        }
         for target in &targets {
             let enabled = simstate_enabled(target);
             if enabled == "1'b0" {
@@ -7190,9 +7225,9 @@ fn generate(
                 }
             };
             // §6.53: never snapshot a driven output as storage. When a
-            // strategy covers both ends of a direct assignment, leave the
+            // strategy covers both ends of an alias chain, leave the
             // output driven by its held register instead of forcing it to X.
-            let source = target.pass_through.as_deref().filter(|p| storage.contains(p));
+            let source = storage.get(target.path.as_str()).copied();
             let strategies: Vec<_> = retention
                 .iter()
                 .filter(|(rule, _, _)| rule.domain == dom.name)
