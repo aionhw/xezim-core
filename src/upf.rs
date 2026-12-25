@@ -7186,6 +7186,7 @@ fn generate(
     // Cells sharing the same ordered isolation requirements can share one
     // process. IEEE 1801 §6.44: when several positional tuples are given, the
     // right-most active tuple supplies the clamp value.
+    let iso_items_start = items.len();
     let mut groups: Vec<Vec<&IsoPort>> = Vec::new();
     let mut latch_decls = String::new();
     let mut latch_index = 0usize;
@@ -7287,8 +7288,10 @@ fn generate(
         let sensitivity = terms.join(" or ");
         items.push_str(&format!("  always @({sensitivity}) begin\n{body}  end\n"));
     }
-    // Keeper registers for `-clamp_value latch`; module-item order is free.
-    items.push_str(&latch_decls);
+    // Keeper registers for `-clamp_value latch` must be declared before the
+    // initial/always blocks that capture and force them: xezim elaborates
+    // module items sequentially, so a reference before the declaration fails.
+    items.insert_str(iso_items_start, &latch_decls);
 
     // Power domains: state, corruption, messages.
     struct RuntimeTarget {
@@ -10155,11 +10158,10 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
 set_isolation iso0 -domain PD -applies_to outputs -clamp_value latch -isolation_signal iso -isolation_sense high
 ";
         let glue = glue_for(design, "tb", upf, Some("/tb/dut"));
-        assert!(
-            glue.items.contains("logic [0:0] upf_iso__0;"),
-            "latch clamp must declare a keeper register:\n{}",
-            glue.items
-        );
+        let decl = glue
+            .items
+            .find("logic [0:0] upf_iso__0;")
+            .expect("latch clamp must declare a keeper register");
         let capture = glue
             .items
             .find("upf_iso__0 = q;")
@@ -10169,8 +10171,8 @@ set_isolation iso0 -domain PD -applies_to outputs -clamp_value latch -isolation_
             .find("force q = upf_iso__0;")
             .expect("the glue must force the sampled value");
         assert!(
-            capture < hold,
-            "the sample must precede the force:\n{}",
+            decl < capture && capture < hold,
+            "declare before sampling, and sample before forcing:\n{}",
             glue.items
         );
         assert!(
