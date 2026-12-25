@@ -452,10 +452,11 @@ pub use value::Value;
 ///         v0xab: per-module delay modes (Annex E).
 ///         v0xac: randsequence interleaving and recursion limit (§18.17).
 ///         v0xad: retain scopes per resolved net and driver.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xad";
+///         v0xae: shared specify data and explicit zero-delay stages.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xae";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
-const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf5";
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf6";
 
 fn artifact_magic() -> &'static [u8; 8] {
     if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }

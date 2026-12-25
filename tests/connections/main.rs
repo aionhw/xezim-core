@@ -59,3 +59,6 @@ mod unit_enum_member_unimported_package;
 mod unpacked_port_defaults;
 mod unpacked_slice_param_port;
 mod wildcard_import_unpacked_struct_layout;
+
+mod delayed_array_element_drivers;
+mod explicit_zero_delay;
