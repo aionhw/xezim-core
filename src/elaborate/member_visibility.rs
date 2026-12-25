@@ -603,7 +603,6 @@ fn check_call_result_member(
     elab: &ElaboratedModule,
     current_class: Option<&str>,
     locals: &HashMap<String, crate::ast::types::DataType>,
-    ambiguous: &HashSet<String>,
     err: &mut Option<String>,
 ) {
     if err.is_some() {
@@ -616,47 +615,6 @@ fn check_call_result_member(
     let ExprKind::Call(bx_call) = &inner.kind else {
         return;
     };
-    // A receiver head declared in a nested scope that shadows an outer
-    // name: the flat locals entry may type a use outside that scope, so
-    // reject only when the selection is illegal under BOTH the nested
-    // declaration and the outer name it shadows.
-    if !ambiguous.is_empty() {
-        let head = root_head_name(&bx_call.func);
-        if let Some(head) = head.filter(|h| ambiguous.contains(h)) {
-            let empty: HashSet<String> = HashSet::default();
-            let mut nested_err: Option<String> = None;
-            check_call_result_member(
-                base,
-                member_name,
-                span,
-                elab,
-                current_class,
-                locals,
-                &empty,
-                &mut nested_err,
-            );
-            if nested_err.is_none() {
-                return;
-            }
-            let mut outer_locals = locals.clone();
-            outer_locals.remove(&head);
-            let mut outer_err: Option<String> = None;
-            check_call_result_member(
-                base,
-                member_name,
-                span,
-                elab,
-                current_class,
-                &outer_locals,
-                &empty,
-                &mut outer_err,
-            );
-            if outer_err.is_some() {
-                *err = nested_err;
-            }
-            return;
-        }
-    }
     let Some((mut dt, callee_class)) =
         call_declared_return_type(&bx_call.func, current_class, locals, elab)
     else {
@@ -918,110 +876,6 @@ pub(super) fn collect_stmt_declared_types(
     }
 }
 
-/// Names declared in a NESTED scope of a body (an inner block, a branch,
-/// a for-loop init): their flat locals entry types uses outside that
-/// scope too, so a name that also resolves in an outer scope is
-/// ambiguous for the call-result check. `depth` is 0 for a whole
-/// initial/always statement (its direct declarations are top-level)
-/// and 1 for one method/function body item.
-fn collect_nested_declared_names(stmt: &Statement, depth: usize, out: &mut HashSet<String>) {
-    match &stmt.kind {
-        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-            for s in stmts {
-                collect_nested_declared_names(s, depth + 1, out);
-            }
-        }
-        StatementKind::VarDecl { declarators, .. }
-        | StatementKind::ParamDecl { declarators, .. } => {
-            if depth >= 2 {
-                for d in declarators {
-                    out.insert(d.name.name.clone());
-                }
-            }
-        }
-        StatementKind::If {
-            then_stmt,
-            else_stmt,
-            ..
-        } => {
-            collect_nested_declared_names(then_stmt, depth + 1, out);
-            if let Some(e) = else_stmt {
-                collect_nested_declared_names(e, depth + 1, out);
-            }
-        }
-        StatementKind::Case { items, .. } => {
-            for it in items {
-                collect_nested_declared_names(&it.stmt, depth + 1, out);
-            }
-        }
-        StatementKind::For { init, body, .. } => {
-            for i in init {
-                if let crate::ast::stmt::ForInit::VarDecl { name, .. } = i {
-                    out.insert(name.name.clone());
-                }
-            }
-            collect_nested_declared_names(body, depth + 1, out);
-        }
-        StatementKind::Foreach { body, .. }
-        | StatementKind::While { body, .. }
-        | StatementKind::DoWhile { body, .. }
-        | StatementKind::Repeat { body, .. }
-        | StatementKind::Forever { body }
-        | StatementKind::ForeverTail { body }
-        | StatementKind::RsAction { body } => {
-            collect_nested_declared_names(body, depth + 1, out)
-        }
-        StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
-            collect_nested_declared_names(stmt, depth, out)
-        }
-        StatementKind::RandCase { items } => {
-            for (_, s) in items {
-                collect_nested_declared_names(s, depth + 1, out);
-            }
-        }
-        StatementKind::WaitOrder { pass, fail, .. } => {
-            if let Some(p) = pass {
-                collect_nested_declared_names(p, depth + 1, out);
-            }
-            if let Some(f) = fail {
-                collect_nested_declared_names(f, depth + 1, out);
-            }
-        }
-        StatementKind::Assertion(a) => {
-            if let Some(s) = &a.action {
-                collect_nested_declared_names(s, depth + 1, out);
-            }
-            if let Some(s) = &a.else_action {
-                collect_nested_declared_names(s, depth + 1, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Nested-declared names that also resolve in an outer scope (a module
-/// signal or an inherited class property): the flat locals type cannot
-/// be trusted for every use of such a name.
-fn ambiguous_nested_names(
-    elab: &ElaboratedModule,
-    access_scope: Option<&str>,
-    nested: &HashSet<String>,
-) -> HashSet<String> {
-    nested
-        .iter()
-        .filter(|name| {
-            elab.signals.contains_key(name.as_str())
-                || access_scope.is_some_and(|cc| {
-                    member_declaring_class(elab, cc, name).is_some()
-                })
-        })
-        .cloned()
-        .collect()
-}
-
-/// Collect loop-index variable names declared inside `for (...)` initializers
-/// and `foreach (...[vars])` headers so nested-class identifier checks do not
-/// mistake a loop index for an enclosing class property.
 fn collect_stmt_loop_vars(stmt: &Statement, out: &mut HashSet<String>) {
     match &stmt.kind {
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
@@ -1127,22 +981,17 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             },
                         );
                     }
-                    let mut nested = HashSet::default();
                     for s in &f.items {
-                        collect_stmt_declared_types(s, &mut locals);
                         collect_stmt_loop_vars(s, &mut loop_vars);
-                        collect_nested_declared_names(s, 1, &mut nested);
                     }
-                    let ambiguous = ambiguous_nested_names(elab, Some(&cd.name), &nested);
                     for s in &f.items {
                         record(walk_stmt_member_visibility_inner(
                             s,
                             elab,
                             Some(&cd.name),
                             in_ctor,
-                            &locals,
+                            &mut locals,
                             &loop_vars,
-                            &ambiguous,
                         ));
                     }
                 }
@@ -1163,22 +1012,17 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             },
                         );
                     }
-                    let mut nested = HashSet::default();
                     for s in &t.items {
-                        collect_stmt_declared_types(s, &mut locals);
                         collect_stmt_loop_vars(s, &mut loop_vars);
-                        collect_nested_declared_names(s, 1, &mut nested);
                     }
-                    let ambiguous = ambiguous_nested_names(elab, Some(&cd.name), &nested);
                     for s in &t.items {
                         record(walk_stmt_member_visibility_inner(
                             s,
                             elab,
                             Some(&cd.name),
                             false,
-                            &locals,
+                            &mut locals,
                             &loop_vars,
-                            &ambiguous,
                         ));
                     }
                 }
@@ -1211,22 +1055,17 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             },
                         );
         }
-        let mut nested = HashSet::default();
         for s in &f.items {
-            collect_stmt_declared_types(s, &mut locals);
             collect_stmt_loop_vars(s, &mut loop_vars);
-            collect_nested_declared_names(s, 1, &mut nested);
         }
-        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         for s in &f.items {
             record(walk_stmt_member_visibility_inner(
                 s,
                 elab,
                 mod_scope,
                 false,
-                &locals,
+                &mut locals,
                 &loop_vars,
-                &ambiguous,
             ));
         }
     }
@@ -1247,59 +1086,44 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             },
                         );
         }
-        let mut nested = HashSet::default();
         for s in &t.items {
-            collect_stmt_declared_types(s, &mut locals);
             collect_stmt_loop_vars(s, &mut loop_vars);
-            collect_nested_declared_names(s, 1, &mut nested);
         }
-        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         for s in &t.items {
             record(walk_stmt_member_visibility_inner(
                 s,
                 elab,
                 mod_scope,
                 false,
-                &locals,
+                &mut locals,
                 &loop_vars,
-                &ambiguous,
             ));
         }
     }
     for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
         let mut loop_vars = HashSet::default();
-        collect_stmt_declared_types(&ib.stmt, &mut locals);
         collect_stmt_loop_vars(&ib.stmt, &mut loop_vars);
-        let mut nested = HashSet::default();
-        collect_nested_declared_names(&ib.stmt, 0, &mut nested);
-        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         record(walk_stmt_member_visibility_inner(
             &ib.stmt,
             elab,
             mod_scope,
             false,
-            &locals,
+            &mut locals,
             &loop_vars,
-            &ambiguous,
         ));
     }
     for ab in &elab.always_blocks {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
         let mut loop_vars = HashSet::default();
-        collect_stmt_declared_types(&ab.stmt, &mut locals);
         collect_stmt_loop_vars(&ab.stmt, &mut loop_vars);
-        let mut nested = HashSet::default();
-        collect_nested_declared_names(&ab.stmt, 0, &mut nested);
-        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         record(walk_stmt_member_visibility_inner(
             &ab.stmt,
             elab,
             mod_scope,
             false,
-            &locals,
+            &mut locals,
             &loop_vars,
-            &ambiguous,
         ));
     }
     let empty_locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
@@ -1325,37 +1149,27 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
     for p in &elab.pending_initial {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
         let mut loop_vars = HashSet::default();
-        collect_stmt_declared_types(&p.source, &mut locals);
         collect_stmt_loop_vars(&p.source, &mut loop_vars);
-        let mut nested = HashSet::default();
-        collect_nested_declared_names(&p.source, 0, &mut nested);
-        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         record(walk_stmt_member_visibility_inner(
             &p.source,
             elab,
             mod_scope,
             false,
-            &locals,
+            &mut locals,
             &loop_vars,
-            &ambiguous,
         ));
     }
     for p in &elab.pending_always {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
         let mut loop_vars = HashSet::default();
-        collect_stmt_declared_types(&p.source, &mut locals);
         collect_stmt_loop_vars(&p.source, &mut loop_vars);
-        let mut nested = HashSet::default();
-        collect_nested_declared_names(&p.source, 0, &mut nested);
-        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         record(walk_stmt_member_visibility_inner(
             &p.source,
             elab,
             mod_scope,
             false,
-            &locals,
+            &mut locals,
             &loop_vars,
-            &ambiguous,
         ));
     }
     for p in &elab.pending_cont_assign {
@@ -1398,7 +1212,6 @@ fn check_assign_member_visibility(
             false,
             locals,
             loop_vars,
-            &HashSet::default(),
             &mut err,
         );
     });
@@ -1440,7 +1253,7 @@ fn check_bare_new_rhs(
 
 /// Reject writes to `const` class properties except single-assignment initialization
 /// of an instance constant inside its declaring class constructor (§8.19).
-fn check_const_write_inner(
+fn check_const_write(
     lvalue: &Expression,
     elab: &ElaboratedModule,
     access_scope: Option<&str>,
@@ -1542,52 +1355,15 @@ fn check_const_write_inner(
     }
 }
 
-/// Const-write check with nested-shadow dual typing: reject only when
-/// illegal under the nested declaration and the outer name alike.
-fn check_const_write(
-    lvalue: &Expression,
-    elab: &ElaboratedModule,
-    access_scope: Option<&str>,
-    in_ctor: bool,
-    locals: &HashMap<String, crate::ast::types::DataType>,
-    ambiguous: &HashSet<String>,
-    err: &mut Option<String>,
-) {
-    if err.is_some() {
-        return;
-    }
-    let mut nested_err: Option<String> = None;
-    check_const_write_inner(lvalue, elab, access_scope, in_ctor, locals, &mut nested_err);
-    let Some(m) = nested_err else { return };
-    let dual_ok = root_head_name(lvalue)
-        .filter(|h| ambiguous.contains(h))
-        .is_some_and(|head| {
-            let mut outer_locals = locals.clone();
-            outer_locals.remove(&head);
-            let mut outer_err: Option<String> = None;
-            check_const_write_inner(
-                lvalue,
-                elab,
-                access_scope,
-                in_ctor,
-                &outer_locals,
-                &mut outer_err,
-            );
-            outer_err.is_none()
-        });
-    if !dual_ok {
-        *err = Some(m);
-    }
-}
-
-/// Recursively inspect statements for constructor visibility and `const` write targets.
+/// Inspect ONE statement for constructor visibility and `const` write
+/// targets; the scoped walk drives recursion with lexically correct
+/// locals, so this does not descend into child statements.
 fn check_stmt_ctors_and_consts(
     stmt: &Statement,
     elab: &ElaboratedModule,
     access_scope: Option<&str>,
     in_ctor: bool,
     locals: &HashMap<String, crate::ast::types::DataType>,
-    ambiguous: &HashSet<String>,
     err: &mut Option<String>,
 ) {
     if err.is_some() {
@@ -1596,24 +1372,10 @@ fn check_stmt_ctors_and_consts(
     match &stmt.kind {
         StatementKind::BlockingAssign { lvalue, rvalue }
         | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
-            check_const_write(lvalue, elab, access_scope, in_ctor, locals, ambiguous, err);
+            check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
             if err.is_none() {
                 let target_cls = static_base_class(lvalue, access_scope, locals, elab);
-                let mut nested_err: Option<String> = None;
-                check_bare_new_rhs(target_cls, rvalue, elab, access_scope, &mut nested_err);
-                if let Some(m) = nested_err {
-                    let dual_ok = root_head_name(lvalue)
-                        .filter(|h| ambiguous.contains(h))
-                        .is_some_and(|head| {
-                            let mut outer_locals = locals.clone();
-                            outer_locals.remove(&head);
-                            let otc = static_base_class(lvalue, access_scope, &outer_locals, elab);
-                            let mut outer_err: Option<String> = None;
-                            check_bare_new_rhs(otc, rvalue, elab, access_scope, &mut outer_err);
-                            outer_err.is_none()
-                        });
-                    if !dual_ok { *err = Some(m); }
-                }
+                check_bare_new_rhs(target_cls, rvalue, elab, access_scope, err);
             }
         }
         StatementKind::VarDecl {
@@ -1621,128 +1383,185 @@ fn check_stmt_ctors_and_consts(
             declarators,
             ..
         } => {
-            let target_cls = get_type_name(data_type).and_then(|tn| resolve_known_class(elab, &tn));
+            let target_cls =
+                get_type_name(data_type).and_then(|tn| resolve_known_class(elab, &tn));
             for d in declarators {
                 if let Some(init) = &d.init {
                     check_bare_new_rhs(target_cls.clone(), init, elab, access_scope, err);
                 }
             }
         }
-        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-            for s in stmts {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, ambiguous, err);
-            }
-        }
-        StatementKind::If {
-            then_stmt,
-            else_stmt,
-            ..
-        } => {
-            check_stmt_ctors_and_consts(then_stmt, elab, access_scope, in_ctor, locals, ambiguous, err);
-            if let Some(e) = else_stmt {
-                check_stmt_ctors_and_consts(e, elab, access_scope, in_ctor, locals, ambiguous, err);
-            }
-        }
-        StatementKind::Case { items, .. } => {
-            for it in items {
-                check_stmt_ctors_and_consts(&it.stmt, elab, access_scope, in_ctor, locals, ambiguous, err);
-            }
-        }
-        StatementKind::For { init, body, .. } => {
+        StatementKind::For { init, .. } => {
             for i in init {
                 if let crate::ast::stmt::ForInit::Assign { lvalue, rvalue } = i {
-                    check_const_write(lvalue, elab, access_scope, in_ctor, locals, ambiguous, err);
+                    check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
                     if err.is_none() {
                         let target_cls = static_base_class(lvalue, access_scope, locals, elab);
-                        let mut nested_err: Option<String> = None;
-                        check_bare_new_rhs(target_cls, rvalue, elab, access_scope, &mut nested_err);
-                        if let Some(m) = nested_err {
-                            let dual_ok = root_head_name(lvalue)
-                                .filter(|h| ambiguous.contains(h))
-                                .is_some_and(|head| {
-                                    let mut outer_locals = locals.clone();
-                                    outer_locals.remove(&head);
-                                    let otc = static_base_class(lvalue, access_scope, &outer_locals, elab);
-                                    let mut outer_err: Option<String> = None;
-                                    check_bare_new_rhs(otc, rvalue, elab, access_scope, &mut outer_err);
-                                    outer_err.is_none()
-                                });
-                            if !dual_ok { *err = Some(m); }
-                        }
+                        check_bare_new_rhs(target_cls, rvalue, elab, access_scope, err);
                     }
                 }
-            }
-            check_stmt_ctors_and_consts(body, elab, access_scope, in_ctor, locals, ambiguous, err);
-        }
-        StatementKind::Foreach { body, .. }
-        | StatementKind::While { body, .. }
-        | StatementKind::DoWhile { body, .. }
-        | StatementKind::Repeat { body, .. }
-        | StatementKind::Forever { body }
-        | StatementKind::ForeverTail { body }
-        | StatementKind::RsAction { body } => {
-            check_stmt_ctors_and_consts(body, elab, access_scope, in_ctor, locals, ambiguous, err);
-        }
-        StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
-            check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, ambiguous, err);
-        }
-        StatementKind::RandCase { items } => {
-            for (_, s) in items {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, ambiguous, err);
-            }
-        }
-        StatementKind::WaitOrder { pass, fail, .. } => {
-            if let Some(p) = pass {
-                check_stmt_ctors_and_consts(p, elab, access_scope, in_ctor, locals, ambiguous, err);
-            }
-            if let Some(f) = fail {
-                check_stmt_ctors_and_consts(f, elab, access_scope, in_ctor, locals, ambiguous, err);
-            }
-        }
-        StatementKind::Assertion(a) => {
-            if let Some(s) = &a.action {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, ambiguous, err);
-            }
-            if let Some(s) = &a.else_action {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, ambiguous, err);
             }
         }
         _ => {}
     }
 }
 
-/// The sub-expression walk for `validate_member_visibility` (propagates errors
-/// out rather than through the non-returning walk closures).
+/// The sub-expression walk for `validate_member_visibility`, with real
+/// lexical scoping: `locals` holds the declarations in scope at `stmt`
+/// (formals plus enclosing blocks), a block's declarations are added as
+/// they appear and dropped at block end, and a for-init declaration is
+/// scoped to its loop. A use is therefore typed by the innermost
+/// declaration that lexically encloses it (§12.7.1, §23.9) — never by a
+/// sibling block's declaration or an outer name the use shadows.
 fn walk_stmt_member_visibility_inner(
     stmt: &Statement,
     elab: &ElaboratedModule,
     access_scope: Option<&str>,
     in_ctor: bool,
-    locals: &HashMap<String, crate::ast::types::DataType>,
+    locals: &mut HashMap<String, crate::ast::types::DataType>,
     loop_vars: &HashSet<String>,
-    ambiguous: &HashSet<String>,
 ) -> Result<(), String> {
-    let mut err: Option<String> = None;
-    check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, ambiguous, &mut err);
-    if err.is_none() {
-        for_each_stmt_expr(stmt, &mut |e| {
-            for_each_sub_expr(e, &mut |x| {
-                if err.is_some() {
-                    return;
+    fn implicit() -> crate::ast::types::DataType {
+        crate::ast::types::DataType::Implicit {
+            signing: None,
+            dimensions: Vec::new(),
+            span: crate::ast::Span::dummy(),
+        }
+    }
+    fn check_own_exprs(
+        stmt: &Statement,
+        elab: &ElaboratedModule,
+        access_scope: Option<&str>,
+        in_ctor: bool,
+        locals: &HashMap<String, crate::ast::types::DataType>,
+        loop_vars: &HashSet<String>,
+        err: &mut Option<String>,
+    ) -> Vec<Statement> {
+        check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, err);
+        let mut children: Vec<Statement> = Vec::new();
+        if err.is_none() {
+            super::walkers::for_each_stmt_expr_with_children(
+                stmt,
+                &mut |e| {
+                    for_each_sub_expr(e, &mut |x| {
+                        if err.is_none() {
+                            check_expr_member_access(
+                                x,
+                                elab,
+                                access_scope,
+                                in_ctor,
+                                locals,
+                                loop_vars,
+                                err,
+                            );
+                        }
+                    });
+                },
+                &mut |child, _f| children.push(child.clone()),
+            );
+        }
+        children
+    }
+    fn walk_scoped(
+        stmt: &Statement,
+        elab: &ElaboratedModule,
+        access_scope: Option<&str>,
+        in_ctor: bool,
+        locals: &mut HashMap<String, crate::ast::types::DataType>,
+        loop_vars: &HashSet<String>,
+        err: &mut Option<String>,
+    ) {
+        if err.is_some() {
+            return;
+        }
+        match &stmt.kind {
+            StatementKind::SeqBlock { stmts, .. }
+            | StatementKind::ParBlock { stmts, .. } => {
+                let mut scoped = locals.clone();
+                for s in stmts {
+                    walk_scoped(s, elab, access_scope, in_ctor, &mut scoped, loop_vars, err);
+                    if err.is_some() {
+                        return;
+                    }
                 }
-                check_expr_member_access(
-                    x,
+            }
+            StatementKind::VarDecl {
+                data_type,
+                declarators,
+                ..
+            }
+            | StatementKind::ParamDecl {
+                data_type,
+                declarators,
+                ..
+            } => {
+                for d in declarators {
+                    let entry = if d.dimensions.is_empty() {
+                        data_type.clone()
+                    } else {
+                        implicit()
+                    };
+                    locals.insert(d.name.name.clone(), entry);
+                }
+                let children =
+                    check_own_exprs(stmt, elab, access_scope, in_ctor, locals, loop_vars, err);
+                for c in &children {
+                    walk_scoped(c, elab, access_scope, in_ctor, locals, loop_vars, err);
+                }
+            }
+            StatementKind::For { init, body, .. } => {
+                let mut scoped = locals.clone();
+                for i in init {
+                    if let crate::ast::stmt::ForInit::VarDecl {
+                        data_type, name, ..
+                    } = i
+                    {
+                        scoped.insert(name.name.clone(), data_type.clone());
+                    }
+                }
+                let children = check_own_exprs(
+                    stmt,
                     elab,
                     access_scope,
                     in_ctor,
-                    locals,
+                    &scoped,
                     loop_vars,
-                    ambiguous,
-                    &mut err,
+                    err,
                 );
-            });
-        });
+                for c in &children {
+                    let _ = body;
+                    walk_scoped(c, elab, access_scope, in_ctor, &mut scoped, loop_vars, err);
+                }
+            }
+            StatementKind::Foreach { vars, .. } => {
+                let mut scoped = locals.clone();
+                for v in vars.iter().flatten() {
+                    scoped.insert(v.name.clone(), implicit());
+                }
+                let children = check_own_exprs(
+                    stmt,
+                    elab,
+                    access_scope,
+                    in_ctor,
+                    &scoped,
+                    loop_vars,
+                    err,
+                );
+                for c in &children {
+                    walk_scoped(c, elab, access_scope, in_ctor, &mut scoped, loop_vars, err);
+                }
+            }
+            _ => {
+                let children =
+                    check_own_exprs(stmt, elab, access_scope, in_ctor, locals, loop_vars, err);
+                for c in &children {
+                    walk_scoped(c, elab, access_scope, in_ctor, locals, loop_vars, err);
+                }
+            }
+        }
     }
+    let mut err: Option<String> = None;
+    walk_scoped(stmt, elab, access_scope, in_ctor, locals, loop_vars, &mut err);
     match err {
         Some(m) => Err(m),
         None => Ok(()),
@@ -1828,19 +1647,6 @@ fn check_nested_outer_nonstatic_access(
 /// illegal `local`/`protected` accesses on ANY segment of its chain, as well
 /// as inline `const` mutations and unqualified outer non-static references
 /// from nested classes. Errors are written into `err` (first wins).
-/// The root identifier name an expression is built on, peeling calls,
-/// member accesses, parentheses and indexes (`h.self().get()` -> `h`).
-fn root_head_name(e: &Expression) -> Option<String> {
-    match &e.kind {
-        ExprKind::Ident(h) => h.path.first().map(|s| s.name.name.clone()),
-        ExprKind::MemberAccess(bx) => root_head_name(&bx.expr),
-        ExprKind::Call(bx) => root_head_name(&bx.func),
-        ExprKind::Paren(inner) => root_head_name(inner),
-        ExprKind::Index { expr, .. } => root_head_name(expr),
-        _ => None,
-    }
-}
-
 fn check_expr_member_access(
     x: &Expression,
     elab: &ElaboratedModule,
@@ -1848,7 +1654,6 @@ fn check_expr_member_access(
     in_ctor: bool,
     locals: &HashMap<String, crate::ast::types::DataType>,
     loop_vars: &HashSet<String>,
-    ambiguous: &HashSet<String>,
     err: &mut Option<String>,
 ) {
     use crate::ast::expr::UnaryOp;
@@ -1861,7 +1666,6 @@ fn check_expr_member_access(
                 elab,
                 access_scope,
                 locals,
-                ambiguous,
                 err,
             );
             if err.is_none() {
@@ -1869,28 +1673,7 @@ fn check_expr_member_access(
                 if let Err(m) =
                     check_member_visibility(elab, bc, &member.name, access_scope, x.span)
                 {
-                    // A nested-scope shadow may type a use outside its
-                    // scope: reject only if illegal under the outer
-                    // name's typing too.
-                    let dual_ok = root_head_name(base)
-                        .filter(|h| ambiguous.contains(h))
-                        .is_some_and(|head| {
-                            let mut outer_locals = locals.clone();
-                            outer_locals.remove(&head);
-                            let obc =
-                                static_base_class(base, access_scope, &outer_locals, elab);
-                            check_member_visibility(
-                                elab,
-                                obc,
-                                &member.name,
-                                access_scope,
-                                x.span,
-                            )
-                            .is_ok()
-                        });
-                    if !dual_ok {
-                        *err = Some(m);
-                    }
+                    *err = Some(m);
                 }
             }
         }
@@ -1945,26 +1728,18 @@ fn check_expr_member_access(
             };
             if err.is_none() {
                 if let Some(m) = seg_err(locals) {
-                    let head = &h.path[0].name.name;
-                    let dual_ok = ambiguous.contains(head) && {
-                        let mut outer_locals = locals.clone();
-                        outer_locals.remove(head);
-                        seg_err(&outer_locals).is_none()
-                    };
-                    if !dual_ok {
-                        *err = Some(m);
-                    }
+                    *err = Some(m);
                 }
             }
         }
         ExprKind::AssignExpr { lvalue, .. } => {
-            check_const_write(lvalue, elab, access_scope, in_ctor, locals, ambiguous, err);
+            check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
         }
         ExprKind::Unary {
             op: UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr,
             operand,
         } => {
-            check_const_write(operand, elab, access_scope, in_ctor, locals, ambiguous, err);
+            check_const_write(operand, elab, access_scope, in_ctor, locals, err);
         }
         _ => {}
     }
