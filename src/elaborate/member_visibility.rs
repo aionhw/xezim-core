@@ -123,6 +123,38 @@ fn element_class_of_property(
     resolve_known_class(elab, &tn)
 }
 
+/// The class a declared type names, or `None` when it cannot be
+/// pinned: a collection typedef (unpacked dimensions remain) or a
+/// type parameter of the declaring/current class (§8.25 — `T` must
+/// not resolve to a global class named `T`).
+fn declared_type_class(
+    elab: &ElaboratedModule,
+    dt: &crate::ast::types::DataType,
+    declaring: Option<&str>,
+    current_class: Option<&str>,
+) -> Option<String> {
+    let tn = get_type_name(dt)?;
+    if elab
+        .typedef_unpacked_dims
+        .get(&tn)
+        .is_some_and(|d| !d.is_empty())
+        || declaring.is_some_and(|d| {
+            elab.classes
+                .get(d)
+                .is_some_and(|cd| {
+                    cd.typedef_unpacked_dims
+                        .get(&tn)
+                        .is_some_and(|dims| !dims.is_empty())
+                })
+                || is_type_param_name(elab, d, &tn)
+        })
+        || current_class.is_some_and(|cc| is_type_param_name(elab, cc, &tn))
+    {
+        return None;
+    }
+    resolve_known_class(elab, &tn)
+}
+
 fn static_element_class(
     e: &Expression,
     current_class: Option<&str>,
@@ -172,8 +204,7 @@ fn static_element_class(
                     return None;
                 }
                 let dt = cd.property_types.get(&seg.name.name)?;
-                let tn = get_type_name(dt)?;
-                cls = resolve_known_class(elab, &tn)?;
+                cls = declared_type_class(elab, dt, Some(&cls), current_class)?;
             }
             let member = &h.path.last()?.name.name;
             let mut cur = Some(cls);
@@ -606,8 +637,7 @@ fn call_declared_return_type(
                     return None;
                 }
                 let dt = cd.property_types.get(&seg.name.name)?;
-                let tn = get_type_name(dt)?;
-                cls = resolve_known_class(elab, &tn)?;
+                cls = declared_type_class(elab, dt, Some(&cls), current_class)?;
             }
             method_declared_return_type(elab, &cls, method).map(|(dt, decl)| (dt, Some(decl)))
         }
@@ -1364,8 +1394,7 @@ fn check_const_write(
                         .get(&oc)
                         .filter(|cd| !is_collection_property(cd, member))
                         .and_then(|cd| cd.property_types.get(member))
-                        .and_then(|dt| get_type_name(dt))
-                        .and_then(|tn| resolve_known_class(elab, &tn))
+                        .and_then(|dt| declared_type_class(elab, dt, Some(&oc), access_scope))
                 });
                 if obj_class.is_none() {
                     break;
@@ -1770,8 +1799,9 @@ fn check_expr_member_access(
                         elab.classes
                             .get(&oc)
                             .and_then(|cd| cd.property_types.get(member))
-                            .and_then(|dt| get_type_name(dt))
-                            .and_then(|tn| resolve_known_class(elab, &tn))
+                            .and_then(|dt| {
+                                declared_type_class(elab, dt, Some(&oc), access_scope)
+                            })
                     });
                     if obj_class.is_none() {
                         break;
@@ -1818,8 +1848,7 @@ fn resolve_name_class(
                 // known class (a type parameter, a collection), the
                 // receiver class is unknown, never an outer signal's or
                 // property's class.
-                let tn = get_type_name(dt)?;
-                return resolve_known_class(elab, &tn);
+                return declared_type_class(elab, dt, None, access_scope);
             }
             if let Some(cc) = access_scope {
                 // §8.14: an inherited property is a member of the derived
