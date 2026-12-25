@@ -8019,9 +8019,8 @@ fn generate(
     struct CompiledStates {
         object: String,
         kind: StateKind,
-        // name, activation predicate, -illegal, and the -supply_expr predicate
-        // to check when both expression forms are present (IEEE 1801 §9.3.2).
-        states: Vec<(String, String, bool, Option<String>)>,
+        // name, activation predicate, -illegal.
+        states: Vec<(String, String, bool)>,
         complete: bool,
         unresolved: Vec<String>,
     }
@@ -8136,12 +8135,12 @@ fn generate(
                         }
                     }
                 }
-                // §9.3.2: with both expression forms the logic expression
-                // decides whether the state is active, and a false supply
-                // expression is an error rather than an extra conjunct.
-                let (condition, mismatch) = match (logic_pred, supply_pred) {
-                    (Some(logic), supply) => (logic, supply),
-                    (None, Some(supply)) => (supply, None),
+                // §9.3.2: a state is active iff its defining expression and
+                // its supply expression (if present) both evaluate to True.
+                let condition = match (logic_pred, supply_pred) {
+                    (Some(logic), Some(supply)) => format!("({logic}) && ({supply})"),
+                    (Some(logic), None) => logic,
+                    (None, Some(supply)) => supply,
                     (None, None) => {
                         if !failed {
                             unresolved.push(format!("{state} (no expression to evaluate)"));
@@ -8155,7 +8154,7 @@ fn generate(
                 if !decl.illegal {
                     set_preds.insert((object.object.clone(), state.clone()), condition.clone());
                 }
-                states.push((state.clone(), condition, decl.illegal, mismatch));
+                states.push((state.clone(), condition, decl.illegal));
             }
             if !states.is_empty() || !unresolved.is_empty() {
                 out.push(CompiledStates {
@@ -8274,9 +8273,11 @@ fn generate(
                         }
                     }
                 }
-                let (condition, mismatch) = match (logic_pred, supply_pred) {
-                    (Some(logic), supply) => (logic, supply),
-                    (None, Some(supply)) => (supply, None),
+                // §9.3.2: conjoin the defining expression and -supply_expr.
+                let condition = match (logic_pred, supply_pred) {
+                    (Some(logic), Some(supply)) => format!("({logic}) && ({supply})"),
+                    (Some(logic), None) => logic,
+                    (None, Some(supply)) => supply,
                     (None, None) => {
                         if !failed {
                             unresolved.push(format!("{state} (-power_expr only)"));
@@ -8290,7 +8291,7 @@ fn generate(
                 if !decl.illegal {
                     domain_preds.insert((object.object.clone(), state.clone()), condition.clone());
                 }
-                states.push((state.clone(), condition, decl.illegal, mismatch));
+                states.push((state.clone(), condition, decl.illegal));
             }
             if !states.is_empty() || !unresolved.is_empty() {
                 out.push(CompiledStates {
@@ -8339,24 +8340,14 @@ fn generate(
         // the initial value of a variable, so compute once at #0 as well (the
         // same pattern the domain and isolation processes use).
         let mut ps_body = String::new();
-        for (k, (_, condition, _, _)) in object.states.iter().enumerate() {
+        for (k, (_, condition, _)) in object.states.iter().enumerate() {
             ps_body.push_str(&format!("    upf_ps_act__{index}_{k} = ({condition});\n"));
-        }
-        // §9.3.2: when both expression forms are present, the logic expression
-        // decides activity; a false supply expression is an error.
-        for (k, (state, _, _, mismatch)) in object.states.iter().enumerate() {
-            if let Some(supply) = mismatch {
-                ps_body.push_str(&format!(
-                    "    if (upf_ps_act__{index}_{k} && !({supply})) $error(\"[UPF] Time: %0t, power state '{s}' of '{name}': supply expression is false while its logic expression is true (IEEE 1801 §9.3.2)\", $time);\n",
-                    s = sv_str(state)
-                ));
-            }
         }
         let legal: Vec<usize> = object
             .states
             .iter()
             .enumerate()
-            .filter(|(_, (_, _, illegal, _))| !*illegal)
+            .filter(|(_, (_, _, illegal))| !*illegal)
             .map(|(k, _)| k)
             .collect();
         let counted = if legal.is_empty() {
@@ -8369,7 +8360,7 @@ fn generate(
                 .join(" + ")
         };
         ps_body.push_str(&format!("    upf_ps_cnt__{index} = {counted};\n"));
-        for (k, (state, _, illegal, _)) in object.states.iter().enumerate() {
+        for (k, (state, _, illegal)) in object.states.iter().enumerate() {
             if !*illegal {
                 continue;
             }
@@ -8412,7 +8403,7 @@ fn generate(
                 " else begin\n      upf_ps_best__{index} = -1;\n      upf_ps_deep__{index} = \"\";\n"
             ));
             for k in &legal {
-                let (state, _, _, _) = &object.states[*k];
+                let (state, _, _) = &object.states[*k];
                 let dots = state.matches('.').count();
                 ps_body.push_str(&format!(
                     "      if (upf_ps_act__{index}_{k} && {dots} > upf_ps_best__{index}) begin upf_ps_best__{index} = {dots}; upf_ps_deep__{index} = \"{}\"; end\n",
@@ -8421,7 +8412,7 @@ fn generate(
             }
             ps_body.push_str(&format!("      upf_ps_chain__{index} = 1'b1;\n"));
             for k in &legal {
-                let (state, _, _, _) = &object.states[*k];
+                let (state, _, _) = &object.states[*k];
                 ps_body.push_str(&format!(
                     "      if (upf_ps_act__{index}_{k} && upf_ps_deep__{index} != \"{}\" && !UPF::upf_refines(upf_ps_deep__{index}, \"{}\")) upf_ps_chain__{index} = 1'b0;\n",
                     sv_str(state),
@@ -12034,8 +12025,8 @@ add_power_state PD2 -update -state {{SLEEP -supply_expr {{power == OFF}}}}
     }
 
     /// IEEE 1801 §6.5: a specified voltage is part of a supply expression,
-    /// and §9.3.2 gives the logic expression priority when both forms are
-    /// present. A false supply expression is an error, not an extra conjunct.
+    /// and §9.3.2 requires both the defining expression and the supply
+    /// expression to evaluate to True for the power state to be active.
     #[test]
     fn power_state_voltage_and_expression_priority_are_modelled() {
         let upf = "set_design_top top
@@ -12058,17 +12049,18 @@ add_power_state SS -state {BOTH -supply_expr {power == OFF} -logic_expr {SS == H
             "1.0 V state must check the voltage:\n{}",
             glue.items
         );
-        // The third state's activation comes from the logic expression alone.
+        // §9.3.2: the third state conjoins its logic expression (-supply_expr
+        // evaluates to False here) rather than raising a runtime error.
         assert!(
             glue.items.contains(
-                "upf_ps_act__0_2 = ((upf__VDD === 1'b1 && !upf__VDD_partial && upf__VDD_v == 1.0));"
+                "upf_ps_act__0_2 = (((upf__VDD === 1'b1 && !upf__VDD_partial && upf__VDD_v == 1.0)) && ((upf__VDD === 1'b0)));"
             ),
-            "logic expression must decide activity:\n{}",
+            "both expression forms must be conjoined:\n{}",
             glue.items
         );
         assert!(
-            glue.items.contains("supply expression is false while its logic expression is true"),
-            "a false supply expression must be reported as an error:\n{}",
+            !glue.items.contains("supply expression is false while its logic expression is true"),
+            "a false supply expression must not raise a runtime $error:\n{}",
             glue.items
         );
     }
