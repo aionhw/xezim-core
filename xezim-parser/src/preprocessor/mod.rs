@@ -106,6 +106,9 @@ pub struct Preprocessor {
     /// (LRM §22.7 — a `timescale` applies to all following declarations until the
     /// next directive, persisting across files in compilation order).
     pub module_timescales: std::collections::HashMap<String, (f64, f64)>,
+    /// Annex E.4–E.7: design elements declared under a `delay_mode_*`
+    /// directive, with its code (see `crate::DELAY_MODE_DIRECTIVES`).
+    pub module_delay_modes: std::collections::HashMap<String, u8>,
     /// Modules whose active `\`timescale` was declared in their OWN top-level
     /// file (vs. inherited sticky from a prior file). `--module-timescale`
     /// overrides a cross-file-INHERITED directive but NOT an own-file one, so
@@ -125,6 +128,9 @@ pub struct Preprocessor {
     /// §22.9: pull direction of the ACTIVE `unconnected_drive region
     /// (Some(true)=pull1, Some(false)=pull0), None outside a region.
     unconnected_pull: Option<bool>,
+    /// Annex E.4–E.7: the `delay_mode_*` directive in effect, as
+    /// codes of `crate::DELAY_MODE_DIRECTIVES`; `None` before any.
+    delay_mode: Option<u8>,
     default_net_type: &'static str,
     /// Macro-expansion-time strict errors (bad argument counts). Interior
     /// mutability because `expand_macros*` run behind `&self`; drained into
@@ -504,11 +510,13 @@ impl Preprocessor {
             keywords_stack: Vec::new(),
             timescale: None,
             module_timescales: std::collections::HashMap::new(),
+            module_delay_modes: std::collections::HashMap::new(),
             module_ts_own_file: std::collections::HashSet::new(),
             current_file_ts: false,
             errors: Vec::new(),
             design_element_depth: 0,
             unconnected_pull: None,
+            delay_mode: None,
             default_net_type: "wire",
             expansion_errors: std::cell::RefCell::new(Vec::new()),
             undefined_seen: std::cell::RefCell::new(Vec::new()),
@@ -1962,6 +1970,23 @@ impl Preprocessor {
                 output.push('\n');
                 continue;
             }
+            // Annex E.4–E.7: the delay mode of the modules declared after it.
+            if let Some(&(kw, mode)) = crate::DELAY_MODE_DIRECTIVES
+                .iter()
+                .find(|(kw, _)| directive_word(trimmed, kw))
+            {
+                self.delay_mode = Some(mode);
+                let tail = trimmed[kw.len()..].trim_start();
+                if !tail.is_empty() {
+                    if crate::strict_checks() {
+                        Self::update_design_depth(tail, &mut self.design_element_depth);
+                    }
+                    self.note_design_elements(tail);
+                    output.push_str(tail);
+                }
+                output.push('\n');
+                continue;
+            }
             // Annex E.2, E.3 (informative): `default_decay_time` takes an
             // integer, a real or `infinite`, and `default_trireg_strength` an
             // integer. Neither is applied; the argument is consumed with the
@@ -2213,6 +2238,7 @@ impl Preprocessor {
                     output.push_str("`default_nettype wire");
                 }
                 self.timescale = None;
+                self.delay_mode = None;
                 output.push('\n');
                 continue;
             }
@@ -2426,6 +2452,9 @@ impl Preprocessor {
         if let Some(name) = Self::design_element_name(expanded) {
             if let Some(pull1) = self.unconnected_pull {
                 crate::record_unconnected_drive(&name, pull1);
+            }
+            if let Some(mode) = self.delay_mode {
+                self.module_delay_modes.entry(name.clone()).or_insert(mode);
             }
             // Only record a design element when a `\`timescale` directive
             // is actually ACTIVE. An entry therefore means "has an

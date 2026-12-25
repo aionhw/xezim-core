@@ -447,7 +447,8 @@ pub use value::Value;
 ///         v0xa7: chained predicates and nested program initials (§12.6, §24.3).
 ///         v0xa8: block-level package imports (§26.3) as statements.
 ///         v0xa9: elaboration system tasks (§20.11) as module items and in the model.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa9";
+///         v0xaa: delay mode directives per design element (Annex E).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xaa";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -1520,6 +1521,8 @@ pub struct PreprocessedSources {
     /// End-of-pass preprocessor state.
     pub macro_defines: std::collections::HashMap<String, preprocessor::MacroDef>,
     pub module_timescales: std::collections::HashMap<String, (f64, f64)>,
+    /// Annex E.4–E.7: the delay mode directive each design element follows.
+    pub module_delay_modes: std::collections::HashMap<String, u8>,
     pub module_ts_own_file: std::collections::HashSet<String>,
     /// Thread-local directive state the pass recorded (`default_nettype
     /// none`, `unconnected_drive`), replayed on the elaborating thread.
@@ -1585,6 +1588,7 @@ pub fn preprocess_design(
         errors: pp.errors().to_vec(),
         macro_defines: pp.snapshot_defines(),
         module_timescales: pp.module_timescales.clone(),
+        module_delay_modes: pp.module_delay_modes.clone(),
         module_ts_own_file: pp.module_ts_own_file.clone(),
         default_nettype_none: sv_parser::default_nettype_none_seen(),
         unconnected_drive: sv_parser::unconnected_drive_snapshot(),
@@ -2015,12 +2019,18 @@ fn parse_and_elaborate_multi_traced(
         line_maps.push(line_map);
     }
 
-    let (source_macros, module_timescales, module_ts_own_file) = match pre {
-        Some(p) => (p.macro_defines, p.module_timescales, p.module_ts_own_file),
+    let (source_macros, module_timescales, module_ts_own_file, module_delay_modes) = match pre {
+        Some(p) => (
+            p.macro_defines,
+            p.module_timescales,
+            p.module_ts_own_file,
+            p.module_delay_modes,
+        ),
         None => (
             pp.snapshot_defines(),
             pp.module_timescales.clone(),
             pp.module_ts_own_file.clone(),
+            pp.module_delay_modes.clone(),
         ),
     };
     let macro_carry = library_macro_carry();
@@ -2125,6 +2135,7 @@ fn parse_and_elaborate_multi_traced(
     let (texts, files) = elaborate::take_elab_sources();
     let maps = elaborate::take_elab_line_maps();
     let (defs, mut elab) = elaborated?;
+    elab.module_delay_modes = module_delay_modes.into_iter().collect();
     elab.source_texts = texts;
     elab.source_files = files;
     elab.source_line_maps = maps;

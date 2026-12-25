@@ -2965,6 +2965,10 @@ pub struct ElaboratedModule {
     pub tick_s: f64,
     /// Default structural-delay mode carried by a user-written artifact.
     pub artifact_delay_mode: Option<u8>,
+    /// Annex E.4–E.7: the `delay_mode_*` directive each module definition
+    /// was declared under (codes of `sv_parser::DELAY_MODE_DIRECTIVES`).
+    #[serde(default)]
+    pub module_delay_modes: crate::hasher::HashMap<String, u8>,
     /// Whether the compile command disabled specify paths and checks.
     pub artifact_nospecify: bool,
     pub signals: SharedNameMap<Signal>,
@@ -3929,6 +3933,7 @@ impl ElaboratedModule {
             default_net_types: HashMap::default(),
             tick_s: default_tick_s(),
             artifact_delay_mode: None,
+            module_delay_modes: Default::default(),
             artifact_nospecify: false,
             signals: SharedNameMap::default(),
             typed_decls: HashMap::default(),
