@@ -81,3 +81,12 @@ fn two_return_shapes_keep_the_unconstrained_result() {
         "two's result is no longer a struct of dynamic arrays: {decl}"
     );
 }
+
+#[test]
+fn equal_length_slices_with_different_bounds_keep_their_range() {
+    let src = SRC.replace(
+        "if w then return x; end if;",
+        "if w then return x(6 downto 3); end if;",
+    );
+    assert!(!lowered(&src).contains("_two_s"));
+}

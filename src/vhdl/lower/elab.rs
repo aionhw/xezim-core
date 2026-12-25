@@ -255,12 +255,10 @@ struct PackSt {
 impl<'a> Lw<'a> {
     // ---- the instance tree ----------------------------------------------------------
 
-    /// Record-array types that may be one packed vector. A type stays a
-    /// dynamic array of records unless every signal of it is driven by one
-    /// process, every assignment is zero-delay, and every use is a field
-    /// or a field element. Two drivers, a delayed assignment, an initial
-    /// value, a port and a whole-element use keep the per-element form
-    /// (§14.7.2, §10.5.2.2).
+    /// Pack static record arrays only when all their uses are supported.
+    /// Direct signals use a single driver. Record fields can use separate
+    /// drivers per element field when every write covers a whole field
+    /// without delay (§14.7.2, §10.5.2.2).
     fn select_record_packs(&mut self, top: usize) {
         let mut st: BTreeMap<TypeId, PackSt> = BTreeMap::new();
         let objs = self.d.objects.clone();
@@ -385,27 +383,29 @@ impl<'a> Lw<'a> {
         &self,
         ty: TypeId,
         holder: bool,
-        seen: &mut BTreeSet<TypeId>,
+        seen: &mut BTreeSet<(TypeId, bool)>,
         st: &mut BTreeMap<TypeId, PackSt>,
     ) {
-        if !seen.insert(ty) {
+        // A record can be reached both directly and through an array.
+        // The latter must disqualify packing regardless of visit order.
+        if !seen.insert((ty, holder)) {
             return;
         }
         let b = self.base(ty);
+        if self.record_array_shape(ty).is_some() {
+            let slot = st.entry(b).or_default();
+            if holder {
+                slot.nested = true;
+                slot.signals += 1;
+            } else {
+                slot.bad = true;
+            }
+            return;
+        }
         match &self.d.types[b].kind {
             TypeKind::Record(fields) => {
                 for (_, ft) in fields {
-                    if self.record_array_shape(*ft).is_some() {
-                        let slot = st.entry(self.base(*ft)).or_default();
-                        if holder {
-                            slot.nested = true;
-                            slot.signals += 1;
-                        } else {
-                            slot.bad = true;
-                        }
-                    } else {
-                        self.pack_scan_fields(*ft, holder, seen, st);
-                    }
+                    self.pack_scan_fields(*ft, holder, seen, st);
                 }
             }
             TypeKind::Array { elem, .. } | TypeKind::Access(elem) | TypeKind::File(elem) => {

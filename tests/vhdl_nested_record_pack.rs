@@ -113,3 +113,27 @@ fn variable_holding_the_record_keeps_the_per_element_form() {
         "a record array held by a variable was packed"
     );
 }
+
+#[test]
+fn shared_record_under_an_array_keeps_the_per_element_form() {
+    let src = design(
+        "",
+        "type many is array (0 to 1) of hw_t;
+         type both is record
+           direct : hw_t;
+           indirect : many;
+         end record;
+         signal extra : both;",
+    );
+    assert!(!lowered(&src).contains(PACKED));
+}
+
+#[test]
+fn array_of_record_arrays_keeps_the_per_element_form() {
+    let src = design(
+        "",
+        "type matrix is array (0 to 1) of el_arr(0 to 3);
+         signal extra : matrix;",
+    );
+    assert!(!lowered(&src).contains(PACKED));
+}
