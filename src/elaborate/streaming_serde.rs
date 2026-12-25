@@ -11,7 +11,7 @@ use super::*;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 
 // Each field is counted once, including fields with eager and deferred paths.
-const ELABORATED_MODULE_FIELD_COUNT: usize = 136;
+const ELABORATED_MODULE_FIELD_COUNT: usize = 137;
 
 /// Returns `false` only when `p` is guaranteed not to trigger unpacked-array
 /// expansion (`expanded_array_assign_parts`), avoiding a redundant rewrite
