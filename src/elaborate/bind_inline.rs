@@ -1461,7 +1461,7 @@ pub(super) fn inline_module_items(
                     // §23.10.1: the RHS shall be a constant expression of
                     // numbers and parameters of this module — a hierarchical
                     // name on the right of a defparam is an error.
-                    if hier_name_in_rhs(rhs) {
+                    if hier_name_in_rhs(rhs, local_params) {
                         return Err(span_error(
                             elab,
                             lhs.span,
