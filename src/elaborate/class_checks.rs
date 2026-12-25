@@ -1351,7 +1351,7 @@ pub(super) fn validate_class_usage(
     }
 
     // §8.21/§8.26.5: reject instantiating an abstract or interface class.
-    for ib in &elab.initial_blocks {
+    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
         let mut locals = HashMap::default();
         walk_stmt_for_class_new(&ib.stmt, elab, NewCheckCtx::NONE, &mut locals)?;
     }

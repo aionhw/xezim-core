@@ -265,7 +265,7 @@ pub(super) fn validate_enum_assignments(elab: &ElaboratedModule) -> Result<(), S
         }
         Ok(())
     }
-    for ib in &elab.initial_blocks {
+    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
         walk_stmt(&ib.stmt, elab, &mut Vec::new())?;
     }
     for ab in &elab.always_blocks {
@@ -497,7 +497,7 @@ pub(super) fn validate_ref_arg_lvalues(elab: &ElaboratedModule) -> Result<(), St
         }
         Ok(())
     }
-    for ib in &elab.initial_blocks {
+    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
         let mut locals = HashMap::default();
         collect_stmt_declared_types(&ib.stmt, &mut locals);
         walk_stmt(&ib.stmt, elab, None, &locals)?;
@@ -1091,7 +1091,7 @@ fn validate_modport_writes(elab: &ElaboratedModule) -> Result<(), String> {
     for ab in &elab.always_blocks {
         walk_stmt(&ab.stmt, elab)?;
     }
-    for ib in &elab.initial_blocks {
+    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
         walk_stmt(&ib.stmt, elab)?;
     }
     Ok(())
@@ -1293,7 +1293,7 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
     for pa in &elab.pending_always {
         walk_stmt(&pa.source, elab)?;
     }
-    for ib in elab.initial_blocks.iter().chain(elab.final_blocks.iter()) {
+    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks).chain(&elab.final_blocks) {
         walk_stmt(&ib.stmt, elab)?;
     }
     Ok(())
