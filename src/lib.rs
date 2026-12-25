@@ -446,7 +446,8 @@ pub use value::Value;
 ///         v0xa6: specify path pulse limits and styles (§30.7).
 ///         v0xa7: chained predicates and nested program initials (§12.6, §24.3).
 ///         v0xa8: block-level package imports (§26.3) as statements.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa8";
+///         v0xa9: elaboration system tasks (§20.11) as module items and in the model.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa9";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of

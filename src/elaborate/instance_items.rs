@@ -8439,6 +8439,27 @@ pub(super) fn inline_instantiation_items(
                             }
                         }
                     }
+                    // §20.11: an elaboration task of the instance, or of one
+                    // of its generate blocks the expansion selected, in the
+                    // instance's scope (`u.L[1].c`), its arguments read there.
+                    if let ModuleItem::ElabSystemTask(t) = sub_item {
+                        let mut scope = pend_ctx.prefix.trim_end_matches('.').to_string();
+                        if !t.gen_scope.is_empty() {
+                            if !scope.is_empty() {
+                                scope.push('.');
+                            }
+                            scope.push_str(&t.gen_scope);
+                        }
+                        record_elab_system_task(elab, t, scope, |a| {
+                            rewrite_expr(
+                                a,
+                                &pend_ctx.prefix,
+                                &pend_ctx.port_map,
+                                &pend_ctx.local_names,
+                                &pend_ctx.interface_map,
+                            )
+                        });
+                    }
                     if let ModuleItem::FinalConstruct(fc) = sub_item {
                         validate_final_procedure(&fc.stmt)?;
                         // §9.2.3: a submodule's `final` blocks run at

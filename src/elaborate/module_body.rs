@@ -5067,6 +5067,11 @@ pub fn elaborate_module_with_defs(
                     });
                 }
             }
+            // §20.11: an elaboration task of this scope (or of a selected
+            // generate block); the generate expansion stamped its block.
+            ModuleItem::ElabSystemTask(t) => {
+                record_elab_system_task(&mut elab, t, t.gen_scope.clone(), |a| a.clone());
+            }
             ModuleItem::FinalConstruct(fc) => {
                 // LRM §9.2.3 — `final` executes once after the event loop
                 // exits (e.g. on $finish). Collected here; the simulator drains

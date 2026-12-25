@@ -81,6 +81,8 @@ mod fork_checks;
 pub use fork_checks::validate_class_fork_rules;
 mod gates;
 mod gen_renames;
+mod elab_system_tasks;
+use elab_system_tasks::record_elab_system_task;
 mod generate;
 mod hier_names;
 mod legacy_initializers;
@@ -1812,6 +1814,22 @@ pub struct AlwaysBlock {
     pub scope: String,
 }
 
+/// IEEE 1800-2023 §20.11: an elaboration system task (`$fatal`, `$error`,
+/// `$warning`, `$info`) at module or generate level that elaboration took:
+/// a module item of the design, or of a generate block the design selected.
+/// The simulator reports each one, in elaboration order, before time 0, and
+/// runs nothing after a `$fatal` or `$error` one.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ElabSystemTaskCall {
+    /// `$fatal`, `$error`, `$warning` or `$info`.
+    pub name: String,
+    /// The arguments in the item's scope, each constant one folded to a literal.
+    pub args: Vec<Expression>,
+    /// Hierarchical scope of the item relative to the root (`u.L[1].c`), empty
+    /// for an item of the root module itself.
+    pub scope: String,
+}
+
 /// An initial block for testbench.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InitialBlock {
@@ -3003,6 +3021,9 @@ pub struct ElaboratedModule {
     /// max-time exit) and before any VCD/coverage flush.
     #[serde(default)]
     pub final_blocks: Vec<InitialBlock>,
+    /// §20.11 elaboration system tasks, in elaboration order.
+    #[serde(default)]
+    pub elab_system_tasks: Vec<ElabSystemTaskCall>,
     /// True while elaborating the top-level items (or generate blocks) of an
     /// `automatic` module, interface, or program (§6.21). Not serialized.
     #[serde(skip)]
@@ -3923,6 +3944,7 @@ impl ElaboratedModule {
             always_blocks: Vec::new(),
             initial_blocks: Vec::new(),
             final_blocks: Vec::new(),
+            elab_system_tasks: Vec::new(),
             default_automatic: false,
             static_init_blocks: Vec::new(),
             late_static_init_blocks: Vec::new(),
