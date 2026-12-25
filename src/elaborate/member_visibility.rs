@@ -37,6 +37,14 @@ fn static_base_class(
             let tn = get_type_name(dt)?;
             resolve_known_class(elab, &tn)
         }
+        // §13.4/§8.14: a call receiver's static class is the callee's
+        // DECLARED return type, never the returned object's dynamic class.
+        ExprKind::Call(bx_call) => {
+            let dt = call_declared_return_type(&bx_call.func, current_class, locals, elab)?;
+            let tn = get_type_name(&dt)?;
+            resolve_known_class(elab, &tn)
+        }
+        ExprKind::Paren(inner) => static_base_class(inner, current_class, locals, elab),
         _ => None,
     }
 }
@@ -180,6 +188,211 @@ fn check_member_visibility(
         }
     }
     Ok(())
+}
+
+/// The declared return type of the method `mname` as seen from class
+/// `start`, walking the `extends` and `implements` chains. `None` when the
+/// method is not found or is a task (tasks return no value).
+fn method_declared_return_type(
+    elab: &ElaboratedModule,
+    start: &str,
+    mname: &str,
+) -> Option<crate::ast::types::DataType> {
+    let mut queue = vec![start.to_string()];
+    let mut seen: HashSet<String> = HashSet::default();
+    while let Some(cname) = queue.pop() {
+        if !seen.insert(cname.clone()) || seen.len() > 128 {
+            continue;
+        }
+        let Some(cd) = elab.classes.get(&cname) else {
+            continue;
+        };
+        if let Some(m) = cd.methods.get(mname) {
+            return match &m.kind {
+                ClassMethodKind::Function(f)
+                | ClassMethodKind::PureVirtual(f)
+                | ClassMethodKind::Extern(f) => Some(f.return_type.clone()),
+                ClassMethodKind::Task(_) => None,
+            };
+        }
+        if let Some(ext) = &cd.extends {
+            queue.push(ext.clone());
+        }
+        queue.extend(cd.implements.iter().cloned());
+    }
+    None
+}
+
+/// True when `member` names anything a handle of class `start` may legally
+/// select: a property, method, static, constraint, typedef or covergroup
+/// declared in the `extends`/`implements` chains.
+fn class_member_exists(elab: &ElaboratedModule, start: &str, member: &str) -> bool {
+    let mut queue = vec![start.to_string()];
+    let mut seen: HashSet<String> = HashSet::default();
+    while let Some(cname) = queue.pop() {
+        if !seen.insert(cname.clone()) || seen.len() > 128 {
+            continue;
+        }
+        let Some(cd) = elab.classes.get(&cname) else {
+            continue;
+        };
+        if cd.properties.contains_key(member)
+            || cd.methods.contains_key(member)
+            || cd.static_methods.contains(member)
+            || cd.static_properties.contains(member)
+            || cd.constraints.contains_key(member)
+            || cd.typedef_names.iter().any(|t| t == member)
+            || elab
+                .covergroups
+                .contains_key(&format!("{}::{}", cname, member))
+        {
+            return true;
+        }
+        if let Some(ext) = &cd.extends {
+            queue.push(ext.clone());
+        }
+        queue.extend(cd.implements.iter().cloned());
+    }
+    false
+}
+
+/// The DECLARED return type of a call's callee (§13.4), when it can be
+/// pinned from elaboration-time information alone: a method of a
+/// statically-known receiver class, a method of the enclosing class, or a
+/// free function. `None` leaves the call unchecked.
+fn call_declared_return_type(
+    func: &Expression,
+    current_class: Option<&str>,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    elab: &ElaboratedModule,
+) -> Option<crate::ast::types::DataType> {
+    match &func.kind {
+        ExprKind::Paren(inner) => call_declared_return_type(inner, current_class, locals, elab),
+        ExprKind::MemberAccess(bx_member_access) => {
+            let (base, member) = (&bx_member_access.expr, &bx_member_access.member);
+            let base_cls = static_base_class(base, current_class, locals, elab)?;
+            method_declared_return_type(elab, &base_cls, &member.name)
+        }
+        ExprKind::Ident(h) if h.path.len() == 1 => {
+            let name = &h.path[0].name.name;
+            if let Some(cc) = current_class {
+                if let Some(dt) = method_declared_return_type(elab, cc, name) {
+                    return Some(dt);
+                }
+            }
+            elab.functions.get(name).map(|f| f.return_type.clone())
+        }
+        ExprKind::Ident(h) if h.path.len() >= 2 => {
+            let method = &h.path.last()?.name.name;
+            // Walk the receiver segments to the class that owns the method:
+            // the head names a variable, `this`/`super`, or a class (static
+            // call); intermediate segments are class-typed properties.
+            let mut cls = resolve_name_class(&h.path[0].name.name, current_class, locals, elab)
+                .or_else(|| resolve_known_class(elab, &h.path[0].name.name))?;
+            for seg in &h.path[1..h.path.len() - 1] {
+                let cd = elab.classes.get(&cls)?;
+                let dt = cd.property_types.get(&seg.name.name)?;
+                let tn = get_type_name(dt)?;
+                cls = resolve_known_class(elab, &tn)?;
+            }
+            method_declared_return_type(elab, &cls, method)
+        }
+        _ => None,
+    }
+}
+
+/// §8.14/§8.16/§6.13: a member selected on a CALL result resolves against
+/// the callee's declared return type, not the returned object's dynamic
+/// class. Reject the selections that type cannot support: any member of a
+/// `void` result (void is nonexistent data, §6.13), a member of a scalar
+/// result (scalars have no members), and a member the returned class does
+/// not declare (a subclass-only name needs a `$cast`, §8.16). Conservative:
+/// only a return type pinned exactly, with the member definitely absent,
+/// is rejected — type parameters, typedefs to unknown types, strings,
+/// enums and structs are left unchecked.
+fn check_call_result_member(
+    base: &Expression,
+    member_name: &str,
+    span: Span,
+    elab: &ElaboratedModule,
+    current_class: Option<&str>,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    err: &mut Option<String>,
+) {
+    if err.is_some() {
+        return;
+    }
+    let mut inner = base;
+    while let ExprKind::Paren(p) = &inner.kind {
+        inner = p;
+    }
+    let ExprKind::Call(bx_call) = &inner.kind else {
+        return;
+    };
+    let Some(mut dt) = call_declared_return_type(&bx_call.func, current_class, locals, elab)
+    else {
+        return;
+    };
+    let loc = span_location(elab, span)
+        .map(|l| format!(" at {}", l))
+        .unwrap_or_default();
+    // Follow typedefs to the type they name (`typedef int word_t;`).
+    for _ in 0..8 {
+        let crate::ast::types::DataType::TypeReference { name, .. } = &dt else {
+            break;
+        };
+        if resolve_known_class(elab, &name.name.name).is_some() {
+            break;
+        }
+        match elab.typedef_types.get(&name.name.name) {
+            Some(target) => dt = target.clone(),
+            None => break,
+        }
+    }
+    match &dt {
+        crate::ast::types::DataType::Void(_) => {
+            *err = Some(format!(
+                "member '{}' selected on the void result of a call{} \
+                 (IEEE 1800-2023 §6.13, §13.4.1)",
+                member_name, loc
+            ));
+        }
+        crate::ast::types::DataType::IntegerAtom { .. }
+        | crate::ast::types::DataType::IntegerVector { .. }
+        | crate::ast::types::DataType::Real { .. }
+        | crate::ast::types::DataType::Implicit { .. } => {
+            *err = Some(format!(
+                "member '{}' selected on a scalar call result, which has no \
+                 members{} (IEEE 1800-2023 §8.14)",
+                member_name, loc
+            ));
+        }
+        crate::ast::types::DataType::TypeReference { name, .. } => {
+            let Some(cls) = resolve_known_class(elab, &name.name.name) else {
+                return;
+            };
+            // Built-in methods every class object carries (§18.11, §18.13).
+            if matches!(
+                member_name,
+                "randomize"
+                    | "rand_mode"
+                    | "constraint_mode"
+                    | "srandom"
+                    | "get_randstate"
+                    | "set_randstate"
+            ) {
+                return;
+            }
+            if !class_member_exists(elab, &cls, member_name) {
+                *err = Some(format!(
+                    "no member '{}' in class '{}', the declared return type \
+                     of the receiver call{} (IEEE 1800-2023 §8.14, §8.16)",
+                    member_name, cls, loc
+                ));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Collect the declared `DataType` of every variable declared in a statement
@@ -937,6 +1150,15 @@ fn check_expr_member_access(
     use crate::ast::expr::UnaryOp;
     match &x.kind {
         ExprKind::MemberAccess(bx_member_access2) => {let (base, member) = (&bx_member_access2.expr, &bx_member_access2.member);
+            check_call_result_member(
+                base,
+                &member.name,
+                x.span,
+                elab,
+                access_scope,
+                locals,
+                err,
+            );
             let bc = static_base_class(base, access_scope, locals, elab);
             if err.is_none() {
                 if let Err(m) =
