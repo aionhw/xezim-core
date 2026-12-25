@@ -4897,7 +4897,9 @@ pub fn elaborate_module_with_defs(
                     // a single `delay_control`, but the reference simulators
                     // accept the extra values and use them, so only the nettype
                     // case is rejected.)
-                    if (delay_fall.is_some() || delay_off.is_some())
+                    // As written: `#0` comes back from `cont_assign_delays`
+                    // with a zero fall delay.
+                    if (ca.delay_fall.is_some() || ca.delay_off.is_some())
                         && let Some(n) = ident_flat_name(lhs)
                         && is_net_name(&elab, &n)
                         && let Some(t) = elab.signals.get(&n).and_then(|s| s.type_name.as_deref())

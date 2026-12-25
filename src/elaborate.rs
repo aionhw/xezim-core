@@ -32,7 +32,7 @@ mod exported_tasks;
 pub use exported_tasks::resolve_exported_tasks;
 mod module_class_scope;
 mod net_drivers;
-use net_drivers::{cont_assign_has_own_delay, cont_assign_net_span, fixed_net_cell};
+use net_drivers::{cont_assign_delays_are_zero, cont_assign_net_span, fixed_net_cell};
 pub use net_drivers::{
     apply_alias_overlays, apply_net_delays, continuous_assign_delay_select, resolve_bidirectional_switches,
     resolve_multi_driver_nets, stage_delayed_sdf_inputs, unify_alias_nets,
@@ -1110,7 +1110,9 @@ pub type DelayExpressions = Box<[Option<Expression>; 3]>;
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ContinuousAssignDelays {
     /// §10.3.3 fall delay (transition to 0) when it differs in form from
-    /// `delay`; `None` for the single-delay form.
+    /// `delay`; `None` for the single-delay form, except that an explicit
+    /// zero delay (`#0`) is kept as `#(0, 0)`, `Some(0)`, so it stays
+    /// distinct from no delay (§4.9.1).
     pub delay_fall: Option<u64>,
     /// §10.3.3 turn-off delay (transition to z).
     pub delay_off: Option<u64>,

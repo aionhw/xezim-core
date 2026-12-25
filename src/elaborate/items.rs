@@ -1209,7 +1209,9 @@ pub(super) fn elaborate_items(
                     // a single `delay_control`, but the reference simulators
                     // accept the extra values and use them, so only the nettype
                     // case is rejected.)
-                    let multi_delay = delay_fall.is_some() || delay_off.is_some();
+                    // As written: `#0` comes back from `cont_assign_delays`
+                    // with a zero fall delay.
+                    let multi_delay = ca.delay_fall.is_some() || ca.delay_off.is_some();
                     if multi_delay {
                         if let Some(n) = ident_flat_name(lhs)
                             && is_net_name(elab, &n)

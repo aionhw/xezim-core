@@ -1007,8 +1007,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                         && net_resolver.get(n).is_some_and(|r| !r.is_empty())
                 });
                 if is_resolved_array
-                    && ca.delay_fall().is_none()
-                    && ca.delay_off().is_none()
+                    && has_one_delay_value(&ca)
                     && let Some(parts) = element_array_assign_parts(&ca, elab)
                     && parts.iter().all(|part| {
                         driver_net(elab, &part.lhs_expr(), ca.origin().map_or("", |(_, scope)| scope.as_ref()))
@@ -1255,8 +1254,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
         // parts so they enter per-element resolution and `<elem>$drv<k>` staging.
         let whole_parts: Option<Vec<ContinuousAssignment>> = if elab.arrays.contains_key(&lhs_name)
             && net_resolver.get(&lhs_name).is_some_and(|r| !r.is_empty())
-            && ca.delay_fall().is_none()
-            && ca.delay_off().is_none()
+            && has_one_delay_value(&ca)
             && !matches!(ca.lhs_expr().kind, ExprKind::Index { .. })
         {
             element_array_assign_parts(&ca, elab)
@@ -2124,6 +2122,15 @@ pub(super) fn unmarked_driver(rhs: &Expression) -> Option<&Expression> {
     }
 }
 
+/// §10.3.3: a driver of a user-defined nettype carries at most one delay
+/// value. An explicit zero delay (`#0`) elaborates as a zero rise and a zero
+/// fall delay and is still that one value. The resolver path keeps only the
+/// rise delay, so it resolves the elements of such a driver undelayed, as it
+/// does a scalar net's.
+fn has_one_delay_value(ca: &ContinuousAssignment) -> bool {
+    ca.delay_off().is_none() && ca.delay_fall().is_none_or(|f| f == 0 && ca.delay() == 0)
+}
+
 pub(super) fn is_strength_marker(name: &str) -> bool {
     matches!(name, "$__drive" | "$__weak" | "$__pull" | "$__supply")
 }
@@ -2159,9 +2166,11 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
         };
         let concat = is_concat_lvalue(&f.lhs);
         // An output port connected to a concatenation is an implied
-        // continuous assignment (§23.3.3.2) without a source statement.
+        // continuous assignment (§23.3.3.2) without a source statement. An
+        // explicit zero delay (§4.9.1) stages like no delay; any other delay
+        // keeps the assignment as it is.
         if (ca.origin().is_none() && !concat)
-            || cont_assign_has_own_delay(ca)
+            || !cont_assign_delays_are_zero(ca)
             || !rhs_needs_vpi_stage(&f.rhs, concat)
         {
             return nets;
@@ -2277,8 +2286,14 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
         let value = unmarked_driver(&rhs)
             .expect("a staged driver has a value")
             .clone();
-        elab.continuous_assigns
-            .push(ContinuousAssignment::with_same_metadata(target, value, &ca));
+        // §4.9.1: the stage takes the value at once. An explicit zero delay
+        // stays on the assignment from the stage to the net, so the net
+        // still updates late.
+        let mut to_stage = ContinuousAssignment::with_same_metadata(target, value, &ca);
+        to_stage.set_delay_fall(None);
+        to_stage.set_delay_off(None);
+        to_stage.set_gate_delay_fall(None);
+        elab.continuous_assigns.push(to_stage);
         for (net, stage) in nets.iter().zip(&stages) {
             // Keep strength on the contribution consumed by the resolver.
             let mut contribution = rhs.clone();
@@ -2302,11 +2317,13 @@ pub(crate) fn stage_vpi_net_drivers(elab: &mut ElaboratedModule) {
 
 /// A stage net that elaboration synthesized to carry delays — a delayed
 /// net's driver side `<net>$netdrv` or per-bit stage `<net>$netbit<i>`
-/// (`apply_net_delays`), a delayed driver's own net `<net>$drv<k>`
-/// (`resolve_multi_driver_nets`), a decaying trireg's `<net>$chargedrv` and
-/// `<net>$decay<i>` — or a predicate of a conditional of arrays, to read it
-/// once (`<array>$arraysel<i>`, `lower_array_conditionals`). Not a design
-/// object: dumps and scope listings leave it out.
+/// (`apply_net_delays`, §28.16), a delayed driver's own net `<net>$drv<k>`
+/// (§10.3.3) and a zero-delay tristate driver's control `<net>$drv<k>c`
+/// (§28.4, §28.7; `resolve_multi_driver_nets`), a decaying trireg's
+/// `<net>$chargedrv` and `<net>$decay<i>` (§6.6.4) — or a predicate of a
+/// conditional of arrays, to read it once (`<array>$arraysel<i>`,
+/// `lower_array_conditionals`). Not a design object: dumps and scope
+/// listings leave it out.
 pub fn is_delay_stage_net(name: &str) -> bool {
     let leaf = name.rsplit('.').next().unwrap_or(name);
     let Some(at) = leaf.rfind('$') else {
@@ -2322,6 +2339,10 @@ pub fn is_delay_stage_net(name: &str) -> bool {
         || numbered("decay")
         || numbered("netbit")
         || numbered("drv")
+        || tail
+            .strip_suffix('c')
+            .and_then(|t| t.strip_prefix("drv"))
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
         || numbered("vpidrv")
         || numbered("arraysel")
         || numbered("structdelay")
