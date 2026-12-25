@@ -823,6 +823,9 @@ struct Frame {
     /// pass, and its base classes' (nearest first).
     cls: Option<String>,
     bases: Vec<String>,
+    /// The imports here are block item declarations (§26.3, §9.3.4): no
+    /// module registers their package's parameters under the bare names.
+    block_import: bool,
 }
 
 impl Frame {
@@ -1639,7 +1642,10 @@ fn stmt_locals(s: &Statement, f: &mut Frame) {
             enum_members(&td.data_type, &mut f.values);
         }
         // §26.3: a block import, like a module's.
-        StatementKind::Import(imp) => f.add_imports(imp),
+        StatementKind::Import(imp) => {
+            f.add_imports(imp);
+            f.block_import = true;
+        }
         _ => {}
     }
 }
@@ -1794,6 +1800,36 @@ impl Rw<'_> {
         Res::Keep
     }
 
+    /// The package whose parameter a bare `n` names through an import of an
+    /// enclosing block or subroutine body (§26.3). A module's own import
+    /// registers the parameter in that module under its bare name; a block's
+    /// import does not, so such a reference is spelled `pkg::n`.
+    fn block_import_param(&self, n: &str) -> Option<String> {
+        if !self.info.pkg_params.contains(n) {
+            return None;
+        }
+        for f in self.frames.iter().rev() {
+            if f.values.contains(n) || f.inherits {
+                return None;
+            }
+            if !f.block_import {
+                continue;
+            }
+            let through = |q: &str| {
+                self.info
+                    .value_owner(q, n, 0)
+                    .filter(|o| self.info.pkgs.get(o).is_some_and(|pi| pi.params.contains(n)))
+            };
+            if let Some(q) = f.explicit.get(n) {
+                return through(q);
+            }
+            if let Some(o) = f.wild.iter().find_map(|q| through(q)) {
+                return Some(o);
+            }
+        }
+        None
+    }
+
     /// The package whose subroutine, parameter, variable or `let` a bare `n`
     /// denotes, by the §26.3 rules, when two packages (or a package and
     /// `$unit`) declare it. All of them share one flat table keyed by the
@@ -1802,6 +1838,9 @@ impl Rw<'_> {
     fn resolve_value(&self, n: &str) -> Result<Option<String>, Vec<String>> {
         let member = self.info.colliding_members.contains(n);
         let colliding = member || self.info.colliding_values.contains(n);
+        if !colliding && let Some(p) = self.block_import_param(n) {
+            return Ok(Some(p));
+        }
         if !colliding && (self.in_const == 0 || !self.info.pkg_params.contains(n)) {
             return Ok(None);
         }

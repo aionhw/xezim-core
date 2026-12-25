@@ -507,6 +507,7 @@ fn check_decl_order_list(stmts: &[Statement], out: &mut Vec<Diagnostic>) {
                 }
             }
             StatementKind::Null
+            | StatementKind::Import(_)
             | StatementKind::ScopePop
             | StatementKind::LoopStep
             | StatementKind::ForeachTail(_)
