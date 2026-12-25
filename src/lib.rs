@@ -447,7 +447,8 @@ pub use value::Value;
 ///         v0xa7: chained predicates and nested program initials (§12.6, §24.3).
 ///         v0xa8: block-level package imports (§26.3) as statements.
 ///         v0xa9: elaboration system tasks (§20.11) as module items and in the model.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa9";
+///         v0xaa: rand join interleaving and the randsequence recursion bound (§18.17).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xaa";
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
