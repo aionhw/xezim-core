@@ -500,10 +500,12 @@ fn method_declared_return_type(
                 ClassMethodKind::Task(_) => None,
             };
         }
+        // Extends before implements: an inherited concrete method
+        // (possibly covariant) wins over an interface prototype.
+        queue.extend(cd.implements.iter().cloned());
         if let Some(ext) = &cd.extends {
             queue.push(ext.clone());
         }
-        queue.extend(cd.implements.iter().cloned());
     }
     None
 }
@@ -558,10 +560,12 @@ fn class_member_verdict(elab: &ElaboratedModule, start: &str, member: &str) -> M
         {
             return MemberVerdict::Present;
         }
+        // Extends before implements: an inherited concrete method
+        // (possibly covariant) wins over an interface prototype.
+        queue.extend(cd.implements.iter().cloned());
         if let Some(ext) = &cd.extends {
             queue.push(ext.clone());
         }
-        queue.extend(cd.implements.iter().cloned());
     }
     if unknown {
         MemberVerdict::Unknown
@@ -586,10 +590,12 @@ fn is_type_param_name(elab: &ElaboratedModule, start: &str, name: &str) -> bool 
         if cd.type_param_names.iter().any(|t| t == name) {
             return true;
         }
+        // Extends before implements: an inherited concrete method
+        // (possibly covariant) wins over an interface prototype.
+        queue.extend(cd.implements.iter().cloned());
         if let Some(ext) = &cd.extends {
             queue.push(ext.clone());
         }
-        queue.extend(cd.implements.iter().cloned());
     }
     false
 }
@@ -662,10 +668,12 @@ fn class_typedef_target(
         if let Some(dt) = cd.typedef_targets.get(name) {
             return Some(dt.clone());
         }
+        // Extends before implements: an inherited concrete method
+        // (possibly covariant) wins over an interface prototype.
+        queue.extend(cd.implements.iter().cloned());
         if let Some(ext) = &cd.extends {
             queue.push(ext.clone());
         }
-        queue.extend(cd.implements.iter().cloned());
     }
     None
 }
