@@ -175,7 +175,8 @@ impl<'a> Parser<'a> {
         }
         // One pass: removing each `step` in place shifted the whole tail.
         let long_ends = tokens.take_long_ends();
-        let mut out = TokenStream::with_long_ends(tokens.source(), long_ends);
+        let mut out = TokenStream::with_long_ends(tokens.source(), long_ends)
+            .with_span_base(tokens.span_base());
         let mut ji = 0usize;
         let mut i = 0usize;
         let n = tokens.len();
@@ -225,7 +226,8 @@ impl<'a> Parser<'a> {
         }
         let mut default_net_types = Vec::new();
         let long_ends = tokens.take_long_ends();
-        let mut out = TokenStream::with_long_ends(tokens.source(), long_ends);
+        let mut out = TokenStream::with_long_ends(tokens.source(), long_ends)
+            .with_span_base(tokens.span_base());
         let mut after_directive = false;
         for i in 0..tokens.len() {
             tokens.release_before(i);

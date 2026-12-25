@@ -9,6 +9,7 @@ keywords = ["systemverilog", "parser", "hdl", "verilog", "eda"]
 categories = ["parser-implementations", "development-tools"]
 
 [dependencies]
+vhdl_lang = { path = "../vhdl-lang/vhdl_lang" }
 serde = { version = "1", features = ["derive", "rc"], optional = true }
 serde_json = { version = "1", optional = true }
 

@@ -16,10 +16,17 @@ ahash = { version = "0.8", features = ["serde"] }
 # fresh lockfile cannot resolve to an older v2-era release.
 mimalloc = { version = "0.1.52", optional = true }
 sv-parser = { path = "xezim-parser" }
+# VHDL parser: rust_hdl's vhdl_lang 0.88, vendored with xezim's patches
+# (vhdl-lang/README.md); only src/vhdl/cst/ uses it.
+vhdl_lang = { path = "vhdl-lang/vhdl_lang" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 bincode = { version = "2", default-features = false, features = ["std", "serde"] }
 zstd = "0.14"
+
+# The local time zone of STD.ENV.LOCALTIME (src/vhdl/mod.rs, localtime_r).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 # Fixed `Value` layout for native readers (see value.rs); off by default.

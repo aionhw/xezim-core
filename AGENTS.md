@@ -91,6 +91,29 @@ src/packed_value.rs       Separate packed-bit representation; current Value alre
 src/bits2.rs              2-state arbitrary-width value (Verilator-style, no X/Z mask);
                           the compute-core type for the cycle-based path
 src/sdf/                  SDF parser + annotator (IEEE 1497-2001): IOPATH/INTERCONNECT delays
+src/vhdl/                 VHDL (IEEE 1076-2008; 1076-2019 with --std=19, in development)
+                          (foreign.rs: SV instances of VHDL entities, found and rewritten):
+                          cst/ parses through rust_hdl's vhdl_lang parser, vendored and
+                          patched in vhdl-lang/ (README.md lists the patches; cst/ is its
+                          only user) and converts to the own AST; sema/ analyses to a typed
+                          HIR (config.rs: component binding and configurations; ceval.rs:
+                          static evaluation, function bodies interpreted; mixed.rs: SV
+                          parameters and modules for mixed designs; generics.rs:
+                          generic packages/subprograms instantiated by re-analysis with
+                          bound generics; blocks and generate iterations become nested
+                          architectures); lower/
+                          elaborates the hierarchy and emits SV with a generated VHDL
+                          kernel (elab.rs: signals, drivers and null transactions,
+                          resolution, port conversion links, implicit signals, procedures
+                          lowered per calling process, postponed processes, kernel;
+                          leaves.rs: drivers of parts of signals by scalar leaf;
+                          mixed.rs: the SystemVerilog boundary of a mixed design;
+                          textio.rs: TEXTIO as GHDL reads and writes; reflect.rs:
+                          VHDL-2019 STD.REFLECTION mirrors as ids into SV tables; files.rs: file
+                          objects in GHDL's binary format; runtime.rs: SV support
+                          code; protected types are handles with per-type variable
+                          arrays); vendored
+                          IEEE P1076 `std`/`ieee` package sources (libraries/, Apache-2.0)
 src/vcd_sink.rs           VCD waveform dump
 src/stdout_sink.rs        Locked stdout/stderr sink — feeds xezim's `-l` fd-level redirect
 xezim-parser/src/lexer/   Tokenizer (scanner.rs, token.rs)
@@ -100,6 +123,9 @@ xezim-parser/src/parse/   Recursive-descent parser → AST (declarations, expres
 xezim-parser/src/ast/     Typed AST (decl, expr, module, stmt, types)
 xezim-parser/src/diagnostics/  Diagnostic type + rendering
 xezim-parser/src/strict_check.rs  Additive negative-case lint (gated by --strict)
+vhdl-lang/                rust_hdl's vhdl_lang + vhdl_lang_macros 0.88 (MPL-2.0), vendored as
+                          path crates: the VHDL parser. xezim's changes are marked `xezim:`
+                          and listed in vhdl-lang/README.md; keep that list current
 ```
 
 ## Build & test
@@ -117,6 +143,7 @@ cargo build                          # debug
 cargo build --release                # optimized (lto=true, codegen-units=1)
 cargo test                           # core unit and integration tests
 cargo test --manifest-path xezim-parser/Cargo.toml # parser unit/integration/doc tests
+cargo test --manifest-path vhdl-lang/vhdl_lang/Cargo.toml --lib # vendored VHDL parser
 cargo run --manifest-path xezim-parser/Cargo.toml -- --check design.sv # parse-only
 cargo run --manifest-path xezim-parser/Cargo.toml -- --dump-ast design.sv # AST
 cargo run --manifest-path xezim-parser/Cargo.toml -- --dump-json design.sv # JSON
@@ -148,6 +175,7 @@ Key types: `Value`/`LogicBit` (4-state), `Bits2` (2-state), `ElaboratedModule`,
 | Value arithmetic/representation, `$bits`, X/Z propagation | `src/value.rs`, `src/bits2.rs` |
 | `$display`/formatting output | `src/stdout_sink.rs` |
 | SDF annotation | `src/sdf/` |
+| VHDL parse error / VHDL result differs from GHDL | `src/vhdl/` — diff against `ghdl -a/-e/-r --std=08` |
 | VCD dumping | `src/vcd_sink.rs` |
 
 `src/lib.rs` re-exports the surface `xezim` relies on:
@@ -168,7 +196,7 @@ Keep that surface stable — `xezim` and `xezim-b` both depend on it.
   this is the shared lib — declaring it here covers xezim, xezim-b, and every
   test binary. **Never add another `#[global_allocator]`.** A consumer opting
   out uses `xezim-core = { path = "../xezim-core", default-features = false }`.
-- **Artifact format versioning**: `XEZIM_BYTECODE_MAGIC = b"XEZIMBC\x46"`
+- **Artifact format versioning**: `XEZIM_BYTECODE_MAGIC = b"XEZIMBC\x4a"`
   (`src/lib.rs`). The last byte is the serialized-format version. When you add
   or change a serialized field in `ElaboratedModule` (or any bincode-serialized
   type), **bump the version byte** (for example, `\x40` to `\x41`) and add one line to the

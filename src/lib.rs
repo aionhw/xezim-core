@@ -95,6 +95,7 @@ pub mod pkg_scope;
 pub mod sdf;
 pub mod stdout_sink;
 pub mod upf;
+pub mod vhdl;
 pub mod value;
 pub mod vcd_sink;
 
@@ -448,6 +449,21 @@ pub use value::Value;
 ///         v0xa8: block-level package imports (§26.3) as statements.
 ///         v0xa9: elaboration system tasks (§20.11) as module items and in the model.
 pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa9";
+// Distinguish mixed-language artifacts without changing the SV format.
+// Keep the seven-byte prefix recognized by the CLI artifact detector.
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf1";
+
+fn artifact_magic() -> &'static [u8; 8] {
+    if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }
+}
+
+fn valid_magic(magic: &[u8]) -> Result<bool, String> {
+    if magic == VHDL_MAGIC && !vhdl::enabled() {
+        return Err("VHDL artifact requires --ena-vhd".into());
+    }
+    Ok(magic == XEZIM_BYTECODE_MAGIC || magic == VHDL_MAGIC)
+}
+
 
 /// Name of the synthetic root that instantiates every top of a multi-top
 /// design (§23.3.3), each instance named after its module. It is not part of
@@ -568,7 +584,7 @@ pub fn write_compiled(elab: &elaborate::ElaboratedModule, path: &str) -> Result<
     let result = if artifact_uncompressed() {
         let f = std::fs::File::create(path).map_err(|e| format!("create '{}': {}", path, e))?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        w.write_all(XEZIM_BYTECODE_MAGIC)
+        w.write_all(artifact_magic())
             .map_err(|e| format!("write '{}': {}", path, e))?;
         bincode::serde::encode_into_std_write(elab, &mut w, xez_bincode_config())
             .map_err(|e| format!("serialize: {}", e))?;
@@ -579,7 +595,7 @@ pub fn write_compiled(elab: &elaborate::ElaboratedModule, path: &str) -> Result<
 
         let f = std::fs::File::create(path).map_err(|e| format!("create '{}': {}", path, e))?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        w.write_all(XEZIM_BYTECODE_MAGIC)
+        w.write_all(artifact_magic())
             .map_err(|e| format!("write '{}': {}", path, e))?;
 
         // Create a wrapper to count bytes written
@@ -599,7 +615,7 @@ pub fn write_compiled(elab: &elaborate::ElaboratedModule, path: &str) -> Result<
             let f2 =
                 std::fs::File::create(path).map_err(|e| format!("create '{}': {}", path, e))?;
             let mut w2 = std::io::BufWriter::with_capacity(1 << 20, f2);
-            w2.write_all(XEZIM_BYTECODE_MAGIC)
+            w2.write_all(artifact_magic())
                 .map_err(|e| format!("write '{}': {}", path, e))?;
             let mut enc2 =
                 zstd::stream::Encoder::new(w2, level).map_err(|e| format!("zstd init: {}", e))?;
@@ -675,7 +691,7 @@ pub fn read_compiled(path: &str) -> Result<Option<elaborate::ElaboratedModule>, 
     if r.read_exact(&mut magic).is_err() {
         return Ok(None);
     }
-    if &magic != XEZIM_BYTECODE_MAGIC {
+    if !valid_magic(&magic)? {
         if let Some(err) = artifact_version_error(&magic) {
             return Err(err);
         }
@@ -722,7 +738,7 @@ pub fn read_compiled_bytes(bytes: &[u8]) -> Result<elaborate::ElaboratedModule, 
         return Err("xezim artifact: payload shorter than magic header".to_string());
     }
     let (magic, body) = bytes.split_at(8);
-    if magic != XEZIM_BYTECODE_MAGIC {
+    if !valid_magic(magic)? {
         let mut m = [0u8; 8];
         m.copy_from_slice(magic);
         if let Some(err) = artifact_version_error(&m) {
@@ -2450,6 +2466,12 @@ fn parse_and_elaborate(
 > {
     // Generate the power intent after the source and relaxed library
     // packages are available, so their types participate in corruption.
+    let vhdl_top = if vhdl::configured() {
+        vhdl::inject(&mut all_descriptions, top_module_name)?
+    } else {
+        None
+    };
+    let top_module_name = vhdl_top.as_deref().or(top_module_name);
     let isolated_ports = upf::inject_with_isolation(&mut all_descriptions, top_module_name)?;
     let _oom_prepare = oom_trace::scope("prepare definitions", "", "", "");
     // Generated text and token batches have been dropped at this boundary.

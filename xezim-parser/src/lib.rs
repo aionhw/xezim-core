@@ -26,6 +26,7 @@ pub mod parse;
 pub mod preprocessor;
 pub mod source_map;
 pub mod strict_check;
+pub mod vhdl;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
