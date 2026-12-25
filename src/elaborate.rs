@@ -2965,6 +2965,11 @@ pub struct ElaboratedModule {
     pub tick_s: f64,
     /// Default structural-delay mode carried by a user-written artifact.
     pub artifact_delay_mode: Option<u8>,
+    /// The instance scope (below the top, `""` for it) of each source
+    /// `assign` that net resolution folded into a resolved net's drivers, by
+    /// the source span (start, end) of the expression it drives.
+    #[serde(default)]
+    pub resolved_driver_scopes: crate::hasher::HashMap<(u32, u32), std::sync::Arc<str>>,
     /// Whether the compile command disabled specify paths and checks.
     pub artifact_nospecify: bool,
     pub signals: SharedNameMap<Signal>,
@@ -3929,6 +3934,7 @@ impl ElaboratedModule {
             default_net_types: HashMap::default(),
             tick_s: default_tick_s(),
             artifact_delay_mode: None,
+            resolved_driver_scopes: Default::default(),
             artifact_nospecify: false,
             signals: SharedNameMap::default(),
             typed_decls: HashMap::default(),

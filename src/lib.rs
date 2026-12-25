@@ -448,10 +448,11 @@ pub use value::Value;
 ///         v0xa7: chained predicates and nested program initials (§12.6, §24.3).
 ///         v0xa8: block-level package imports (§26.3) as statements.
 ///         v0xa9: elaboration system tasks (§20.11) as module items and in the model.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xa9";
+///         v0xaa: instance scopes of resolved net drivers (§21.7.4).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xaa";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
-const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf1";
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf2";
 
 fn artifact_magic() -> &'static [u8; 8] {
     if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }
