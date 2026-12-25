@@ -2967,11 +2967,10 @@ pub struct ElaboratedModule {
     pub tick_s: f64,
     /// Default structural-delay mode carried by a user-written artifact.
     pub artifact_delay_mode: Option<u8>,
-    /// The instance scope (below the top, `""` for it) of each source
-    /// `assign` that net resolution folded into a resolved net's drivers, by
-    /// the source span (start, end) of the expression it drives.
+    /// Source span and instance scope of each folded driver in net order.
+    /// Instances of one module share spans, even on the same resolved net.
     #[serde(default)]
-    pub resolved_driver_scopes: crate::hasher::HashMap<(u32, u32), std::sync::Arc<str>>,
+    pub resolved_driver_scopes: crate::hasher::HashMap<String, Vec<(u32, u32, std::sync::Arc<str>)>>,
     /// Annex E.4–E.7: the `delay_mode_*` directive each module definition
     /// was declared under (codes of `sv_parser::DELAY_MODE_DIRECTIVES`).
     #[serde(default)]

@@ -2604,7 +2604,8 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
         // (§21.7.3 port dumps tell an inout port's two sides by it).
         if let Some((_, scope)) = ca_full.origin() {
             elab.resolved_driver_scopes
-                .insert((drive.span.start, drive.span.end), scope.clone());
+                .entry(name.clone()).or_default()
+                .push((drive.span.start, drive.span.end, scope.clone()));
         }
         // Unwrap a strength marker into the raw value for its level's chain.
         let level = marked.unwrap_or(1);
