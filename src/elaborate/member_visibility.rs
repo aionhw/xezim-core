@@ -68,6 +68,114 @@ fn static_base_class(
             resolve_known_class(elab, &tn)
         }
         ExprKind::Paren(inner) => static_base_class(inner, current_class, locals, elab),
+        // §7.4/§8.18: an indexed collection element carries the
+        // collection's element class, so `h.items[0].secret` is checked
+        // against the element class like `h.item.secret` is.
+        ExprKind::Index { expr, .. } => {
+            static_element_class(expr, current_class, locals, elab)
+        }
+        _ => None,
+    }
+}
+
+/// The declared element class of a collection expression being indexed:
+/// a collection property of a class-typed base, or a module collection
+/// variable. `None` for anything else (a packed-vector index, a local
+/// collection whose element type was not recorded).
+fn static_element_class(
+    e: &Expression,
+    current_class: Option<&str>,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    elab: &ElaboratedModule,
+) -> Option<String> {
+    match &e.kind {
+        ExprKind::Paren(inner) => static_element_class(inner, current_class, locals, elab),
+        ExprKind::MemberAccess(bx_member_access) => {
+            let (base, member) = (&bx_member_access.expr, &bx_member_access.member);
+            let base_cls = static_base_class(base, current_class, locals, elab)?;
+            // Walk the extends chain: an inherited collection property
+            // is still a member of the derived class (§8.14).
+            let mut cur = Some(base_cls);
+            let mut guard = 0;
+            while let Some(cname) = cur {
+                guard += 1;
+                if guard > 64 {
+                    return None;
+                }
+                let cd = elab.classes.get(&cname)?;
+                if is_collection_property(cd, &member.name) {
+                    let dt = cd.property_types.get(&member.name)?;
+                    let tn = get_type_name(dt)?;
+                    return resolve_known_class(elab, &tn);
+                }
+                if cd.property_types.contains_key(&member.name) {
+                    return None;
+                }
+                cur = cd.extends.clone();
+            }
+            None
+        }
+        ExprKind::Ident(h) if h.path.len() >= 2 => {
+            // `h.items[0]`: the flattened path's last segment is the
+            // collection property; earlier segments are class-typed
+            // properties.
+            let mut cls = resolve_name_class(&h.path[0].name.name, current_class, locals, elab)
+                .or_else(|| resolve_known_class(elab, &h.path[0].name.name))?;
+            for seg in &h.path[1..h.path.len() - 1] {
+                let cd = elab.classes.get(&cls)?;
+                if is_collection_property(cd, &seg.name.name) {
+                    return None;
+                }
+                let dt = cd.property_types.get(&seg.name.name)?;
+                let tn = get_type_name(dt)?;
+                cls = resolve_known_class(elab, &tn)?;
+            }
+            let member = &h.path.last()?.name.name;
+            let mut cur = Some(cls);
+            let mut guard = 0;
+            while let Some(cname) = cur {
+                guard += 1;
+                if guard > 64 {
+                    return None;
+                }
+                let cd = elab.classes.get(&cname)?;
+                if is_collection_property(cd, member) {
+                    let dt = cd.property_types.get(member)?;
+                    let tn = get_type_name(dt)?;
+                    return resolve_known_class(elab, &tn);
+                }
+                if cd.property_types.contains_key(member) {
+                    return None;
+                }
+                cur = cd.extends.clone();
+            }
+            None
+        }
+        ExprKind::Ident(h) if h.path.len() == 1 => {
+            let name = &h.path[0].name.name;
+            if locals.contains_key(name) {
+                return None;
+            }
+            if !(elab.queue_vars.contains(name)
+                || elab.dynamic_arrays.contains(name)
+                || elab.arrays.contains_key(name)
+                || elab.associative_arrays.contains_key(name)
+                || elab.arrays_2d.contains_key(name)
+                || elab.arrays_nd.contains_key(name))
+            {
+                return None;
+            }
+            if let Some(tn) = elab
+                .signals
+                .get(name)
+                .and_then(|sig| sig.type_name.clone())
+            {
+                return resolve_known_class(elab, &tn);
+            }
+            let dt = elab.var_decl_types.get(name)?;
+            let tn = get_type_name(dt)?;
+            resolve_known_class(elab, &tn)
+        }
         _ => None,
     }
 }
@@ -330,6 +438,15 @@ fn class_member_verdict(elab: &ElaboratedModule, start: &str, member: &str) -> M
             || elab
                 .covergroups
                 .contains_key(&format!("{}::{}", cname, member))
+            // §6.19/§8.6: an enum literal declared in the class (typedef'd
+            // or anonymous) is selectable through a handle; literals are
+            // registered as `Class::LITERAL` parameters and under the
+            // enum's `Class::enum_t` member list, not in `properties`.
+            || elab.parameters.contains_key(&format!("{}::{}", cname, member))
+            || elab.enum_members.iter().any(|(k, members)| {
+                k.starts_with(&format!("{}::", cname))
+                    && members.iter().any(|(n, _)| n == member)
+            })
         {
             return MemberVerdict::Present;
         }
@@ -421,6 +538,31 @@ fn call_declared_return_type(
     }
 }
 
+/// A class-local typedef target, searched up the extends/implements
+/// chain (§8.14: an inherited typedef is a member of the derived class).
+fn class_typedef_target(
+    elab: &ElaboratedModule,
+    start: &str,
+    name: &str,
+) -> Option<crate::ast::types::DataType> {
+    let mut queue = vec![start.to_string()];
+    let mut seen: HashSet<String> = HashSet::default();
+    while let Some(cname) = queue.pop() {
+        if !seen.insert(cname.clone()) || seen.len() > 128 {
+            continue;
+        }
+        let cd = elab.classes.get(&cname)?;
+        if let Some(dt) = cd.typedef_targets.get(name) {
+            return Some(dt.clone());
+        }
+        if let Some(ext) = &cd.extends {
+            queue.push(ext.clone());
+        }
+        queue.extend(cd.implements.iter().cloned());
+    }
+    None
+}
+
 /// §8.14/§8.16/§6.13: a member selected on a CALL result resolves against
 /// the callee's declared return type, not the returned object's dynamic
 /// class. Reject the selections that type cannot support: any member of a
@@ -437,6 +579,7 @@ fn check_call_result_member(
     elab: &ElaboratedModule,
     current_class: Option<&str>,
     locals: &HashMap<String, crate::ast::types::DataType>,
+    ambiguous: &HashSet<String>,
     err: &mut Option<String>,
 ) {
     if err.is_some() {
@@ -449,6 +592,54 @@ fn check_call_result_member(
     let ExprKind::Call(bx_call) = &inner.kind else {
         return;
     };
+    // A receiver head declared in a nested scope that shadows an outer
+    // name: the flat locals entry may type a use outside that scope, so
+    // reject only when the selection is illegal under BOTH the nested
+    // declaration and the outer name it shadows.
+    if !ambiguous.is_empty() {
+        let head = match &bx_call.func.kind {
+            ExprKind::Ident(h) => h.path.first().map(|s| s.name.name.clone()),
+            ExprKind::MemberAccess(bx) => match &bx.expr.kind {
+                ExprKind::Ident(h) => h.path.first().map(|s| s.name.name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(head) = head.filter(|h| ambiguous.contains(h)) {
+            let empty: HashSet<String> = HashSet::default();
+            let mut nested_err: Option<String> = None;
+            check_call_result_member(
+                base,
+                member_name,
+                span,
+                elab,
+                current_class,
+                locals,
+                &empty,
+                &mut nested_err,
+            );
+            if nested_err.is_none() {
+                return;
+            }
+            let mut outer_locals = locals.clone();
+            outer_locals.remove(&head);
+            let mut outer_err: Option<String> = None;
+            check_call_result_member(
+                base,
+                member_name,
+                span,
+                elab,
+                current_class,
+                &outer_locals,
+                &empty,
+                &mut outer_err,
+            );
+            if outer_err.is_some() {
+                *err = nested_err;
+            }
+            return;
+        }
+    }
     let Some((mut dt, callee_class)) =
         call_declared_return_type(&bx_call.func, current_class, locals, elab)
     else {
@@ -478,7 +669,16 @@ fn check_call_result_member(
             return;
         }
         let tname = name.name.name.clone();
-        if resolve_known_class(elab, &tname).is_some() {
+        // §8.14/§23.9: a class-local typedef shadows a global class or
+        // typedef of the same name, so it is consulted first; only a
+        // name no enclosing class typedefs can be the global class.
+        let local_target = callee_class
+            .as_deref()
+            .and_then(|cc| class_typedef_target(elab, cc, &tname))
+            .or_else(|| {
+                current_class.and_then(|cc| class_typedef_target(elab, cc, &tname))
+            });
+        if local_target.is_none() && resolve_known_class(elab, &tname).is_some() {
             break;
         }
         if elab
@@ -488,12 +688,8 @@ fn check_call_result_member(
         {
             return;
         }
-        let local_target = callee_class
-            .as_deref()
-            .and_then(|cc| elab.classes.get(cc))
-            .and_then(|cd| cd.typedef_targets.get(&tname));
-        match local_target.or_else(|| elab.typedef_types.get(&tname)) {
-            Some(target) => dt = target.clone(),
+        match local_target.or_else(|| elab.typedef_types.get(&tname).cloned()) {
+            Some(target) => dt = target,
             None => break,
         }
     }
@@ -546,7 +742,9 @@ fn check_call_result_member(
             // Built-in methods every class object carries (§18.11, §18.13).
             if matches!(
                 member_name,
-                "randomize"
+                "pre_randomize"
+                    | "post_randomize"
+                    | "randomize"
                     | "rand_mode"
                     | "constraint_mode"
                     | "srandom"
@@ -564,6 +762,32 @@ fn check_call_result_member(
             }
         }
         _ => {}
+    }
+}
+
+/// Record one declared type in the body-flat locals map. One name
+/// declared with two different types in sibling blocks is ambiguous:
+/// mark it unknown rather than letting the last declaration type
+/// every use.
+fn insert_declared_type(
+    out: &mut HashMap<String, crate::ast::types::DataType>,
+    name: &str,
+    entry: crate::ast::types::DataType,
+) {
+    match out.get(name) {
+        Some(prev) if type_identity(prev) != type_identity(&entry) => {
+            out.insert(
+                name.to_string(),
+                crate::ast::types::DataType::Implicit {
+                    signing: None,
+                    dimensions: Vec::new(),
+                    span: crate::ast::Span::dummy(),
+                },
+            );
+        }
+        _ => {
+            out.insert(name.to_string(), entry);
+        }
     }
 }
 
@@ -606,25 +830,7 @@ pub(super) fn collect_stmt_declared_types(
                         span: crate::ast::Span::dummy(),
                     }
                 };
-                // The map is body-flat, so one name declared with two
-                // different types in sibling blocks is ambiguous: mark
-                // it unknown rather than letting the last declaration
-                // type every use.
-                match out.get(&d.name.name) {
-                    Some(prev) if type_identity(prev) != type_identity(&entry) => {
-                        out.insert(
-                            d.name.name.clone(),
-                            crate::ast::types::DataType::Implicit {
-                                signing: None,
-                                dimensions: Vec::new(),
-                                span: crate::ast::Span::dummy(),
-                            },
-                        );
-                    }
-                    _ => {
-                        out.insert(d.name.name.clone(), entry);
-                    }
-                }
+                insert_declared_type(out, &d.name.name, entry);
             }
         }
         StatementKind::If {
@@ -643,11 +849,15 @@ pub(super) fn collect_stmt_declared_types(
             }
         }
         StatementKind::For { init, body, .. } => {
-            // for-loop init VarDecl carries (name, init); record the loop var
-            // type too for completeness (loop vars are rarely class-typed).
+            // §12.7.1: a for-loop init declaration is scoped to the loop;
+            // record its type so the loop variable is not typed by an
+            // outer name it shadows.
             for i in init {
-                if let crate::ast::stmt::ForInit::VarDecl { name, .. } = i {
-                    let _ = name;
+                if let crate::ast::stmt::ForInit::VarDecl {
+                    data_type, name, ..
+                } = i
+                {
+                    insert_declared_type(out, &name.name, data_type.clone());
                 }
             }
             collect_stmt_declared_types(body, out);
@@ -689,6 +899,107 @@ pub(super) fn collect_stmt_declared_types(
         }
         _ => {}
     }
+}
+
+/// Names declared in a NESTED scope of a body (an inner block, a branch,
+/// a for-loop init): their flat locals entry types uses outside that
+/// scope too, so a name that also resolves in an outer scope is
+/// ambiguous for the call-result check. `depth` is 0 for a whole
+/// initial/always statement (its direct declarations are top-level)
+/// and 1 for one method/function body item.
+fn collect_nested_declared_names(stmt: &Statement, depth: usize, out: &mut HashSet<String>) {
+    match &stmt.kind {
+        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+            for s in stmts {
+                collect_nested_declared_names(s, depth + 1, out);
+            }
+        }
+        StatementKind::VarDecl { declarators, .. }
+        | StatementKind::ParamDecl { declarators, .. } => {
+            if depth >= 2 {
+                for d in declarators {
+                    out.insert(d.name.name.clone());
+                }
+            }
+        }
+        StatementKind::If {
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
+            collect_nested_declared_names(then_stmt, depth + 1, out);
+            if let Some(e) = else_stmt {
+                collect_nested_declared_names(e, depth + 1, out);
+            }
+        }
+        StatementKind::Case { items, .. } => {
+            for it in items {
+                collect_nested_declared_names(&it.stmt, depth + 1, out);
+            }
+        }
+        StatementKind::For { init, body, .. } => {
+            for i in init {
+                if let crate::ast::stmt::ForInit::VarDecl { name, .. } = i {
+                    out.insert(name.name.clone());
+                }
+            }
+            collect_nested_declared_names(body, depth + 1, out);
+        }
+        StatementKind::Foreach { body, .. }
+        | StatementKind::While { body, .. }
+        | StatementKind::DoWhile { body, .. }
+        | StatementKind::Repeat { body, .. }
+        | StatementKind::Forever { body }
+        | StatementKind::ForeverTail { body }
+        | StatementKind::RsAction { body } => {
+            collect_nested_declared_names(body, depth + 1, out)
+        }
+        StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
+            collect_nested_declared_names(stmt, depth, out)
+        }
+        StatementKind::RandCase { items } => {
+            for (_, s) in items {
+                collect_nested_declared_names(s, depth + 1, out);
+            }
+        }
+        StatementKind::WaitOrder { pass, fail, .. } => {
+            if let Some(p) = pass {
+                collect_nested_declared_names(p, depth + 1, out);
+            }
+            if let Some(f) = fail {
+                collect_nested_declared_names(f, depth + 1, out);
+            }
+        }
+        StatementKind::Assertion(a) => {
+            if let Some(s) = &a.action {
+                collect_nested_declared_names(s, depth + 1, out);
+            }
+            if let Some(s) = &a.else_action {
+                collect_nested_declared_names(s, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Nested-declared names that also resolve in an outer scope (a module
+/// signal or an inherited class property): the flat locals type cannot
+/// be trusted for every use of such a name.
+fn ambiguous_nested_names(
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    nested: &HashSet<String>,
+) -> HashSet<String> {
+    nested
+        .iter()
+        .filter(|name| {
+            elab.signals.contains_key(name.as_str())
+                || access_scope.is_some_and(|cc| {
+                    member_declaring_class(elab, cc, name).is_some()
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Collect loop-index variable names declared inside `for (...)` initializers
@@ -799,10 +1110,13 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             },
                         );
                     }
+                    let mut nested = HashSet::default();
                     for s in &f.items {
                         collect_stmt_declared_types(s, &mut locals);
                         collect_stmt_loop_vars(s, &mut loop_vars);
+                        collect_nested_declared_names(s, 1, &mut nested);
                     }
+                    let ambiguous = ambiguous_nested_names(elab, Some(&cd.name), &nested);
                     for s in &f.items {
                         record(walk_stmt_member_visibility_inner(
                             s,
@@ -811,6 +1125,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             in_ctor,
                             &locals,
                             &loop_vars,
+                            &ambiguous,
                         ));
                     }
                 }
@@ -831,10 +1146,13 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             },
                         );
                     }
+                    let mut nested = HashSet::default();
                     for s in &t.items {
                         collect_stmt_declared_types(s, &mut locals);
                         collect_stmt_loop_vars(s, &mut loop_vars);
+                        collect_nested_declared_names(s, 1, &mut nested);
                     }
+                    let ambiguous = ambiguous_nested_names(elab, Some(&cd.name), &nested);
                     for s in &t.items {
                         record(walk_stmt_member_visibility_inner(
                             s,
@@ -843,6 +1161,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             false,
                             &locals,
                             &loop_vars,
+                            &ambiguous,
                         ));
                     }
                 }
@@ -875,10 +1194,13 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             },
                         );
         }
+        let mut nested = HashSet::default();
         for s in &f.items {
             collect_stmt_declared_types(s, &mut locals);
             collect_stmt_loop_vars(s, &mut loop_vars);
+            collect_nested_declared_names(s, 1, &mut nested);
         }
+        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         for s in &f.items {
             record(walk_stmt_member_visibility_inner(
                 s,
@@ -887,6 +1209,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                 false,
                 &locals,
                 &loop_vars,
+                &ambiguous,
             ));
         }
     }
@@ -907,10 +1230,13 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             },
                         );
         }
+        let mut nested = HashSet::default();
         for s in &t.items {
             collect_stmt_declared_types(s, &mut locals);
             collect_stmt_loop_vars(s, &mut loop_vars);
+            collect_nested_declared_names(s, 1, &mut nested);
         }
+        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         for s in &t.items {
             record(walk_stmt_member_visibility_inner(
                 s,
@@ -919,6 +1245,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                 false,
                 &locals,
                 &loop_vars,
+                &ambiguous,
             ));
         }
     }
@@ -927,6 +1254,9 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         let mut loop_vars = HashSet::default();
         collect_stmt_declared_types(&ib.stmt, &mut locals);
         collect_stmt_loop_vars(&ib.stmt, &mut loop_vars);
+        let mut nested = HashSet::default();
+        collect_nested_declared_names(&ib.stmt, 0, &mut nested);
+        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         record(walk_stmt_member_visibility_inner(
             &ib.stmt,
             elab,
@@ -934,6 +1264,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
             false,
             &locals,
             &loop_vars,
+            &ambiguous,
         ));
     }
     for ab in &elab.always_blocks {
@@ -941,6 +1272,9 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         let mut loop_vars = HashSet::default();
         collect_stmt_declared_types(&ab.stmt, &mut locals);
         collect_stmt_loop_vars(&ab.stmt, &mut loop_vars);
+        let mut nested = HashSet::default();
+        collect_nested_declared_names(&ab.stmt, 0, &mut nested);
+        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         record(walk_stmt_member_visibility_inner(
             &ab.stmt,
             elab,
@@ -948,6 +1282,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
             false,
             &locals,
             &loop_vars,
+            &ambiguous,
         ));
     }
     let empty_locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
@@ -975,6 +1310,9 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         let mut loop_vars = HashSet::default();
         collect_stmt_declared_types(&p.source, &mut locals);
         collect_stmt_loop_vars(&p.source, &mut loop_vars);
+        let mut nested = HashSet::default();
+        collect_nested_declared_names(&p.source, 0, &mut nested);
+        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         record(walk_stmt_member_visibility_inner(
             &p.source,
             elab,
@@ -982,6 +1320,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
             false,
             &locals,
             &loop_vars,
+            &ambiguous,
         ));
     }
     for p in &elab.pending_always {
@@ -989,6 +1328,9 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         let mut loop_vars = HashSet::default();
         collect_stmt_declared_types(&p.source, &mut locals);
         collect_stmt_loop_vars(&p.source, &mut loop_vars);
+        let mut nested = HashSet::default();
+        collect_nested_declared_names(&p.source, 0, &mut nested);
+        let ambiguous = ambiguous_nested_names(elab, mod_scope, &nested);
         record(walk_stmt_member_visibility_inner(
             &p.source,
             elab,
@@ -996,6 +1338,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
             false,
             &locals,
             &loop_vars,
+            &ambiguous,
         ));
     }
     for p in &elab.pending_cont_assign {
@@ -1031,7 +1374,16 @@ fn check_assign_member_visibility(
 ) -> Result<(), String> {
     let mut err: Option<String> = None;
     for_each_sub_expr(expr, &mut |x| {
-        check_expr_member_access(x, elab, access_scope, false, locals, loop_vars, &mut err);
+        check_expr_member_access(
+            x,
+            elab,
+            access_scope,
+            false,
+            locals,
+            loop_vars,
+            &HashSet::default(),
+            &mut err,
+        );
     });
     match err {
         Some(m) => Err(m),
@@ -1280,6 +1632,7 @@ fn walk_stmt_member_visibility_inner(
     in_ctor: bool,
     locals: &HashMap<String, crate::ast::types::DataType>,
     loop_vars: &HashSet<String>,
+    ambiguous: &HashSet<String>,
 ) -> Result<(), String> {
     let mut err: Option<String> = None;
     check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, &mut err);
@@ -1296,6 +1649,7 @@ fn walk_stmt_member_visibility_inner(
                     in_ctor,
                     locals,
                     loop_vars,
+                    ambiguous,
                     &mut err,
                 );
             });
@@ -1393,6 +1747,7 @@ fn check_expr_member_access(
     in_ctor: bool,
     locals: &HashMap<String, crate::ast::types::DataType>,
     loop_vars: &HashSet<String>,
+    ambiguous: &HashSet<String>,
     err: &mut Option<String>,
 ) {
     use crate::ast::expr::UnaryOp;
@@ -1405,6 +1760,7 @@ fn check_expr_member_access(
                 elab,
                 access_scope,
                 locals,
+                ambiguous,
                 err,
             );
             let bc = static_base_class(base, access_scope, locals, elab);
@@ -1501,13 +1857,24 @@ fn resolve_name_class(
                 return resolve_known_class(elab, &tn);
             }
             if let Some(cc) = access_scope {
-                if let Some(cd) = elab.classes.get(cc) {
+                // §8.14: an inherited property is a member of the derived
+                // class too, and shadows a module signal of the same name
+                // just as an own property does — walk the extends chain
+                // before falling back to signals.
+                let mut cur = Some(cc.to_string());
+                let mut guard = 0;
+                while let Some(cname) = cur {
+                    guard += 1;
+                    if guard > 64 {
+                        break;
+                    }
+                    let Some(cd) = elab.classes.get(&cname) else {
+                        break;
+                    };
                     if is_collection_property(cd, name) {
                         return None;
                     }
                     if let Some(dt) = cd.property_types.get(name) {
-                        // A class property shadows a module signal of the
-                        // same name, whatever its type resolves to.
                         let tn = get_type_name(dt)?;
                         if elab
                             .typedef_unpacked_dims
@@ -1518,6 +1885,7 @@ fn resolve_name_class(
                         }
                         return resolve_known_class(elab, &tn);
                     }
+                    cur = cd.extends.clone();
                 }
             }
             // A module-level collection is not a handle of its element.
