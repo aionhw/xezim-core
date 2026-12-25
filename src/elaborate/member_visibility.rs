@@ -1191,7 +1191,13 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
             ));
         }
     }
-    for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
+    // `final` blocks (§9.2.3) are procedures outside every class too.
+    for ib in elab
+        .initial_blocks
+        .iter()
+        .chain(&elab.program_initial_blocks)
+        .chain(&elab.final_blocks)
+    {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
         let mut loop_vars = HashSet::default();
         collect_stmt_loop_vars(&ib.stmt, &mut loop_vars);
