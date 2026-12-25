@@ -33,9 +33,7 @@ fn static_base_class(
             }
             let cd = elab.classes.get(&base_cls)?;
             // A collection property is not a handle of its element class.
-            if cd.queue_properties.contains_key(&member.name)
-                || cd.assoc_properties.contains_key(&member.name)
-            {
+            if is_collection_property(cd, &member.name) {
                 return None;
             }
             // A property of a class-typed base with a declared class type.
@@ -86,6 +84,50 @@ fn resolve_known_class(elab: &ElaboratedModule, name: &str) -> Option<String> {
         return Some(base.to_string());
     }
     None
+}
+
+/// True when property `name` of class `cd` is a collection (queue,
+/// associative, dynamic or fixed array, static or instance), so it is
+/// not a handle of its element class.
+fn is_collection_property(cd: &crate::elaborate::ElaboratedClass, name: &str) -> bool {
+    cd.queue_properties.contains_key(name)
+        || cd.assoc_properties.contains_key(name)
+        || cd.array_properties.contains_key(name)
+        || cd.array_nd_properties.contains_key(name)
+        || cd.static_collections.iter().any(|(n, _, _)| n == name)
+        || cd.static_fixed_arrays.iter().any(|(n, _, _, _)| n == name)
+        || cd.static_nd_arrays.contains_key(name)
+}
+
+/// Span-free identity of a declared type, for telling whether two
+/// declarations of one name agree.
+fn type_identity(dt: &crate::ast::types::DataType) -> String {
+    use crate::ast::types::DataType as D;
+    match dt {
+        D::TypeReference { name, .. } => {
+            let scopes: Vec<&str> = name.scopes.iter().map(|s| s.name.name.as_str()).collect();
+            format!("ref:{}::{}", scopes.join("::"), name.name.name)
+        }
+        D::IntegerAtom { kind, .. } => format!("atom:{kind:?}"),
+        D::IntegerVector { kind, .. } => format!("vec:{kind:?}"),
+        D::Real { kind, .. } => format!("real:{kind:?}"),
+        D::Void(_) => "void".to_string(),
+        D::Implicit { .. } => "implicit".to_string(),
+        D::Simple { kind, .. } => format!("simple:{kind:?}"),
+        other => format!("other:{}", std::mem::discriminant(other).hash_value()),
+    }
+}
+
+trait HashValue {
+    fn hash_value(&self) -> u64;
+}
+impl HashValue for std::mem::Discriminant<crate::ast::types::DataType> {
+    fn hash_value(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
+    }
 }
 
 /// Search up the `extends` chain from `start` for the class that declares a
@@ -366,9 +408,7 @@ fn call_declared_return_type(
                 .or_else(|| resolve_known_class(elab, &h.path[0].name.name))?;
             for seg in &h.path[1..h.path.len() - 1] {
                 let cd = elab.classes.get(&cls)?;
-                if cd.queue_properties.contains_key(&seg.name.name)
-                    || cd.assoc_properties.contains_key(&seg.name.name)
-                {
+                if is_collection_property(cd, &seg.name.name) {
                     return None;
                 }
                 let dt = cd.property_types.get(&seg.name.name)?;
@@ -571,7 +611,7 @@ pub(super) fn collect_stmt_declared_types(
                 // it unknown rather than letting the last declaration
                 // type every use.
                 match out.get(&d.name.name) {
-                    Some(prev) if format!("{:?}", prev) != format!("{:?}", entry) => {
+                    Some(prev) if type_identity(prev) != type_identity(&entry) => {
                         out.insert(
                             d.name.name.clone(),
                             crate::ast::types::DataType::Implicit {
@@ -1087,10 +1127,7 @@ fn check_const_write(
                     }
                     elab.classes
                         .get(&oc)
-                        .filter(|cd| {
-                            !cd.queue_properties.contains_key(member)
-                                && !cd.assoc_properties.contains_key(member)
-                        })
+                        .filter(|cd| !is_collection_property(cd, member))
                         .and_then(|cd| cd.property_types.get(member))
                         .and_then(|dt| get_type_name(dt))
                         .and_then(|tn| resolve_known_class(elab, &tn))
@@ -1463,37 +1500,40 @@ fn resolve_name_class(
                 let tn = get_type_name(dt)?;
                 return resolve_known_class(elab, &tn);
             }
+            if let Some(cc) = access_scope {
+                if let Some(cd) = elab.classes.get(cc) {
+                    if is_collection_property(cd, name) {
+                        return None;
+                    }
+                    if let Some(dt) = cd.property_types.get(name) {
+                        // A class property shadows a module signal of the
+                        // same name, whatever its type resolves to.
+                        let tn = get_type_name(dt)?;
+                        if elab
+                            .typedef_unpacked_dims
+                            .get(&tn)
+                            .is_some_and(|d| !d.is_empty())
+                        {
+                            return None;
+                        }
+                        return resolve_known_class(elab, &tn);
+                    }
+                }
+            }
             // A module-level collection is not a handle of its element.
-            if elab.queue_vars.contains(name) || elab.dynamic_arrays.contains(name) {
+            if elab.queue_vars.contains(name)
+                || elab.dynamic_arrays.contains(name)
+                || elab.arrays.contains_key(name)
+                || elab.associative_arrays.contains_key(name)
+                || elab.arrays_2d.contains_key(name)
+                || elab.arrays_nd.contains_key(name)
+            {
                 return None;
             }
             if let Some(sig) = elab.signals.get(name) {
                 if let Some(tn) = sig.type_name.clone() {
                     if let Some(r) = resolve_known_class(elab, &tn) {
                         return Some(r);
-                    }
-                }
-            }
-            if let Some(cc) = access_scope {
-                if let Some(cd) = elab.classes.get(cc) {
-                    if cd.queue_properties.contains_key(name)
-                        || cd.assoc_properties.contains_key(name)
-                    {
-                        return None;
-                    }
-                    if let Some(dt) = cd.property_types.get(name) {
-                        if let Some(tn) = get_type_name(dt) {
-                            if elab
-                                .typedef_unpacked_dims
-                                .get(&tn)
-                                .is_some_and(|d| !d.is_empty())
-                            {
-                                return None;
-                            }
-                            if let Some(r) = resolve_known_class(elab, &tn) {
-                                return Some(r);
-                            }
-                        }
                     }
                 }
             }
