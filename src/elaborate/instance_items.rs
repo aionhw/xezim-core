@@ -7740,6 +7740,19 @@ pub(super) fn inline_instantiation_items(
                         _ => None,
                     })
                     .collect();
+                // §18.3/§23.9: each class's lexical enclosing-scope names
+                // in the source definition (generate chain, genvar, checker
+                // formals), recovered before flattening lost them. Only
+                // computed when a class actually carries a constraint.
+                let class_scopes = if body_classes.iter().any(|c| {
+                    c.items
+                        .iter()
+                        .any(|it| matches!(it, ClassItem::Constraint(_)))
+                }) {
+                    class_constraint_scopes(&sub_mod)
+                } else {
+                    HashMap::default()
+                };
                 let extern_bodies = ExternBodies::of(&prepared_sub.effective_items);
                 for (sub_item_at, (sub_item, body_src)) in prepared_sub
                     .effective_items
@@ -8006,13 +8019,24 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                     if let ModuleItem::ClassDeclaration(cd) = sub_item {
+                        // §18.3/§23.9: the class's enclosing scope is its
+                        // lexical chain in the instantiated definition —
+                        // never a sibling instance's, a sibling generate
+                        // block's, or the parent module's declarations,
+                        // whatever order instances were inlined in.
+                        let fallback;
+                        let enclosing = match class_scopes.get(&(cd.span.start, cd.span.end)) {
+                            Some(names) => names,
+                            None => {
+                                fallback = enclosing_constraint_names(&sub_mod);
+                                &fallback
+                            }
+                        };
                         validate_class_constraints_in_body(
                             cd,
                             Some(definitions),
                             &body_classes,
-                            Some(&elab.enum_members),
-                            Some(&elab),
-                            Some(&inst_prefix),
+                            enclosing,
                         )?;
                         // §8.3, §23.9: a class of a generate block reads the
                         // block's data by its key, this instance's (`u.a.k`).

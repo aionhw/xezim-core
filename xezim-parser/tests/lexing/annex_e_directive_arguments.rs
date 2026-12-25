@@ -40,3 +40,28 @@ fn the_argument_and_following_source_expand_macros() {
     assert!(matches!(&r.source.descriptions[..],
         [sv_parser::ast::Description::Module(m)] if m.name.name == "m"));
 }
+
+/// Annex E.4–E.7: a delay mode directive applies to the design elements
+/// declared after it, until another one or `resetall`.
+#[test]
+fn delay_mode_directives_mark_the_modules_after_them() {
+    let mut pp = sv_parser::preprocessor::Preprocessor::new();
+    pp.preprocess(
+        "module before; endmodule\n\
+         `delay_mode_zero\n\
+         module z1; endmodule\n\
+         module z2; endmodule\n\
+         `delay_mode_unit module u1; endmodule\n\
+         `delay_mode_path\n\
+         module p1; endmodule\n\
+         `delay_mode_distributed\n\
+         module d1; endmodule\n\
+         `resetall\n\
+         module after; endmodule\n",
+    );
+    assert!(pp.errors().is_empty(), "{:?}", pp.errors());
+    let mut got: Vec<(&str, u8)> =
+        pp.module_delay_modes.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    got.sort();
+    assert_eq!(got, [("d1", 3), ("p1", 4), ("u1", 2), ("z1", 1), ("z2", 1)]);
+}

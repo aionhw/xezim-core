@@ -26,6 +26,7 @@ pub mod parse;
 pub mod preprocessor;
 pub mod source_map;
 pub mod strict_check;
+pub mod vhdl;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -490,6 +491,15 @@ thread_local! {
     static UNCONNECTED_DRIVE_MODULES: std::cell::RefCell<std::collections::HashMap<String, bool>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
+
+/// Annex E.4–E.7 directives and the delay mode code each selects: 1 zero,
+/// 2 unit (as `+delay_mode_zero` / `+delay_mode_unit`), 3 distributed, 4 path.
+pub const DELAY_MODE_DIRECTIVES: [(&str, u8); 4] = [
+    ("`delay_mode_zero", 1),
+    ("`delay_mode_unit", 2),
+    ("`delay_mode_distributed", 3),
+    ("`delay_mode_path", 4),
+];
 
 pub fn record_unconnected_drive(module: &str, pull1: bool) {
     UNCONNECTED_DRIVE_MODULES.with(|m| {

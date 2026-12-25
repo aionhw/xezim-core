@@ -3,6 +3,7 @@
 //! Usage: sv-parse [OPTIONS] <files...>
 //!
 //! Options:
+//!   --ena-vhd       Enable VHDL inputs (default off)
 //!   --dump-tokens   Print token stream
 //!   --dump-ast      Print parsed AST (Rust Debug format)
 //!   --dump-json     Print parsed AST as JSON — one object per file
@@ -25,6 +26,8 @@ fn main() {
         eprintln!("Usage: sv-parse [OPTIONS] <files...>");
         eprintln!();
         eprintln!("Options:");
+        eprintln!("  --ena-vhd       Enable VHDL source checks (default off)");
+        eprintln!("  --std=08|19     VHDL revision with --ena-vhd");
         eprintln!("  --dump-tokens   Print token stream");
         eprintln!("  --dump-ast      Print parsed AST (Rust Debug format)");
         eprintln!("  --dump-json     Print parsed AST as JSON");
@@ -42,6 +45,8 @@ fn main() {
     let mut dump_ast = false;
     let mut dump_json = false;
 
+    let mut ena_vhd = false;
+    let mut std = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -49,6 +54,13 @@ fn main() {
             "--dump-ast" => dump_ast = true,
             "--dump-json" => dump_json = true,
             "--check" => {}
+            "--ena-vhd" => ena_vhd = true,
+            arg if arg.starts_with("--std=") => {
+                std = Some(vhdl::VhdlStd::from_arg(&arg[6..]).unwrap_or_else(|| {
+                    eprintln!("Error: expected --std=08 or --std=19 with --ena-vhd");
+                    process::exit(2)
+                }));
+            }
             "-I" => {
                 i += 1;
                 if i < args.len() {
@@ -82,6 +94,10 @@ fn main() {
         i += 1;
     }
 
+    if !ena_vhd && (std.is_some() || files.iter().any(|f| vhdl::is_vhdl_path(f))) {
+        eprintln!("Error: VHDL inputs and options require --ena-vhd");
+        process::exit(2);
+    }
     if files.is_empty() {
         eprintln!("Error: no input files");
         process::exit(1);
@@ -98,6 +114,59 @@ fn main() {
     let mut total_modules = 0;
 
     for file in &files {
+        if ena_vhd && vhdl::is_vhdl_path(file) {
+            use vhdl_lang::{Severity, SeverityMap, Source, VHDLParser, VHDLStandard};
+            let bytes = std::fs::read(file).unwrap_or_else(|e| {
+                eprintln!("Error: {file}: {e}");
+                process::exit(1)
+            });
+            let text: String = bytes.into_iter().map(char::from).collect();
+            let source = Source::inline(std::path::Path::new(file), &text);
+            let parser = VHDLParser::new(match std.unwrap_or_default() {
+                vhdl::VhdlStd::V2008 => VHDLStandard::VHDL2008,
+                vhdl::VhdlStd::V2019 => VHDLStandard::VHDL2019,
+            });
+            let mut diagnostics = Vec::new();
+            let design = parser.parse_design_source(&source, &mut diagnostics);
+            let severity = SeverityMap::default();
+            total_modules += design.design_units.len();
+            let mut errors = Vec::new();
+            let mut warnings = Vec::new();
+            for d in diagnostics {
+                let pos = d.pos.range().start;
+                let msg = format!(
+                    "{file}:{}:{}: {}",
+                    pos.line + 1,
+                    pos.character + 1,
+                    d.message
+                );
+                match severity[d.code] {
+                    Some(Severity::Error) => errors.push(msg),
+                    Some(Severity::Warning) => warnings.push(msg),
+                    _ => continue,
+                }
+            }
+            total_errors += errors.len();
+            total_warnings += warnings.len();
+            for msg in errors.iter().chain(&warnings) {
+                eprintln!("{msg}");
+            }
+            if dump_ast {
+                println!("{design:#?}");
+            }
+            if dump_tokens {
+                for (tokens, _) in &design.design_units {
+                    for token in tokens {
+                        println!("{token:?}");
+                    }
+                }
+            }
+            if dump_json {
+                eprintln!("Error: --dump-json supports SystemVerilog inputs only");
+                process::exit(2);
+            }
+            continue;
+        }
         if dump_tokens {
             let content = match std::fs::read_to_string(file) {
                 Ok(c) => c,

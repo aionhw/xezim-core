@@ -72,7 +72,9 @@ mod defparams;
 mod delays;
 mod dpi_covergroups;
 mod driver_conflicts;
-pub(crate) use driver_conflicts::validate_inlined_procedural_drivers;
+pub(crate) use driver_conflicts::{
+    validate_inlined_procedural_drivers, validate_pending_cont_assigns,
+};
 mod enums;
 mod expr_rewrite;
 mod expr_typing;
@@ -2967,6 +2969,14 @@ pub struct ElaboratedModule {
     pub tick_s: f64,
     /// Default structural-delay mode carried by a user-written artifact.
     pub artifact_delay_mode: Option<u8>,
+    /// Source span and instance scope of each folded driver in net order.
+    /// Instances of one module share spans, even on the same resolved net.
+    #[serde(default)]
+    pub resolved_driver_scopes: crate::hasher::HashMap<String, Vec<(u32, u32, std::sync::Arc<str>)>>,
+    /// Annex E.4–E.7: the `delay_mode_*` directive each module definition
+    /// was declared under (codes of `sv_parser::DELAY_MODE_DIRECTIVES`).
+    #[serde(default)]
+    pub module_delay_modes: crate::hasher::HashMap<String, u8>,
     /// Whether the compile command disabled specify paths and checks.
     pub artifact_nospecify: bool,
     pub signals: SharedNameMap<Signal>,
@@ -3030,6 +3040,19 @@ pub struct ElaboratedModule {
     /// `automatic` module, interface, or program (§6.21). Not serialized.
     #[serde(skip)]
     pub(crate) default_automatic: bool,
+    /// §18.3/§23.9: the direct-item, port and header-parameter names of the
+    /// definition being elaborated, for validating a class declared in it
+    /// (or in a generate/checker scope inside it) against its enclosing
+    /// scope only. Set once per `elaborate_module_with_defs`; not serialized.
+    #[serde(skip)]
+    pub(crate) constraint_scope_names: HashSet<String>,
+    /// §18.3/§23.9: the direct-item names of each generate/checker scope
+    /// enclosing the item slice being elaborated, outermost first, so a
+    /// class in a nested generate block still sees the outer block's
+    /// declarations (and its genvar). Pushed/popped by the generate and
+    /// checker elaborators; not serialized.
+    #[serde(skip)]
+    pub(crate) constraint_scope_stack: Vec<HashSet<String>>,
     /// Static/package-scope variable initializers. Scheduled at time 0 ahead of
     /// any `initial` block (and the lazy-prefix `pending_initial`), so package
     /// globals (e.g. riscv-dv's `supported_isa[$] = {...}`) are populated before
@@ -3931,6 +3954,8 @@ impl ElaboratedModule {
             default_net_types: HashMap::default(),
             tick_s: default_tick_s(),
             artifact_delay_mode: None,
+            resolved_driver_scopes: Default::default(),
+            module_delay_modes: Default::default(),
             artifact_nospecify: false,
             signals: SharedNameMap::default(),
             typed_decls: HashMap::default(),
@@ -3948,6 +3973,8 @@ impl ElaboratedModule {
             final_blocks: Vec::new(),
             elab_system_tasks: Vec::new(),
             default_automatic: false,
+            constraint_scope_names: HashSet::default(),
+            constraint_scope_stack: Vec::new(),
             static_init_blocks: Vec::new(),
             late_static_init_blocks: Vec::new(),
             program_initial_blocks: Vec::new(),

@@ -11,7 +11,7 @@ use super::*;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 
 // Each field is counted once, including fields with eager and deferred paths.
-const ELABORATED_MODULE_FIELD_COUNT: usize = 135;
+const ELABORATED_MODULE_FIELD_COUNT: usize = 137;
 
 /// Returns `false` only when `p` is guaranteed not to trigger unpacked-array
 /// expansion (`expanded_array_assign_parts`), avoiding a redundant rewrite
@@ -185,6 +185,8 @@ impl Serialize for ElaboratedModule {
             default_net_types,
             tick_s,
             artifact_delay_mode,
+            resolved_driver_scopes,
+            module_delay_modes,
             artifact_nospecify,
             signals,
             typed_decls: _,
@@ -344,6 +346,7 @@ impl Serialize for ElaboratedModule {
             source_orig_lines,
             source_line_maps,
             default_automatic: _,
+            constraint_scope_names: _, constraint_scope_stack: _,
             adopted_libs,
         } = self;
 
@@ -354,6 +357,8 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("default_net_types", default_net_types)?;
         st.serialize_field("tick_s", tick_s)?;
         st.serialize_field("artifact_delay_mode", artifact_delay_mode)?;
+        st.serialize_field("resolved_driver_scopes", resolved_driver_scopes)?;
+        st.serialize_field("module_delay_modes", module_delay_modes)?;
         st.serialize_field("artifact_nospecify", artifact_nospecify)?;
         st.serialize_field("signals", signals)?;
         st.serialize_field("wildcard_shadowed", wildcard_shadowed)?;

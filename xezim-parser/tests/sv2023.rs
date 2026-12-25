@@ -114,6 +114,48 @@ fn randsequence_parses_without_errors() {
     assert!(r.errors.is_empty(), "parse errors: {:?}", r.errors);
 }
 
+/// The design `src` parses to, as text.
+fn parsed_text(src: &str) -> String {
+    let r = parse_2023(src);
+    assert!(r.errors.is_empty(), "parse errors: {:?}", r.errors);
+    format!("{:?}", r.source.descriptions)
+}
+
+/// §18.17.5: `rand join` interleaves the items of its productions, one random
+/// choice for each of the four steps of `S1 : A B` and `S2 : C D`.
+#[test]
+fn rand_join_interleaves_the_steps_of_its_productions() {
+    let src = "module m; initial randsequence (TOP)\n\
+               TOP : rand join (0.0) S1 S2 ; S1 : A B ; S2 : C D ;\n\
+               A : { } ; B : { } ; C : { } ; D : { } ;\n\
+               endsequence endmodule";
+    let text = parsed_text(src);
+    assert_eq!(text.matches("RandCase").count(), 4, "{text}");
+    assert!(text.contains("Real(0.0)"), "{text}");
+}
+
+/// A grammar that recurses without end parses in bounded size, and the
+/// place where the expansion stops reports an error when it is reached.
+#[test]
+fn unbounded_recursion_stops_with_an_error() {
+    // The nested statements need more than a test thread's stack, as they do
+    // in the simulator's (large) worker thread.
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            for rules in ["w : a ; a : { } b b ; b : a ;", "w : a ; a : { } a ;"] {
+                let src =
+                    format!("module m; initial randsequence (w) {rules} endsequence endmodule");
+                let text = parsed_text(&src);
+                assert!(text.contains("recurses deeper than 256 levels"), "{rules}");
+                assert!(text.len() < 200_000_000, "{rules}: {}", text.len());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // `pragma protect` envelopes (§34)
 // ---------------------------------------------------------------------------

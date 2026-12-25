@@ -20,6 +20,7 @@ const CHUNK_MASK: usize = CHUNK_SIZE - 1;
 #[derive(Debug, Clone)]
 pub struct TokenStream<'a> {
     source: &'a str,
+    span_base: u32,
     chunks: Vec<Vec<Token>>,
     len: usize,
     released_chunks: usize,
@@ -35,6 +36,7 @@ impl<'a> TokenStream<'a> {
     pub(crate) fn new(source: &'a str) -> Self {
         Self {
             source,
+            span_base: 0,
             chunks: Vec::new(),
             len: 0,
             released_chunks: 0,
@@ -45,11 +47,31 @@ impl<'a> TokenStream<'a> {
     pub(crate) fn with_long_ends(source: &'a str, long_ends: Vec<(u32, u32)>) -> Self {
         Self {
             source,
+            span_base: 0,
             chunks: Vec::new(),
             len: 0,
             released_chunks: 0,
             long_ends,
         }
+    }
+
+    /// Report source spans at the given base while keeping token offsets compact.
+    pub fn with_span_base(mut self, span_base: u32) -> Self {
+        self.span_base = span_base;
+        self
+    }
+
+    pub fn from_spans(source: &'a str, tokens: impl IntoIterator<Item = (TokenKind, Span)>) -> Self {
+        let mut stream = Self::new(source);
+        for (kind, span) in tokens {
+            stream.push_token(kind, span.start as usize, span.end as usize);
+        }
+        stream.finish();
+        stream
+    }
+
+    pub(crate) fn span_base(&self) -> u32 {
+        self.span_base
     }
 
     pub(crate) fn push_token(&mut self, kind: TokenKind, start: usize, end: usize) {
@@ -134,6 +156,12 @@ impl<'a> TokenStream<'a> {
 
     #[inline]
     pub fn span(&self, tok: Token) -> Span {
+        let span = self.source_span(tok);
+        Span::new(span.start + self.span_base, span.end + self.span_base)
+    }
+
+    #[inline]
+    fn source_span(&self, tok: Token) -> Span {
         let start = tok.start();
         let end = tok
             .inline_end()
@@ -157,7 +185,7 @@ impl<'a> TokenStream<'a> {
 
     #[inline]
     pub fn text(&self, tok: Token) -> Cow<'a, str> {
-        let Span { start, end } = self.span(tok);
+        let Span { start, end } = self.source_span(tok);
         let (start, end) = (start as usize, end as usize);
         let raw: Cow<'a, str> = match self.source.get(start..end) {
             Some(s) => Cow::Borrowed(s),
@@ -190,6 +218,7 @@ impl<'a> TokenStream<'a> {
         }
     }
 
+
     #[inline]
     pub fn text_at(&self, idx: usize) -> Cow<'a, str> {
         self.text(self[idx])
@@ -209,11 +238,12 @@ impl<'a> TokenStream<'a> {
     }
 
     pub(crate) fn sub_stream_with_eof(&self, toks: &[Token], eof_offset: usize) -> TokenStream<'a> {
-        let mut out = TokenStream::new(self.source);
+        let mut out = TokenStream::new(self.source).with_span_base(self.span_base);
         for &tok in toks {
-            let sp = self.span(tok);
+            let sp = self.source_span(tok);
             out.push_token(tok.kind, sp.start as usize, sp.end as usize);
         }
+        let eof_offset = eof_offset.saturating_sub(self.span_base as usize);
         out.push_token(TokenKind::Eof, eof_offset, eof_offset);
         out.finish();
         out

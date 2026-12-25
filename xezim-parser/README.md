@@ -84,7 +84,14 @@ The `sv-parse` binary does a quick parse-only smoke test of a file:
 
 ```bash
 cargo run --bin sv-parse -- path/to/source.sv
+cargo run --bin sv-parse -- --ena-vhd --check path/to/dut.vhd
+cargo run --bin sv-parse -- --ena-vhd --std=19 top.sv dut.vhdl
 ```
+
+The default mode accepts Verilog and SystemVerilog. Pass `--ena-vhd` to
+check VHDL sources, including mixed input lists. The parser selects VHDL
+by the `.vhd` or `.vhdl` extension, ignoring case. It defaults to VHDL-2008
+and accepts `--std=19` for VHDL-2019. JSON output is limited to SystemVerilog.
 
 ---
 

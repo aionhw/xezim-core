@@ -2727,7 +2727,7 @@ impl<'a> Parser<'a> {
         } else {
             return Statement::new(StatementKind::Null, span);
         };
-        let mut depth = 0u32;
+        let mut depth = RsDepth::default();
         let body = expand_rs_ref(&prods, &main, &mut depth, span, None);
         // Wrap in `repeat (1) ...` so a `break` inside a production aborts the
         // sequence without leaking the break_flag out to enclosing code.
@@ -2868,30 +2868,15 @@ impl<'a> Parser<'a> {
             TokenKind::KwRand => {
                 self.bump();
                 self.eat(TokenKind::KwJoin);
-                if self.at(TokenKind::LParen) {
-                    let mut depth = 0i32;
-                    loop {
-                        match self.current_kind() {
-                            TokenKind::LParen => {
-                                depth += 1;
-                                self.bump();
-                            }
-                            TokenKind::RParen => {
-                                depth -= 1;
-                                self.bump();
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            TokenKind::Eof => break,
-                            _ => {
-                                self.bump();
-                            }
-                        }
-                    }
-                }
+                let bias = if self.eat(TokenKind::LParen).is_some() {
+                    let e = self.parse_expression();
+                    self.expect(TokenKind::RParen);
+                    Some(e)
+                } else {
+                    None
+                };
                 let body = self.parse_rs_seq();
-                RsProd::RandJoin(body.items)
+                RsProd::RandJoin(bias, body.items)
             }
             TokenKind::KwBreak => {
                 self.bump();
@@ -2951,7 +2936,8 @@ enum RsProd {
         Option<Box<RsAlt>>,
     ),
     Repeat(Expression, Box<RsAlt>),
-    RandJoin(Vec<RsProd>),
+    /// §18.17.5: `rand join [(bias)] item item ...`.
+    RandJoin(Option<Expression>, Vec<RsProd>),
     Break,
     Return,
 }
@@ -3002,6 +2988,228 @@ fn rs_rewrite_return(s: &mut Statement, result: Option<&Expression>) {
     }
 }
 
+/// Productions are expanded into statements when the randsequence is parsed,
+/// so a recursive production is expanded only so far; generation that goes
+/// deeper reports an error and stops (§18.17.6 `break`). The level counts
+/// nested productions; the count of recursive expansions (of a production
+/// already being expanded) bounds a recursive grammar that branches.
+const RS_MAX_LEVEL: u32 = 256;
+const RS_MAX_EXPANSIONS: u32 = 4096;
+
+#[derive(Default)]
+struct RsDepth {
+    level: u32,
+    recursive: u32,
+    open: Vec<String>,
+}
+
+fn rs_system_call(name: &str, args: Vec<Expression>, span: crate::ast::Span) -> Expression {
+    Expression::new(
+        ExprKind::SystemCall(Box::new(SystemCallData { name: name.to_string(), args })),
+        span,
+    )
+}
+
+fn rs_binary(op: BinaryOp, left: Expression, right: Expression, span: crate::ast::Span) -> Expression {
+    Expression::new(
+        ExprKind::Binary { op, left: Box::new(left), right: Box::new(right) },
+        span,
+    )
+}
+
+fn rs_assign(lvalue: Expression, rvalue: Expression, span: crate::ast::Span) -> Statement {
+    Statement::new(StatementKind::BlockingAssign { lvalue, rvalue }, span)
+}
+
+fn rs_block(stmts: Vec<Statement>, span: crate::ast::Span) -> Statement {
+    Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span)
+}
+
+/// Where the expansion stops: an error at run time, then the generation ends.
+fn rs_too_deep(name: &str, span: crate::ast::Span) -> Statement {
+    let text = format!(
+        "randsequence: production '{name}' recurses deeper than {RS_MAX_LEVEL} levels \
+         (or {RS_MAX_EXPANSIONS} expansions); generation stops"
+    );
+    let message = Expression::new(ExprKind::StringLiteral(text), span);
+    rs_block(
+        vec![
+            Statement::new(StatementKind::Expr(rs_system_call("$error", vec![message], span)), span),
+            Statement::new(StatementKind::Break, span),
+        ],
+        span,
+    )
+}
+
+fn rs_has_return(s: &Statement) -> bool {
+    match &s.kind {
+        StatementKind::Return(_) => true,
+        StatementKind::SeqBlock { stmts, .. } => stmts.iter().any(rs_has_return),
+        StatementKind::If { then_stmt, else_stmt, .. } => {
+            rs_has_return(then_stmt) || else_stmt.as_deref().is_some_and(rs_has_return)
+        }
+        StatementKind::Case { items, .. } => items.iter().any(|i| rs_has_return(&i.stmt)),
+        StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
+            rs_has_return(stmt)
+        }
+        _ => false,
+    }
+}
+
+/// The steps a `rand join` item contributes: the items of a production with
+/// one rule (depth 1, §18.17.5), or the item itself.
+fn rs_join_steps<'p>(prods: &'p ProdMap, item: &'p RsProd) -> Vec<&'p RsProd> {
+    if let RsProd::Ref(name, _) = item
+        && let Some(prod) = prods.get(name)
+        && prod.params.is_empty()
+        && prod.return_type.is_none()
+        && prod.alt.alts.len() == 1
+        && !prod.alt.alts[0].0.items.is_empty()
+        && prod.alt.alts[0].0.items.iter().all(|p| match p {
+            RsProd::Block(s) => !rs_has_return(s),
+            RsProd::Ref(..) => true,
+            _ => false,
+        })
+    {
+        return prod.alt.alts[0].0.items.iter().collect();
+    }
+    vec![item]
+}
+
+/// §18.17.5: interleave the items' sequences at random, each kept in order.
+/// At every step a sequence with `n` steps left is chosen with weight
+/// `n ** (2 * bias - 1)`: the default bias 0.5 weighs them alike, 0.0 favours
+/// the shortest, 1.0 the longest. The steps are unrolled so that a `break`
+/// still ends the whole generation.
+fn expand_rand_join(
+    prods: &ProdMap,
+    bias: Option<&Expression>,
+    items: &[RsProd],
+    depth: &mut RsDepth,
+    span: crate::ast::Span,
+    result: Option<&Expression>,
+) -> Statement {
+    let seqs: Vec<Vec<Statement>> = items
+        .iter()
+        .map(|item| {
+            rs_join_steps(prods, item)
+                .into_iter()
+                .map(|p| expand_prod(prods, p, depth, span, result, None))
+                .collect()
+        })
+        .collect();
+    let total: usize = seqs.iter().map(Vec::len).sum();
+    let tag = format!("$__rs_join_{}_{}", span.start, depth.level);
+    let pos = |k: usize| rs_name(&format!("{tag}_{k}"), span);
+    let int_type = || DataType::IntegerAtom {
+        kind: crate::ast::types::IntegerAtomType::Int,
+        signing: None,
+        span,
+    };
+    let mut stmts = Vec::new();
+    for k in 0..seqs.len() {
+        stmts.push(rs_local(int_type(), format!("{tag}_{k}"), Vec::new(), span));
+        stmts.push(rs_assign(pos(k), rs_integer(0, span), span));
+    }
+    if let Some(bias) = bias {
+        stmts.push(rs_local(
+            DataType::Real { kind: crate::ast::types::RealType::Real, span },
+            format!("{tag}_bias"),
+            Vec::new(),
+            span,
+        ));
+        stmts.push(rs_assign(rs_name(&format!("{tag}_bias"), span), bias.clone(), span));
+    }
+    for _ in 0..total {
+        let arms = seqs
+            .iter()
+            .enumerate()
+            .map(|(k, seq)| {
+                let left = rs_binary(BinaryOp::Sub, rs_integer(seq.len(), span), pos(k), span);
+                let weight = match bias {
+                    None => rs_integer(1, span),
+                    Some(_) => {
+                        let exponent = rs_binary(
+                            BinaryOp::Sub,
+                            rs_binary(
+                                BinaryOp::Mul,
+                                rs_real(2.0, span),
+                                rs_name(&format!("{tag}_bias"), span),
+                                span,
+                            ),
+                            rs_real(1.0, span),
+                            span,
+                        );
+                        let scaled = rs_binary(
+                            BinaryOp::Mul,
+                            rs_real(1000.0, span),
+                            rs_binary(
+                                BinaryOp::Power,
+                                rs_system_call("$itor", vec![left.clone()], span),
+                                exponent,
+                                span,
+                            ),
+                            span,
+                        );
+                        rs_binary(
+                            BinaryOp::Add,
+                            rs_integer(1, span),
+                            rs_system_call("$rtoi", vec![scaled], span),
+                            span,
+                        )
+                    }
+                };
+                let guarded = Expression::new(
+                    ExprKind::Conditional {
+                        condition: Box::new(rs_binary(BinaryOp::Gt, left, rs_integer(0, span), span)),
+                        then_expr: Box::new(weight),
+                        else_expr: Box::new(rs_integer(0, span)),
+                    },
+                    span,
+                );
+                let steps = seq
+                    .iter()
+                    .enumerate()
+                    .map(|(i, step)| CaseItem {
+                        patterns: vec![rs_integer(i, span)],
+                        is_default: false,
+                        stmt: step.clone(),
+                        span,
+                        pattern: None,
+                        guard: None,
+                    })
+                    .collect();
+                let body = rs_block(
+                    vec![
+                        rs_assign(
+                            pos(k),
+                            rs_binary(BinaryOp::Add, pos(k), rs_integer(1, span), span),
+                            span,
+                        ),
+                        Statement::new(
+                            StatementKind::Case {
+                                unique_priority: None,
+                                kind: CaseKind::Case,
+                                expr: rs_binary(BinaryOp::Sub, pos(k), rs_integer(1, span), span),
+                                items: steps,
+                            },
+                            span,
+                        ),
+                    ],
+                    span,
+                );
+                (guarded, body)
+            })
+            .collect();
+        stmts.push(Statement::new(StatementKind::RandCase { items: arms }, span));
+    }
+    rs_block(stmts, span)
+}
+
+fn rs_real(value: f64, span: crate::ast::Span) -> Expression {
+    Expression::new(ExprKind::Number(Box::new(NumberLiteral::Real(value))), span)
+}
+
 struct RsProduction {
     return_type: Option<DataType>,
     params: Vec<(DataType, String)>,
@@ -3050,7 +3258,7 @@ fn rs_name(name: &str, span: crate::ast::Span) -> Expression {
     })), span)
 }
 
-fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut u32, span: crate::ast::Span, result: Option<&Expression>) -> Statement {
+fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut RsDepth, span: crate::ast::Span, result: Option<&Expression>) -> Statement {
     // §18.17.1: one alternative is chosen at RUNTIME, weighted by its `:= w`
     // (default 1). A single alternative needs no draw. (This used to pick the
     // first non-zero-weight alternative at parse time — never random.)
@@ -3086,7 +3294,7 @@ fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut u32, span: crate::ast::S
 fn expand_seq(
     prods: &ProdMap,
     seq: &RsSeq,
-    depth: &mut u32,
+    depth: &mut RsDepth,
     span: crate::ast::Span,
     result: Option<&Expression>,
 ) -> Statement {
@@ -3134,10 +3342,7 @@ fn expand_seq(
     Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span)
 }
 
-fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::Span, result: Option<&Expression>, output: Option<Expression>) -> Statement {
-    if *depth > 64 {
-        return Statement::new(StatementKind::Null, span);
-    }
+fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::ast::Span, result: Option<&Expression>, output: Option<Expression>) -> Statement {
     match p {
         RsProd::Block(s) => {
             let mut s = s.clone();
@@ -3148,7 +3353,7 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
             let Some(prod) = prods.get(name) else {
                 return Statement::new(StatementKind::Null, span);
             };
-            let slot_name = format!("$__rs_result_{}_{}", span.start, depth);
+            let slot_name = format!("$__rs_result_{}_{}", span.start, depth.level);
             let slot = output.as_ref().map(|_| rs_name(&slot_name, span));
             let body = expand_rs_ref(prods, name, depth, span, slot.as_ref());
             if prod.params.is_empty() && output.is_none() {
@@ -3193,12 +3398,10 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
             }
         }
         RsProd::If(cond, then_a, else_a) => {
-            *depth += 1;
             let then_s = expand_alt(prods, then_a, depth, span, result);
             let else_s = else_a
                 .as_ref()
                 .map(|a| Box::new(expand_alt(prods, a, depth, span, result)));
-            *depth -= 1;
             Statement::new(
                 StatementKind::If {
                     unique_priority: None,
@@ -3210,7 +3413,6 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
             )
         }
         RsProd::Case(head, items, default) => {
-            *depth += 1;
             let mut case_items: Vec<CaseItem> = items
                 .iter()
                 .map(|(pats, alt)| CaseItem {
@@ -3232,7 +3434,6 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
                     guard: None,
                 });
             }
-            *depth -= 1;
             Statement::new(
                 StatementKind::Case {
                     unique_priority: None,
@@ -3244,9 +3445,7 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
             )
         }
         RsProd::Repeat(n, body) => {
-            *depth += 1;
             let b = expand_alt(prods, body, depth, span, result);
-            *depth -= 1;
             Statement::new(
                 StatementKind::Repeat {
                     count: n.clone(),
@@ -3255,14 +3454,7 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
                 span,
             )
         }
-        RsProd::RandJoin(items) => {
-            // Treat as sequential for now.
-            let stmts: Vec<Statement> = items
-                .iter()
-                .map(|p| expand_prod(prods, p, depth, span, result, None))
-                .collect();
-            Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span)
-        }
+        RsProd::RandJoin(bias, items) => expand_rand_join(prods, bias.as_ref(), items, depth, span, result),
         RsProd::Break => Statement::new(StatementKind::Break, span),
         RsProd::Return => Statement::new(StatementKind::RsReturn, span),
     }
@@ -3271,17 +3463,21 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut u32, span: crate::ast::S
 fn expand_rs_ref(
     prods: &ProdMap,
     name: &str,
-    depth: &mut u32,
+    depth: &mut RsDepth,
     span: crate::ast::Span,
     result: Option<&Expression>,
 ) -> Statement {
-    if *depth > 64 {
-        return Statement::new(StatementKind::Null, span);
+    let recursive = depth.open.iter().any(|open| open == name);
+    if depth.level >= RS_MAX_LEVEL || (recursive && depth.recursive >= RS_MAX_EXPANSIONS) {
+        return rs_too_deep(name, span);
     }
     if let Some(prod) = prods.get(name) {
-        *depth += 1;
+        depth.level += 1;
+        depth.recursive += u32::from(recursive);
+        depth.open.push(name.to_string());
         let body = expand_alt(prods, &prod.alt, depth, span, result);
-        *depth -= 1;
+        depth.open.pop();
+        depth.level -= 1;
         Statement::new(StatementKind::RsAction { body: Box::new(body) }, span)
     } else {
         Statement::new(StatementKind::Null, span)

@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use super::stream::TokenStream;
+use crate::ast::Span;
 use super::token::{TokenKind, keyword};
 
 pub struct Lexer<'a> {
@@ -323,10 +324,24 @@ impl<'a> Lexer<'a> {
     pub fn tokenize(mut self) -> TokenStream<'a> {
         let mut tokens = TokenStream::new(self.source);
         loop {
+            let (kind, span) = self.next_token();
+            tokens.push_token(kind, span.start as usize, span.end as usize);
+            if kind == TokenKind::Eof {
+                break;
+            }
+        }
+        tokens.finish();
+        tokens
+    }
+
+    /// Read one token without retaining the preceding token stream.
+    /// Keyword regions and byte spans follow the same scanner state as
+    /// `tokenize` (IEEE 1800-2023 §5, §22.14).
+    pub fn next_token(&mut self) -> (TokenKind, Span) {
+        loop {
             self.skip_whitespace();
             if self.pos >= self.input.len() {
-                tokens.push_token(TokenKind::Eof, self.pos, self.pos);
-                break;
+                return (TokenKind::Eof, Span::from_usize(self.pos, self.pos));
             }
             // Skip comments
             if self.pos + 1 < self.input.len() && self.input[self.pos] == b'/' {
@@ -360,10 +375,8 @@ impl<'a> Lexer<'a> {
             }
             let start = self.pos;
             let kind = self.scan_token(start);
-            tokens.push_token(kind, start, self.pos);
+            return (kind, Span::from_usize(start, self.pos));
         }
-        tokens.finish();
-        tokens
     }
 
     fn peek(&self) -> Option<u8> {

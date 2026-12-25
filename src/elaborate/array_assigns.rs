@@ -1493,3 +1493,109 @@ pub(super) fn expand_whole_array_assign(
         None => false,
     }
 }
+
+/// Elaborate one `assign` item (§10.3) against the declarations registered
+/// SO FAR. Callers defer continuous assigns until their whole item slice has
+/// been walked: a later-declared target or source binds to that declaration
+/// (§6.10), so expanding a whole-array assign, classifying a struct member
+/// access, and the §10.3.3/§10.3.4 legality checks must all see the
+/// declaration, wherever in the slice it sits. Processing in item order
+/// silently dropped `assign q = r; logic [7:0] q[$], r[$];` (the queue was
+/// not yet an array) and accepted a drive strength on a later-declared
+/// variable.
+pub(super) fn elaborate_continuous_assign(
+    ca: &crate::ast::decl::ContinuousAssign,
+    elab: &mut ElaboratedModule,
+) -> Result<(), String> {
+    let (delay, delay_fall, delay_off, delay_exprs) = cont_assign_delays(
+        [
+            ca.delay.as_deref(),
+            ca.delay_fall.as_deref(),
+            ca.delay_off.as_deref(),
+        ],
+        &elab.parameters,
+    );
+    for (lhs, rhs) in &ca.assignments {
+        // §10.3.3: a user-defined nettype allows at most a single delay
+        // value; two or three delays on such a target is illegal. (A
+        // variable continuous assignment §10.3.2 takes a single
+        // `delay_control`, but the reference simulators accept the extra
+        // values and use them, so only the nettype case is rejected.)
+        // As written: `#0` comes back from `cont_assign_delays` with a zero
+        // fall delay.
+        for n in cont_assign_lhs_names(lhs) {
+            if (ca.delay_fall.is_some() || ca.delay_off.is_some())
+                && is_net_name(elab, &n)
+                && let Some(t) = elab.signals.get(&n).and_then(|s| s.type_name.as_deref())
+                && elab.nettype_resolvers.contains_key(t)
+            {
+                return Err(format!(
+                    "a continuous assignment to a user-defined nettype '{}' permits at most one delay value (IEEE 1800-2023 §10.3.3)",
+                    t
+                ));
+            }
+            // §10.3.4/Syntax 10-1: a drive strength is a net property; a
+            // continuous assignment to a variable cannot carry one (the
+            // reference simulators reject it).
+            if ca.strength.is_some()
+                && elab.signals.contains_key(&n)
+                && !is_net_name(elab, &n)
+            {
+                return Err(format!(
+                    "drive strength is not allowed on a continuous assignment to the variable '{}' (IEEE 1800-2023 §10.3.4)",
+                    n
+                ));
+            }
+        }
+        // §10.3.1 / §21.2.1.5: record the drive strength pair on the target
+        // net so `%v` can report it (e.g. "Pu0").
+        if let Some(s) = &ca.strength
+            && let ExprKind::Ident(h) = &lhs.kind
+            && h.path.len() == 1
+        {
+            let mut s1 = String::new();
+            let mut s0 = String::new();
+            for tok in s.split(',') {
+                if tok.ends_with('1') {
+                    s1 = tok.to_string();
+                } else if tok.ends_with('0') {
+                    s0 = tok.to_string();
+                }
+            }
+            if !s1.is_empty() || !s0.is_empty() {
+                elab.net_strengths
+                    .insert(h.path[0].name.name.clone(), (s1, s0));
+            }
+        }
+        let mut rhs_final = match ca.strength.as_deref().and_then(strength_marker) {
+            Some((marker, code)) => make_syscall(
+                marker,
+                vec![rhs.clone(), strength_code_literal(code, rhs.span)],
+                rhs.span,
+            ),
+            None => rhs.clone(),
+        };
+        root_mark_hier_ca_rhs(
+            lhs,
+            &mut rhs_final,
+            &|n| elab.struct_members.contains_key(n),
+            &|n| elab.packages.contains(n),
+        );
+        let driver = ContinuousAssignment::with_extras(
+            lhs.clone(),
+            rhs_final,
+            delay,
+            false,
+            delay_fall,
+            delay_off,
+            None,
+            delay_exprs.clone(),
+            None,
+            Some((ca.span, top_origin_scope())),
+        );
+        if !expand_whole_array_assign(&driver, elab) {
+            elab.continuous_assigns.push(driver);
+        }
+    }
+    Ok(())
+}
