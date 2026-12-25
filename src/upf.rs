@@ -31,8 +31,9 @@
 //!   `PD.primary.power` and legal combinations of other objects' states.
 //! * `add_state_transition` and legacy `describe_state_transition`: check named
 //!   legal/illegal transitions and `-complete` transition sets at runtime.
-//! * `set_level_shifter`: transparent to logic values. Report an input rail
-//!   above its output rail while both are powered.
+//! * `set_level_shifter`: transparent to logic values while all shifter
+//!   supplies are NORMAL (IEEE 1801 §9.9); corrupt the shifted ports when any
+//!   of them leaves NORMAL. Report an input rail above its output rail.
 //! * `load_upf` (relative to the including file), `set_design_top`,
 //!   `set_scope`, `set`/`$var`, `puts`, comments, brace lists, backslash
 //!   continuations.
@@ -1223,14 +1224,15 @@ struct SimstateBehavior {
 }
 
 /// IEEE 1801 §6.45 `set_level_shifter`. The subset keeps level shifters
-/// transparent (there is no analog value to translate in four-state
-/// simulation) but records the supplies so the run can flag a shifter whose
-/// input rail is above its output rail.
+/// transparent while their supplies are NORMAL (there is no analog value to
+/// translate in four-state simulation), corrupts their ports otherwise
+/// (§9.9), and flags a shifter whose input rail is above its output rail.
 #[derive(Debug, Clone)]
 struct LevelShifter {
     name: String,
     domain: String,
     elements: Vec<String>,
+    exclude_elements: Vec<String>,
     /// Supply set references (`PD.primary`, `SS`), resolved to a supply set
     /// key at parse time; the rails they name drive the voltage comparison.
     input_supply: Option<String>,
@@ -4068,6 +4070,10 @@ fn parse_upf_file(
                     name: model.scoped(&name),
                     domain: a.opts.get("domain").map(|d| model.scoped(d)).unwrap_or_default(),
                     elements: lst("elements").iter().map(|e| model.scoped(e)).collect(),
+                    exclude_elements: lst("exclude_elements")
+                        .iter()
+                        .map(|e| model.scoped(e))
+                        .collect(),
                     input_supply: rail("input_supply"),
                     output_supply: rail("output_supply"),
                     internal_supply: rail("internal_supply"),
@@ -8587,9 +8593,10 @@ fn generate(
             ));
         }
     }
-    // IEEE 1801 §6.45: level shifters stay transparent (four-state simulation
-    // has no analog value to translate), but a shifter whose input rail is above
-    // its output rail is reported.
+    // IEEE 1801 §6.45/§9.9: level shifters are transparent while their
+    // supplies are NORMAL, corrupt their shifted ports otherwise, and a
+    // shifter whose input rail is above its output rail is reported.
+    let mut shifter_targets = crate::hasher::HashSet::default();
     for shifter in &model.level_shifters {
         let scope = if shifter.domain.is_empty() {
             String::new()
@@ -8649,6 +8656,86 @@ fn generate(
                 "level shifter {}{}{}: transparent",
                 shifter.name, scope, options
             )),
+        }
+        // §9.9: a bound `use_interface_cell`/`map_level_shifter_cell` supplies
+        // its own simulation model, so no generic corruption glue is added.
+        if model
+            .cell_mappings
+            .iter()
+            .any(|m| m.names.iter().any(|n| n == &shifter.name))
+        {
+            continue;
+        }
+        let mut rails = Vec::new();
+        let mut normal = Vec::new();
+        for reference in [
+            &shifter.input_supply,
+            &shifter.output_supply,
+            &shifter.internal_supply,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Some(set) = model.supply_sets.get(reference) else {
+                continue;
+            };
+            for net in [set.power.as_ref(), set.ground.as_ref()].into_iter().flatten() {
+                let g = sup(net);
+                if !rails.contains(&g) {
+                    rails.extend([g.clone(), format!("{g}_partial"), format!("{g}_v")]);
+                }
+                normal.push(fully_on(net));
+            }
+        }
+        if rails.is_empty() {
+            continue;
+        }
+        let Some(domain) = model.domains.iter().find(|d| d.name == shifter.domain) else {
+            continue;
+        };
+        let domain_path = if domain.scope.is_empty() {
+            Vec::new()
+        } else {
+            domain.scope.split('/').map(str::to_owned).collect()
+        };
+        let domain_module = design.module_at(top, &domain_path).map(|(m, _)| m).unwrap_or(scope_mod);
+        let mut candidates = shifter.elements.clone();
+        if candidates.is_empty() {
+            if shifter.applies_to.as_deref() != Some("outputs")
+                && shifter.applies_to_boundary.as_deref() != Some("upper")
+            {
+                candidates.extend(Design::input_ports(domain_module).iter().map(|p| {
+                    if domain.scope.is_empty() {
+                        p.clone()
+                    } else {
+                        format!("{}/{p}", domain.scope)
+                    }
+                }));
+            }
+            if shifter.applies_to.as_deref() != Some("inputs")
+                && shifter.applies_to_boundary.as_deref() != Some("lower")
+            {
+                candidates.extend(Design::output_ports(domain_module).iter().map(|p| {
+                    if domain.scope.is_empty() {
+                        p.clone()
+                    } else {
+                        format!("{}/{p}", domain.scope)
+                    }
+                }));
+            }
+        }
+        candidates.retain(|p| !shifter.exclude_elements.contains(p));
+        let sensitivity = rails.join(" or ");
+        let on = normal.join(" && ");
+        for candidate in candidates {
+            if !shifter_targets.insert(candidate.clone()) {
+                continue;
+            }
+            let target = hier(&candidate);
+            let block = mangle(&format!("{}_{}", shifter.name, candidate));
+            items.push_str(&format!(
+                "  always @({sensitivity}) begin : upf_shifter__{block}\n    if (!({on})) force {target} = 'x; else release {target};\n  end\n"
+            ));
         }
     }
     // IEEE 1801 §6.54/§6.52/§6.18: metadata that is validated and reported but
@@ -9654,6 +9741,52 @@ set_level_shifter ls -domain PD -elements {.} -input_supply VDD -output_supply V
             )),
             "report:\n{:?}",
             glue.report
+        );
+    }
+
+    /// IEEE 1801 §9.9: a level shifter is transparent while every shifter
+    /// supply set is NORMAL and corrupts its shifted ports otherwise.
+    #[test]
+    fn level_shifter_corrupts_when_any_supply_is_off() {
+        let design = "
+module core(input logic a, output logic y);
+  assign y = a;
+endmodule
+module top;
+  logic a = 1'b1, y;
+  core dut(.a(a), .y(y));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {dut}
+create_supply_net VDD1
+create_supply_net VDD2
+create_supply_net VSS
+create_supply_set SS_IN -function {power VDD1} -function {ground VSS}
+create_supply_set SS_OUT -function {power VDD2} -function {ground VSS}
+set_level_shifter LS -domain PD -elements {dut/y} -input_supply SS_IN -output_supply SS_OUT
+";
+        let glue = glue_for(design, "top", upf, None);
+        let block = glue
+            .items
+            .find("upf_shifter__LS_dut_y")
+            .expect("the level shifter must emit a corruption process");
+        let tail = &glue.items[block..];
+        assert!(
+            tail.contains("force dut.y = 'x; else release dut.y;"),
+            "a non-NORMAL shifter supply must corrupt the shifted port:\n{}",
+            glue.items
+        );
+        let line_start = glue.items[..block].rfind('\n').map_or(0, |p| p + 1);
+        let line_end = glue.items[block..]
+            .find('\n')
+            .map_or(glue.items.len(), |p| block + p);
+        let sensitivity = &glue.items[line_start..line_end];
+        assert!(
+            sensitivity.contains("upf__VDD1") && sensitivity.contains("upf__VDD2"),
+            "all shifter supply rails must be sensitive:\n{}",
+            glue.items
         );
     }
 
