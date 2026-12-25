@@ -449,10 +449,11 @@ pub use value::Value;
 ///         v0xa8: block-level package imports (§26.3) as statements.
 ///         v0xa9: elaboration system tasks (§20.11) as module items and in the model.
 ///         v0xaa: instance scopes of resolved net drivers (§21.7.4).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xaa";
+///         v0xab: per-module delay modes (Annex E).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xab";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
-const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf2";
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf3";
 
 fn artifact_magic() -> &'static [u8; 8] {
     if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }

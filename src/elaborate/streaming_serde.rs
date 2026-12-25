@@ -186,6 +186,7 @@ impl Serialize for ElaboratedModule {
             tick_s,
             artifact_delay_mode,
             resolved_driver_scopes,
+            module_delay_modes,
             artifact_nospecify,
             signals,
             typed_decls: _,
@@ -356,6 +357,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("tick_s", tick_s)?;
         st.serialize_field("artifact_delay_mode", artifact_delay_mode)?;
         st.serialize_field("resolved_driver_scopes", resolved_driver_scopes)?;
+        st.serialize_field("module_delay_modes", module_delay_modes)?;
         st.serialize_field("artifact_nospecify", artifact_nospecify)?;
         st.serialize_field("signals", signals)?;
         st.serialize_field("wildcard_shadowed", wildcard_shadowed)?;
