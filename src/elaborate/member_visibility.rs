@@ -1440,7 +1440,7 @@ fn check_bare_new_rhs(
 
 /// Reject writes to `const` class properties except single-assignment initialization
 /// of an instance constant inside its declaring class constructor (§8.19).
-fn check_const_write(
+fn check_const_write_inner(
     lvalue: &Expression,
     elab: &ElaboratedModule,
     access_scope: Option<&str>,
@@ -1542,6 +1542,44 @@ fn check_const_write(
     }
 }
 
+/// Const-write check with nested-shadow dual typing: reject only when
+/// illegal under the nested declaration and the outer name alike.
+fn check_const_write(
+    lvalue: &Expression,
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    in_ctor: bool,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    ambiguous: &HashSet<String>,
+    err: &mut Option<String>,
+) {
+    if err.is_some() {
+        return;
+    }
+    let mut nested_err: Option<String> = None;
+    check_const_write_inner(lvalue, elab, access_scope, in_ctor, locals, &mut nested_err);
+    let Some(m) = nested_err else { return };
+    let dual_ok = root_head_name(lvalue)
+        .filter(|h| ambiguous.contains(h))
+        .is_some_and(|head| {
+            let mut outer_locals = locals.clone();
+            outer_locals.remove(&head);
+            let mut outer_err: Option<String> = None;
+            check_const_write_inner(
+                lvalue,
+                elab,
+                access_scope,
+                in_ctor,
+                &outer_locals,
+                &mut outer_err,
+            );
+            outer_err.is_none()
+        });
+    if !dual_ok {
+        *err = Some(m);
+    }
+}
+
 /// Recursively inspect statements for constructor visibility and `const` write targets.
 fn check_stmt_ctors_and_consts(
     stmt: &Statement,
@@ -1549,6 +1587,7 @@ fn check_stmt_ctors_and_consts(
     access_scope: Option<&str>,
     in_ctor: bool,
     locals: &HashMap<String, crate::ast::types::DataType>,
+    ambiguous: &HashSet<String>,
     err: &mut Option<String>,
 ) {
     if err.is_some() {
@@ -1557,9 +1596,25 @@ fn check_stmt_ctors_and_consts(
     match &stmt.kind {
         StatementKind::BlockingAssign { lvalue, rvalue }
         | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
-            check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
-            let target_cls = static_base_class(lvalue, access_scope, locals, elab);
-            check_bare_new_rhs(target_cls, rvalue, elab, access_scope, err);
+            check_const_write(lvalue, elab, access_scope, in_ctor, locals, ambiguous, err);
+            if err.is_none() {
+                let target_cls = static_base_class(lvalue, access_scope, locals, elab);
+                let mut nested_err: Option<String> = None;
+                check_bare_new_rhs(target_cls, rvalue, elab, access_scope, &mut nested_err);
+                if let Some(m) = nested_err {
+                    let dual_ok = root_head_name(lvalue)
+                        .filter(|h| ambiguous.contains(h))
+                        .is_some_and(|head| {
+                            let mut outer_locals = locals.clone();
+                            outer_locals.remove(&head);
+                            let otc = static_base_class(lvalue, access_scope, &outer_locals, elab);
+                            let mut outer_err: Option<String> = None;
+                            check_bare_new_rhs(otc, rvalue, elab, access_scope, &mut outer_err);
+                            outer_err.is_none()
+                        });
+                    if !dual_ok { *err = Some(m); }
+                }
+            }
         }
         StatementKind::VarDecl {
             data_type,
@@ -1575,7 +1630,7 @@ fn check_stmt_ctors_and_consts(
         }
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
             for s in stmts {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
+                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, ambiguous, err);
             }
         }
         StatementKind::If {
@@ -1583,25 +1638,41 @@ fn check_stmt_ctors_and_consts(
             else_stmt,
             ..
         } => {
-            check_stmt_ctors_and_consts(then_stmt, elab, access_scope, in_ctor, locals, err);
+            check_stmt_ctors_and_consts(then_stmt, elab, access_scope, in_ctor, locals, ambiguous, err);
             if let Some(e) = else_stmt {
-                check_stmt_ctors_and_consts(e, elab, access_scope, in_ctor, locals, err);
+                check_stmt_ctors_and_consts(e, elab, access_scope, in_ctor, locals, ambiguous, err);
             }
         }
         StatementKind::Case { items, .. } => {
             for it in items {
-                check_stmt_ctors_and_consts(&it.stmt, elab, access_scope, in_ctor, locals, err);
+                check_stmt_ctors_and_consts(&it.stmt, elab, access_scope, in_ctor, locals, ambiguous, err);
             }
         }
         StatementKind::For { init, body, .. } => {
             for i in init {
                 if let crate::ast::stmt::ForInit::Assign { lvalue, rvalue } = i {
-                    check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
-                    let target_cls = static_base_class(lvalue, access_scope, locals, elab);
-                    check_bare_new_rhs(target_cls, rvalue, elab, access_scope, err);
+                    check_const_write(lvalue, elab, access_scope, in_ctor, locals, ambiguous, err);
+                    if err.is_none() {
+                        let target_cls = static_base_class(lvalue, access_scope, locals, elab);
+                        let mut nested_err: Option<String> = None;
+                        check_bare_new_rhs(target_cls, rvalue, elab, access_scope, &mut nested_err);
+                        if let Some(m) = nested_err {
+                            let dual_ok = root_head_name(lvalue)
+                                .filter(|h| ambiguous.contains(h))
+                                .is_some_and(|head| {
+                                    let mut outer_locals = locals.clone();
+                                    outer_locals.remove(&head);
+                                    let otc = static_base_class(lvalue, access_scope, &outer_locals, elab);
+                                    let mut outer_err: Option<String> = None;
+                                    check_bare_new_rhs(otc, rvalue, elab, access_scope, &mut outer_err);
+                                    outer_err.is_none()
+                                });
+                            if !dual_ok { *err = Some(m); }
+                        }
+                    }
                 }
             }
-            check_stmt_ctors_and_consts(body, elab, access_scope, in_ctor, locals, err);
+            check_stmt_ctors_and_consts(body, elab, access_scope, in_ctor, locals, ambiguous, err);
         }
         StatementKind::Foreach { body, .. }
         | StatementKind::While { body, .. }
@@ -1610,30 +1681,30 @@ fn check_stmt_ctors_and_consts(
         | StatementKind::Forever { body }
         | StatementKind::ForeverTail { body }
         | StatementKind::RsAction { body } => {
-            check_stmt_ctors_and_consts(body, elab, access_scope, in_ctor, locals, err);
+            check_stmt_ctors_and_consts(body, elab, access_scope, in_ctor, locals, ambiguous, err);
         }
         StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
-            check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, err);
+            check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, ambiguous, err);
         }
         StatementKind::RandCase { items } => {
             for (_, s) in items {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
+                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, ambiguous, err);
             }
         }
         StatementKind::WaitOrder { pass, fail, .. } => {
             if let Some(p) = pass {
-                check_stmt_ctors_and_consts(p, elab, access_scope, in_ctor, locals, err);
+                check_stmt_ctors_and_consts(p, elab, access_scope, in_ctor, locals, ambiguous, err);
             }
             if let Some(f) = fail {
-                check_stmt_ctors_and_consts(f, elab, access_scope, in_ctor, locals, err);
+                check_stmt_ctors_and_consts(f, elab, access_scope, in_ctor, locals, ambiguous, err);
             }
         }
         StatementKind::Assertion(a) => {
             if let Some(s) = &a.action {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
+                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, ambiguous, err);
             }
             if let Some(s) = &a.else_action {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
+                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, ambiguous, err);
             }
         }
         _ => {}
@@ -1652,7 +1723,7 @@ fn walk_stmt_member_visibility_inner(
     ambiguous: &HashSet<String>,
 ) -> Result<(), String> {
     let mut err: Option<String> = None;
-    check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, &mut err);
+    check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, ambiguous, &mut err);
     if err.is_none() {
         for_each_stmt_expr(stmt, &mut |e| {
             for_each_sub_expr(e, &mut |x| {
@@ -1887,13 +1958,13 @@ fn check_expr_member_access(
             }
         }
         ExprKind::AssignExpr { lvalue, .. } => {
-            check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
+            check_const_write(lvalue, elab, access_scope, in_ctor, locals, ambiguous, err);
         }
         ExprKind::Unary {
             op: UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr,
             operand,
         } => {
-            check_const_write(operand, elab, access_scope, in_ctor, locals, err);
+            check_const_write(operand, elab, access_scope, in_ctor, locals, ambiguous, err);
         }
         _ => {}
     }
