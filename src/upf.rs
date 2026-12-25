@@ -4581,6 +4581,21 @@ fn corrupt_decl<'a>(
     }
 }
 
+/// IEEE 1801 §4.8 simstate precedence, from most to least corrupting.
+/// §5.7.8/§9.5.8 NOTE 2 require the most corrupting applicable simstate when
+/// multiple power states match at once.
+fn simstate_corruption_rank(value: &str) -> u8 {
+    match value {
+        "CORRUPT" => 0,
+        "CORRUPT_ON_ACTIVITY" => 1,
+        "CORRUPT_ON_CHANGE" => 2,
+        "CORRUPT_STATE_ON_ACTIVITY" => 3,
+        "CORRUPT_STATE_ON_CHANGE" => 4,
+        "NORMAL" => 5,
+        _ => 6,
+    }
+}
+
 /// A scoped save/restore event ready for glue generation.
 struct RetentionEventGlue<'a> {
     sense: RetentionSense,
@@ -8473,18 +8488,39 @@ fn generate(
         {
             let simstate = format!("upf_simstate__{index}");
             items.push_str(&format!("  string {simstate} = \"UNSPECIFIED\";\n"));
-            let mut cases = String::new();
-            for (state, decl) in &declared.states {
+            // §9.5.8 NOTE 2: multiple power states can match the same supply
+            // nets simultaneously, so the effective simstate is the most
+            // corrupting one among all active states, not the last one listed.
+            let mut rules: Vec<(u8, String, String)> = Vec::new();
+            let mut senses = vec![format!("upf_ps__{index}")];
+            for (k, (_, decl)) in declared.states.iter().enumerate() {
                 if let Some(value) = &decl.simstate {
-                    let value = if value == "NOT_NORMAL" { "CORRUPT" } else { value };
-                    cases.push_str(&format!(
-                        "      if (upf_ps__{index} == \"{}\") {simstate} = \"{value}\";\n",
-                        sv_str(state)
+                    let value = if value == "NOT_NORMAL" { "CORRUPT" } else { value.as_str() };
+                    rules.push((
+                        simstate_corruption_rank(value),
+                        format!("upf_ps_act__{index}_{k}"),
+                        value.to_owned(),
                     ));
+                    senses.push(format!("upf_ps_act__{index}_{k}"));
                 }
             }
+            rules.sort_by_key(|(rank, _, _)| *rank);
+            let mut cases = String::new();
+            for (i, (_, condition, value)) in rules.iter().enumerate() {
+                let head = if i == 0 { "if" } else { "else if" };
+                cases.push_str(&format!("    {head} ({condition}) {simstate} = \"{value}\";\n"));
+            }
+            // Predefined states apply only when no declared state matched.
+            let head = if rules.is_empty() { "if" } else { "else if" };
+            cases.push_str(&format!(
+                "    {head} (upf_ps__{index} == \"OFF\" || upf_ps__{index} == \"ERROR\") {simstate} = \"CORRUPT\";\n"
+            ));
+            cases.push_str(&format!(
+                "    else if (upf_ps__{index} == \"ON\") {simstate} = \"NORMAL\";\n"
+            ));
             items.push_str(&format!(
-                "  always @(upf_ps__{index}) begin\n    {simstate} = \"UNSPECIFIED\";\n    if (upf_ps__{index} == \"ON\") {simstate} = \"NORMAL\";\n    if (upf_ps__{index} == \"OFF\" || upf_ps__{index} == \"ERROR\") {simstate} = \"CORRUPT\";\n{cases}  end\n"
+                "  always @({}) begin\n    {simstate} = \"UNSPECIFIED\";\n{cases}  end\n",
+                senses.join(" or ")
             ));
             for domain in runtime_domains
                 .iter()
@@ -13351,6 +13387,37 @@ set_simstate_behavior ENABLE -models {top}
         let report = glue.report.join("\n");
         assert!(report.contains("simstate PD.primary on PD: NORMAL/CORRUPT"));
         assert!(!report.contains("metadata (no runtime effect)"));
+    }
+
+    /// IEEE 1801 §4.8/§5.7.8/§9.5.8 NOTE 2: when multiple power states match
+    /// the same supply nets, the most corrupting simstate wins regardless of
+    /// declaration order.
+    #[test]
+    fn most_corrupting_simstate_wins_when_states_overlap() {
+        let upf = r#"
+set_design_top top
+upf_version 4.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+add_power_state PD.primary -supply \
+  -state {A -supply_expr {power == FULL_ON} -simstate CORRUPT_STATE_ON_CHANGE} \
+  -state {B -supply_expr {power == FULL_ON} -simstate CORRUPT_STATE_ON_ACTIVITY}
+set_simstate_behavior ENABLE -models {top}
+"#;
+        let glue = glue_for(DESIGN, "top", upf, None);
+        let items = &glue.items;
+        let act = items
+            .find("if (upf_ps_act__0_1) upf_simstate__0 = \"CORRUPT_STATE_ON_ACTIVITY\";")
+            .expect("the more corrupting simstate must be checked");
+        let change = items
+            .find("else if (upf_ps_act__0_0) upf_simstate__0 = \"CORRUPT_STATE_ON_CHANGE\";")
+            .expect("the less corrupting simstate must follow");
+        assert!(
+            act < change,
+            "the most corrupting applicable simstate must take precedence:\n{items}"
+        );
     }
 
     /// §6.56 DISABLE selects HDL models, not power domains. A disabled model
