@@ -1277,10 +1277,29 @@ struct CellMapping {
     port_map: Vec<(String, String)>,
 }
 
+/// IEEE 1801 §6.53: a save/restore signal is either edge-triggered or
+/// level-sensitive. For level-sensitive events the trailing edge of the active
+/// level is derived from `active`, while UPF 4.0 additionally treats a
+/// level-sensitive restore as a continuous restore period.
+#[derive(Debug, Clone, Copy)]
+enum RetentionSense {
+    Edge(&'static str),
+    Level { active: &'static str, trailing_edge: &'static str },
+}
+
+impl RetentionSense {
+    fn edge(self) -> &'static str {
+        match self {
+            Self::Edge(edge) => edge,
+            Self::Level { trailing_edge, .. } => trailing_edge,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RetentionEvent {
     signal: String,
-    edge: &'static str,
+    sense: RetentionSense,
 }
 
 #[derive(Debug, Clone)]
@@ -3695,9 +3714,17 @@ fn parse_upf_file(
             "set_retention" | "set_retention_control" => {
                 let mut event = |option: &str| -> Option<RetentionEvent> {
                     let args = lst(option);
-                    let edge = match args.get(1)?.as_str() {
-                        "low" | "posedge" => "posedge",
-                        "high" | "negedge" => "negedge",
+                    // IEEE 1801-2009 §6.47 (UPF 2.0): the sensitivity defaults
+                    // to `high` when omitted. Later revisions require it.
+                    let sense = match args
+                        .get(1)
+                        .map(String::as_str)
+                        .unwrap_or_else(|| if model.std_version.map_or(false, |v| v < V2_1) { "high" } else { "" })
+                    {
+                        "low" => RetentionSense::Level { active: "1'b0", trailing_edge: "posedge" },
+                        "high" => RetentionSense::Level { active: "1'b1", trailing_edge: "negedge" },
+                        "posedge" => RetentionSense::Edge("posedge"),
+                        "negedge" => RetentionSense::Edge("negedge"),
                         other => {
                             model.warnings.push(format!(
                                 "retention '{}': unknown {option} edge '{other}'",
@@ -3708,7 +3735,7 @@ fn parse_upf_file(
                     };
                     Some(RetentionEvent {
                         signal: model.scoped(args.first()?),
-                        edge,
+                        sense,
                     })
                 };
                 let save = event("save_signal");
@@ -4548,6 +4575,13 @@ fn corrupt_decl<'a>(
     }
 }
 
+/// A scoped save/restore event ready for glue generation.
+struct RetentionEventGlue<'a> {
+    sense: RetentionSense,
+    signal: &'a str,
+    condition: Option<&'a str>,
+}
+
 fn retention_snapshot(
     target: &CorruptSignal,
     guard: Option<&str>,
@@ -4555,8 +4589,9 @@ fn retention_snapshot(
     powered: &str,
     backup: &str,
     name: &str,
-    save: (&str, &str, Option<&str>),
-    restore: (&str, &str, Option<&str>),
+    save: RetentionEventGlue<'_>,
+    restore: RetentionEventGlue<'_>,
+    continuous_level_restore: bool,
 ) -> String {
     let data_type = match target.value {
         CorruptValue::Scalar("0.0") => "real".to_owned(),
@@ -4588,8 +4623,8 @@ fn retention_snapshot(
         &format!("{path} = {id}_valid ? {selection} : {corrupt}"),
         guard,
     );
-    let (save_edge, save_signal, save_condition) = save;
-    let (restore_edge, restore_signal, restore_condition) = restore;
+    let RetentionEventGlue { sense: save_sense, signal: save_signal, condition: save_condition } = save;
+    let RetentionEventGlue { sense: restore_sense, signal: restore_signal, condition: restore_condition } = &restore;
     let save_gate = save_condition
         .map(|c| format!(" && ({c})"))
         .unwrap_or_default();
@@ -4602,18 +4637,47 @@ fn retention_snapshot(
         format!("  always @({backup}) if (!({backup})) {id}_valid = 0;\n")
     };
     let mut out = String::new();
+    let forced_flag = continuous_level_restore.then(|| format!("  bit {id}_forced = 0;\n"));
     out.push_str(&format!(
-        "  {data_type} {id}{dimension};\n  bit {id}_valid = 0;\n{loss}"
+        "  {data_type} {id}{dimension};\n  bit {id}_valid = 0;\n{}{loss}",
+        forced_flag.unwrap_or_default()
     ));
     // IEEE 1801 §9.7: an event outside the powered window or with the
     // retention supply off cannot capture or restore state; report it instead
-    // of silently dropping it.
+    // of silently dropping it. For a level-sensitive save the save event is
+    // the trailing edge of the active level in every revision.
     out.push_str(&format!(
-        "  always @({save_edge} {save_signal}) begin\n    if ({powered} && ({backup}){save_gate}) begin\n{store}      {id}_valid = 1;\n    end else begin\n      $display(\"[UPF] Warning: Time: %0t, retention '{name}': save event with the domain powered %b and the retention supply %b\", $time, {powered}, {backup});\n    end\n  end\n"
+        "  always @({} {save_signal}) begin\n    if ({powered} && ({backup}){save_gate}) begin\n{store}      {id}_valid = 1;\n    end else begin\n      $display(\"[UPF] Warning: Time: %0t, retention '{name}': save event with the domain powered %b and the retention supply %b\", $time, {powered}, {backup});\n    end\n  end\n",
+        save_sense.edge()
     ));
-    out.push_str(&format!(
-        "  always @({restore_edge} {restore_signal}) begin\n    if ({powered} && ({backup}){restore_gate}) begin\n{load}    end else if ({id}_valid) begin\n      $display(\"[UPF] Warning: Time: %0t, retention '{name}': restore event with the domain powered %b and the retention supply %b\", $time, {powered}, {backup});\n    end\n  end\n"
-    ));
+    if continuous_level_restore
+        && let RetentionSense::Level { active, .. } = restore_sense
+    {
+        // IEEE 1801-2024 §6.53: a level-sensitive restore has both leading
+        // and trailing events and the restore operation is continuous
+        // throughout the restore period. Force the retained value while the
+        // restore level is active; releasing only when the domain is powered
+        // avoids fighting the domain's own power-down corruption force.
+        // Only force once a save has occurred: for a single-control
+        // retention cell the save trailing edge and the restore leading edge
+        // are the same transition, so forcing an invalid backup first would
+        // destroy the value the save event is about to capture.
+        // `#0` orders the force/release after the active-region domain
+        // release/corruption force on power-up; when power goes OFF the
+        // retention force is dropped without releasing the domain's force.
+        let restore_body = target.statement(&format!("force {path} = {selection}"), guard);
+        let release_body = target.statement(&format!("release {path}"), guard);
+        out.push_str(&format!(
+            "  always @* begin\n    if (({powered}) && ({backup}) && ({id}_valid) && ({restore_signal} === {active}){restore_gate}) begin\n      #0;\n{restore_body}      {id}_forced = 1;\n    end else if ({id}_forced) begin\n      if ({powered}) begin\n        #0;\n{release_body}      end\n      {id}_forced = 0;\n    end\n  end\n"
+        ));
+    } else {
+        // IEEE 1801-2009/2013/2015/2018 §6.47/§6.50: a level-sensitive
+        // restore occurs on the trailing edge of the active level.
+        out.push_str(&format!(
+            "  always @({} {restore_signal}) begin\n    if ({powered} && ({backup}){restore_gate}) begin\n{load}    end else if ({id}_valid) begin\n      $display(\"[UPF] Warning: Time: %0t, retention '{name}': restore event with the domain powered %b and the retention supply %b\", $time, {powered}, {backup});\n    end\n  end\n",
+            restore_sense.edge()
+        ));
+    }
     out
 }
 
@@ -7607,12 +7671,17 @@ fn generate(
                         &pd,
                         &backup,
                         &rule.name,
-                        (save.edge, &hier(&save.signal), save_condition.as_deref()),
-                        (
-                            restore.edge,
-                            &hier(&restore.signal),
-                            restore_condition.as_deref(),
-                        ),
+                        RetentionEventGlue {
+                            sense: save.sense,
+                            signal: &hier(&save.signal),
+                            condition: save_condition.as_deref(),
+                        },
+                        RetentionEventGlue {
+                            sense: restore.sense,
+                            signal: &hier(&restore.signal),
+                            condition: restore_condition.as_deref(),
+                        },
+                        model.std_version.is_some_and(|v| v >= V4_0),
                     ));
                     snapshot_index += 1;
                 }
@@ -9402,6 +9471,86 @@ set_retention ret -domain PD -elements {.} -save_signal {save_sig posedge} -rest
         assert!(
             items.contains("retention 'ret': restore event with the domain powered"),
             "restore edge-case warning missing:\n{items}"
+        );
+    }
+
+    /// IEEE 1801-2009 §6.47 (UPF 2.0): the save/restore sensitivity defaults to
+    /// `high` when omitted; a level-sensitive event fires at its trailing edge.
+    #[test]
+    fn retention_upf2_sensitivity_defaults_to_high() {
+        let design = "
+module top;
+  logic retn = 0;
+  logic q;
+  always @(posedge retn) q <= 1'b1;
+endmodule
+";
+        let upf = "
+set_design_top top
+upf_version 2.0
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention ret -domain PD -elements {q} -save_signal {retn} -restore_signal {retn}
+";
+        let glue = glue_for(design, "top", upf, None);
+        assert_eq!(
+            glue.items.matches("always @(negedge retn)").count(),
+            2,
+            "both save and restore must default to high (trailing edge negedge):\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("always @*"),
+            "UPF 2.0 has no continuous restore period:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801-2024 §6.53 (UPF 4.0): a level-sensitive restore has leading
+    /// and trailing events and restores continuously throughout the restore
+    /// period, unlike UPF 2.0/2.1/3.0/3.1 where only the trailing edge applies.
+    #[test]
+    fn retention_upf4_level_restore_is_continuous() {
+        let design = "
+module top;
+  logic retn = 0;
+  logic q;
+  always @(posedge retn) q <= 1'b1;
+endmodule
+";
+        let head = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention ret -domain PD -elements {q} -save_signal {retn high} -restore_signal {retn low}
+";
+        let upf4 = format!("upf_version 4.0\n{head}");
+        let glue4 = glue_for(design, "top", &upf4, None);
+        assert!(
+            glue4.items.contains("always @(negedge retn)"),
+            "level-sensitive save uses the trailing edge:\n{}",
+            glue4.items
+        );
+        assert!(
+            glue4.items.contains("always @*") &&
+                glue4.items.contains("(upf_ret__0_valid)") &&
+                glue4.items.contains("(retn === 1'b0)") &&
+                glue4.items.contains("force q = upf_ret__0;") &&
+                glue4.items.contains("release q;"),
+            "UPF 4.0 level-sensitive restore must force the retained value continuously:\n{}",
+            glue4.items
+        );
+        let upf3 = format!("upf_version 3.0\n{head}");
+        let glue3 = glue_for(design, "top", &upf3, None);
+        assert!(
+            glue3.items.contains("always @(posedge retn)") &&
+                !glue3.items.contains("always @*"),
+            "UPF 3.0 level-sensitive restore uses only the trailing edge:\n{}",
+            glue3.items
         );
     }
 
