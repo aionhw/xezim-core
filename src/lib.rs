@@ -450,10 +450,11 @@ pub use value::Value;
 ///         v0xa9: elaboration system tasks (§20.11) as module items and in the model.
 ///         v0xaa: instance scopes of resolved net drivers (§21.7.4).
 ///         v0xab: per-module delay modes (Annex E).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xab";
+///         v0xac: randsequence interleaving and recursion limit (§18.17).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xac";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
-const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf3";
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf4";
 
 fn artifact_magic() -> &'static [u8; 8] {
     if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }
