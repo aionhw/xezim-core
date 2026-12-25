@@ -764,10 +764,11 @@ impl<'a> Parser<'a> {
             }
             // §26.3: a local `import pkg::item;` / `import pkg::*;` inside a
             // statement block (UVM's `initial begin import uvm_pkg::…; … end`).
-            // It affects name visibility only; consume it and emit a no-op.
+            // It affects name visibility only: kept for the binder and the
+            // package-scope pass, a no-op when run.
             TokenKind::KwImport => {
-                let _ = self.parse_import_declaration();
-                Statement::new(StatementKind::Null, self.span_from(start))
+                let imp = self.parse_import_declaration();
+                Statement::new(StatementKind::Import(Box::new(imp)), self.span_from(start))
             }
             // §6.20.6 / §6.8: `const` / `var` qualified local variable
             // declaration in a procedural block — `const int k = 3;`,

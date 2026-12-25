@@ -2089,6 +2089,22 @@ impl<'a> Binder<'a> {
                 self.hide_enums(&t.data_type);
                 return;
             }
+            // §26.3: a block import makes its names visible from here to the
+            // block's end; the name tables find the package item.
+            StatementKind::Import(i) => {
+                for it in &i.items {
+                    match &it.item {
+                        Some(n) => self.hide(&n.name, Hide::Import),
+                        None => {
+                            if let Some(names) = self.names.packages.get(&it.package.name) {
+                                self.hidden
+                                    .extend(names.iter().map(|n| (n.clone(), Hide::Import, None, None)));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             StatementKind::Coverpoint { expr, .. } => self.with_pos("covergroup", |b| b.expr(expr)),
             StatementKind::Cross { items, .. } => {
                 self.with_pos("covergroup", |b| items.iter_mut().for_each(|e| b.expr(e)))

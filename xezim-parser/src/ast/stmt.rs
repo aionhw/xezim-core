@@ -205,6 +205,11 @@ pub enum StatementKind {
         data_type: DataType,
         declarators: Vec<VarDeclarator>,
     },
+    /// §26.3: a block-level `import pkg::item;` / `import pkg::*;` (a block
+    /// item declaration, §9.3.4). It only makes names visible in the block,
+    /// for the binder and the package-scope pass; it does nothing when run.
+    /// Appended LAST so existing bincode variant discriminants stay stable.
+    Import(Box<crate::ast::decl::ImportDeclaration>),
 }
 
 /// Runtime continuation payload for [`StatementKind::ForeachTail`].

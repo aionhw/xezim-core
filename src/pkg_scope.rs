@@ -1638,6 +1638,8 @@ fn stmt_locals(s: &Statement, f: &mut Frame) {
             f.types.insert(td.name.name.clone());
             enum_members(&td.data_type, &mut f.values);
         }
+        // §26.3: a block import, like a module's.
+        StatementKind::Import(imp) => f.add_imports(imp),
         _ => {}
     }
 }
@@ -3045,6 +3047,7 @@ impl Rw<'_> {
             | StatementKind::Break
             | StatementKind::Continue
             | StatementKind::RsReturn => {}
+            StatementKind::Import(imp) => self.import_decl(imp),
         }
     }
 

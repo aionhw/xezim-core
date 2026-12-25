@@ -694,6 +694,7 @@ pub(crate) fn for_each_block_label(stmt: &Statement, f: &mut dyn FnMut(&Identifi
                     StatementKind::VarDecl { .. }
                         | StatementKind::ParamDecl { .. }
                         | StatementKind::Typedef(_)
+                        | StatementKind::Import(_)
                 )
             });
             if !opens_scope {
