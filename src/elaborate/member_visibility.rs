@@ -366,6 +366,11 @@ fn call_declared_return_type(
                 .or_else(|| resolve_known_class(elab, &h.path[0].name.name))?;
             for seg in &h.path[1..h.path.len() - 1] {
                 let cd = elab.classes.get(&cls)?;
+                if cd.queue_properties.contains_key(&seg.name.name)
+                    || cd.assoc_properties.contains_key(&seg.name.name)
+                {
+                    return None;
+                }
                 let dt = cd.property_types.get(&seg.name.name)?;
                 let tn = get_type_name(dt)?;
                 cls = resolve_known_class(elab, &tn)?;
@@ -561,7 +566,25 @@ pub(super) fn collect_stmt_declared_types(
                         span: crate::ast::Span::dummy(),
                     }
                 };
-                out.insert(d.name.name.clone(), entry);
+                // The map is body-flat, so one name declared with two
+                // different types in sibling blocks is ambiguous: mark
+                // it unknown rather than letting the last declaration
+                // type every use.
+                match out.get(&d.name.name) {
+                    Some(prev) if format!("{:?}", prev) != format!("{:?}", entry) => {
+                        out.insert(
+                            d.name.name.clone(),
+                            crate::ast::types::DataType::Implicit {
+                                signing: None,
+                                dimensions: Vec::new(),
+                                span: crate::ast::Span::dummy(),
+                            },
+                        );
+                    }
+                    _ => {
+                        out.insert(d.name.name.clone(), entry);
+                    }
+                }
             }
         }
         StatementKind::If {
@@ -723,7 +746,18 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                     let mut locals = HashMap::default();
                     let mut loop_vars = HashSet::default();
                     for p in &f.ports {
-                        locals.insert(p.name.name.clone(), p.data_type.clone());
+                        locals.insert(
+                            p.name.name.clone(),
+                            if p.dimensions.is_empty() {
+                                p.data_type.clone()
+                            } else {
+                                crate::ast::types::DataType::Implicit {
+                                    signing: None,
+                                    dimensions: Vec::new(),
+                                    span: crate::ast::Span::dummy(),
+                                }
+                            },
+                        );
                     }
                     for s in &f.items {
                         collect_stmt_declared_types(s, &mut locals);
@@ -744,7 +778,18 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                     let mut locals = HashMap::default();
                     let mut loop_vars = HashSet::default();
                     for p in &t.ports {
-                        locals.insert(p.name.name.clone(), p.data_type.clone());
+                        locals.insert(
+                            p.name.name.clone(),
+                            if p.dimensions.is_empty() {
+                                p.data_type.clone()
+                            } else {
+                                crate::ast::types::DataType::Implicit {
+                                    signing: None,
+                                    dimensions: Vec::new(),
+                                    span: crate::ast::Span::dummy(),
+                                }
+                            },
+                        );
                     }
                     for s in &t.items {
                         collect_stmt_declared_types(s, &mut locals);
@@ -777,7 +822,18 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         let mut locals = HashMap::default();
         let mut loop_vars = HashSet::default();
         for p in &f.ports {
-            locals.insert(p.name.name.clone(), p.data_type.clone());
+            locals.insert(
+                            p.name.name.clone(),
+                            if p.dimensions.is_empty() {
+                                p.data_type.clone()
+                            } else {
+                                crate::ast::types::DataType::Implicit {
+                                    signing: None,
+                                    dimensions: Vec::new(),
+                                    span: crate::ast::Span::dummy(),
+                                }
+                            },
+                        );
         }
         for s in &f.items {
             collect_stmt_declared_types(s, &mut locals);
@@ -798,7 +854,18 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         let mut locals = HashMap::default();
         let mut loop_vars = HashSet::default();
         for p in &t.ports {
-            locals.insert(p.name.name.clone(), p.data_type.clone());
+            locals.insert(
+                            p.name.name.clone(),
+                            if p.dimensions.is_empty() {
+                                p.data_type.clone()
+                            } else {
+                                crate::ast::types::DataType::Implicit {
+                                    signing: None,
+                                    dimensions: Vec::new(),
+                                    span: crate::ast::Span::dummy(),
+                                }
+                            },
+                        );
         }
         for s in &t.items {
             collect_stmt_declared_types(s, &mut locals);
@@ -1020,6 +1087,10 @@ fn check_const_write(
                     }
                     elab.classes
                         .get(&oc)
+                        .filter(|cd| {
+                            !cd.queue_properties.contains_key(member)
+                                && !cd.assoc_properties.contains_key(member)
+                        })
                         .and_then(|cd| cd.property_types.get(member))
                         .and_then(|dt| get_type_name(dt))
                         .and_then(|tn| resolve_known_class(elab, &tn))
@@ -1392,6 +1463,10 @@ fn resolve_name_class(
                 let tn = get_type_name(dt)?;
                 return resolve_known_class(elab, &tn);
             }
+            // A module-level collection is not a handle of its element.
+            if elab.queue_vars.contains(name) || elab.dynamic_arrays.contains(name) {
+                return None;
+            }
             if let Some(sig) = elab.signals.get(name) {
                 if let Some(tn) = sig.type_name.clone() {
                     if let Some(r) = resolve_known_class(elab, &tn) {
@@ -1401,8 +1476,20 @@ fn resolve_name_class(
             }
             if let Some(cc) = access_scope {
                 if let Some(cd) = elab.classes.get(cc) {
+                    if cd.queue_properties.contains_key(name)
+                        || cd.assoc_properties.contains_key(name)
+                    {
+                        return None;
+                    }
                     if let Some(dt) = cd.property_types.get(name) {
                         if let Some(tn) = get_type_name(dt) {
+                            if elab
+                                .typedef_unpacked_dims
+                                .get(&tn)
+                                .is_some_and(|d| !d.is_empty())
+                            {
+                                return None;
+                            }
                             if let Some(r) = resolve_known_class(elab, &tn) {
                                 return Some(r);
                             }
