@@ -401,7 +401,12 @@ fn collect_direct_item_constraint_names(items: &[ModuleItem], allowed: &mut Hash
                 }
             }
             ModuleItem::TypedefDeclaration(td) => {
-                allowed.insert(leaf(&td.name.name).to_string());
+                // Generate elaboration qualifies typedefs in casts. Retain
+                // both spellings only inside the defining lexical scope.
+                allowed.insert(td.name.name.clone());
+                if let Some((_, local)) = td.name.name.rsplit_once('.') {
+                    allowed.insert(local.to_string());
+                }
                 collect_enum_member_names(td, allowed, &HashMap::default());
             }
             ModuleItem::ClassDeclaration(c) => {
