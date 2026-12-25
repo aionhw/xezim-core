@@ -54,6 +54,17 @@ pub enum SdfDelay {
         values: Vec<DelayTriple>,
         increment: bool,
     },
+    /// PATHPULSE / PATHPULSEPERCENT: the reject and error limits of the
+    /// module paths from `input` to `output`, or of every path of the cell
+    /// when both are empty (§30.7.3, Table 32-1). The error limit defaults
+    /// to the reject limit. `percent` values are percentages of each path
+    /// delay.
+    PathPulse {
+        input: String,
+        output: String,
+        values: Vec<DelayTriple>,
+        percent: bool,
+    },
     /// TIMINGCHECK entry (`SETUP`, `HOLD`, `SETUPHOLD`, ...) with its ports
     /// in SDF order and its limit values; an empty `()` value is `None`.
     TimingCheck {
@@ -131,6 +142,23 @@ pub struct SdfAnnotation {
     pub interconnect_delays: HashMap<String, Vec<PinDelay>>,
     /// TIMINGCHECK limits, applied to the matching specify timing checks.
     pub timing_limits: Vec<SdfTimingLimit>,
+    /// PATHPULSE and PATHPULSEPERCENT limits, in file order.
+    pub pulse_limits: Vec<SdfPulseLimit>,
+}
+
+/// The pulse limits one PATHPULSE or PATHPULSEPERCENT entry annotates.
+#[derive(Debug, Clone)]
+pub struct SdfPulseLimit {
+    /// The cell instance; its paths are the ones annotated.
+    pub instance: String,
+    /// The path's input and output (instance-qualified), both empty for
+    /// every path of the cell.
+    pub input: String,
+    pub output: String,
+    /// Reject and error limits: ticks, or percentages of the path delay
+    /// when `percent`. A missing value leaves that limit alone.
+    pub limits: [Option<f64>; 2],
+    pub percent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +182,7 @@ impl SdfAnnotation {
             pin_delays: HashMap::default(),
             interconnect_delays: HashMap::default(),
             timing_limits: Vec::new(),
+            pulse_limits: Vec::new(),
         }
     }
 
@@ -560,6 +589,31 @@ impl<'a> SdfParser<'a> {
                         }
                         // §32.4.1, Table 32-1: `(DEVICE port values)` delays
                         // every path into that output, from any input.
+                        // §30.7.3, Table 32-1: the pulse limits of a path,
+                        // or of every path of the cell when it names none.
+                        "PATHPULSE" | "PATHPULSEPERCENT" => {
+                            self.skip_ws();
+                            let (mut input, mut output) = (String::new(), String::new());
+                            if self.peek() != Some('(') {
+                                input = self.read_path();
+                                self.skip_ws();
+                                if self.peek() != Some('(') {
+                                    output = self.read_path();
+                                }
+                            }
+                            let values = self.parse_delay_list()?;
+                            if values.len() > 2 || output.is_empty() != input.is_empty() {
+                                return Err(format!(
+                                    "SDF: {kw} takes an optional input and output and one or two values"
+                                ));
+                            }
+                            cell.delays.push(SdfDelay::PathPulse {
+                                input,
+                                output,
+                                values,
+                                percent: kw == "PATHPULSEPERCENT",
+                            });
+                        }
                         "DEVICE" => {
                             self.skip_ws();
                             if self.peek() == Some('(') {
@@ -712,6 +766,7 @@ impl<'a> SdfParser<'a> {
                             Some(self.parse_delay_value()?)
                         });
                     }
+                    self.timing_check_conditions(&mut ports);
                     self.skip_to_close_paren();
                     cell.delays.push(SdfDelay::TimingCheck {
                         kind,
@@ -728,6 +783,48 @@ impl<'a> SdfParser<'a> {
     }
 
     /// `port`, `(edge port)` or `(COND [name] expr port_spec)`.
+    /// IEEE 1497 `scond` and `ccond`: `(SCOND [qstring] cond)` conditions
+    /// the stamp event of a two-port check, the data port written first,
+    /// and `(CCOND ...)` its check event, the reference port; they match the
+    /// conditions of the timing check's terminals as a `COND` on that port
+    /// does (§32.4.2). A port's own `COND` is kept.
+    fn timing_check_conditions(&mut self, ports: &mut [SdfTimingPort]) {
+        loop {
+            self.skip_ws();
+            let rest = &self.input[self.pos..];
+            let Some(body) = rest.strip_prefix('(') else {
+                return;
+            };
+            let kw: String = body
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            let slot = if kw.eq_ignore_ascii_case("SCOND") {
+                0
+            } else if kw.eq_ignore_ascii_case("CCOND") {
+                1
+            } else {
+                return;
+            };
+            self.pos += 1;
+            self.read_token();
+            let start = self.pos;
+            self.skip_to_close_paren();
+            let cond = self.input[start..self.pos - 1].trim();
+            let cond = match cond.strip_prefix('"').and_then(|c| c.split_once('"')) {
+                Some((_, rest)) => rest.trim(),
+                None => cond,
+            };
+            if ports.len() == 2
+                && let Some(port) = ports.get_mut(slot)
+                && port.cond.is_none()
+            {
+                port.cond = Some(cond.to_string());
+            }
+        }
+    }
+
     fn parse_timing_port(&mut self) -> Result<SdfTimingPort, String> {
         self.skip_ws();
         if self.peek() != Some('(') {
@@ -911,6 +1008,29 @@ pub fn annotate_sdf(sdf: &SdfFile, sim_timescale: f64, delay_select: DelaySelect
                             increment: *increment,
                             ifnone: false,
                         });
+                }
+                SdfDelay::PathPulse {
+                    input,
+                    output,
+                    values,
+                    percent,
+                } => {
+                    let pick = |v: Option<&DelayTriple>| {
+                        let v = delay_select.pick(v?)?;
+                        Some(if *percent { v } else { (v * scale).round() })
+                    };
+                    let reject = pick(values.first());
+                    let error = if values.len() > 1 { pick(values.get(1)) } else { reject };
+                    let qualified = |t: &str| {
+                        if t.is_empty() { String::new() } else { name(&cell.instance, t) }
+                    };
+                    annotation.pulse_limits.push(SdfPulseLimit {
+                        instance: cell.instance.clone(),
+                        input: qualified(input),
+                        output: qualified(output),
+                        limits: [reject, error],
+                        percent: *percent,
+                    });
                 }
                 SdfDelay::TimingCheck {
                     kind,
@@ -1108,7 +1228,6 @@ mod tests {
       (NETDELAY b (2:2:2))
       (DEVICE y (3:3:3))
       (DEVICE (5:5:5))
-      (PATHPULSE a y (1) (2))
     ))
   )
 )
@@ -1116,7 +1235,7 @@ mod tests {
         let sdf = parse_sdf(sdf_content).unwrap();
         let cell = &sdf.cells[0];
         assert_eq!(cell.delays.len(), 3, "{:?}", cell.delays);
-        assert_eq!(cell.skipped, ["DEVICE", "PATHPULSE"]);
+        assert_eq!(cell.skipped, ["DEVICE"]);
         let ann = annotate_sdf(&sdf, 1e-9, DelaySelect::Typ);
         for (load, delay) in [("u1.a", 4), ("u1.b", 2)] {
             let arcs = &ann.interconnect_delays[load];
@@ -1127,5 +1246,74 @@ mod tests {
         let arcs = &ann.pin_delays["u1.y"];
         assert_eq!(arcs[0].input.port, "", "every input");
         assert_eq!(ann.get_delay("u1.y"), 3);
+    }
+
+    /// §30.7.3, Table 32-1: PATHPULSE and PATHPULSEPERCENT annotate the
+    /// pulse limits of a path, or of every path of the cell. They were
+    /// skipped.
+    #[test]
+    fn pathpulse_entries_give_pulse_limits() {
+        let sdf_content = r#"
+(DELAYFILE (SDFVERSION "3.0") (DESIGN "t") (TIMESCALE 1ns)
+  (CELL (CELLTYPE "buf5") (INSTANCE u1)
+    (DELAY (ABSOLUTE
+      (IOPATH a y (5) (5))
+      (PATHPULSE a y (1) (2))
+      (PATHPULSE (3))
+      (PATHPULSEPERCENT a y (20) (40))
+    ))
+  )
+)
+"#;
+        let sdf = parse_sdf(sdf_content).unwrap();
+        assert!(sdf.cells[0].skipped.is_empty());
+        let ann = annotate_sdf(&sdf, 1e-10, DelaySelect::Typ);
+        let got: Vec<_> = ann
+            .pulse_limits
+            .iter()
+            .map(|p| (p.input.as_str(), p.output.as_str(), p.limits, p.percent))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("u1.a", "u1.y", [Some(10.0), Some(20.0)], false),
+                ("", "", [Some(30.0), Some(30.0)], false),
+                ("u1.a", "u1.y", [Some(20.0), Some(40.0)], true),
+            ]
+        );
+        assert!(parse_sdf(
+            "(DELAYFILE (CELL (CELLTYPE \"c\") (INSTANCE u) (DELAY (ABSOLUTE (PATHPULSE a (1))))))"
+        )
+        .is_err());
+    }
+
+    /// IEEE 1497 `scond`/`ccond`: the stamp (data) and check (reference)
+    /// conditions of a two-port check. They were skipped.
+    #[test]
+    fn scond_and_ccond_condition_the_ports() {
+        let sdf = parse_sdf(
+            r#"(DELAYFILE (TIMESCALE 1ns)
+ (CELL (CELLTYPE "ffc") (INSTANCE u1)
+  (TIMINGCHECK
+   (SETUPHOLD d (posedge clk) (5) (1) (SCOND en))
+   (SETUPHOLD d (posedge clk) (5) (1) (CCOND "c" !en))
+   (SETUPHOLD (COND m d) (posedge clk) (5) (1) (SCOND en) (CCOND k)))))"#,
+        )
+        .unwrap();
+        let conds: Vec<_> = sdf.cells[0]
+            .delays
+            .iter()
+            .map(|d| match d {
+                SdfDelay::TimingCheck { ports, .. } => {
+                    (ports[0].cond.clone(), ports[1].cond.clone())
+                }
+                _ => panic!("{d:?}"),
+            })
+            .collect();
+        let s = |c: &str| Some(c.to_string());
+        assert_eq!(
+            conds,
+            [(s("en"), None), (None, s("!en")), (s("m"), s("k"))]
+        );
     }
 }
