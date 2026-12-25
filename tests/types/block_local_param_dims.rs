@@ -326,3 +326,33 @@ module topl; import p::*; initial pf(); endmodule",
         assert_eq!(local_width(&pf.items, name, &m), Some(width), "{name}");
     }
 }
+
+/// §11.5.1, §6.20.1: a parameter of an enclosing block is a constant bound of
+/// a part-select, also where it is computed from another one.
+#[test]
+fn block_parameters_bound_a_part_select() {
+    let elaborate = |body: &str| {
+        let source = format!("module top; localparam W = 8; logic [W-1:0] d; int n; {body} endmodule");
+        xezim_core::parse_and_elaborate_multi(&[source], Some("top"), &[], &["t.sv".into()], &[])
+            .map(|r| r.1)
+    };
+    for body in [
+        "initial begin localparam HI = 3; $display(d[HI:0]); end",
+        "always_comb begin localparam N = W / 2, HI = N - 1; if (d[HI:0] != 0) begin n = d[HI+1 -: N]; end end",
+        "initial begin localparam HI = $clog2(W); begin localparam LO = HI - 2; d[HI:LO] = 0; end end",
+    ] {
+        elaborate(body).unwrap_or_else(|e| panic!("{body}: {e}"));
+    }
+    for body in [
+        "initial $display(d[n:0]);",
+        "initial begin int W; $display(d[W:0]); end",
+        "initial begin localparam HI=n; $display(d[HI:0]); end",
+        "initial begin localparam W=3; begin int W; $display(d[W:0]); end end",
+        "program p; initial begin int W; $display(d[W:0]); end endprogram",
+        "initial begin begin localparam HI = 3; end $display(d[HI:0]); end",
+        "initial begin localparam LO = 0; $display(d[n:LO]); end",
+        "initial begin localparam HI = 3; begin int HI; $display(d[HI:0]); end end",
+    ] {
+        assert!(elaborate(body).is_err(), "{body} is accepted");
+    }
+}
