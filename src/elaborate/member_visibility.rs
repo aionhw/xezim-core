@@ -43,6 +43,8 @@ fn static_base_class(
                 .typedef_unpacked_dims
                 .get(&tn)
                 .is_some_and(|d| !d.is_empty())
+                || is_type_param_name(elab, &base_cls, &tn)
+                || current_class.is_some_and(|cc| is_type_param_name(elab, cc, &tn))
             {
                 return None;
             }
@@ -82,6 +84,45 @@ fn static_base_class(
 /// a collection property of a class-typed base, or a module collection
 /// variable. `None` for anything else (a packed-vector index, a local
 /// collection whose element type was not recorded).
+/// The element class of a one-dimensional collection property, or
+/// `None` when one index still leaves a collection (§7.4.5: `qq[0]`
+/// of `fifo qq[$][$]` is a queue, not a fifo) or the element type is
+/// a type parameter of the declaring/current class (§8.25: `T` must
+/// not resolve to a global class named `T`).
+fn element_class_of_property(
+    cd: &crate::elaborate::ElaboratedClass,
+    declaring: &str,
+    member: &str,
+    current_class: Option<&str>,
+    elab: &ElaboratedModule,
+) -> Option<String> {
+    if cd.prop_coll_shapes.contains_key(member)
+        || cd.array_nd_properties.contains_key(member)
+        || cd.static_nd_arrays.contains_key(member)
+        || cd.array_of_coll_properties.contains_key(member)
+        || cd.dynamic_assoc_properties.contains_key(member)
+        || cd.dynamic_tail_properties.contains_key(member)
+    {
+        return None;
+    }
+    let dt = cd.property_types.get(member)?;
+    let tn = get_type_name(dt)?;
+    if elab
+        .typedef_unpacked_dims
+        .get(&tn)
+        .is_some_and(|d| !d.is_empty())
+        || cd
+            .typedef_unpacked_dims
+            .get(&tn)
+            .is_some_and(|d| !d.is_empty())
+        || is_type_param_name(elab, declaring, &tn)
+        || current_class.is_some_and(|cc| is_type_param_name(elab, cc, &tn))
+    {
+        return None;
+    }
+    resolve_known_class(elab, &tn)
+}
+
 fn static_element_class(
     e: &Expression,
     current_class: Option<&str>,
@@ -104,9 +145,13 @@ fn static_element_class(
                 }
                 let cd = elab.classes.get(&cname)?;
                 if is_collection_property(cd, &member.name) {
-                    let dt = cd.property_types.get(&member.name)?;
-                    let tn = get_type_name(dt)?;
-                    return resolve_known_class(elab, &tn);
+                    return element_class_of_property(
+                        cd,
+                        &cname,
+                        &member.name,
+                        current_class,
+                        elab,
+                    );
                 }
                 if cd.property_types.contains_key(&member.name) {
                     return None;
@@ -140,9 +185,7 @@ fn static_element_class(
                 }
                 let cd = elab.classes.get(&cname)?;
                 if is_collection_property(cd, member) {
-                    let dt = cd.property_types.get(member)?;
-                    let tn = get_type_name(dt)?;
-                    return resolve_known_class(elab, &tn);
+                    return element_class_of_property(cd, &cname, member, current_class, elab);
                 }
                 if cd.property_types.contains_key(member) {
                     return None;
@@ -170,9 +213,13 @@ fn static_element_class(
                         break;
                     };
                     if is_collection_property(cd, name) {
-                        let dt = cd.property_types.get(name)?;
-                        let tn = get_type_name(dt)?;
-                        return resolve_known_class(elab, &tn);
+                        return element_class_of_property(
+                            cd,
+                            &cname,
+                            name,
+                            current_class,
+                            elab,
+                        );
                     }
                     if cd.property_types.contains_key(name) {
                         return None;
@@ -180,12 +227,18 @@ fn static_element_class(
                     cur = cd.extends.clone();
                 }
             }
+            if elab.coll_shapes.contains_key(name)
+                || elab.arrays_2d.contains_key(name)
+                || elab.arrays_nd.contains_key(name)
+            {
+                // One index into a multi-dimensional collection still
+                // leaves a collection (§7.4.5).
+                return None;
+            }
             if !(elab.queue_vars.contains(name)
                 || elab.dynamic_arrays.contains(name)
                 || elab.arrays.contains_key(name)
-                || elab.associative_arrays.contains_key(name)
-                || elab.arrays_2d.contains_key(name)
-                || elab.arrays_nd.contains_key(name))
+                || elab.associative_arrays.contains_key(name))
             {
                 return None;
             }
@@ -1792,6 +1845,8 @@ fn resolve_name_class(
                             .typedef_unpacked_dims
                             .get(&tn)
                             .is_some_and(|d| !d.is_empty())
+                            || is_type_param_name(elab, &cname, &tn)
+                            || is_type_param_name(elab, cc, &tn)
                         {
                             return None;
                         }
