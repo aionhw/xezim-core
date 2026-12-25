@@ -156,6 +156,30 @@ fn static_element_class(
             if locals.contains_key(name) {
                 return None;
             }
+            // A collection property of `this` shadows a same-name
+            // module collection (§8.14): walk the extends chain first.
+            if let Some(cc) = current_class {
+                let mut cur = Some(cc.to_string());
+                let mut guard = 0;
+                while let Some(cname) = cur {
+                    guard += 1;
+                    if guard > 64 {
+                        return None;
+                    }
+                    let Some(cd) = elab.classes.get(&cname) else {
+                        break;
+                    };
+                    if is_collection_property(cd, name) {
+                        let dt = cd.property_types.get(name)?;
+                        let tn = get_type_name(dt)?;
+                        return resolve_known_class(elab, &tn);
+                    }
+                    if cd.property_types.contains_key(name) {
+                        return None;
+                    }
+                    cur = cd.extends.clone();
+                }
+            }
             if !(elab.queue_vars.contains(name)
                 || elab.dynamic_arrays.contains(name)
                 || elab.arrays.contains_key(name)
@@ -597,14 +621,7 @@ fn check_call_result_member(
     // reject only when the selection is illegal under BOTH the nested
     // declaration and the outer name it shadows.
     if !ambiguous.is_empty() {
-        let head = match &bx_call.func.kind {
-            ExprKind::Ident(h) => h.path.first().map(|s| s.name.name.clone()),
-            ExprKind::MemberAccess(bx) => match &bx.expr.kind {
-                ExprKind::Ident(h) => h.path.first().map(|s| s.name.name.clone()),
-                _ => None,
-            },
-            _ => None,
-        };
+        let head = root_head_name(&bx_call.func);
         if let Some(head) = head.filter(|h| ambiguous.contains(h)) {
             let empty: HashSet<String> = HashSet::default();
             let mut nested_err: Option<String> = None;
@@ -1740,6 +1757,19 @@ fn check_nested_outer_nonstatic_access(
 /// illegal `local`/`protected` accesses on ANY segment of its chain, as well
 /// as inline `const` mutations and unqualified outer non-static references
 /// from nested classes. Errors are written into `err` (first wins).
+/// The root identifier name an expression is built on, peeling calls,
+/// member accesses, parentheses and indexes (`h.self().get()` -> `h`).
+fn root_head_name(e: &Expression) -> Option<String> {
+    match &e.kind {
+        ExprKind::Ident(h) => h.path.first().map(|s| s.name.name.clone()),
+        ExprKind::MemberAccess(bx) => root_head_name(&bx.expr),
+        ExprKind::Call(bx) => root_head_name(&bx.func),
+        ExprKind::Paren(inner) => root_head_name(inner),
+        ExprKind::Index { expr, .. } => root_head_name(expr),
+        _ => None,
+    }
+}
+
 fn check_expr_member_access(
     x: &Expression,
     elab: &ElaboratedModule,
@@ -1763,12 +1793,33 @@ fn check_expr_member_access(
                 ambiguous,
                 err,
             );
-            let bc = static_base_class(base, access_scope, locals, elab);
             if err.is_none() {
+                let bc = static_base_class(base, access_scope, locals, elab);
                 if let Err(m) =
                     check_member_visibility(elab, bc, &member.name, access_scope, x.span)
                 {
-                    *err = Some(m);
+                    // A nested-scope shadow may type a use outside its
+                    // scope: reject only if illegal under the outer
+                    // name's typing too.
+                    let dual_ok = root_head_name(base)
+                        .filter(|h| ambiguous.contains(h))
+                        .is_some_and(|head| {
+                            let mut outer_locals = locals.clone();
+                            outer_locals.remove(&head);
+                            let obc =
+                                static_base_class(base, access_scope, &outer_locals, elab);
+                            check_member_visibility(
+                                elab,
+                                obc,
+                                &member.name,
+                                access_scope,
+                                x.span,
+                            )
+                            .is_ok()
+                        });
+                    if !dual_ok {
+                        *err = Some(m);
+                    }
                 }
             }
         }
@@ -1786,37 +1837,52 @@ fn check_expr_member_access(
         ExprKind::Ident(bx_ident5) if (&**bx_ident5).path.len() >= 2 => { let h = &**bx_ident5;
             // `a.b.c` — resolve each segment's object class, checking every
             // intermediate member too (`a.b` first, then `b.c`).
-            let mut obj_class =
-                resolve_name_class(&h.path[0].name.name, access_scope, locals, elab)
-                    .or_else(|| resolve_known_class(elab, &h.path[0].name.name));
-            for i in 1..h.path.len() {
-                let member = &h.path[i].name.name;
-                if err.is_none() {
-                    if let Err(m) = check_member_visibility(
-                        elab,
-                        obj_class.clone(),
-                        member,
-                        access_scope,
-                        x.span,
-                    ) {
-                        *err = Some(m);
+            let seg_err = |locals: &HashMap<String, crate::ast::types::DataType>| {
+                let mut obj_class =
+                    resolve_name_class(&h.path[0].name.name, access_scope, locals, elab)
+                        .or_else(|| resolve_known_class(elab, &h.path[0].name.name));
+                let mut first_err: Option<String> = None;
+                for i in 1..h.path.len() {
+                    let member = &h.path[i].name.name;
+                    if first_err.is_none() {
+                        if let Err(m) = check_member_visibility(
+                            elab,
+                            obj_class.clone(),
+                            member,
+                            access_scope,
+                            x.span,
+                        ) {
+                            first_err = Some(m);
+                        }
+                    }
+                    obj_class = obj_class.and_then(|oc| {
+                        let nested = format!("{}::{}", oc, member);
+                        if elab.classes.contains_key(&nested) {
+                            return Some(nested);
+                        }
+                        elab.classes
+                            .get(&oc)
+                            .and_then(|cd| cd.property_types.get(member))
+                            .and_then(|dt| get_type_name(dt))
+                            .and_then(|tn| resolve_known_class(elab, &tn))
+                    });
+                    if obj_class.is_none() {
+                        break;
                     }
                 }
-                // advance the object's class to this member's declared class
-                obj_class = obj_class.and_then(|oc| {
-                    let nested = format!("{}::{}", oc, member);
-                    if elab.classes.contains_key(&nested) {
-                        return Some(nested);
+                first_err
+            };
+            if err.is_none() {
+                if let Some(m) = seg_err(locals) {
+                    let head = &h.path[0].name.name;
+                    let dual_ok = ambiguous.contains(head) && {
+                        let mut outer_locals = locals.clone();
+                        outer_locals.remove(head);
+                        seg_err(&outer_locals).is_none()
+                    };
+                    if !dual_ok {
+                        *err = Some(m);
                     }
-                    elab.classes
-                        .get(&oc)
-                        .and_then(|cd| cd.property_types.get(member))
-                        .and_then(|dt| get_type_name(dt))
-                        .and_then(|tn| resolve_known_class(elab, &tn))
-                });
-                if obj_class.is_none() {
-                    // remaining chain unresolved — stop (can't prove anything)
-                    break;
                 }
             }
         }
