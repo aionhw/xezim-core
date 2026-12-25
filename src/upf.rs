@@ -1500,6 +1500,14 @@ const VERSIONED_OPTIONS: &[VersionedOption] = &[
         "added in IEEE 1801-2013 (UPF 2.1)"),
     VersionedOption::new("create_supply_net", "domain", V4_0, None, OptionStatus::Legacy,
         "legacy in IEEE 1801-2024 (UPF 4.0), Annex D.2.3.9"),
+    VersionedOption::new("create_supply_net", "virtual", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0), §6.25"),
+    VersionedOption::new("create_supply_net", "tunneling", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0), §6.25"),
+    VersionedOption::new("create_supply_port", "virtual", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0), §6.26"),
+    VersionedOption::new("create_supply_set", "virtual", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0), §6.27"),
 
     // ---- load_upf (§6.35 in 2024) ----
     VersionedOption::new("load_upf", "implementation", V4_0, None, OptionStatus::Current,
@@ -1520,6 +1528,10 @@ const VERSIONED_OPTIONS: &[VersionedOption] = &[
         "-output_supply_set in IEEE 1801-2013 (UPF 2.1)"),
     VersionedOption::new("set_level_shifter", "internal_supply", V3_0, None, OptionStatus::Current,
         "-internal_supply_set in IEEE 1801-2013 (UPF 2.1)"),
+    VersionedOption::new("set_level_shifter", "use_equivalence", V2_1, Some(V3_0), OptionStatus::Current,
+        "-use_functional_equivalence in IEEE 1801-2018 (UPF 3.1)"),
+    VersionedOption::new("set_level_shifter", "use_functional_equivalence", V3_1, None, OptionStatus::Current,
+        "-use_equivalence in IEEE 1801-2015 (UPF 3.0)"),
 
     // ---- set_isolation (§6.41/§6.44/§6.48) ----
     VersionedOption::new("set_isolation", "applies_to_boundary", V3_0, None, OptionStatus::Current,
@@ -1540,6 +1552,10 @@ const VERSIONED_OPTIONS: &[VersionedOption] = &[
         "use -isolation_supply (legacy in IEEE 1801-2018 (UPF 3.1), Annex D.2.3.8)"),
     VersionedOption::new("set_isolation", "isolation_ground_net", V3_1, None, OptionStatus::Legacy,
         "use -isolation_supply (legacy in IEEE 1801-2018 (UPF 3.1), Annex D.2.3.8)"),
+    VersionedOption::new("set_isolation", "async_set_reset", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0), §6.48"),
+    VersionedOption::new("set_isolation", "async_clamp_value", V4_0, None, OptionStatus::Current,
+        "added in IEEE 1801-2024 (UPF 4.0), §6.48"),
 
     // ---- set_retention (§6.49/§6.50/§6.53) ----
     VersionedOption::new("set_retention", "retention_supply_set", V1_0, Some(V2_1), OptionStatus::Current,
@@ -1633,7 +1649,7 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
     (
         "create_supply_set",
         "6.26",
-        &["function", "update"],
+        &["function", "update", "virtual"],
     ),
     (
         "associate_supply_set",
@@ -1669,12 +1685,12 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
     (
         "create_supply_net",
         "6.24",
-        &["domain", "reuse", "resolve"],
+        &["domain", "reuse", "resolve", "virtual", "tunneling"],
     ),
     (
         "create_supply_port",
         "6.25",
-        &["domain", "direction"],
+        &["domain", "direction", "virtual"],
     ),
     (
         "connect_supply_net",
@@ -1794,12 +1810,14 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
             "name_suffix",
             "instance",
             "update",
+            "async_set_reset",
+            "async_clamp_value",
         ],
     ),
     (
         "set_retention_elements",
         "6.54",
-        &["elements", "applies_to"],
+        &["elements", "applies_to", "exclude_elements", "retention_purpose", "transitive"],
     ),
     (
         "set_retention_control",
@@ -1852,7 +1870,7 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
     ("map_retention_cell", "6.36", &["domain", "elements", "exclude_elements", "lib_cells", "lib_cell_type", "lib_model_name", "port_map"]),
     ("map_isolation_cell", "6.30", &["domain", "lib_cells", "port_map"]),
     ("map_level_shifter_cell", "6.31", &["domain", "lib_cells", "port_map"]),
-    ("use_interface_cell", "6.59", &["strategy", "domain", "lib_cells", "port_map"]),
+    ("use_interface_cell", "6.59", &["strategy", "domain", "lib_cells", "port_map", "elements", "exclude_elements", "applies_to_clamp", "force_function", "inverter_supply_set"]),
     ("define_always_on_cell", "7.2", &["cells", "power", "ground", "power_switchable", "ground_switchable", "isolated_pins", "enable"]),
     ("define_diode_clamp", "7.3", &["cells", "data_pins", "type", "power", "ground"]),
     ("define_isolation_cell", "7.4", &["cells", "power", "ground", "enable", "clamp_cell", "pin_groups", "no_enable", "always_on_pins", "aux_enables", "power_switchable", "ground_switchable", "valid_location", "non_dedicated"]),
@@ -2060,11 +2078,19 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
         &["supply_set", "ack_port", "ack_delay", "update"],
     ),
     (
-        // IEEE 1801 §6.24/§6.20: these are published options that this four-
-        // state simulation subset does not act on. Report them rather than
-        // accepting them as if they had been applied.
+        // IEEE 1801 §6.24/§6.20/§6.25: these are published options that this
+        // four-state simulation subset does not act on. Report them rather
+        // than accepting them as if they had been applied.
         "create_supply_net",
-        &["resolve", "reuse"],
+        &["resolve", "reuse", "virtual", "tunneling"],
+    ),
+    (
+        "create_supply_port",
+        &["virtual"],
+    ),
+    (
+        "create_supply_set",
+        &["virtual"],
     ),
     (
         "create_power_domain",
@@ -2113,7 +2139,19 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
             "name_suffix",
             "instance",
             "exclude_elements",
+            // IEEE 1801-2024 §6.48: asynchronous set/reset behaviour is
+            // published syntax this four-state subset does not model.
+            "async_set_reset",
+            "async_clamp_value",
         ],
+    ),
+    (
+        "set_retention_elements",
+        &["exclude_elements", "retention_purpose", "transitive"],
+    ),
+    (
+        "use_interface_cell",
+        &["elements", "exclude_elements", "applies_to_clamp", "force_function", "inverter_supply_set"],
     ),
     (
         "set_retention",
@@ -13588,6 +13626,45 @@ connect_supply_net N -ports {B}
             !clean.report.iter().any(|r| r.contains("multiple sources")),
             "a single source is legal:\n{}",
             clean.report.join("\n")
+        );
+    }
+
+    /// IEEE 1801-2024 §6.25/§6.26/§6.27/§6.48/§6.54/§6.62: options published
+    /// by the 2024 standard must be recognized for UPF 4.0, reported as
+    /// unmodelled rather than "not an option", and get a version diagnostic
+    /// when used in an earlier revision.
+    #[test]
+    fn upf_4_0_published_options_are_recognized() {
+        let upf = "set_design_top top
+upf_version 4.0
+create_power_domain PD -elements {.}
+create_supply_net VDD -virtual -tunneling FORCE
+create_supply_port VDD_PORT -virtual
+create_supply_set SS -function {power VDD} -virtual
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso -domain PD -isolation_signal {en} -async_set_reset {rst high} -async_clamp_value 0
+set_retention_elements RET_LIST -elements {q} -retention_purpose required
+";
+        let glue4 = glue_for(DESIGN, "top", upf, None);
+        let report4 = glue4.report.join("\n");
+        assert!(
+            !report4.contains("is not an option"),
+            "UPF 4.0 options must not be reported as unknown:\n{report4}"
+        );
+        assert!(
+            !report4.contains("option -virtual is not part of"),
+            "UPF 4.0 options must not be reported as out of range:\n{report4}"
+        );
+        assert!(
+            report4.contains("'set_isolation' iso: -async_set_reset is parsed but has no effect"),
+            "unmodelled options must be reported honestly:\n{report4}"
+        );
+        let glue3 = glue_for(DESIGN, "top", &upf.replace("upf_version 4.0", "upf_version 3.0"), None);
+        let report3 = glue3.report.join("\n");
+        assert!(
+            report3.contains("option -virtual is not part of IEEE 1801-2015 (UPF 3.0)") &&
+                report3.contains("option -async_set_reset is not part of IEEE 1801-2015 (UPF 3.0)"),
+            "earlier revisions must get a version diagnostic:\n{report3}"
         );
     }
 }
