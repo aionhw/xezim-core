@@ -32,16 +32,41 @@ fn static_base_class(
                 return Some(nested);
             }
             let cd = elab.classes.get(&base_cls)?;
+            // A collection property is not a handle of its element class.
+            if cd.queue_properties.contains_key(&member.name)
+                || cd.assoc_properties.contains_key(&member.name)
+            {
+                return None;
+            }
             // A property of a class-typed base with a declared class type.
             let dt = cd.property_types.get(&member.name)?;
             let tn = get_type_name(dt)?;
+            if elab
+                .typedef_unpacked_dims
+                .get(&tn)
+                .is_some_and(|d| !d.is_empty())
+            {
+                return None;
+            }
             resolve_known_class(elab, &tn)
         }
         // §13.4/§8.14: a call receiver's static class is the callee's
         // DECLARED return type, never the returned object's dynamic class.
         ExprKind::Call(bx_call) => {
-            let (dt, _) = call_declared_return_type(&bx_call.func, current_class, locals, elab)?;
+            let (dt, callee_class) =
+                call_declared_return_type(&bx_call.func, current_class, locals, elab)?;
             let tn = get_type_name(&dt)?;
+            if callee_class
+                .as_deref()
+                .is_some_and(|cc| is_type_param_name(elab, cc, &tn))
+                || current_class.is_some_and(|cc| is_type_param_name(elab, cc, &tn))
+                || elab
+                    .typedef_unpacked_dims
+                    .get(&tn)
+                    .is_some_and(|d| !d.is_empty())
+            {
+                return None;
+            }
             resolve_known_class(elab, &tn)
         }
         ExprKind::Paren(inner) => static_base_class(inner, current_class, locals, elab),
@@ -398,6 +423,15 @@ fn check_call_result_member(
         if !name.scopes.is_empty() {
             break;
         }
+        // A type parameter shadows a global typedef/class of the same
+        // name, so this guard precedes every lookup below.
+        let is_param = callee_class
+            .as_deref()
+            .is_some_and(|cc| is_type_param_name(elab, cc, &name.name.name))
+            || current_class.is_some_and(|cc| is_type_param_name(elab, cc, &name.name.name));
+        if is_param {
+            return;
+        }
         let tname = name.name.name.clone();
         if resolve_known_class(elab, &tname).is_some() {
             break;
@@ -514,7 +548,20 @@ pub(super) fn collect_stmt_declared_types(
         } => {
             let dt = data_type.clone();
             for d in declarators {
-                out.insert(d.name.name.clone(), dt.clone());
+                // A collection declarator (`fifo q[$];`) is not a handle
+                // of the element class; record it as an unresolvable type
+                // so receiver resolution stays unknown instead of
+                // treating `q.pop_front()` as a fifo method call.
+                let entry = if d.dimensions.is_empty() {
+                    dt.clone()
+                } else {
+                    crate::ast::types::DataType::Implicit {
+                        signing: None,
+                        dimensions: Vec::new(),
+                        span: crate::ast::Span::dummy(),
+                    }
+                };
+                out.insert(d.name.name.clone(), entry);
             }
         }
         StatementKind::If {
@@ -1338,11 +1385,12 @@ fn resolve_name_class(
         }
         _ => {
             if let Some(dt) = locals.get(name) {
-                if let Some(tn) = get_type_name(dt) {
-                    if let Some(r) = resolve_known_class(elab, &tn) {
-                        return Some(r);
-                    }
-                }
+                // A local shadows any outer name: if its type is not a
+                // known class (a type parameter, a collection), the
+                // receiver class is unknown, never an outer signal's or
+                // property's class.
+                let tn = get_type_name(dt)?;
+                return resolve_known_class(elab, &tn);
             }
             if let Some(sig) = elab.signals.get(name) {
                 if let Some(tn) = sig.type_name.clone() {
