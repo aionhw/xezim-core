@@ -1017,3 +1017,49 @@ pub fn validate_uwire_drivers(elab: &ElaboratedModule) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// §10.3.3/§10.3.4 for continuous assigns in instantiated modules, which
+/// reach the design as pending assigns and never pass the item-walk checks:
+/// a drive strength on a variable target, and a multi-value delay on a
+/// user-defined-nettype target, are illegal there too — whether the target
+/// is declared before or after the assign in its module.
+pub(crate) fn validate_pending_cont_assigns(elab: &ElaboratedModule) -> Result<(), String> {
+    for p in &elab.pending_cont_assign {
+        if p.lhs_is_net_initializer {
+            continue;
+        }
+        let Some(extras) = &p.extras else {
+            continue;
+        };
+        let multi_delay =
+            extras.delay_fall_source.is_some() || extras.delay_off_source.is_some();
+        if extras.strength.is_none() && !multi_delay {
+            continue;
+        }
+        // `materialize_lhs` carries the instance prefix (`u.a`), so a
+        // same-named parent variable/net is never the one judged.
+        let lhs = p.materialize_lhs();
+        for n in cont_assign_lhs_names(&lhs) {
+            if multi_delay
+                && is_net_name(elab, &n)
+                && let Some(t) = elab.signals.get(&n).and_then(|s| s.type_name.as_deref())
+                && elab.nettype_resolvers.contains_key(t)
+            {
+                return Err(format!(
+                    "a continuous assignment to a user-defined nettype '{}' permits at most one delay value (IEEE 1800-2023 §10.3.3)",
+                    t
+                ));
+            }
+            if extras.strength.is_some()
+                && elab.signals.contains_key(&n)
+                && !is_net_name(elab, &n)
+            {
+                return Err(format!(
+                    "drive strength is not allowed on a continuous assignment to the variable '{}' (IEEE 1800-2023 §10.3.4)",
+                    n
+                ));
+            }
+        }
+    }
+    Ok(())
+}

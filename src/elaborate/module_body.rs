@@ -31,6 +31,7 @@ pub fn elaborate_module_with_defs(
     // reject-at-elaboration; module-scope lets are already rejected by the
     // §23.11.1 forward-reference walk above.
     validate_package_let_recursion(all_defs)?;
+    elab.constraint_scope_names = enclosing_constraint_names(&module);
     // §20.6.2/§20.7: the module's declarations answer `$bits` and the array
     // queries in its constant expressions for the whole elaboration.
     DECL_SHAPES_CACHE.with(|c| c.borrow_mut().clear());
@@ -140,13 +141,7 @@ pub fn elaborate_module_with_defs(
             match def {
                 Definition::Typedef(_) => {}
                 Definition::Class(c) => {
-                    validate_class_constraints(
-                        c,
-                        Some(defs),
-                        Some(&elab.enum_members),
-                        Some(&elab),
-                        None,
-                    )?;
+                    validate_class_constraints(c, Some(defs))?;
                     register_class_enum_members(c, &mut elab);
                     register_class_covergroups(c, &mut elab);
                     register_class_scoped_typedef_aliases(c, None, &mut elab);
@@ -223,6 +218,14 @@ pub fn elaborate_module_with_defs(
                                 register_package_covergroup(&p.name.name, cg, &mut elab);
                             }
                             crate::ast::decl::PackageItem::Class(c) => {
+                                // §18.3/§23.9: a package class's constraint
+                                // names resolve in the package/$unit scope
+                                // only — never in some module's declarations.
+                                // This is the registration every design goes
+                                // through; without validating here a package
+                                // constraint naming an undeclared identifier
+                                // (or another module's signal) passed silently.
+                                validate_class_constraints(c, Some(defs))?;
                                 register_class_enum_members(c, &mut elab);
                                 register_class_covergroups(c, &mut elab);
                                 register_class_scoped_typedef_aliases(
@@ -1049,13 +1052,7 @@ pub fn elaborate_module_with_defs(
                     }
                 }
                 crate::ast::decl::PackageItem::Class(c) => {
-                    validate_class_constraints(
-                        c,
-                        all_defs,
-                        Some(&elab.enum_members),
-                        Some(&elab),
-                        None,
-                    )?;
+                    validate_class_constraints(c, all_defs)?;
                     register_class_enum_members(c, &mut elab);
                     register_class_covergroups(c, &mut elab);
                     register_class_scoped_typedef_aliases(c, Some(&p.name.name), &mut elab);
@@ -1771,6 +1768,9 @@ pub fn elaborate_module_with_defs(
             items
         });
     let body_items: &[ModuleItem] = folded_items.as_deref().unwrap_or(module.items());
+    // §10.3: continuous assigns elaborate after the walk, against every
+    // declaration in the body (see elaborate_continuous_assign).
+    let mut deferred_assigns: Vec<&crate::ast::decl::ContinuousAssign> = Vec::new();
     for (item_index, item) in body_items.iter().enumerate() {
         if item_index + 4096 >= module.items().len() && crate::oom_trace::enabled() {
             crate::oom_trace::checkpoint("elaborate.last_item", &[
@@ -3007,7 +3007,7 @@ pub fn elaborate_module_with_defs(
                                     }
                                     elab.var_decl_types.insert(name, dd.data_type.clone());
                                     if let Some(init_expr) = &decl.init {
-                                        elab.initial_blocks.push(InitialBlock {
+                                        elab.static_init_blocks.push(InitialBlock {
                                             stmt: Statement::new(
                                                 StatementKind::BlockingAssign {
                                                     lvalue: make_ident_expr(&decl.name.name),
@@ -3323,7 +3323,7 @@ pub fn elaborate_module_with_defs(
                             // 1-D path walks a single dimension; this shape's initializer
                             // was silently dropped).
                             if let Some(init_expr) = &decl.init {
-                                elab.initial_blocks.push(InitialBlock {
+                                elab.static_init_blocks.push(InitialBlock {
                                     stmt: Statement::new(
                                         StatementKind::BlockingAssign {
                                             lvalue: make_ident_expr(&decl.name.name),
@@ -3397,7 +3397,7 @@ pub fn elaborate_module_with_defs(
                         // 1-D path walks a single dimension; this shape's initializer
                         // was silently dropped).
                         if let Some(init_expr) = &decl.init {
-                            elab.initial_blocks.push(InitialBlock {
+                            elab.static_init_blocks.push(InitialBlock {
                                 stmt: Statement::new(
                                     StatementKind::BlockingAssign {
                                         lvalue: make_ident_expr(&decl.name.name),
@@ -3560,7 +3560,7 @@ pub fn elaborate_module_with_defs(
                                         ExprKind::AssignmentPattern(_)
                                     ))
                             {
-                                elab.initial_blocks.push(InitialBlock {
+                                elab.static_init_blocks.push(InitialBlock {
                                     stmt: Statement::new(
                                         StatementKind::BlockingAssign {
                                             lvalue: make_ident_expr(&decl.name.name),
@@ -3617,7 +3617,7 @@ pub fn elaborate_module_with_defs(
                                         size_sig,
                                     );
                                 }
-                                elab.initial_blocks.push(InitialBlock {
+                                elab.static_init_blocks.push(InitialBlock {
                                     stmt: Statement::new(
                                         StatementKind::SeqBlock { name: None, stmts: stmts.into() },
                                         Span::dummy(),
@@ -3625,7 +3625,7 @@ pub fn elaborate_module_with_defs(
                                     scope: String::new(),
                                 });
                             } else if !is_dynamic_dim {
-                                elab.initial_blocks.push(InitialBlock {
+                                elab.static_init_blocks.push(InitialBlock {
                                     stmt: Statement::new(
                                         StatementKind::BlockingAssign {
                                             lvalue: make_ident_expr(&decl.name.name),
@@ -3787,13 +3787,17 @@ pub fn elaborate_module_with_defs(
                         }
 
                         if let Some(expr) = procedural_init.filter(|_| !nettype_net) {
+                            // §6.8: a variable declaration initializer executes
+                            // before any initial/always process, wherever the
+                            // declaration sits — route it with the static
+                            // initializers, not the item-order initial queue.
                             // §6.20.6: a `const` declaration's initializer is its
                             // one legal write — record it so the const-write
                             // check exempts this synthetic assignment.
                             if dd.const_kw {
                                 elab.const_decl_inits.insert(decl.name.name.clone());
                             }
-                            elab.initial_blocks.push(InitialBlock {
+                            elab.static_init_blocks.push(InitialBlock {
                                 stmt: Statement::new(
                                     StatementKind::BlockingAssign {
                                         lvalue: make_ident_expr(&decl.name.name),
@@ -4888,90 +4892,9 @@ pub fn elaborate_module_with_defs(
                 elab.alias_groups.push(names);
             }
             ModuleItem::ContinuousAssign(ca) => {
-                let (delay, delay_fall, delay_off, delay_exprs) = cont_assign_delays(
-                    [ca.delay.as_deref(), ca.delay_fall.as_deref(), ca.delay_off.as_deref()], &elab.parameters);
-                for (lhs, rhs) in &ca.assignments {
-                    // §10.3.3: a user-defined nettype allows at most a single
-                    // delay value; two or three delays on such a target is
-                    // illegal. (A variable continuous assignment §10.3.2 takes
-                    // a single `delay_control`, but the reference simulators
-                    // accept the extra values and use them, so only the nettype
-                    // case is rejected.)
-                    if (delay_fall.is_some() || delay_off.is_some())
-                        && let Some(n) = ident_flat_name(lhs)
-                        && is_net_name(&elab, &n)
-                        && let Some(t) = elab.signals.get(&n).and_then(|s| s.type_name.as_deref())
-                        && elab.nettype_resolvers.contains_key(t)
-                    {
-                        return Err(format!(
-                            "a continuous assignment to a user-defined nettype '{}' permits at most one delay value (IEEE 1800-2023 \u{00a7}10.3.3)",
-                            t
-                        ));
-                    }
-                    // §10.3.4/Syntax 10-1: a drive strength is a net
-                    // property; a continuous assignment to a variable cannot
-                    // carry one (the reference simulators reject it).
-                    if ca.strength.is_some()
-                        && let Some(n) = ident_flat_name(lhs)
-                        && elab.signals.contains_key(&n)
-                        && !is_net_name(&elab, &n)
-                    {
-                        return Err(format!(
-                            "drive strength is not allowed on a continuous assignment to the variable '{}' (IEEE 1800-2023 \u{00a7}10.3.4)",
-                            n
-                        ));
-                    }
-                    // §10.3.1 / §21.2.1.5: record the drive strength pair on
-                    // the target net so `%v` can report it (e.g. "Pu0").
-                    if let Some(s) = &ca.strength {
-                        if let ExprKind::Ident(bx_ident) = &lhs.kind { let h = &**bx_ident;
-                            if h.path.len() == 1 {
-                                let mut s1 = String::new();
-                                let mut s0 = String::new();
-                                for tok in s.split(',') {
-                                    if tok.ends_with('1') {
-                                        s1 = tok.to_string();
-                                    } else if tok.ends_with('0') {
-                                        s0 = tok.to_string();
-                                    }
-                                }
-                                if !s1.is_empty() || !s0.is_empty() {
-                                    elab.net_strengths
-                                        .insert(h.path[0].name.name.clone(), (s1, s0));
-                                }
-                            }
-                        }
-                    }
-                    let mut rhs_final = match ca.strength.as_deref().and_then(strength_marker) {
-                        Some((marker, code)) => make_syscall(
-                            marker,
-                            vec![rhs.clone(), strength_code_literal(code, rhs.span)],
-                            rhs.span,
-                        ),
-                        None => rhs.clone(),
-                    };
-                    root_mark_hier_ca_rhs(
-                        lhs,
-                        &mut rhs_final,
-                        &|n| elab.struct_members.contains_key(n),
-                        &|n| elab.packages.contains(n),
-                    );
-                    let driver = ContinuousAssignment::with_extras(
-                        lhs.clone(),
-                        rhs_final,
-                        delay,
-                        false,
-                        delay_fall,
-                        delay_off,
-                        None,
-                        delay_exprs.clone(),
-                        None,
-                        Some((ca.span, top_origin_scope())),
-                    );
-                    if !expand_whole_array_assign(&driver, &mut elab) {
-                        elab.continuous_assigns.push(driver);
-                    }
-                }
+                // §10.3/§6.10: deferred until this slice's declarations
+                // are all registered (see elaborate_continuous_assign).
+                deferred_assigns.push(ca);
             }
             ModuleItem::GateInstantiation(gi) => {
                 // Synthesise a continuous-assign equivalent for each gate
@@ -5139,12 +5062,14 @@ pub fn elaborate_module_with_defs(
                 elab.clocking_blocks.insert(cd.name.name.clone(), cd_owned);
             }
             ModuleItem::ClassDeclaration(cd) => {
-                validate_class_constraints(
+                // §18.3/§23.9: a module-scope class reads this module's own
+                // direct declarations (in any order), ports and header
+                // parameters from a constraint — no other module's.
+                validate_class_constraints_in_body(
                     cd,
                     cls_defs,
-                    Some(&elab.enum_members),
-                    Some(&elab),
-                    None,
+                    &[],
+                    &elab.constraint_scope_names,
                 )?;
                 // Class-body enum typedef members are class constants; without
                 // this, `CB` in a method and `box::CB` both read x for classes
@@ -5202,8 +5127,15 @@ pub fn elaborate_module_with_defs(
                     .insert(cd.name.name.clone(), cd.as_ref().clone());
                 let has_ports = !matches!(cd.ports, crate::ast::module::PortList::Empty);
                 if !has_ports {
+                    // §17.2/§18.3: see the checker arm in items.rs.
+                    let mut names = HashSet::default();
+                    collect_port_constraint_names(&cd.ports, &mut names);
+                    names.extend(direct_item_constraint_names(&cd.items));
+                    elab.constraint_scope_stack.push(names);
                     let body = cd.items.clone();
-                    elaborate_items(&body, &mut elab, all_defs)?;
+                    let r = elaborate_items(&body, &mut elab, all_defs);
+                    elab.constraint_scope_stack.pop();
+                    r?;
                 }
             }
             ModuleItem::SpecifyBlock(sb) => {
@@ -5317,6 +5249,10 @@ pub fn elaborate_module_with_defs(
             }
             _ => {}
         }
+    }
+
+    for ca in deferred_assigns {
+        elaborate_continuous_assign(ca, &mut elab)?;
     }
 
     // §6.20 — parameters whose initializer referenced a parameter declared

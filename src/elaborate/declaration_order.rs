@@ -34,14 +34,12 @@ pub(super) fn check_module_use_before_decl(
         /// (§23.11.1); a name in `let_names` that is not yet here is a
         /// forward reference.
         lets: HashSet<String>,
+        // Child generate scopes must not leak future lets into their parent.
+        let_names: HashSet<String>,
     }
     struct Check<'a, 'b> {
         data: HashSet<String>,
         found: HashSet<String>,
-        /// Names of every `let` construct declared in this module. Used to
-        /// reject a forward reference to a let before its declaration
-        /// (§23.11.1), which — unlike functions — is illegal.
-        let_names: HashSet<String>,
         /// Let names referenced before their declaration point.
         let_fwd: HashSet<String>,
         defs: Option<&'a HashMap<String, Definition<'b>>>,
@@ -131,7 +129,7 @@ pub(super) fn check_module_use_before_decl(
             // onward. Referencing one before its declaration point (a
             // forward reference) is illegal; unlike functions, lets do not
             // enjoy forward-declaration privilege.
-            if self.let_names.contains(name)
+            if scope.let_names.contains(name)
                 && !scope.lets.contains(name)
                 && !scope.locals.contains(name)
                 && !scope.declared.contains(name)
@@ -1088,6 +1086,7 @@ pub(super) fn check_module_use_before_decl(
             self.items(items, &mut inner);
         }
         fn items(&mut self, items: &[ModuleItem], scope: &mut Scope) {
+            collect_lets(items, &mut scope.let_names, false);
             for it in items {
                 match it {
                     ModuleItem::NetDeclaration(d) => {
@@ -1856,22 +1855,23 @@ pub(super) fn check_module_use_before_decl(
             }
         }
     }
-    fn collect_lets(items: &[ModuleItem], names: &mut HashSet<String>) {
+    fn collect_lets(items: &[ModuleItem], names: &mut HashSet<String>, recursive: bool) {
         for it in items {
             match it {
                 ModuleItem::LetDeclaration(l) => {
                     names.insert(l.name.name.clone());
                 }
-                ModuleItem::GenerateRegion(g) => collect_lets(&g.items, names),
+                ModuleItem::GenerateRegion(g) => collect_lets(&g.items, names, recursive),
+                _ if !recursive => {}
                 ModuleItem::GenerateIf(g) => {
                     for (_, items) in &g.branches {
-                        collect_lets(items, names);
+                        collect_lets(items, names, true);
                     }
                 }
-                ModuleItem::GenerateFor(g) => collect_lets(&g.items, names),
+                ModuleItem::GenerateFor(g) => collect_lets(&g.items, names, true),
                 ModuleItem::GenerateCase(g) => {
                     for arm in &g.arms {
-                        collect_lets(&arm.items, names);
+                        collect_lets(&arm.items, names, true);
                     }
                 }
                 _ => {}
@@ -1880,7 +1880,7 @@ pub(super) fn check_module_use_before_decl(
     }
     fn collect_lets_set(items: &[ModuleItem]) -> HashSet<String> {
         let mut names = HashSet::default();
-        collect_lets(items, &mut names);
+        collect_lets(items, &mut names, true);
         names
     }
     let mut data = HashSet::default();
@@ -1899,11 +1899,9 @@ pub(super) fn check_module_use_before_decl(
     if data.is_empty() && collect_lets_set(module.items()).is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let let_names = collect_lets_set(module.items());
     let mut check = Check {
         data,
         found: HashSet::default(),
-        let_names,
         let_fwd: HashSet::default(),
         defs: all_defs,
         root_items: module.items(),

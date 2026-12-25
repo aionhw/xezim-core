@@ -72,7 +72,9 @@ mod defparams;
 mod delays;
 mod dpi_covergroups;
 mod driver_conflicts;
-pub(crate) use driver_conflicts::validate_inlined_procedural_drivers;
+pub(crate) use driver_conflicts::{
+    validate_inlined_procedural_drivers, validate_pending_cont_assigns,
+};
 mod enums;
 mod expr_rewrite;
 mod expr_typing;
@@ -3037,6 +3039,19 @@ pub struct ElaboratedModule {
     /// `automatic` module, interface, or program (§6.21). Not serialized.
     #[serde(skip)]
     pub(crate) default_automatic: bool,
+    /// §18.3/§23.9: the direct-item, port and header-parameter names of the
+    /// definition being elaborated, for validating a class declared in it
+    /// (or in a generate/checker scope inside it) against its enclosing
+    /// scope only. Set once per `elaborate_module_with_defs`; not serialized.
+    #[serde(skip)]
+    pub(crate) constraint_scope_names: HashSet<String>,
+    /// §18.3/§23.9: the direct-item names of each generate/checker scope
+    /// enclosing the item slice being elaborated, outermost first, so a
+    /// class in a nested generate block still sees the outer block's
+    /// declarations (and its genvar). Pushed/popped by the generate and
+    /// checker elaborators; not serialized.
+    #[serde(skip)]
+    pub(crate) constraint_scope_stack: Vec<HashSet<String>>,
     /// Static/package-scope variable initializers. Scheduled at time 0 ahead of
     /// any `initial` block (and the lazy-prefix `pending_initial`), so package
     /// globals (e.g. riscv-dv's `supported_isa[$] = {...}`) are populated before
@@ -3957,6 +3972,8 @@ impl ElaboratedModule {
             final_blocks: Vec::new(),
             elab_system_tasks: Vec::new(),
             default_automatic: false,
+            constraint_scope_names: HashSet::default(),
+            constraint_scope_stack: Vec::new(),
             static_init_blocks: Vec::new(),
             late_static_init_blocks: Vec::new(),
             program_initial_blocks: Vec::new(),

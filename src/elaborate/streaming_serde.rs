@@ -346,6 +346,7 @@ impl Serialize for ElaboratedModule {
             source_orig_lines,
             source_line_maps,
             default_automatic: _,
+            constraint_scope_names: _, constraint_scope_stack: _,
             adopted_libs,
         } = self;
 
