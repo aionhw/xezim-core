@@ -1521,8 +1521,10 @@ pub(super) fn elaborate_continuous_assign(
         // variable continuous assignment §10.3.2 takes a single
         // `delay_control`, but the reference simulators accept the extra
         // values and use them, so only the nettype case is rejected.)
+        // As written: `#0` comes back from `cont_assign_delays` with a zero
+        // fall delay.
         for n in cont_assign_lhs_names(lhs) {
-            if (delay_fall.is_some() || delay_off.is_some())
+            if (ca.delay_fall.is_some() || ca.delay_off.is_some())
                 && is_net_name(elab, &n)
                 && let Some(t) = elab.signals.get(&n).and_then(|s| s.type_name.as_deref())
                 && elab.nettype_resolvers.contains_key(t)

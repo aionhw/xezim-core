@@ -1077,6 +1077,11 @@ pub(super) fn net_declaration_driver(
 /// A dynamic delay uses the ordinary delayed-driver path even when its
 /// current value is zero. Preserve every specified operand so transition
 /// selection can use their values at the instant the RHS changes.
+///
+/// §10.3.3: one delay applies to every transition, so a constant single
+/// delay of zero (`#0`, or a parameter that is 0) means `#(0, 0)` and comes
+/// back as a zero fall delay, so an explicit zero delay stays distinct from no
+/// delay (§4.9.1).
 pub(super) fn cont_assign_delays(
     operands: [Option<&Expression>; 3],
     params: &HashMap<String, Value>,
@@ -1085,6 +1090,7 @@ pub(super) fn cont_assign_delays(
         return (1, None, None, Some(Box::new(operands.map(|e| e.cloned()))));
     }
     let [rise, fall, off] = operands.map(|e| e.map(|e| eval_const_expr(e, params)));
+    let fall = fall.or((rise == Some(0) && off.is_none()).then_some(0));
     (rise.unwrap_or(0), fall, off, None)
 }
 

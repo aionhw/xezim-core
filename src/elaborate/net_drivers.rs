@@ -900,12 +900,23 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
 /// synthesized (no `origin`). Returns `(ctl, data)`. A user-written `assign
 /// w = en ? d : 'z` has an origin and keeps the ordinary `?:` semantics.
 /// §10.3.3, §28.16: does this driver delay its own transitions? A primitive
-/// with a zero rise delay and a fall delay (`buf #(0, 5)`) does.
+/// with a zero rise delay and a fall delay (`buf #(0, 5)`) does, and so does
+/// one with an explicit zero delay (`buf #0`, §4.9.1).
 pub(super) fn cont_assign_has_own_delay(ca: &ContinuousAssignment) -> bool {
     ca.delay() != 0
         || ca.delay_fall().is_some()
         || ca.delay_off().is_some()
-        || ca.gate_delay_fall().is_some_and(|f| f != 0)
+        || ca.gate_delay_fall().is_some()
+}
+
+/// §10.3.3, §4.9.1: is every delay `ca` gives a constant zero (`#0`,
+/// `#(0, 0)`, `buf #0`, or no delay at all)?
+pub(super) fn cont_assign_delays_are_zero(ca: &ContinuousAssignment) -> bool {
+    ca.delay() == 0
+        && ca.delay_fall().unwrap_or(0) == 0
+        && ca.delay_off().unwrap_or(0) == 0
+        && ca.gate_delay_fall().unwrap_or(0) == 0
+        && ca.delay_exprs().is_none()
 }
 
 fn gate_tristate_parts(ca: &ContinuousAssignment) -> Option<(&Expression, &Expression)> {
@@ -953,6 +964,90 @@ fn pulled_tristate_gate(ca: &ContinuousAssignment) -> bool {
         }
         _ => false,
     }
+}
+
+/// The signal a driver stage of `net` starts from: the net's own entry. An
+/// element of an array of nets (`w[1]`, §7.4.2) has no entry, so its stage
+/// takes the array's, at the element's width (`cell_width`). A stage without
+/// an entry holds its value, but nothing that reads it sees it change.
+fn driver_stage_signal(
+    elab: &ElaboratedModule,
+    net: &str,
+    cell_width: Option<u32>,
+) -> Option<Signal> {
+    if let Some(sig) = elab.signals.get(net) {
+        return Some(sig.clone());
+    }
+    let width = cell_width?.max(1);
+    let mut base = net;
+    while let Some(at) = base.rfind('[').filter(|_| base.ends_with(']')) {
+        base = &base[..at];
+        if let Some(sig) = elab.signals.get(base) {
+            let mut sig = sig.clone();
+            if !sig.is_real {
+                sig.width = width;
+                sig.value = Value::all_z(width).into();
+            }
+            return Some(sig);
+        }
+    }
+    None
+}
+
+/// §28.4, §28.7: a tristate primitive whose control is unknown drives `L`
+/// or `H`, which the fold tells from `x` by the control (`$__wres_tri`,
+/// `$__sres`). Where such a primitive with zero delays (`bufif1 #0`) gets a
+/// driver net of its own, the last continuous assignment (`<drv> = ctl ?
+/// data : 'z`), its control gets one too (`<drv>c`), updated with the value,
+/// and the fold reads `<drv>c ? <drv> : 'z` for the primitive. Returns that
+/// expression. A nonzero delay acts on the primitive's output as a whole,
+/// which two nets would not keep.
+fn split_tristate_stage(elab: &mut ElaboratedModule, drv: &str) -> Option<Expression> {
+    let stage = elab.continuous_assigns.last_mut()?;
+    let f = stage.make_full_mut();
+    if f.origin().is_some() {
+        return None;
+    }
+    let ExprKind::Conditional {
+        condition,
+        then_expr,
+        else_expr,
+    } = &f.rhs.kind
+    else {
+        return None;
+    };
+    if !is_unbased_z(else_expr) {
+        return None;
+    }
+    let span = f.rhs.span;
+    let ctl = Expression::new(
+        ExprKind::Unary {
+            op: UnaryOp::BitOr,
+            operand: condition.clone(),
+        },
+        span,
+    );
+    f.rhs = (**then_expr).clone();
+    let mut ctl_stage = stage.clone();
+    let drvc = format!("{drv}c");
+    let c = ctl_stage.make_full_mut();
+    c.lhs = make_ident_expr(&drvc);
+    c.rhs = ctl;
+    elab.continuous_assigns.push(ctl_stage);
+    elab.signals.insert(
+        drvc.clone(),
+        Signal {
+            name: drvc.clone().into(),
+            width: 1,
+            is_signed: false,
+            is_real: false,
+            is_const: false,
+            direction: None,
+            value: Value::all_z(1).into(),
+            type_name: None,
+        },
+    );
+    Some(make_tristate(make_ident_expr(&drvc), make_ident_expr(drv), span))
 }
 
 /// A `k`-bit all-z literal.
@@ -2501,13 +2596,13 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
             let k = split_count.entry(name.clone()).or_insert(0);
             let drv = format!("{name}$drv{k}");
             *k += 1;
-            if let Some(sig) = elab.signals.get(&name) {
-                let mut sig = sig.clone();
+            if let Some(mut sig) = driver_stage_signal(elab, &name, resolved_cells.get(&name).copied()) {
                 sig.name = drv.clone().into();
                 sig.direction = None;
                 elab.signals.insert(drv.clone(), sig);
             }
             let rhs = make_ident_expr(&drv);
+            let zero_delays = cont_assign_delays_are_zero(&ca);
             let mut delayed = ca.clone();
             if delayed.origin().is_some() && delayed.delay_select().is_none() {
                 delayed.set_delay_select(continuous_assign_delay_select(&ca.lhs_expr(), elab, None));
@@ -2540,7 +2635,19 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
                 _ => None,
             };
             elab.continuous_assigns.push(delayed);
-            ca_full.rhs = marked.unwrap_or_else(|| Expression::new(rhs.kind, ca_full.rhs.span));
+            let drive = zero_delays
+                .then(|| split_tristate_stage(elab, &drv))
+                .flatten()
+                .unwrap_or_else(|| Expression::new(rhs.kind, ca_full.rhs.span));
+            ca_full.rhs = match marked {
+                Some(mut m) => {
+                    if let ExprKind::SystemCall(call) = &mut m.kind {
+                        call.args[0] = drive;
+                    }
+                    m
+                }
+                None => drive,
+            };
             ca_full.delay = 0;
             ca_full.set_delay_exprs(None);
             ca_full.set_delay_fall(None);
