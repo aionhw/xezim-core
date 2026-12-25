@@ -7181,6 +7181,9 @@ pub(super) fn inline_instantiation_items(
                 // The actuals themselves are read from the finished table
                 // below (`InputPortActual`), not copied out of it here.
                 let mut input_actuals: Vec<(String, usize, bool)> = Vec::new();
+                // The bounds of the input ports connected to a concatenation,
+                // taken before port elision drops their nets.
+                let mut concat_bounds: Vec<(String, (i64, i64))> = Vec::new();
                 for pname in rewrite_port_map.keys() {
                     if matches!(
                         prepared_sub.port_directions.get(pname.as_str()),
@@ -7197,6 +7200,16 @@ pub(super) fn inline_instantiation_items(
                                 .get(&formal)
                                 .is_some_and(|s| !s.is_real && !s.value.has_xz());
                         let name_start = formal.len() - pname.len();
+                        // §6.3.1: a 2-state port reads x and z as 0, which
+                        // the net behind it does not.
+                        if !two_state
+                            && rewrite_port_map.get(pname.as_str()).is_some_and(|e| {
+                                matches!(e.kind, ExprKind::Concatenation(_) | ExprKind::Paren(_))
+                            })
+                            && let Some(bounds) = expr_rewrite::single_bit_bounds(&formal, elab)
+                        {
+                            concat_bounds.push((pname.to_string(), bounds));
+                        }
                         input_actuals.push((formal, name_start, two_state));
                     }
                 }
@@ -7435,6 +7448,21 @@ pub(super) fn inline_instantiation_items(
                     }
                     rewrite_port_map.extend(concat_bits);
                 }
+                // A constant select of an input port connected to a concatenation
+                // reads the net behind it.
+                let concat_parts: Vec<_> = concat_bounds
+                    .iter()
+                    .filter_map(|(name, bounds)| {
+                        let parts = expr_rewrite::input_concat_parts(
+                            rewrite_port_map.get(name)?,
+                            *bounds,
+                            local_params,
+                            elab,
+                        )?;
+                        Some((expr_rewrite::port_parts_key(name), parts))
+                    })
+                    .collect();
+                rewrite_port_map.extend(concat_parts);
                 let rewrite_port_map = Rc::new(rewrite_port_map);
                 for (formal, name_start, two_state) in input_actuals {
                     let actual = match displaced_actuals.remove(&formal[name_start..]) {
