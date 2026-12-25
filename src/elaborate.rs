@@ -1756,52 +1756,6 @@ pub struct UdpInstance {
     pub span: crate::ast::Span,
 }
 
-/// IEEE 1800-2017 §31 timing check of one instance, flattened: terminals,
-/// conditions and the notifier are rewritten into the parent namespace (the
-/// simulator resolves them like a UDP terminal), and the limit and flag
-/// arguments are evaluated.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TimingCheckInstance {
-    /// System task name (`$setuphold`).
-    pub name: String,
-    /// Instance scope (`u_a.u_b`), empty for the top module.
-    pub scope: String,
-    /// Module definition (locates its source file for diagnostics).
-    pub def_name: String,
-    /// Arguments in source order, `None` where omitted.
-    pub args: Vec<Option<crate::ast::decl::TimingCheckArg>>,
-    /// Per argument: a limit in simulation ticks, or an integer flag
-    /// (`timing_check_limit_args` / `timing_check_flag_args`).
-    pub consts: Vec<Option<i64>>,
-    pub span: crate::ast::Span,
-}
-
-/// One §30.4 module path into a destination net, flattened.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ModulePath {
-    /// §30.5 delay per output transition, in ticks, in Table 30-3 order:
-    /// 0->1, 1->0, 0->z, z->1, 1->z, z->0, 0->x, x->1, 1->x, x->0, x->z,
-    /// z->x (see `path_transition_index`).
-    pub delays: [u64; 12],
-    /// Input terminals, flat names.
-    pub srcs: Vec<String>,
-    /// §30.4.4 condition in the flat namespace; `None` = always enabled.
-    pub cond: Option<Expression>,
-    /// Unqualified condition and input edge for SDF path matching.
-    pub cond_text: Option<String>,
-    pub edge: Option<String>,
-    /// §30.4.4.3 `ifnone`: enabled only while no conditional path from the
-    /// same input is.
-    pub ifnone: bool,
-    /// §30.7.1 `PATHPULSE$` reject and error limits, in ticks.
-    #[serde(default)]
-    pub pulse_limits: Option<[u64; 2]>,
-    /// §30.7.4 pulse style of the output (`PULSE_ONDETECT`,
-    /// `PULSE_SHOWCANCELLED`).
-    #[serde(default)]
-    pub pulse_style: u8,
-}
-
 /// An always block for combinatorial logic.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AlwaysBlock {
