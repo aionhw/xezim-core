@@ -4710,7 +4710,7 @@ fn parse_and_elaborate(
     // scope tree. Each becomes a root-scope pending defparam the next pass
     // applies where the declaring scope's parameters are known.
     let mut defparam_seeds: Vec<elaborate::PendingDefparam> = Vec::new();
-    let defparam_rebuild = elaborate::resolve_collected_defparams(&mut elab, &mut defparam_seeds)?;
+    let defparam_rebuild = elaborate::resolve_collected_defparams(&mut elab, &mut defparam_seeds);
     if !rebuild && !defparam_rebuild {
         for target in &bind_resolver.unresolved {
             log_eprintln(&format!(
@@ -4769,7 +4769,7 @@ fn parse_and_elaborate(
             elaborate::inline_instantiations_with_isolation(&mut elab, &def_refs, &isolated_ports)?;
             let mut again =
                 resolve_instance_binds(&mut elab, &top_level_binds, &unit_bind_params)?;
-            if elaborate::resolve_collected_defparams(&mut elab, &mut defparam_seeds)? {
+            if elaborate::resolve_collected_defparams(&mut elab, &mut defparam_seeds) {
                 again = true;
             }
             if !again {
@@ -4782,19 +4782,21 @@ fn parse_and_elaborate(
             }
         }
     }
-    // §23.10.1: a pending defparam that still names no instance below a flat
-    // leaf after the bind/defparam fixed point is a dangling target — no
-    // later pass can pull the sub-instance it names into the leaf.
-    if let Some((scope, dp)) = elab.flat_leaf_defparams.first() {
+    if let Some(e) = elab.illegal_defparam.take() {
+        return Err(e);
+    }
+    // §23.10.1: a pending defparam that still matches no instance after the
+    // bind/defparam fixed point names no parameter of the design.
+    if let Some((_, dp)) = elab.unmatched_defparams.first() {
         return Err(elaborate::span_error_of(
             &elab,
             dp.span,
             &dp.owner,
             &format!(
-                "defparam '{}' names no instance or parameter below '{}'; it has no \
-                 sub-instances (IEEE 1800-2023 §23.10.1)",
+                "defparam '{}' names no instance or parameter at this scope; a \
+                 defparam target shall name a parameter of an elaborated instance \
+                 (IEEE 1800-2023 §23.10.1)",
                 dp.path.join("."),
-                scope,
             ),
         ));
     }

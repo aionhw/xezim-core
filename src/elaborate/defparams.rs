@@ -490,105 +490,115 @@ pub(super) fn defparam_path_segments_in(
 /// §23.10.1: resolve the upward/absolute/self defparams the pass
 /// collected at their declaring instances against the now-complete
 /// scope tree. Each becomes a root-scope pending defparam the next pass
-/// applies where the declaring scope's parameters are known. Returns
-/// `true` when a seed was added or its value changed, so the elaboration
-/// driver loops to a fixed point (and errors out on a defparam cycle).
-/// A defparam whose head names no visible scope, or that sits in or under
-/// a generate block / array of instances and targets a parameter outside
-/// that hierarchy, is an error (§23.10.1).
+/// applies where the declaring scope's parameters are known. `seeds` holds
+/// what this pass resolved and nothing of an earlier one, whose array index
+/// or generate branch may differ. Returns `true` when that changed, so the
+/// elaboration driver loops to a fixed point (and errors out on a defparam
+/// cycle). An illegal defparam is left in `elab.illegal_defparam`: a bind or
+/// another defparam may still add the scope it names (§23.11).
 pub(crate) fn resolve_collected_defparams(
     elab: &mut ElaboratedModule,
     seeds: &mut Vec<PendingDefparam>,
-) -> Result<bool, String> {
+) -> bool {
     let collected = std::mem::take(&mut elab.collected_defparams);
-    if collected.is_empty() {
-        return Ok(false);
-    }
+    let mut found = Vec::with_capacity(collected.len());
+    let mut illegal = None;
     let scopes = elab.upward_scopes.borrow();
-    let mut changed = false;
     for dp in collected {
-        let Some((resolved, origin)) = resolve_defparam_target(&scopes, &dp.at, &dp.path) else {
-            return Err(span_error_of(
-                elab,
-                dp.span,
-                &dp.owner,
-                &format!(
-                    "defparam '{}' names no instance or generate block visible from its \
-                     scope ('{}' is not declared); a defparam target shall be a \
-                     hierarchical name of a parameter (IEEE 1800-2023 §23.10.1)",
-                    dp.path.join("."),
-                    dp.path[0],
-                ),
-            ));
-        };
-        // §27.6: the head is the implicit `genblk<n>` name of an unnamed
-        // generate block of an enclosing scope. Such a name exists only for
-        // external interfaces — it is no name that can be used in a
-        // hierarchical name, so the defparam is an error.
-        if origin == HeadOrigin::ImplicitBlock {
-            return Err(span_error_of(
-                elab,
-                dp.span,
-                &dp.owner,
-                &format!(
-                    "defparam '{}' heads with '{}', the implicit name of an unnamed generate block; an unnamed generate block has no name that can be used in a hierarchical name (IEEE 1800-2023 §27.6)",
-                    dp.path.join("."),
-                    dp.path[0],
-                ),
-            ));
-        }
-        // §23.10.1: a defparam in a hierarchy in or under a generate block
-        // instance or an array of instances shall not change a parameter
-        // value outside that hierarchy. Exempted: a head that names a
-        // generate-block label of an enclosing instance's scope — the path
-        // climbs out of the declaring hierarchy to an ancestor generate
-        // block before descending (`defparam g.l.P` written inside a
-        // sibling instance, `g` the parent's block). That shape is accepted
-        // (the legal pack relies on it), while the
-        // same walk with an instance head keeps the restriction.
-        let via_ancestor_label = origin == HeadOrigin::AncestorLabel;
-        let hierarchy = declaring_hierarchy(&scopes, &dp.at, &dp.own_gen_scope);
-        if !via_ancestor_label && !inside_hierarchy(&resolved, &hierarchy) {
-            return Err(span_error_of(
-                elab,
-                dp.span,
-                &dp.owner,
-                &format!(
-                    "defparam '{}' targets a parameter outside the generate block / \
-                     array of instances it is declared in ('{}'); a defparam in or \
-                     under such a hierarchy may only change parameters inside it \
-                     (IEEE 1800-2023 §23.10.1)",
-                    dp.path.join("."),
-                    hierarchy.join("."),
-                ),
-            ));
-        }
-        match seeds.iter_mut().find(|s| {
-            s.span == dp.span && s.owner == dp.owner && s.path == resolved
-        }) {
-            Some(s) => {
-                if s.value != dp.value {
-                    s.value = dp.value;
-                    changed = true;
-                }
-            }
-            None => {
-                seeds.push(PendingDefparam {
-                    path: resolved,
-                    value: dp.value,
-                    span: dp.span,
-                    owner: dp.owner,
-                });
-                changed = true;
-            }
+        match collected_defparam_target(elab, &scopes, &dp) {
+            Ok(path) => found.push(PendingDefparam {
+                path,
+                value: dp.value,
+                span: dp.span,
+                owner: dp.owner,
+            }),
+            Err(e) => illegal = illegal.or(Some(e)),
         }
     }
-    if changed {
-        // §23.10.1: of two defparams writing the same parameter, the one
-        // later in the source text wins — the application takes the last.
-        seeds.sort_by_key(|s| (s.span.start, s.span.end));
+    drop(scopes);
+    elab.illegal_defparam = illegal;
+    // §23.10.1: of two defparams writing the same parameter, the one
+    // later in the source text wins — the application takes the last. One
+    // statement that several instances resolve to the same parameter counts
+    // once, with the value of the last instance.
+    fn key(s: &PendingDefparam) -> (usize, usize, &str, &[String]) {
+        (s.span.start as usize, s.span.end as usize, &s.owner, &s.path)
     }
-    Ok(changed)
+    found.sort_by(|a, b| key(a).cmp(&key(b)));
+    found.reverse();
+    found.dedup_by(|a, b| key(a) == key(b));
+    found.reverse();
+    let changed = found != *seeds;
+    *seeds = found;
+    changed
+}
+
+/// The root-relative target of a collected defparam. One whose head names no
+/// visible scope, or that sits in or under a generate block / array of
+/// instances and targets a parameter outside that hierarchy, is an error
+/// (§23.10.1).
+fn collected_defparam_target(
+    elab: &ElaboratedModule,
+    scopes: &UpwardScopes,
+    dp: &CollectedDefparam,
+) -> Result<Vec<String>, String> {
+    let Some((resolved, origin)) = resolve_defparam_target(scopes, &dp.at, &dp.path) else {
+        return Err(span_error_of(
+            elab,
+            dp.span,
+            &dp.owner,
+            &format!(
+                "defparam '{}' names no instance or generate block visible from its \
+                 scope ('{}' is not declared); a defparam target shall be a \
+                 hierarchical name of a parameter (IEEE 1800-2023 §23.10.1)",
+                dp.path.join("."),
+                dp.path[0],
+            ),
+        ));
+    };
+    // §27.6: the head is the implicit `genblk<n>` name of an unnamed
+    // generate block of an enclosing scope. Such a name exists only for
+    // external interfaces — it is no name that can be used in a
+    // hierarchical name, so the defparam is an error.
+    if origin == HeadOrigin::ImplicitBlock {
+        return Err(span_error_of(
+            elab,
+            dp.span,
+            &dp.owner,
+            &format!(
+                "defparam '{}' heads with '{}', the implicit name of an unnamed generate block; an unnamed generate block has no name that can be used in a hierarchical name (IEEE 1800-2023 §27.6)",
+                dp.path.join("."),
+                dp.path[0],
+            ),
+        ));
+    }
+    // §23.10.1: a defparam in a hierarchy in or under a generate block
+    // instance or an array of instances shall not change a parameter
+    // value outside that hierarchy. Exempted: a head that names a
+    // generate-block label of an enclosing instance's scope — the path
+    // climbs out of the declaring hierarchy to an ancestor generate
+    // block before descending (`defparam g.l.P` written inside a
+    // sibling instance, `g` the parent's block). That shape is accepted
+    // (the legal pack relies on it), while the
+    // same walk with an instance head keeps the restriction.
+    let via_ancestor_label = origin == HeadOrigin::AncestorLabel;
+    let hierarchy = declaring_hierarchy(scopes, &dp.at, &dp.own_gen_scope);
+    if !via_ancestor_label && !inside_hierarchy(&resolved, &hierarchy) {
+        return Err(span_error_of(
+            elab,
+            dp.span,
+            &dp.owner,
+            &format!(
+                "defparam '{}' targets a parameter outside the generate block / \
+                 array of instances it is declared in ('{}'); a defparam in or \
+                 under such a hierarchy may only change parameters inside it \
+                 (IEEE 1800-2023 §23.10.1)",
+                dp.path.join("."),
+                hierarchy.join("."),
+            ),
+        ));
+    }
+    Ok(resolved)
 }
 
 /// §23.10.1: the innermost hierarchy a defparam declared at instance `at`

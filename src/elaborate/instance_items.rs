@@ -68,7 +68,7 @@ pub(super) fn inline_instantiation_items(
     items_end: &mut usize,
     items: &[ModuleItem],
     mut bind_state: Option<&mut BindWorklistState>,
-) -> Result<(), String> {
+) -> Result<Vec<bool>, String> {
     let has_header_elements = source_def.lexical_parent().is_some()
         || source_def.params().iter().any(|p| matches!(&p.kind, ParameterKind::Data { assignments, .. }
             if assignments.iter().any(|a| !a.dimensions.is_empty())));
@@ -85,9 +85,7 @@ pub(super) fn inline_instantiation_items(
         }
     }
     // §23.10.1: which pending defparams matched an instance of this scope.
-    // One that matches nothing names no parameter of the design (an
-    // unindexed instance array, an out-of-range element, a generate branch
-    // that did not elaborate) and is an error, not a silent drop.
+    // The caller records the others (`unmatched_defparams`).
     let mut dp_matched = vec![false; defparams.len()];
     for item in items {
         let item_floor = *items_end;
@@ -8671,23 +8669,7 @@ pub(super) fn inline_instantiation_items(
             }
         }
     }
-    // §23.10.1: a pending defparam that matched no instance of this scope
-    // names no parameter of the design and is an error, not a silent drop.
-    for (di, dp) in defparams.iter().enumerate() {
-        if !dp_matched[di] {
-            return Err(span_error(
-                elab,
-                dp.span,
-                &format!(
-                    "defparam '{}' names no instance or parameter at this scope; a \
-                     defparam target shall name a parameter of an elaborated instance \
-                     (IEEE 1800-2023 §23.10.1)",
-                    dp.path.join("."),
-                ),
-            ));
-        }
-    }
-    Ok(())
+    Ok(dp_matched)
 }
 
 /// §6.20.2, §7.2.1: the `name.member` constants of a struct-typed parameter

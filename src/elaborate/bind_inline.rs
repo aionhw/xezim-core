@@ -1067,6 +1067,15 @@ pub(super) fn inline_bound_items(
             &bound,
             Some(bind_state),
         )
+        .map(|matched| {
+            // §23.10.1, §23.11: a defparam that no instance of the scope's
+            // own body matched may name one that this bind adds.
+            for (dp, _) in scope.defparams.iter().zip(matched).filter(|(_, m)| *m) {
+                elab.unmatched_defparams.retain(|(at, u)| {
+                    at != target_path || u.span != dp.span || u.path != dp.path
+                });
+            }
+        })
     };
 
     if let Some(prev) = applied_overlay {
@@ -1254,11 +1263,8 @@ pub(super) fn inline_module_items(
         .is_some_and(|binds| !binds.is_empty());
     if !has_hierarchy_work {
         // §23.10.1: a pending defparam propagated into this scope targets an
-        // instance below it — a flat leaf has none. A bind can still pull
-        // sub-instances into the leaf in a later pass, so the drop is only
-        // recorded here; the driver errors for a record that survives the
-        // bind/defparam fixed point.
-        elab.flat_leaf_defparams.extend(
+        // instance below it — a flat leaf has none.
+        elab.unmatched_defparams.extend(
             pending_defparams
                 .iter()
                 .map(|dp| (prefix.trim_end_matches('.').to_string(), dp.clone())),
@@ -1566,7 +1572,7 @@ pub(super) fn inline_module_items(
     // End offset of the process/instance items seen so far (see
     // `ElabInstance::src_pos`).
     let mut items_end = 0usize;
-    inline_instantiation_items(
+    let matched = inline_instantiation_items(
         elab,
         source_def,
         prefix,
@@ -1584,6 +1590,13 @@ pub(super) fn inline_module_items(
         effective_items_slice,
         bind_state.as_deref_mut(),
     )?;
+    elab.unmatched_defparams.extend(
+        defparams
+            .iter()
+            .zip(matched)
+            .filter(|(_, m)| !m)
+            .map(|(dp, _)| (prefix.trim_end_matches('.').to_string(), dp.clone())),
+    );
     if bind_state
         .as_ref()
         .is_some_and(|bs| bs.filter.matches(prefix.trim_end_matches('.'), source_def.name()))

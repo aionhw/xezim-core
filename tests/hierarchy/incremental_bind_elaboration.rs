@@ -312,6 +312,90 @@ bind watch0 watch1 w1 ();
     assert_eq!(model.signals["u.w0.w1.q1"].width, 13);
 }
 
+/// §23.10.1, §23.11: `defparam` and a `bind` to one instance of the same
+/// scope: the parameter of a child of the module, and of the bound instance.
+#[test]
+fn defparam_and_bind_to_one_instance_share_a_scope() {
+    const DEFS: &str = r#"
+module leaf #(parameter int P = 1); logic [P-1:0] q; endmodule
+module chk #(parameter int P = 1); logic [P-1:0] q; endmodule
+"#;
+    let widths = |body: &str, signals: &[&str]| -> Vec<u32> {
+        let model = elaborate(&format!("{DEFS}{body}"));
+        signals.iter().map(|s| model.signals[*s].width).collect()
+    };
+    // The module's own child.
+    assert_eq!(
+        widths(
+            "module m; leaf l(); defparam l.P = 5; endmodule
+             module top; m u(); m v(); bind top.u chk c(); endmodule",
+            &["u.l.q", "v.l.q", "u.c.q"],
+        ),
+        [5, 5, 1]
+    );
+    // The bound instance, beside another child and in an empty module.
+    assert_eq!(
+        widths(
+            "module m; leaf l(); endmodule
+             module top; m u(); m v(); bind top.u chk c(); defparam u.c.P = 5; endmodule",
+            &["u.l.q", "v.l.q", "u.c.q"],
+        ),
+        [1, 1, 5]
+    );
+    assert_eq!(
+        widths(
+            "module m; logic x; endmodule
+             module top; m u(); m v(); bind top.u chk c(); defparam u.c.P = 5; endmodule",
+            &["u.c.q"],
+        ),
+        [5]
+    );
+    // Written in the module that the bind extends.
+    for target in ["top.u", "m"] {
+        assert_eq!(
+            widths(
+                &format!(
+                    "module m; leaf l(); defparam c.P = 5; endmodule
+                     module top; m u(); bind {target} chk c(); endmodule"
+                ),
+                &["u.l.q", "u.c.q"],
+            ),
+            [1, 5]
+        );
+    }
+    // A name that no bind adds stays an error.
+    let err = elaborate_res(
+        &format!(
+            "{DEFS}module m; leaf l(); endmodule
+             module top; m u(); m v(); bind top.u chk c(); defparam v.c.P = 5; endmodule"
+        ),
+        "top",
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("defparam"), "{err}");
+}
+
+/// §23.10.1: a defparam whose array index another defparam changes sets only
+/// the element that the final index names.
+#[test]
+fn defparam_follows_an_index_that_another_defparam_changes() {
+    let model = elaborate(
+        r#"
+module leaf #(parameter int P = 1); logic [P-1:0] q; endmodule
+module mid;
+  parameter K = 0;
+  defparam K = 1;
+  leaf u[1:0]();
+  defparam top.m.u[K].P = K + 7;
+endmodule
+module top; mid m(); endmodule
+"#,
+    );
+    assert_eq!(model.signals["m.u[0].q"].width, 1);
+    assert_eq!(model.signals["m.u[1].q"].width, 8);
+}
+
 #[test]
 fn bind_into_top_with_hierarchical_reference_and_nested_child() {
     let model = elaborate(

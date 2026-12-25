@@ -3430,12 +3430,17 @@ pub struct ElaboratedModule {
     /// are known.
     #[serde(skip)]
     pub(crate) seeded_defparams: Vec<PendingDefparam>,
-    /// §23.10.1: pending defparams that reached a flat leaf while inlining.
-    /// A bind can still pull sub-instances into the leaf in a later pass, so
-    /// the drop is only recorded; the driver errors for a record that
-    /// survives the bind/defparam fixed point.
+    /// §23.10.1: the pending defparams that matched no instance of the scope
+    /// they name (an unindexed instance array, an out-of-range element, a
+    /// generate branch that did not elaborate). A bind can still add the
+    /// instance, so the driver errors only for a record that survives the
+    /// bind/defparam fixed point.
     #[serde(skip)]
-    pub(crate) flat_leaf_defparams: Vec<(String, PendingDefparam)>,
+    pub(crate) unmatched_defparams: Vec<(String, PendingDefparam)>,
+    /// §23.10.1: the message for the first collected defparam of this pass
+    /// that resolves to no legal target.
+    #[serde(skip)]
+    pub(crate) illegal_defparam: Option<String>,
     /// Active declarations collected in their elaborated lexical scopes.
     #[serde(skip)]
     pub bind_sites: Vec<(String, crate::ast::decl::BindDirective)>,
@@ -4011,7 +4016,8 @@ impl ElaboratedModule {
             resolved_binds: HashMap::default(),
             collected_defparams: Vec::new(),
             seeded_defparams: Vec::new(),
-            flat_leaf_defparams: Vec::new(),
+            unmatched_defparams: Vec::new(),
+            illegal_defparam: None,
             bind_sites: Vec::new(),
             param_index: Default::default(),
             out_of_class_constraints: HashSet::default(),
@@ -4761,7 +4767,7 @@ struct PreparedView<'a>(&'a PreparedModuleItems);
 /// value already evaluated in the declaring scope, and where it is written
 /// (the target's span and the definition holding it), so an illegal target
 /// is reported at the `defparam` even when the child is in another file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PendingDefparam {
     pub(crate) path: Vec<String>,
     pub(crate) value: Value,
