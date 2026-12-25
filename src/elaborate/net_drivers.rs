@@ -955,6 +955,34 @@ fn pulled_tristate_gate(ca: &ContinuousAssignment) -> bool {
     }
 }
 
+/// The signal a driver stage of `net` starts from: the net's own entry. An
+/// element of an array of nets (`w[1]`, §7.4.2) has no entry, so its stage
+/// takes the array's, at the element's width (`cell_width`). A stage without
+/// an entry holds its value, but nothing that reads it sees it change.
+fn driver_stage_signal(
+    elab: &ElaboratedModule,
+    net: &str,
+    cell_width: Option<u32>,
+) -> Option<Signal> {
+    if let Some(sig) = elab.signals.get(net) {
+        return Some(sig.clone());
+    }
+    let width = cell_width?.max(1);
+    let mut base = net;
+    while let Some(at) = base.rfind('[').filter(|_| base.ends_with(']')) {
+        base = &base[..at];
+        if let Some(sig) = elab.signals.get(base) {
+            let mut sig = sig.clone();
+            if !sig.is_real {
+                sig.width = width;
+                sig.value = Value::all_z(width).into();
+            }
+            return Some(sig);
+        }
+    }
+    None
+}
+
 /// A `k`-bit all-z literal.
 fn make_z_fill(k: u32, span: Span) -> Expression {
     Expression::new(
@@ -2501,8 +2529,7 @@ fn clear_elaboration_scratch_tables(elab: &mut ElaboratedModule) {
             let k = split_count.entry(name.clone()).or_insert(0);
             let drv = format!("{name}$drv{k}");
             *k += 1;
-            if let Some(sig) = elab.signals.get(&name) {
-                let mut sig = sig.clone();
+            if let Some(mut sig) = driver_stage_signal(elab, &name, resolved_cells.get(&name).copied()) {
                 sig.name = drv.clone().into();
                 sig.direction = None;
                 elab.signals.insert(drv.clone(), sig);
