@@ -202,6 +202,12 @@ impl<'a> Lw<'a> {
 
     /// The SV selection of leaf `k` (SV) of a class.
     fn leaf_sv(c: &LeafClass, k: &str) -> String {
+        Self::leaf_select(c, k, None)
+    }
+
+    // During element resolution a packed vector field is selected one
+    // scalar at a time. Its driver coverage still uses the field index.
+    fn leaf_select(c: &LeafClass, k: &str, scalar_width: Option<u32>) -> String {
         let dims = c.dims();
         let mut out = String::new();
         let mut di = 0;
@@ -223,7 +229,12 @@ impl<'a> Lw<'a> {
                             let _ = write!(out, "[{} * ({} - ({})) +: {}]", w, n - 1, idx, w);
                         }
                         Step::PRec { n, ew, lo, w, .. } => {
-                            let _ = write!(out, "[{} * ({} - ({})) + {} +: {}]", ew, n - 1, idx, lo, w);
+                            let _ = write!(out, "[{} * ({} - ({})) + {}", ew, n - 1, idx, lo);
+                            if let Some(width) = scalar_width {
+                                let _ = write!(out, " + vh_lane * {width} +: {width}]");
+                            } else {
+                                let _ = write!(out, " +: {w}]");
+                            }
                         }
                         _ => {
                             let _ = write!(out, ".d[{}]", idx);
@@ -1337,12 +1348,26 @@ impl<'a> Lw<'a> {
                 }
                 continue;
             }
+            // A split record stores a vector as one transaction, but its
+            // element resolution function takes scalar sources (§14.7.3.2).
+            let lanes = if matches!(res, Some((_, true)))
+                && matches!(c.steps.last(), Some(Step::PRec { .. }))
+                && let Some(Repr::Pk(width, count)) = self.pk_of(c.scalar)
+            {
+                Some((width, count))
+            } else {
+                None
+            };
+            let _ = writeln!(body, "    for (k = 0; k < {}; k++) begin", c.count);
+            let (et, leaf) = if let Some((width, count)) = lanes {
+                let elem = self.d.element_subtype(c.scalar)?;
+                let _ = writeln!(body, "      for (int vh_lane = 0; vh_lane < {count}; vh_lane++) begin");
+                (self.repr(elem, &info.loc).sv(), Self::leaf_select(c, "k", Some(width)))
+            } else {
+                (et, leaf)
+            };
             let _ = writeln!(decls, "    {} rv{}[{}];", et, ci, cov.len());
-            let _ = writeln!(
-                body,
-                "    for (k = 0; k < {}; k++) begin\n      g = {} + k;\n      c = 0; cc = 0;",
-                c.count, c.base
-            );
+            let _ = writeln!(body, "      g = {} + k;\n      c = 0; cc = 0;", c.base);
             for (p, d) in &cov {
                 let cond = super::elab::cov_cond_var(&d.cov, "g");
                 if kind.is_some() {
@@ -1407,6 +1432,9 @@ impl<'a> Lw<'a> {
                 None => {
                     let _ = writeln!(body, "      if (c > 0) nv{} = rv{}[0];", leaf, ci);
                 }
+            }
+            if lanes.is_some() {
+                let _ = writeln!(body, "      end");
             }
             let _ = writeln!(body, "    end");
         }

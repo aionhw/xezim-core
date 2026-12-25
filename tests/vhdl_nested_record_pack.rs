@@ -137,3 +137,21 @@ fn array_of_record_arrays_keeps_the_per_element_form() {
     );
     assert!(!lowered(&src).contains(PACKED));
 }
+
+#[test]
+fn part_activity_keeps_scalar_transaction_indices() {
+    for part in ["hw.arr(0).d", "hw.arr(1).d(3)", "hw.other"] {
+        let body = format!("p : process begin assert not {part}'active; wait; end process;");
+        assert!(!lowered(&design(&body, "")).contains(PACKED), "{part}");
+    }
+}
+
+#[test]
+fn activity_forwarded_through_a_signal_parameter_keeps_scalar_indices() {
+    let src = design(
+        "p : process begin assert not changed(hw.other); wait; end process;",
+        "function changed(signal arg : std_logic) return boolean is
+         begin return arg'active; end function;",
+    );
+    assert!(!lowered(&src).contains(PACKED));
+}

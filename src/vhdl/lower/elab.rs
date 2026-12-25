@@ -575,6 +575,9 @@ impl<'a> Lw<'a> {
                     }) {
                         // A scalar signal formal may assign a field after a
                         // delay or from another process (§14.7.2, §10.5.2.2).
+                        if self.needs_signal_activity(params[i]) {
+                            self.pack_observe_activity(e, st);
+                        }
                         self.pack_mark_connected(e, st);
                     } else {
                         self.pack_visit_expr(e, key, false, st);
@@ -707,6 +710,16 @@ impl<'a> Lw<'a> {
         }
     }
 
+    // Part activity uses scalar transaction indices across the entire
+    // signal (§16.2.4), including siblings outside the selected field.
+    fn pack_observe_activity(&self, e: &HExpr, st: &mut BTreeMap<TypeId, PackSt>) {
+        if let Some((o, _)) = self.pack_access(e)
+            && !matches!(e.kind, HExprKind::Obj(_))
+        {
+            self.pack_reject_type_uses(self.d.objects[o].ty, true, &mut BTreeSet::new(), st);
+        }
+    }
+
     fn pack_visit_children(
         &mut self,
         e: &HExpr,
@@ -715,8 +728,14 @@ impl<'a> Lw<'a> {
     ) {
         match &e.kind {
             HExprKind::Lit(_) | HExprKind::Obj(_) | HExprKind::NewOf(_) => {}
-            HExprKind::Call(_, args) => {
-                for a in args {
+            HExprKind::Call(sub, args) => {
+                for (i, a) in args.iter().enumerate() {
+                    if let Some(&p) = self.d.subprograms[*sub].params.get(i)
+                        && matches!(self.d.objects[p].kind, ObjKind::Param(ObjClass::Signal, _))
+                        && self.needs_signal_activity(p)
+                    {
+                        self.pack_observe_activity(a, st);
+                    }
                     self.pack_visit_expr(a, proc, false, st);
                 }
             }
@@ -757,8 +776,11 @@ impl<'a> Lw<'a> {
                     self.pack_visit_expr(f, proc, false, st);
                 }
             }
-            HExprKind::Attr(_, p, param) => {
+            HExprKind::Attr(name, p, param) => {
                 if let AttrPrefix::Expr(x) = p.as_ref() {
+                    if matches!(name.as_str(), "active" | "last_active" | "quiet" | "transaction") {
+                        self.pack_observe_activity(x, st);
+                    }
                     self.pack_visit_expr(x, proc, false, st);
                 }
                 if let Some(x) = param {
