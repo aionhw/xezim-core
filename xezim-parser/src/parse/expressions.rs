@@ -2914,14 +2914,17 @@ impl<'a> Parser<'a> {
     /// (`(new txn).set_addr(7)`) therefore has no legal meaning; it used
     /// to parse and evaluate to a null handle.
     fn diagnose_class_new_receiver(&mut self, lhs: &Expression) {
+        // §5.6.1: parse_identifier strips the backslash from an escaped
+        // identifier, but its source span still includes it.
+        fn keyword(id: &crate::ast::Identifier) -> bool {
+            id.name == "new" && id.span.end.checked_sub(id.span.start) == Some(3)
+        }
         fn is_class_new(e: &Expression) -> bool {
             match &e.kind {
                 ExprKind::Paren(inner) => is_class_new(inner),
                 ExprKind::ShallowCopy { .. } => true,
-                ExprKind::Ident(h) => {
-                    h.path.len() == 1 && h.path[0].name.name == "new"
-                }
-                ExprKind::MemberAccess(bx) => bx.member.name == "new",
+                ExprKind::Ident(h) => h.path.len() == 1 && keyword(&h.path[0].name),
+                ExprKind::MemberAccess(bx) => keyword(&bx.member),
                 ExprKind::Call(bx) => is_class_new(&bx.func),
                 _ => false,
             }
