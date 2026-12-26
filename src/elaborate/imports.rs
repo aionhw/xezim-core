@@ -975,6 +975,13 @@ pub(super) fn process_import(
                         PackageItem::Class(c) if &c.name.name == sym_name => {
                             register_class_enum_members(c, elab);
                             register_class_scoped_typedef_aliases(c, Some(&pkg_name), elab);
+                            found = true;
+                            // §26.3, §8.24: inlining already registered C and
+                            // pkg::C as the same class. Replacing just C would
+                            // leave pkg::C unlinked when attaching extern bodies.
+                            if inline_only {
+                                break;
+                            }
                             elab.classes.insert(
                                 c.name.name.clone(),
                                 std::sync::Arc::new(elaborate_class_with_params(
@@ -982,7 +989,6 @@ pub(super) fn process_import(
                                     Some(&elab.parameters),
                                 )),
                             );
-                            found = true;
                         }
                         PackageItem::Data(dd)
                             if dd
