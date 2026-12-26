@@ -1,4 +1,5 @@
 use super::*;
+use crate::ast::decl::{ConstraintItem, ConstraintRange, DistWeight};
 
 /// Resolve the DECLARED (static) class type name of an expression, if it can
 /// be determined from elaboration-time type information alone.
@@ -228,7 +229,8 @@ fn static_element_class(
         ExprKind::Ident(h) if h.path.len() == 1 => {
             let name = &h.path[0].name.name;
             if locals.contains_key(name) {
-                return None;
+                let dt = locals.get(&format!("{name}[]"))?;
+                return declared_type_class(elab, dt, None, current_class);
             }
             // A collection property of `this` shadows a same-name
             // module collection (§8.14): walk the extends chain first.
@@ -1037,6 +1039,82 @@ fn collect_stmt_loop_vars(stmt: &Statement, out: &mut HashSet<String>) {
     }
 }
 
+/// The methods of all classes, each once.
+fn class_methods(
+    elab: &ElaboratedModule,
+) -> impl Iterator<Item = (&crate::elaborate::ElaboratedClass, &crate::ast::decl::ClassMethod)> {
+    elab.classes.values().flat_map(|cd| cd.methods.values().map(move |m| (&**cd, m)))
+}
+
+/// Whether the body of `m` was written outside its class (§8.24).
+fn is_out_of_block(m: &crate::ast::decl::ClassMethod) -> bool {
+    match &m.kind {
+        ClassMethodKind::Function(f) => f.name.has_scope(),
+        ClassMethodKind::Task(t) => t.name.has_scope(),
+        _ => false,
+    }
+}
+
+/// §8.18, §8.24: the bodies written outside their class, which are in the class
+/// only once they are linked.
+pub fn validate_out_of_block_visibility(elab: &ElaboratedModule) -> Result<(), String> {
+    class_methods(elab)
+        .filter(|(_, m)| is_out_of_block(m))
+        .try_for_each(|(cd, m)| check_method_visibility(cd, m, elab))
+}
+
+fn check_method_visibility(
+    cd: &crate::elaborate::ElaboratedClass,
+    m: &crate::ast::decl::ClassMethod,
+    elab: &ElaboratedModule,
+) -> Result<(), String> {
+    let (ports, items, in_ctor) = match &m.kind {
+        ClassMethodKind::Function(f) => (&f.ports, &f.items, f.name.name.name == "new"),
+        ClassMethodKind::Task(t) => (&t.ports, &t.items, false),
+        _ => return Ok(()),
+    };
+    let mut locals = HashMap::default();
+    let mut loop_vars = HashSet::default();
+    for p in ports {
+        declare(&mut locals, &p.name.name, &p.data_type, &p.dimensions);
+    }
+    for s in items {
+        collect_stmt_loop_vars(s, &mut loop_vars);
+    }
+    items.iter().try_for_each(|s| {
+        walk_stmt_member_visibility_inner(s, elab, Some(&cd.name), in_ctor, &mut locals, &loop_vars)
+    })?;
+    if in_ctor {
+        check_ctor_const_assigned_once(cd, items, &locals, elab)?;
+    }
+    Ok(())
+}
+
+/// Enter a variable into `locals`. A collection is no handle of its elements'
+/// class; `name[]` has the type of an element.
+fn declare(
+    locals: &mut HashMap<String, crate::ast::types::DataType>,
+    name: &str,
+    dt: &crate::ast::types::DataType,
+    dimensions: &[UnpackedDimension],
+) {
+    let element = format!("{name}[]");
+    match dimensions {
+        [] => {
+            locals.insert(name.to_string(), dt.clone());
+            locals.remove(&element);
+        }
+        [_] => {
+            locals.insert(name.to_string(), implicit_type());
+            locals.insert(element, dt.clone());
+        }
+        _ => {
+            locals.insert(name.to_string(), implicit_type());
+            locals.remove(&element);
+        }
+    }
+}
+
 /// The compiler-time member-visibility pass. Rejects `local`/`protected` member
 /// access from outside the declaring class, exactly where the reference
 /// simulators report `Illegal access to local/protected member`.
@@ -1051,77 +1129,29 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
     };
 
     // --- class method bodies (access_scope = the owning class) ---
+    for (cd, m) in class_methods(elab) {
+        if !is_out_of_block(m) {
+            record(check_method_visibility(cd, m, elab));
+        }
+    }
+
+    // --- constraints and initial values of a class ---
+    let no_locals = HashMap::default();
     for cd in elab.classes.values() {
-        for (mname, m) in cd.methods.iter() {
-            let in_ctor = mname == "new";
-            match &m.kind {
-                ClassMethodKind::Function(f) => {
-                    let mut locals = HashMap::default();
-                    let mut loop_vars = HashSet::default();
-                    for p in &f.ports {
-                        locals.insert(
-                            p.name.name.clone(),
-                            if p.dimensions.is_empty() {
-                                p.data_type.clone()
-                            } else {
-                                crate::ast::types::DataType::Implicit {
-                                    signing: None,
-                                    dimensions: Vec::new(),
-                                    span: crate::ast::Span::dummy(),
-                                }
-                            },
-                        );
-                    }
-                    for s in &f.items {
-                        collect_stmt_loop_vars(s, &mut loop_vars);
-                    }
-                    for s in &f.items {
-                        record(walk_stmt_member_visibility_inner(
-                            s,
-                            elab,
-                            Some(&cd.name),
-                            in_ctor,
-                            &mut locals,
-                            &loop_vars,
-                        ));
-                    }
-                    if in_ctor {
-                        record(check_ctor_const_assigned_once(cd, &f.items, &locals, elab));
-                    }
-                }
-                ClassMethodKind::Task(t) => {
-                    let mut locals = HashMap::default();
-                    let mut loop_vars = HashSet::default();
-                    for p in &t.ports {
-                        locals.insert(
-                            p.name.name.clone(),
-                            if p.dimensions.is_empty() {
-                                p.data_type.clone()
-                            } else {
-                                crate::ast::types::DataType::Implicit {
-                                    signing: None,
-                                    dimensions: Vec::new(),
-                                    span: crate::ast::Span::dummy(),
-                                }
-                            },
-                        );
-                    }
-                    for s in &t.items {
-                        collect_stmt_loop_vars(s, &mut loop_vars);
-                    }
-                    for s in &t.items {
-                        record(walk_stmt_member_visibility_inner(
-                            s,
-                            elab,
-                            Some(&cd.name),
-                            false,
-                            &mut locals,
-                            &loop_vars,
-                        ));
-                    }
-                }
-                _ => {}
+        let mut names = HashSet::default();
+        let mut exprs: Vec<&Expression> = cd.property_inits.values().collect();
+        for c in cd.constraints.values() {
+            for i in &c.items {
+                for_each_constraint_expr(i, &mut |e| exprs.push(e), &mut |v| {
+                    names.insert(v.name.clone());
+                });
             }
+        }
+        for e in &exprs {
+            collect_own_names(e, &mut names);
+        }
+        for e in exprs {
+            record(check_assign_member_visibility(e, elab, Some(&cd.name), &no_locals, &names));
         }
     }
 
@@ -1136,18 +1166,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         let mut locals = HashMap::default();
         let mut loop_vars = HashSet::default();
         for p in &f.ports {
-            locals.insert(
-                            p.name.name.clone(),
-                            if p.dimensions.is_empty() {
-                                p.data_type.clone()
-                            } else {
-                                crate::ast::types::DataType::Implicit {
-                                    signing: None,
-                                    dimensions: Vec::new(),
-                                    span: crate::ast::Span::dummy(),
-                                }
-                            },
-                        );
+            declare(&mut locals, &p.name.name, &p.data_type, &p.dimensions);
         }
         for s in &f.items {
             collect_stmt_loop_vars(s, &mut loop_vars);
@@ -1167,18 +1186,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         let mut locals = HashMap::default();
         let mut loop_vars = HashSet::default();
         for p in &t.ports {
-            locals.insert(
-                            p.name.name.clone(),
-                            if p.dimensions.is_empty() {
-                                p.data_type.clone()
-                            } else {
-                                crate::ast::types::DataType::Implicit {
-                                    signing: None,
-                                    dimensions: Vec::new(),
-                                    span: crate::ast::Span::dummy(),
-                                }
-                            },
-                        );
+            declare(&mut locals, &p.name.name, &p.data_type, &p.dimensions);
         }
         for s in &t.items {
             collect_stmt_loop_vars(s, &mut loop_vars);
@@ -1246,8 +1254,9 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
             &empty_loop_vars,
         ));
     }
+    let mut instances = InstanceNames::default();
     for p in &elab.pending_initial {
-        let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
+        let mut locals = instances.names(elab, &p.ctx);
         let mut loop_vars = HashSet::default();
         collect_stmt_loop_vars(&p.source, &mut loop_vars);
         record(walk_stmt_member_visibility_inner(
@@ -1260,7 +1269,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         ));
     }
     for p in &elab.pending_always {
-        let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
+        let mut locals = instances.names(elab, &p.ctx);
         let mut loop_vars = HashSet::default();
         collect_stmt_loop_vars(&p.source, &mut loop_vars);
         record(walk_stmt_member_visibility_inner(
@@ -1273,18 +1282,19 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         ));
     }
     for p in &elab.pending_cont_assign {
+        let locals = instances.names(elab, &p.ctx);
         record(check_assign_member_visibility(
             &p.source_lhs(),
             elab,
             mod_scope,
-            &empty_locals,
+            &locals,
             &empty_loop_vars,
         ));
         record(check_assign_member_visibility(
             &p.rhs_source,
             elab,
             mod_scope,
-            &empty_locals,
+            &locals,
             &empty_loop_vars,
         ));
     }
@@ -1293,6 +1303,76 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         return Err(msg);
     }
     Ok(())
+}
+
+/// The names that an instance declares, for the bodies that are not renamed for
+/// it yet: `c` in instance `u` is the signal `u.c`, not a `c` of the top.
+#[derive(Default)]
+struct InstanceNames {
+    /// The instance asked for last; its processes follow each other.
+    last: Option<(*const RewriteCtx, HashMap<String, crate::ast::types::DataType>)>,
+    /// Whether a class has a member that is not public.
+    hidden: Option<bool>,
+}
+
+impl InstanceNames {
+    fn names(
+        &mut self,
+        elab: &ElaboratedModule,
+        ctx: &std::rc::Rc<RewriteCtx>,
+    ) -> HashMap<String, crate::ast::types::DataType> {
+        use crate::ast::decl::ClassQualifier;
+        let hidden = *self.hidden.get_or_insert_with(|| {
+            elab.classes.values().any(|cd| {
+                !cd.local_properties.is_empty()
+                    || !cd.protected_properties.is_empty()
+                    || cd.methods.values().any(|m| {
+                        m.qualifiers.iter().any(|q| {
+                            matches!(q, ClassQualifier::Local | ClassQualifier::Protected)
+                        })
+                    })
+            })
+        });
+        if !hidden {
+            return HashMap::default();
+        }
+        let id = std::rc::Rc::as_ptr(ctx);
+        if let Some((last, names)) = &self.last
+            && *last == id
+        {
+            return names.clone();
+        }
+        let mut names = HashMap::default();
+        for n in ctx.local_names.iter().chain(ctx.port_map.keys()) {
+            let full = format!("{}{n}", ctx.prefix);
+            let class = resolve_name_class(&full, None, &names, elab);
+            let element = static_element_class(&make_ident_expr(&full), None, &names, elab);
+            names.insert(n.clone(), class.map_or_else(implicit_type, |c| class_type(&c)));
+            if let Some(c) = element {
+                names.insert(format!("{n}[]"), class_type(&c));
+            }
+        }
+        self.last = Some((id, names.clone()));
+        names
+    }
+}
+
+/// A reference to the class `name`.
+fn class_type(name: &str) -> crate::ast::types::DataType {
+    crate::ast::types::DataType::TypeReference {
+        name: Box::new(crate::ast::types::TypeName {
+            scopes: Vec::new(),
+            name: crate::ast::Identifier {
+                name: name.into(),
+                span: crate::ast::Span::dummy(),
+            },
+            span: crate::ast::Span::dummy(),
+            bound: Default::default(),
+        }),
+        dimensions: Vec::new(),
+        type_args: Vec::new(),
+        span: crate::ast::Span::dummy(),
+    }
 }
 
 /// Walk a continuous-assign side expression for illegal member accesses.
@@ -1655,6 +1735,9 @@ fn walk_stmt_member_visibility_inner(
             super::walkers::for_each_stmt_expr_with_children(
                 stmt,
                 &mut |e| {
+                    let mut own = loop_vars.clone();
+                    collect_own_names(e, &mut own);
+                    let loop_vars = &own;
                     for_each_sub_expr(e, &mut |x| {
                         if err.is_none() {
                             check_expr_member_access(
@@ -1708,12 +1791,7 @@ fn walk_stmt_member_visibility_inner(
                 ..
             } => {
                 for d in declarators {
-                    let entry = if d.dimensions.is_empty() {
-                        data_type.clone()
-                    } else {
-                        implicit()
-                    };
-                    locals.insert(d.name.name.clone(), entry);
+                    declare(locals, &d.name.name, data_type, &d.dimensions);
                 }
                 let children =
                     check_own_exprs(stmt, elab, access_scope, in_ctor, locals, loop_vars, err);
@@ -1890,8 +1968,9 @@ fn check_expr_member_access(
             }
         }
         ExprKind::Ident(bx_ident4) if (&**bx_ident4).path.len() == 1 && (&**bx_ident4).root.is_none() => { let h = &**bx_ident4;
+            let name = &h.path[0].name.name;
             check_nested_outer_nonstatic_access(
-                &h.path[0].name.name,
+                name,
                 x.span,
                 elab,
                 access_scope,
@@ -1899,6 +1978,10 @@ fn check_expr_member_access(
                 loop_vars,
                 err,
             );
+            check_name_alone(name, x.span, elab, access_scope, locals, loop_vars, err);
+        }
+        ExprKind::RandomizeWith(r) => {
+            check_inline_constraint(r, elab, access_scope, in_ctor, locals, loop_vars, err);
         }
         ExprKind::Ident(bx_ident5) if (&**bx_ident5).path.len() >= 2 => { let h = &**bx_ident5;
             // `a.b.c` — resolve each segment's object class, checking every
@@ -2034,6 +2117,293 @@ fn check_const_actuals(
         {
             check_const_write(actual, elab, access_scope, in_ctor, locals, err);
         }
+    }
+}
+
+/// Whether `class` or a base class, ahead of any property or method `name`,
+/// has the name for something else: a type, a parameter, an enumeration label
+/// or a constraint.
+fn class_declares_other(elab: &ElaboratedModule, class: &str, name: &str) -> bool {
+    let mut cur = Some(class.to_string());
+    for _ in 0..64 {
+        let Some(cd) = cur.and_then(|c| elab.classes.get(&c)) else {
+            return false;
+        };
+        if cd.typedef_names.iter().any(|t| t == name)
+            || cd.type_param_names.iter().any(|t| t == name)
+            || cd.param_defaults.iter().any(|(p, _)| p == name)
+            || cd.constraints.contains_key(name)
+            || elab.classes.contains_key(&format!("{}::{name}", cd.name))
+            || cd.typedef_targets.values().any(|t| {
+                matches!(t, crate::ast::types::DataType::Enum(e)
+                    if e.members.iter().any(|m| m.name.name == name))
+            })
+        {
+            return true;
+        }
+        if cd.properties.contains_key(name) || cd.methods.contains_key(name) {
+            return false;
+        }
+        cur = cd.extends.clone();
+    }
+    false
+}
+
+/// The names in `e` that are no variables around it: the iterators of array
+/// methods (§7.12.4), and the keys of assignment patterns (§10.9.2).
+fn collect_own_names(e: &Expression, out: &mut HashSet<String>) {
+    let ident = |e: &Expression| match &e.kind {
+        ExprKind::Ident(h) if h.path.len() == 1 => Some(h.path[0].name.name.clone()),
+        _ => None,
+    };
+    for_each_sub_expr(e, &mut |x| match &x.kind {
+        ExprKind::WithClause { expr, .. } => {
+            out.insert("item".to_string());
+            if let ExprKind::Call(c) = &expr.kind {
+                out.extend(c.args.iter().filter_map(ident));
+            }
+        }
+        ExprKind::AssignmentPattern(items) => {
+            out.extend(items.iter().filter_map(|it| match it {
+                AssignmentPatternItem::Keyed(key, _) => ident(key),
+                AssignmentPatternItem::Named(key, _) => Some(key.ident.name.clone()),
+                _ => None,
+            }));
+        }
+        _ => {}
+    });
+}
+
+/// §18.7: the constraints of `obj.randomize() with { ... }`. A name in them is
+/// a member of the object first; when the class of the object is not known,
+/// nothing is checked.
+fn check_inline_constraint(
+    r: &crate::ast::expr::RandomizeWithData,
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    in_ctor: bool,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    loop_vars: &HashSet<String>,
+    err: &mut Option<String>,
+) {
+    let Some(class) = randomized_class(&r.call, elab, access_scope, locals) else {
+        return;
+    };
+    let mut exprs: Vec<&Expression> = Vec::new();
+    let mut indices: HashSet<String> = loop_vars.clone();
+    for c in &r.constraints {
+        for_each_constraint_expr(c, &mut |e| exprs.push(e), &mut |v| {
+            indices.insert(v.name.clone());
+        });
+    }
+    for e in &exprs {
+        collect_own_names(e, &mut indices);
+    }
+    // `m`, `m.x` and `this.m` start at a member of the object, if it has one.
+    let member = |name: &str| {
+        let class = class.as_deref()?;
+        if class_declares_other(elab, class, name) {
+            return None;
+        }
+        member_declaring_class(elab, class, name)
+    };
+    for e in exprs {
+        for_each_sub_expr(e, &mut |x| {
+            if err.is_some() {
+                return;
+            }
+            let mut names = std::borrow::Cow::Borrowed(locals);
+            match chain_head(x) {
+                Some(Head::This(name)) if class.is_some() => {
+                    if let Err(m) = check_member_visibility(
+                        elab,
+                        class.clone(),
+                        &name.name,
+                        access_scope,
+                        x.span,
+                    ) {
+                        *err = Some(m);
+                    }
+                    return;
+                }
+                Some(Head::Name(name)) if !indices.contains(&name.name) => {
+                    if let Some(declaring) = member(&name.name) {
+                        if let Err(m) = check_member_visibility(
+                            elab,
+                            Some(declaring.clone()),
+                            &name.name,
+                            access_scope,
+                            x.span,
+                        ) {
+                            *err = Some(m);
+                            return;
+                        }
+                        let cd = &elab.classes[&declaring];
+                        let dt = cd
+                            .property_types
+                            .get(&name.name)
+                            .filter(|_| !is_collection_property(cd, &name.name));
+                        let names = names.to_mut();
+                        names.remove(&format!("{}[]", name.name));
+                        names.insert(name.name.clone(), dt.cloned().unwrap_or_else(implicit_type));
+                    }
+                }
+                Some(Head::Local(name)) => {
+                    check_name_alone(&name.name, x.span, elab, access_scope, locals, loop_vars, err);
+                    return;
+                }
+                _ => {}
+            }
+            check_expr_member_access(x, elab, access_scope, in_ctor, &names, &indices, err);
+        });
+    }
+}
+
+/// Where the names in a constraint start.
+enum Head<'a> {
+    /// `this.m`
+    This(&'a crate::ast::Identifier),
+    /// `m` or `m.x`
+    Name(&'a crate::ast::Identifier),
+    /// `local::m` alone (§18.7.1)
+    Local(&'a crate::ast::Identifier),
+}
+
+fn chain_head(e: &Expression) -> Option<Head<'_>> {
+    let (mut cur, mut first) = (e, None);
+    loop {
+        cur = match &cur.kind {
+            ExprKind::MemberAccess(m) => {
+                first = Some(&m.member);
+                &m.expr
+            }
+            ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => expr,
+            ExprKind::This => return first.map(Head::This),
+            ExprKind::Ident(h) => {
+                return match (&h.path[..], &h.root) {
+                    ([this, m, ..], None) if this.name.name == "this" => Some(Head::This(&m.name)),
+                    ([this], None) if this.name.name == "this" => first.map(Head::This),
+                    ([m, ..], None) => Some(Head::Name(&m.name)),
+                    ([m], Some(crate::ast::expr::HierRoot::Local)) if first.is_none() => {
+                        Some(Head::Local(&m.name))
+                    }
+                    _ => None,
+                };
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// §8.18: a name alone in a class is a member of it, one that a base class
+/// keeps `local` too.
+fn check_name_alone(
+    name: &str,
+    span: Span,
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    loop_vars: &HashSet<String>,
+    err: &mut Option<String>,
+) {
+    if err.is_none()
+        && !locals.contains_key(name)
+        && !loop_vars.contains(name)
+        && let Some(cc) = access_scope
+        && !class_declares_other(elab, cc, name)
+        && let Err(m) = check_member_visibility(elab, Some(cc.to_string()), name, access_scope, span)
+    {
+        *err = Some(m);
+    }
+}
+
+/// The class of the object that the call `obj.randomize(...)` randomizes, none
+/// for `std::randomize`. `None` when it is not known.
+fn randomized_class(
+    call: &Expression,
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+) -> Option<Option<String>> {
+    let func = match &call.kind {
+        ExprKind::Call(c) => &c.func,
+        _ => call,
+    };
+    match &func.kind {
+        ExprKind::MemberAccess(m) if m.member.name == "randomize" => {
+            if matches!(&m.expr.kind, ExprKind::Ident(h) if h.path[0].name.name == "std") {
+                return Some(None);
+            }
+            static_base_class(&m.expr, access_scope, locals, elab).map(Some)
+        }
+        ExprKind::Ident(h) if h.root.is_none() => match &h.path[..] {
+            [f] if f.name.name == "randomize" => Some(access_scope.map(str::to_string)),
+            [std, f] if f.name.name == "randomize" && std.name.name == "std" => Some(None),
+            [obj, f] if f.name.name == "randomize" && obj.selects.is_empty() => {
+                resolve_name_class(&obj.name.name, access_scope, locals, elab).map(Some)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn implicit_type() -> crate::ast::types::DataType {
+    crate::ast::types::DataType::Implicit {
+        signing: None,
+        dimensions: Vec::new(),
+        span: crate::ast::Span::dummy(),
+    }
+}
+
+/// The expressions of a constraint, and the variables its `foreach`s declare.
+fn for_each_constraint_expr<'a>(
+    c: &'a ConstraintItem,
+    f: &mut dyn FnMut(&'a Expression),
+    index: &mut dyn FnMut(&'a crate::ast::Identifier),
+) {
+    match c {
+        ConstraintItem::Expr(e) | ConstraintItem::DisableSoft { expr: e, .. } => f(e),
+        ConstraintItem::Inside { expr, range, dist_weights, .. } => {
+            f(expr);
+            for r in range {
+                match r {
+                    ConstraintRange::Value(e) => f(e),
+                    ConstraintRange::Range { lo, hi } => {
+                        f(lo);
+                        f(hi);
+                    }
+                }
+            }
+            for w in dist_weights.iter().flatten() {
+                let (DistWeight::Each(e) | DistWeight::Total(e) | DistWeight::Default(e)) = w;
+                f(e);
+            }
+        }
+        ConstraintItem::Implication { condition, constraint, .. } => {
+            f(condition);
+            for_each_constraint_expr(constraint, f, index);
+        }
+        ConstraintItem::IfElse { condition, then_item, else_item, .. } => {
+            f(condition);
+            for_each_constraint_expr(then_item, f, index);
+            if let Some(e) = else_item {
+                for_each_constraint_expr(e, f, index);
+            }
+        }
+        ConstraintItem::Foreach { array, vars, item, .. } => {
+            f(array);
+            vars.iter().flatten().for_each(&mut *index);
+            for_each_constraint_expr(item, f, index);
+        }
+        ConstraintItem::Solve { before_paths, after_paths, .. } => {
+            before_paths.iter().chain(after_paths).for_each(f);
+        }
+        ConstraintItem::Soft(item) => for_each_constraint_expr(item, f, index),
+        ConstraintItem::Block(items) => {
+            items.iter().for_each(|i| for_each_constraint_expr(i, f, index));
+        }
+        ConstraintItem::Unique { exprs, .. } => exprs.iter().for_each(f),
     }
 }
 
