@@ -3199,11 +3199,12 @@ fn parse_upf_file(
                         // function association.
                         if d.power.is_some() || d.ground.is_some() {
                             model.warnings.push(format!(
-                                "set_domain_supply_net '{name}': the primary power/ground association is already set (IEEE 1801 §6.39)"
+                                "error: set_domain_supply_net '{name}': the primary power/ground association is already set (IEEE 1801 §6.46)"
                             ));
+                        } else {
+                            d.power = pw;
+                            d.ground = gd;
                         }
-                        d.power = pw;
-                        d.ground = gd;
                     }
                     None => model.warnings.push(format!(
                         "set_domain_supply_net: unknown power domain '{}'",
@@ -13709,6 +13710,37 @@ set_domain_supply_net PD -primary_power_net P -primary_ground_net VSS
         assert!(
             domain_net.contains("upf__VDD") && !domain_net.contains("upf__VDD2"),
             "the first supply connection must be kept:\n{domain_net}"
+        );
+    }
+
+    /// IEEE 1801 §6.46 (2024) / §6.39 (2018): the primary power/ground
+    /// association of a domain may only be set once; a second
+    /// `set_domain_supply_net` is an error and must not overwrite the first.
+    #[test]
+    fn repeated_set_domain_supply_net_is_error_and_keeps_first_net() {
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VDD2
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_domain_supply_net PD -primary_power_net VDD2 -primary_ground_net VSS
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.report.iter().any(|r| r.contains("error:") && r.contains("already set")),
+            "repeated set_domain_supply_net must be reported as an error:\n{:?}",
+            glue.report
+        );
+        let domain_net = glue
+            .items
+            .lines()
+            .find(|l| l.contains("wire upf_pd__PD ="))
+            .unwrap_or_default();
+        assert!(
+            domain_net.contains("upf__VDD") && !domain_net.contains("upf__VDD2"),
+            "the first primary power net must be kept:\n{domain_net}"
         );
     }
 }
