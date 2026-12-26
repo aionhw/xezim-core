@@ -703,17 +703,22 @@ pub(super) fn rewrite_stmt(
             idx,
             span,
         } => StatementKind::WaitOrder {
-            // §15.5.4: bind each name in the same instance as its trigger.
-            events: events.iter().map(|event| {
-                let mut id = event.clone();
-                let root = id.name.split('.').next().unwrap_or_default();
-                if let Some(mapped) = port_map.get(&id.name).and_then(whole_net_ident_name) {
-                    id.name = mapped;
-                } else if local_names.contains(root) {
-                    id.name = cat2(prefix, &id.name);
-                }
-                id
-            }).collect(),
+            events: events
+                .iter()
+                .map(|event| {
+                    let e = rewrite_expr(
+                        &crate::ast::stmt::wait_order_event(event),
+                        prefix,
+                        port_map,
+                        local_names,
+                        interface_map,
+                    );
+                    match crate::ast::stmt::wait_order_name(&e) {
+                        Some(name) => Identifier { name, span: event.span },
+                        None => event.clone(),
+                    }
+                })
+                .collect(),
             pass: pass.as_ref().map(|s| {
                 Box::new(rewrite_stmt(
                     s,

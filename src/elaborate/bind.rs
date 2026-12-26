@@ -2117,7 +2117,11 @@ impl<'a> Binder<'a> {
             StatementKind::WaitOrder {
                 events, pass, fail, ..
             } => {
-                self.with_pos("wait-order", |b| events.iter().for_each(|e| _ = b.ident(e)));
+                self.with_pos("wait-order", |b| {
+                    for e in events.iter() {
+                        b.expr(&mut crate::ast::stmt::wait_order_event(e));
+                    }
+                });
                 if let Some(s) = pass {
                     self.stmt(s);
                 }
