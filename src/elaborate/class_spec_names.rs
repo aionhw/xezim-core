@@ -369,6 +369,12 @@ fn expr_to_arg_string_inner(ex: &Expression) -> String {
                     return format!("{}#({})", last.name.name, type_args_text);
                 }
             }
+            // §26.3: `extends holder #(pkg::item #(5))`.
+            if let ExprKind::MemberAccess(m) = &base.kind
+                && matches!(m.expr.kind, ExprKind::Ident(_))
+            {
+                return format!("{}#({})", m.member.name, type_args_text);
+            }
             "<unknown>".to_string()
         }
         // §8.25.1: a type named through a class specialization

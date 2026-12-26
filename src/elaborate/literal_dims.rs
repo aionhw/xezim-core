@@ -729,6 +729,30 @@ pub(super) fn lsdd_data_type(dt: &mut DataType, env: &HashMap<String, Value>) {
     }
 }
 
+/// `dt`, a built-in vector type, with the endpoints that name no `own` name
+/// folded in `env`.
+pub(super) fn fold_outer_dims(
+    dt: &DataType,
+    env: &HashMap<String, Value>,
+    own: &dyn Fn(&str) -> bool,
+) -> DataType {
+    let mut dt = dt.clone();
+    if let DataType::IntegerVector { dimensions, .. } = &mut dt {
+        for dim in dimensions {
+            if let PackedDimension::Range { left, right, .. } = dim {
+                for end in [left, right] {
+                    let mut names = Vec::new();
+                    lsdd_all_names(end, &mut names);
+                    if !names.iter().any(|n| own(n.as_ref())) {
+                        lsdd_expr(end, env);
+                    }
+                }
+            }
+        }
+    }
+    dt
+}
+
 /// Replace one dimension endpoint with its constant value, when it is not
 /// already a literal and it const-evaluates in this scope.
 pub(super) fn lsdd_expr(e: &mut Expression, env: &HashMap<String, Value>) {

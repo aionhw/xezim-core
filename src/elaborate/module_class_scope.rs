@@ -39,12 +39,16 @@ pub(super) fn specialized_receiver(
 /// resolved to one instance's value for every instance). Named-argument
 /// labels (`.W(`), scoped names (`p::N`, `C::N`), literals and strings keep
 /// their spelling.
+/// The instance's type parameters and typedefs are replaced by the types they
+/// are bound to (`type_arg_key`): their names mean nothing outside it.
 pub(super) fn spec_args_text(
     text: &str,
     prefix: &str,
+    bindings: &HashMap<String, Expression>,
     local_names: &std::collections::HashSet<String>,
 ) -> String {
-    if prefix.is_empty() || local_names.is_empty() {
+    let qualifies = !prefix.is_empty() && !local_names.is_empty();
+    if !qualifies && bindings.is_empty() {
         return text.to_string();
     }
     let b = text.as_bytes();
@@ -79,11 +83,17 @@ pub(super) fn spec_args_text(
             // Its parameter expressions still refer to the module scope.
             let interface_type = virtual_type && tok != "interface";
             virtual_type = tok == "virtual" || (virtual_type && tok == "interface");
-            if !interface_type && local_names.contains(tok)
+            let own_name = !interface_type
                 && !before.ends_with('.')
                 && !before.ends_with("::")
-                && !after.starts_with("::")
+                && !after.starts_with("::");
+            if own_name
+                && let Some(bound) = bindings.get(&type_arg_key(tok))
             {
+                out.push_str(&argument_text(bound));
+                continue;
+            }
+            if own_name && qualifies && local_names.contains(tok) {
                 out.push_str(prefix);
                 out.push_str(tok);
                 continue;
@@ -94,6 +104,198 @@ pub(super) fn spec_args_text(
         out.push_str(&text[start..i]);
     }
     out
+}
+
+/// The key that binds the type name `name` of an instance to its type, as a
+/// `TypeLiteral`, where the name is an argument of a class specialization.
+fn type_arg_key(name: &str) -> String {
+    format!("\0type\0{name}")
+}
+
+/// §6.20.3, §8.25, §23.10: the types that the type parameters and typedefs
+/// `names` of the instance `prefix` are bound to, under `type_arg_key`. A
+/// specialization is named by its arguments, and two instances of a module
+/// bind one name to two types. A built-in type is spelled out, so that every
+/// spelling of it names one specialization; any other keeps the name of its
+/// declaration.
+pub(super) fn instance_type_args<'a>(
+    names: impl Iterator<Item = &'a String>,
+    prefix: &str,
+    params: &HashMap<String, Value>,
+    elab: &ElaboratedModule,
+) -> HashMap<String, Expression> {
+    let mut found = HashMap::default();
+    for name in names {
+        let key = cat2(prefix, name);
+        // A type parameter is bound to its bare name while the instance is
+        // elaborated, and to its scoped one after.
+        let Some(bound) = [&key, name].into_iter().find(|k| elab.typedef_types.contains_key(*k))
+        else {
+            continue;
+        };
+        if elab.typedef_unpacked_dims.get(bound).is_some_and(|d| !d.is_empty()) {
+            continue;
+        }
+        let mut dt = resolve_typedef_chain_packed(&elab.typedef_types[bound], &elab.typedef_types);
+        // `typedef T tt;` names the instance's `T`, bound to its bare name.
+        if let DataType::TypeReference { name, dimensions, type_args, .. } = &dt
+            && !name.has_scope()
+            && dimensions.is_empty()
+            && type_args.is_empty()
+            && let Some(own) = name.name.name.strip_prefix(prefix)
+            && let Some(target) = elab.typedef_types.get(own)
+        {
+            dt = resolve_typedef_chain_packed(target, &elab.typedef_types);
+        }
+        lsdd_data_type(&mut dt, params);
+        if matches!(dt, DataType::Struct(_) | DataType::Enum(_)) {
+            dt = DataType::TypeReference {
+                name: Box::new(crate::ast::types::TypeName {
+                    scopes: Vec::new(),
+                    name: crate::ast::Identifier { name: key, span: Span::dummy() },
+                    span: Span::dummy(),
+                    bound: Default::default(),
+                }),
+                dimensions: Vec::new(),
+                type_args: Vec::new(),
+                span: Span::dummy(),
+            };
+        }
+        if data_type_to_spec_fragment(&dt).is_none() {
+            continue;
+        }
+        let literal = Expression::new(ExprKind::TypeLiteral(Box::new(dt)), Span::dummy());
+        found.insert(type_arg_key(name), literal);
+    }
+    found
+}
+
+/// The type of a typedef of the instance `prefix` with the arguments of its
+/// class specialization bound; None when it has none to bind.
+pub(super) fn bind_typedef_args<'a>(
+    dt: &DataType,
+    names: impl Iterator<Item = &'a String>,
+    prefix: &str,
+    params: &HashMap<String, Value>,
+    elab: &ElaboratedModule,
+) -> Option<DataType> {
+    let DataType::TypeReference { type_args, .. } = dt else {
+        return None;
+    };
+    if type_args.is_empty() {
+        return None;
+    }
+    let bindings = instance_type_args(names, prefix, params, elab);
+    let args: Vec<_> = type_args
+        .iter()
+        .map(|a| {
+            bind_type_arg(a, &bindings)
+                .or_else(|| string_args::literal(a, params, &|_| false))
+                .or_else(|| folded_value(a, params))
+        })
+        .collect();
+    if args.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut dt = dt.clone();
+    if let DataType::TypeReference { type_args, .. } = &mut dt {
+        for (arg, bound) in type_args.iter_mut().zip(args) {
+            if let Some(bound) = bound {
+                *arg = bound;
+            }
+        }
+    }
+    Some(dt)
+}
+
+/// The value argument `e` (`W + 1`) as the number it is in the instance whose
+/// parameters are `params`; None for a name, which is looked up as it stands,
+/// and for a literal or a type.
+fn folded_value(e: &Expression, params: &HashMap<String, Value>) -> Option<Expression> {
+    let value = match &e.kind {
+        ExprKind::NamedArg(named) => named.expr.as_ref()?,
+        _ => e,
+    };
+    matches!(
+        value.kind,
+        ExprKind::Binary { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Paren(_)
+            | ExprKind::Conditional { .. }
+            | ExprKind::SystemCall(_)
+            | ExprKind::Call(_)
+    )
+    .then(|| fold_class_param_arg(e, params))
+}
+
+/// The type argument `e` of a specialization with the names that `bindings`
+/// binds replaced by their types; see `instance_type_args`.
+pub(super) fn bind_type_arg(
+    e: &Expression,
+    bindings: &HashMap<String, Expression>,
+) -> Option<Expression> {
+    match &e.kind {
+        ExprKind::NamedArg(named) => {
+            let bound = bind_type_arg(named.expr.as_ref()?, bindings)?;
+            Some(Expression::new(
+                ExprKind::NamedArg(Box::new(NamedArgData {
+                    name: named.name.clone(),
+                    expr: Some(Box::new(bound)),
+                })),
+                e.span,
+            ))
+        }
+        ExprKind::Paren(inner) => bind_type_arg(inner, bindings),
+        ExprKind::Ident(h) if h.root.is_none() => {
+            let [segment] = h.path.as_slice() else {
+                return None;
+            };
+            let bound = segment
+                .selects
+                .is_empty()
+                .then(|| bindings.get(&type_arg_key(&segment.name.name)))??;
+            Some(type_argument(bound))
+        }
+        ExprKind::TypeLiteral(dt) => {
+            let dt = bind_type(dt, bindings)?;
+            Some(type_argument(&Expression::new(ExprKind::TypeLiteral(Box::new(dt)), e.span)))
+        }
+        _ => None,
+    }
+}
+
+/// The type `bound` as the parser spells it as an argument: a class is an
+/// expression, with its own arguments.
+fn type_argument(bound: &Expression) -> Expression {
+    match &bound.kind {
+        ExprKind::TypeLiteral(dt) => receiver(dt).unwrap_or_else(|| bound.clone()),
+        _ => bound.clone(),
+    }
+}
+
+/// `bind_type_arg` of a type: a name with its packed dimensions in front of
+/// those of the type it is bound to.
+fn bind_type(dt: &DataType, bindings: &HashMap<String, Expression>) -> Option<DataType> {
+    let DataType::TypeReference { name, dimensions, type_args, .. } = dt else {
+        return None;
+    };
+    if name.has_scope() || !type_args.is_empty() {
+        return None;
+    }
+    let ExprKind::TypeLiteral(bound) = &bindings.get(&type_arg_key(&name.name.name))?.kind else {
+        return None;
+    };
+    let mut bound = (**bound).clone();
+    if !dimensions.is_empty() {
+        match &mut bound {
+            DataType::IntegerVector { dimensions: own, .. }
+            | DataType::TypeReference { dimensions: own, .. } => {
+                own.splice(0..0, dimensions.iter().cloned());
+            }
+            _ => return None,
+        }
+    }
+    Some(bound)
 }
 
 fn receiver_text(e: &Expression) -> Option<String> {
@@ -235,7 +437,10 @@ pub(super) fn data_type(
             DataType::TypeReference {
                 name,
                 dimensions: dimensions.clone(),
-                type_args: type_args.clone(),
+                type_args: type_args
+                    .iter()
+                    .map(|a| bind_type_arg(a, bindings).unwrap_or_else(|| a.clone()))
+                    .collect(),
                 span: *span,
             }
         }
@@ -261,6 +466,7 @@ pub(super) fn data_type(
 /// heads (`name.k`, `name[0].k`).
 fn hide(bindings: &mut HashMap<String, Expression>, name: &str) {
     bindings.retain(|k, _| k.split(['.', '[']).next() != Some(name));
+    bindings.remove(&type_arg_key(name));
 }
 
 pub(super) fn class(
@@ -287,7 +493,42 @@ pub(super) fn class(
         }
     }
     let bindings = &bindings;
+    let empty_names = std::collections::HashSet::new();
+    let empty_interfaces = HashMap::default();
+    let bind_expr = |e: &Expression, bindings: &HashMap<String, Expression>| {
+        rewrite_expr(e, "", bindings, &empty_names, &empty_interfaces)
+    };
+    // §8.25, §23.9: a default of the header is read where the class is
+    // declared, like the arguments of its base.
+    let bind_header_type = |dt: &DataType, bindings: &HashMap<String, Expression>| {
+        bind_type(dt, bindings).unwrap_or_else(|| data_type(dt, prefix, bindings))
+    };
+    for parameter in &mut result.params {
+        match &mut parameter.kind {
+            ParameterKind::Type { assignments } => {
+                for a in assignments {
+                    a.init = a.init.as_ref().map(|dt| bind_header_type(dt, bindings));
+                }
+            }
+            ParameterKind::Data { data_type: dt, assignments } => {
+                *dt = bind_header_type(dt, bindings);
+                for a in assignments {
+                    a.init = a.init.as_ref().map(|e| bind_expr(e, bindings));
+                }
+            }
+        }
+    }
     if let Some(base) = &mut result.extends {
+        for arg in &mut base.args {
+            *arg = match &*arg {
+                ParamValue::Type(dt) => ParamValue::Type(bind_header_type(dt, bindings)),
+                ParamValue::Expr(e) => match bind_type_arg(e, bindings) {
+                    Some(Expression { kind: ExprKind::TypeLiteral(dt), .. }) => ParamValue::Type(*dt),
+                    Some(bound) => ParamValue::Expr(bound),
+                    None => ParamValue::Expr(bind_expr(e, bindings)),
+                },
+            };
+        }
         if base.scopes.is_empty() {
             if let Some(to) = target(&base.name.name, prefix, bindings) {
                 base.name.name = to.to_string();
@@ -323,10 +564,16 @@ pub(super) fn class(
         }
     }
     let bindings = &body_bindings;
-    let empty_names = std::collections::HashSet::new();
-    let empty_interfaces = HashMap::default();
     for item in &mut result.items {
         match item {
+            ClassItem::Parameter(p) => {
+                if let ParameterKind::Data { data_type: dt, assignments } = &mut p.kind {
+                    *dt = bind_header_type(dt, bindings);
+                    for a in assignments {
+                        a.init = a.init.as_ref().map(|e| bind_expr(e, bindings));
+                    }
+                }
+            }
             ClassItem::Property(p) => {
                 p.data_type = data_type(&p.data_type, prefix, bindings);
                 for d in &mut p.declarators {
@@ -413,8 +660,53 @@ pub(super) fn bind_enclosing_dimensions(
     }
     let names = std::collections::HashSet::new();
     let interfaces = HashMap::default();
+    let seen: HashMap<String, Value> = parameters
+        .iter()
+        .filter(|(name, _)| values.contains_key(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    // A dimension folds to a number, so that `logic [W-1:0]` and the vector
+    // it stands for name one specialization.
+    let bind_type = |dt: &DataType| {
+        let mut dt = dt.clone();
+        lsdd_data_type(&mut dt, &seen);
+        rewrite_data_type_genvar(&dt, &values, &names, &interfaces)
+    };
+    // §6.20.2, §8.25: the constants of the class read the enclosing ones; a
+    // string keeps its name, whose value alone has a type.
+    let bind_param = |decl: &mut ParameterDeclaration| match &mut decl.kind {
+        ParameterKind::Data { data_type, assignments } => {
+            let string = matches!(data_type, DataType::Simple { kind: SimpleType::String, .. });
+            *data_type = bind_type(data_type);
+            for a in assignments {
+                a.dimensions =
+                    rewrite_unpacked_dims_genvar(&a.dimensions, &values, &names, &interfaces);
+                if !string {
+                    a.init = a.init.as_ref()
+                        .map(|e| rewrite_expr(e, "", &values, &names, &interfaces));
+                }
+            }
+        }
+        ParameterKind::Type { assignments } => {
+            for a in assignments {
+                a.init = a.init.as_ref().map(&bind_type);
+            }
+        }
+    };
+    class.params.iter_mut().for_each(&bind_param);
+    if let Some(base) = &mut class.extends {
+        for arg in &mut base.args {
+            *arg = match &*arg {
+                ParamValue::Type(dt) => ParamValue::Type(bind_type(dt)),
+                ParamValue::Expr(e) => {
+                    ParamValue::Expr(rewrite_expr(e, "", &values, &names, &interfaces))
+                }
+            };
+        }
+    }
     for item in &mut class.items {
         match item {
+            ClassItem::Parameter(decl) => bind_param(decl),
             ClassItem::Property(prop) => {
                 prop.data_type = rewrite_data_type_genvar(&prop.data_type, &values, &names, &interfaces);
                 for decl in &mut prop.declarators {

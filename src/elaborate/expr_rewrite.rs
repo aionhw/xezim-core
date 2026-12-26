@@ -1206,6 +1206,7 @@ pub(super) fn rewrite_expr_impl<'a>(
                 type_args_text: module_class_scope::spec_args_text(
                     type_args_text,
                     prefix,
+                    port_map,
                     local_names,
                 ),
             }))

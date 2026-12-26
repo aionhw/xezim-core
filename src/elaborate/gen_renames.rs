@@ -1513,6 +1513,12 @@ pub(super) fn fold_class_param_arg(
             arg.span,
         );
     }
+    // `C #(logic [W-1:0])`: the dimensions of a type argument.
+    if let ExprKind::TypeLiteral(dt) = &arg.kind {
+        let mut dt = dt.clone();
+        lsdd_data_type(&mut dt, params);
+        return Expression::new(ExprKind::TypeLiteral(dt), arg.span);
+    }
     let mut reads_param = false;
     for_each_sub_expr(arg, &mut |e| {
         if let ExprKind::Ident(bx_ident3) = &e.kind { let h = &**bx_ident3;
