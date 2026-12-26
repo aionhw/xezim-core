@@ -4651,7 +4651,7 @@ fn retention_snapshot(
     save: RetentionEventGlue<'_>,
     restore: RetentionEventGlue<'_>,
     continuous_level_restore: bool,
-) -> String {
+) -> (String, String) {
     let data_type = match target.value {
         CorruptValue::Scalar("0.0") => "real".to_owned(),
         CorruptValue::Scalar("\"\"") => "string".to_owned(),
@@ -4695,18 +4695,30 @@ fn retention_snapshot(
     } else {
         format!("  always @({backup}) if (!({backup})) {id}_valid = 0;\n")
     };
+    // §9.7: a save event in the time step the domain powers down (a
+    // testbench that ends the save pulse and then calls `supply_off`) was
+    // made while it was on. The power-down block records the value before
+    // it corrupts the domain, and such a save takes that copy (waiting one
+    // `#0` when it runs first, after the domain's power has already fallen).
+    let down = selection.replacen(&id, &format!("{id}_down"), 1);
+    let store_down = target.statement(&format!("{selection} = {down}"), guard);
+    let capture = format!(
+        "{}        {id}_off_at = $realtime;\n",
+        target.statement(&format!("{down} = {path}"), guard)
+    );
     let mut out = String::new();
     let forced_flag = continuous_level_restore.then(|| format!("  bit {id}_forced = 0;\n"));
     out.push_str(&format!(
-        "  {data_type} {id}{dimension};\n  bit {id}_valid = 0;\n{}{loss}",
+        "  {data_type} {id}{dimension};\n  {data_type} {id}_down{dimension};\n  bit {id}_valid = 0;\n  realtime {id}_off_at = -1.0;\n{}{loss}",
         forced_flag.unwrap_or_default()
     ));
     // IEEE 1801 §9.7: an event outside the powered window or with the
     // retention supply off cannot capture or restore state; report it instead
     // of silently dropping it. For a level-sensitive save the save event is
     // the trailing edge of the active level in every revision.
+    // An edge at time 0 is the save signal's initialization, not an event.
     out.push_str(&format!(
-        "  always @({} {save_signal}) begin\n    if ({powered} && ({backup}){save_gate}) begin\n{store}      {id}_valid = 1;\n    end else begin\n      $display(\"[UPF] Warning: Time: %0t, retention '{name}': save event with the domain powered %b and the retention supply %b\", $time, {powered}, {backup});\n    end\n  end\n",
+        "  always @({} {save_signal}) begin\n    if ({powered} && ({backup}){save_gate}) begin\n{store}      {id}_valid = 1;\n    end else begin\n      if ({id}_off_at != $realtime) #0;\n      if ({id}_off_at == $realtime && ({backup}){save_gate}) begin\n{store_down}        {id}_valid = 1;\n      end else if ($time != 0) $display(\"[UPF] Warning: Time: %0t, retention '{name}': save event with the domain powered %b and the retention supply %b\", $time, {powered}, {backup});\n    end\n  end\n",
         save_sense.edge()
     ));
     if continuous_level_restore
@@ -4737,7 +4749,7 @@ fn retention_snapshot(
             restore_sense.edge()
         ));
     }
-    out
+    (out, capture)
 }
 
 /// IEEE 1801 §6.41 `-clamp_value latch`: a keeper cell holds the value the
@@ -7638,6 +7650,30 @@ fn generate(
                 enabled: enabled.clone(),
             });
             let scalar = matches!(target.value, CorruptValue::Scalar(_));
+            // IEEE 1801 §6.49 / §9.7: under a strategy with save and restore
+            // controls the retained state is the saved copy (the snapshot
+            // below), so the register itself reads X from power-down until a
+            // restore loads it (or, once powered, the design writes it).
+            // Without controls it holds its value through power-down.
+            let held = {
+                let controlled: Vec<&str> = kept
+                    .iter()
+                    .filter(|(r, _)| {
+                        scalar
+                            && target.retention_storage
+                            && r.save.is_some()
+                            && r.restore.is_some()
+                    })
+                    .map(|(_, condition)| *condition)
+                    .collect();
+                if controlled.is_empty() {
+                    retained.clone()
+                } else if controlled.contains(&"1'b1") {
+                    "1'b0".to_string()
+                } else {
+                    format!("({retained}) && !({})", controlled.join(" || "))
+                }
+            };
             if target.indices.is_empty() {
                 if kept.is_empty() {
                     corruptible_count += 1;
@@ -7646,13 +7682,15 @@ fn generate(
                     collection_watches.push_str(&target.collection_watch(guard));
                 } else if scalar && target.retention_storage {
                     ret_targets.push(target.path.clone());
-                    let hold = format!("force {0} = {0}", target.path);
-                    let guard = (retained != "1'b1").then_some(retained.as_str());
-                    holds.push_str(&target.statement(&hold, guard));
-                    if retained != "1'b1" {
-                        forces.push_str(
-                            &target.corruption_statement(Some(&format!("!({retained})"))),
-                        );
+                    if held != "1'b0" {
+                        let hold = format!("force {0} = {0}", target.path);
+                        let guard = (held != "1'b1").then_some(held.as_str());
+                        holds.push_str(&target.statement(&hold, guard));
+                    }
+                    if held == "1'b0" {
+                        forces.push_str(&target.corruption_statement(None));
+                    } else if held != "1'b1" {
+                        forces.push_str(&target.corruption_statement(Some(&format!("!({held})"))));
                     }
                 } else {
                     // §9.7: collections and transparent connections are
@@ -7669,7 +7707,7 @@ fn generate(
                 }
             } else {
                 corruptible_count += 1;
-                let corrupt = format!("({enabled}) && !({excluded}) && !({retained})");
+                let corrupt = format!("({enabled}) && !({excluded}) && !({held})");
                 forces.push_str(&target.corruption_statement(Some(&corrupt)));
                 collection_watches.push_str(&target.collection_watch(Some(&corrupt)));
                 if scalar {
@@ -7678,8 +7716,7 @@ fn generate(
                     if !kept.is_empty() {
                         let hold = format!("force {0} = {0}", target.path);
                         holds.push_str(
-                            &target
-                                .statement(&hold, Some(&format!("!({excluded}) && ({retained})"))),
+                            &target.statement(&hold, Some(&format!("!({excluded}) && ({held})"))),
                         );
                     }
                 }
@@ -7735,7 +7772,7 @@ fn generate(
                         (None, Some(period)) => Some(scope_expression(period, &hier)),
                         (event, None) => event,
                     };
-                    items.push_str(&retention_snapshot(
+                    let (snapshot, capture) = retention_snapshot(
                         target,
                         guard.as_deref(),
                         snapshot_index,
@@ -7753,7 +7790,17 @@ fn generate(
                             condition: restore_condition.as_deref(),
                         },
                         model.std_version.is_some_and(|v| v >= V4_0),
-                    ));
+                    );
+                    items.push_str(&snapshot);
+                    holds.push_str(&capture);
+                    // IEEE 1801-2024 §6.53: retention fails if the power-down
+                    // period condition is false while the domain is off.
+                    if let Some(period) = rule.powerdown_period_condition.as_deref() {
+                        let period = scope_expression(period, &hier);
+                        items.push_str(&format!(
+                            "  always @(({pd}) or ({period})) if (!({pd}) && !({period})) upf_ret__{snapshot_index}_valid = 0;\n"
+                        ));
+                    }
                     snapshot_index += 1;
                 }
             }
