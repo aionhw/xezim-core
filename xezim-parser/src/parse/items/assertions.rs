@@ -745,14 +745,18 @@ impl<'a> Parser<'a> {
                     in_default = true;
                     self.bump();
                     // §16.8: keep the default actual argument when it parses
-                    // as one expression up to the end of the formal; any
-                    // other shape (an edge event) is skipped token by token
-                    // below, as before.
+                    // as one expression or event expression up to the end of
+                    // the formal; any other shape is skipped token by token
+                    // below.
                     let save_pos = self.pos;
                     let save_diag = self.diagnostics.len();
                     let save_seq = self.in_sva_seq;
                     self.in_sva_seq = true;
-                    let e = self.parse_expression();
+                    let e = if self.at_event_actual() {
+                        self.parse_event_actual()
+                    } else {
+                        self.parse_expression()
+                    };
                     self.in_sva_seq = save_seq;
                     if self.diagnostics.len() == save_diag
                         && matches!(self.current_kind(), TokenKind::Comma | TokenKind::RParen)

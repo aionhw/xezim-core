@@ -587,26 +587,15 @@ impl<'a> Parser<'a> {
 
     /// One actual of an instance connection. §17.2: a checker's event
     /// formal takes an event expression (`chk u(v, posedge clk)`), which
-    /// is not an ordinary expression; it is carried as the internal
-    /// `$__posedge(e)` / `$__negedge(e)` / `$__edge(e)` call and folded
-    /// into the clocking event when the checker body is instantiated.
+    /// is not an ordinary expression; it is carried as marker calls
+    /// (`parse_event_actual`) and folded into the clocking event when the
+    /// checker body is instantiated.
     fn parse_port_actual(&mut self) -> Expression {
-        let name = match self.current_kind() {
-            TokenKind::KwPosedge => "$__posedge",
-            TokenKind::KwNegedge => "$__negedge",
-            TokenKind::KwEdge => "$__edge",
-            _ => return self.parse_expression(),
-        };
-        let start = self.current_span().start;
-        self.bump();
-        let e = self.parse_expression();
-        Expression::new(
-            ExprKind::SystemCall(Box::new(SystemCallData {
-                name: name.to_string(),
-                args: vec![e],
-            })),
-            self.span_from(start),
-        )
+        if self.at_event_actual() {
+            self.parse_event_actual()
+        } else {
+            self.parse_expression()
+        }
     }
 
     pub(in crate::parse) fn parse_port_connections(&mut self) -> Vec<PortConnection> {

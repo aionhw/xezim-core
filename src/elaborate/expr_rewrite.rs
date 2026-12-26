@@ -1343,43 +1343,25 @@ pub(super) fn rewrite_expr_impl<'a>(
             let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body);
             let events = events
                 .iter()
-                .map(|event| {
-                    let mut expr = rewrite_expr_impl(
-                        &event.expr,
-                        prefix,
-                        port_map,
-                        local_names,
-                        interface_map,
-                    );
-                    let mut edge = event.edge;
-                    // §17.2: a checker event formal carries its actual edge as
-                    // a marker call; retain that edge on every event-list term.
-                    if edge.is_none() {
-                        if let ExprKind::SystemCall(bx_system_call1) = &expr.kind {
-                            let (name, args) = (&bx_system_call1.name, &bx_system_call1.args);
-                            if args.len() == 1 {
-                                let actual = match name.as_str() {
-                                    "$__posedge" => Some(Edge::Posedge),
-                                    "$__negedge" => Some(Edge::Negedge),
-                                    "$__edge" => Some(Edge::Edge),
-                                    _ => None,
-                                };
-                                if actual.is_some() {
-                                    edge = actual;
-                                    expr = Cow::Owned(args[0].clone());
-                                }
-                            }
-                        }
-                    }
-                    EventExpr {
-                        expr: expr.into_owned(),
-                        edge,
+                // §16.8, §17.2: an event formal stands for the terms of the
+                // event expression bound to it.
+                .flat_map(|event| {
+                    super::stmt_rewrite::bound_event_terms(EventExpr {
+                        expr: rewrite_expr_impl(
+                            &event.expr,
+                            prefix,
+                            port_map,
+                            local_names,
+                            interface_map,
+                        )
+                        .into_owned(),
+                        edge: event.edge,
                         iff: event.iff.as_ref().map(|g| {
                             rewrite_expr_impl(g, prefix, port_map, local_names, interface_map)
                                 .into_owned()
                         }),
                         span: event.span,
-                    }
+                    })
                 })
                 .collect();
             ExprKind::SvaClocked(Box::new(SvaClockedData {
