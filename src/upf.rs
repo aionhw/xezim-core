@@ -3153,6 +3153,18 @@ fn parse_upf_file(
                     } else {
                         &mut model.high_supply_connections
                     };
+                    // IEEE 1801 §6.14/§6.29: it shall be an error if more than
+                    // one supply net is connected to the same port in an
+                    // instance, even across several commands. Keep the first
+                    // connection so the supply network stays single-source.
+                    if let Some(existing) = connections.get(&port) {
+                        if *existing != net {
+                            model.warnings.push(format!(
+                                "error: connect_supply_net '{name}': port '{p}' is already connected to supply net '{existing}' (IEEE 1801 §6.14)"
+                            ));
+                        }
+                        continue;
+                    }
                     connections.insert(port, net.clone());
                 }
             }
@@ -13665,6 +13677,38 @@ set_retention_elements RET_LIST -elements {q} -retention_purpose required
             report3.contains("option -virtual is not part of IEEE 1801-2015 (UPF 3.0)") &&
                 report3.contains("option -async_set_reset is not part of IEEE 1801-2015 (UPF 3.0)"),
             "earlier revisions must get a version diagnostic:\n{report3}"
+        );
+    }
+
+    /// IEEE 1801 §6.14 / §6.29: connecting two different supply nets to the
+    /// same supply port is an error, not a silent last-wins overwrite.
+    #[test]
+    fn conflicting_connect_supply_net_reports_error_and_keeps_first() {
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VDD2
+create_supply_net VSS
+create_supply_port P
+connect_supply_net VDD -ports {P}
+connect_supply_net VDD2 -ports {P}
+set_domain_supply_net PD -primary_power_net P -primary_ground_net VSS
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.report.iter().any(|r| r.contains("error:") && r.contains("VDD") && r.contains("VDD2")),
+            "conflicting supply connections must be reported as an error:\n{:?}",
+            glue.report
+        );
+        let domain_net = glue
+            .items
+            .lines()
+            .find(|l| l.contains("wire upf_pd__PD ="))
+            .unwrap_or_default();
+        assert!(
+            domain_net.contains("upf__VDD") && !domain_net.contains("upf__VDD2"),
+            "the first supply connection must be kept:\n{domain_net}"
         );
     }
 }
