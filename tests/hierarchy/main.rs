@@ -43,6 +43,7 @@ mod module_class_lookup;
 mod package_array_params;
 mod package_class_constraint;
 mod package_enum_concat_param_width;
+mod udp_terminals;
 mod package_header_shadow_995;
 mod package_member_rooting;
 mod package_param_sized_dims;
