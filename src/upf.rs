@@ -9180,31 +9180,39 @@ fn generate(
         report.push(format!("{}: cells {{{}}} ({} options)", definition.kind, definition.cells.join(" "), definition.options.len() + definition.flags.len()));
     }
 
+    // Every supply path names the state of its upstream root driver; the same
+    // mapping backs `upf_apply()` and the §11.2.3.3.7 state setter.
+    let supply_case_paths: Vec<(&str, String)> = supply_paths
+        .iter()
+        .map(|&(path, net)| {
+            let mut driver = net;
+            for _ in 0..supply_drivers.len() {
+                let Some(upstream) = supply_drivers.get(driver) else {
+                    break;
+                };
+                driver = upstream;
+            }
+            (path, sup(driver))
+        })
+        .collect();
     let mut pkg = String::new();
     pkg.push_str("package UPF;\n");
     pkg.push_str(
+        "  typedef enum { OFF, FULL_ON, PARTIAL_ON, UNDETERMINED } upfSupplyStateE;\n",
+    );
+    pkg.push_str(
         "  function automatic int upf_apply(string fn_name, string path, bit on, bit partial_on, real v);\n    case (path)\n",
     );
-    for &(path, net) in &supply_paths {
-        let mut driver = net;
-        for _ in 0..supply_drivers.len() {
-            let Some(upstream) = supply_drivers.get(driver) else {
-                break;
-            };
-            driver = upstream;
-        }
-        let s = sup(driver);
+    for (path, s) in &supply_case_paths {
+        let (s, t) = (s.as_str(), top_name);
         // IEEE 1801-2015 §9.3.1 / 2024 §11.2.3.3.5: `supply_off()` changes the
         // supply state to OFF and leaves the voltage unchanged. IEEE 1801-2018
         // §11.2.3.3.5 (UPF 3.1) instead specifies that the voltage is set to 0,
         // so keep the legacy zeroing only for that revision.
         let voltage_update = if model.std_version == Some(V3_1) {
-            format!("{t}.{s}_v = on ? v : 0.0;", t = top_name)
+            format!("{t}.{s}_v = on ? v : 0.0;")
         } else {
-            format!(
-                "{t}.{s}_v = (fn_name == \"supply_off\") ? {t}.{s}_v : (on ? v : 0.0);",
-                t = top_name
-            )
+            format!("{t}.{s}_v = (fn_name == \"supply_off\") ? {t}.{s}_v : (on ? v : 0.0);")
         };
         pkg.push_str(&format!(
             "      \"{}\", \"{}\", \"{}\": begin\n        {voltage_update}\n        {t}.{s}_partial = partial_on;\n        {t}.{s} = on ? 1'b1 : 1'b0;\n      end\n",
@@ -9222,6 +9230,26 @@ fn generate(
     pkg.push_str("  function automatic int supply_on(string path, real value = 1.0);\n    if (!upf_apply(\"supply_on\", path, 1'b1, 1'b0, value)) return 0;\n    $display(\"[UPF] Time: %0t, Supply ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return 1;\n  endfunction\n");
     pkg.push_str("  function automatic int supply_partial_on(string path, real value = 1.0);\n    if (!upf_apply(\"supply_partial_on\", path, 1'b1, 1'b1, value)) return 0;\n    $display(\"[UPF] Time: %0t, Supply PARTIAL_ON applied on '%s', Voltage = %0f\", $time, path, value);\n    return 1;\n  endfunction\n");
     pkg.push_str("  function automatic int supply_off(string path);\n    if (!upf_apply(\"supply_off\", path, 1'b0, 1'b0, 0.0)) return 0;\n    $display(\"[UPF] Time: %0t, Supply OFF applied on '%s'\", $time, path);\n    return 1;\n  endfunction\n");
+    // IEEE 1801 §9.3.1 / §11.2.3.3.7: set_supply_state assigns the state
+    // field of a supply object and leaves the voltage field unchanged.
+    pkg.push_str(&format!(
+        "  function automatic int upf_set_supply_state(string fn_name, string path, upfSupplyStateE state);\n    case (path)\n"
+    ));
+    for (path, s) in &supply_case_paths {
+        pkg.push_str(&format!(
+            "      \"{}\", \"{}\", \"{}\": begin\n        case (state)\n          OFF: begin {t}.{s} = 1'b0; {t}.{s}_partial = 1'b0; end\n          FULL_ON: begin {t}.{s} = 1'b1; {t}.{s}_partial = 1'b0; end\n          PARTIAL_ON: begin {t}.{s} = 1'b1; {t}.{s}_partial = 1'b1; end\n          UNDETERMINED: begin {t}.{s} = 1'bx; {t}.{s}_partial = 1'b0; end\n        endcase\n      end\n",
+            sv_str(&slash_path(path)),
+            sv_str(&slash_path(path).trim_start_matches('/').replace('/', ".")),
+            sv_str(path),
+            t = top_name,
+            s = s
+        ));
+    }
+    pkg.push_str(&format!(
+        "      default: begin $error(\"[UPF] %s: unknown supply '%s' (known supplies: {})\", fn_name, path); return 0; end\n    endcase\n    return 1;\n  endfunction\n",
+        sv_str(&known_supplies)
+    ));
+    pkg.push_str("  function automatic int set_supply_state(string object_name, upfSupplyStateE supply_state);\n    if (!upf_set_supply_state(\"set_supply_state\", object_name, supply_state)) return 0;\n    $display(\"[UPF] Time: %0t, Supply state '%s' applied on '%s'\", $time, supply_state.name(), object_name);\n    return 1;\n  endfunction\n");
     pkg.push_str("  function automatic int get_supply_on_state(string path);\n    case (path)\n");
     for &(path, net) in &supply_paths {
         let s = sup(net);
@@ -9289,6 +9317,135 @@ fn generate(
         }
         pkg.push_str(&format!(
             "      default: begin $error(\"[UPF] get_power_state: unknown power state object '%s' (known objects: {})\", object); return \"UNDETERMINED\"; end\n    endcase\n  endfunction\n",
+            sv_str(&known_domains.join(", "))
+        ));
+        // IEEE 1801 §9.3.1 / §11.2.3.3.9: set_power_state() activates a named
+        // power state of a supply set (or supply-set handle), domain, group or
+        // module. For a supply set, the rail states follow the state's
+        // -supply_expr terms or, failing that, its simstate (§9.3.1 a/b).
+        let supply_state_rails = |object: &str, state: &str| -> Vec<(String, &'static str)> {
+            let power = model.supply_set_rail(object, true);
+            let ground = model.supply_set_rail(object, false);
+            let mut out = Vec::new();
+            let decl = model
+                .state_objects
+                .iter()
+                .find(|o| o.object == object)
+                .and_then(|o| o.states.iter().find(|(s, _)| s == state))
+                .map(|(_, d)| d);
+            if let Some(decl) = decl {
+                if let Some(expr) = &decl.supply_expr {
+                    for term in expr.split("&&") {
+                        let Some((func, value)) = term.trim().split_once("==") else {
+                            continue;
+                        };
+                        let func = func.trim().trim_start_matches('(').trim();
+                        let value = value.trim().trim_end_matches(')').trim();
+                        let value = value
+                            .trim_start_matches('`')
+                            .trim_start_matches('{')
+                            .trim_end_matches('}');
+                        let value = value
+                            .split(|c: char| c == ',' || c.is_whitespace() || c == '@')
+                            .next()
+                            .unwrap_or("");
+                        let enum_name = match value.to_ascii_uppercase().as_str() {
+                            "OFF" => "OFF",
+                            "FULL_ON" => "FULL_ON",
+                            "PARTIAL_ON" => "PARTIAL_ON",
+                            "UNDETERMINED" => "UNDETERMINED",
+                            _ => continue,
+                        };
+                        let rail = if func == "power" || func.ends_with(".power") {
+                            power.as_deref()
+                        } else if func == "ground" || func.ends_with(".ground") {
+                            ground.as_deref()
+                        } else {
+                            None
+                        };
+                        if let Some(rail) = rail {
+                            out.push((rail.to_owned(), enum_name));
+                        }
+                    }
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+                if let Some(simstate) = &decl.simstate {
+                    let enum_name = if simstate.eq_ignore_ascii_case("CORRUPT") {
+                        "OFF"
+                    } else {
+                        "FULL_ON"
+                    };
+                    for rail in [power, ground].into_iter().flatten() {
+                        out.push((rail, enum_name));
+                    }
+                    return out;
+                }
+            }
+            let enum_name = if state == "OFF" || state == "ERROR" {
+                "OFF"
+            } else {
+                "FULL_ON"
+            };
+            for rail in [power, ground].into_iter().flatten() {
+                out.push((rail, enum_name));
+            }
+            out
+        };
+        pkg.push_str(
+            "  function automatic int set_power_state(string object, string power_state);\n    case (object)\n",
+        );
+        for (index, name) in known_domains.iter().enumerate() {
+            let entry = compiled.iter().find(|o| o.object == *name);
+            let is_supply_set = entry.is_some_and(|o| o.kind == StateKind::SupplySet);
+            let mut states: Vec<String> = entry
+                .map(|o| o.states.iter().map(|(s, _, _)| s.clone()).collect())
+                .unwrap_or_default();
+            if is_supply_set {
+                states.push("ON".to_owned());
+                states.push("OFF".to_owned());
+            }
+            states.push("ERROR".to_owned());
+            states.sort();
+            states.dedup();
+            let mut body = String::new();
+            if is_supply_set {
+                body.push_str("        case (power_state)\n");
+                for state in &states {
+                    body.push_str(&format!("          \"{}\": begin\n", sv_str(state)));
+                    for (rail, enum_name) in supply_state_rails(name, state) {
+                        let rail_path = slash_path(&rail);
+                        if supply_paths.iter().any(|(p, _)| *p == rail_path) {
+                            body.push_str(&format!(
+                                "            void'(upf_set_supply_state(\"set_power_state\", \"{}\", {}));\n",
+                                sv_str(&rail_path),
+                                enum_name
+                            ));
+                        }
+                    }
+                    body.push_str("          end\n");
+                }
+                body.push_str(&format!(
+                    "          default: begin $error(\"[UPF] set_power_state: unknown power state '%s' on '%s'\", power_state, object); return 0; end\n        endcase\n"
+                ));
+            } else {
+                let guard = states
+                    .iter()
+                    .map(|state| format!("power_state == \"{}\"", sv_str(state)))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                body.push_str(&format!(
+                    "        if (!({guard})) begin $error(\"[UPF] set_power_state: unknown power state '%s' on '%s'\", power_state, object); return 0; end\n"
+                ));
+            }
+            pkg.push_str(&format!(
+                "      \"{}\": begin\n{body}          {top_name}.upf_ps__{index} = power_state;\n          $display(\"[UPF] Time: %0t, Power state '%s' set on '%s'\", $time, power_state, object);\n          return 1;\n      end\n",
+                sv_str(name)
+            ));
+        }
+        pkg.push_str(&format!(
+            "      default: begin $error(\"[UPF] set_power_state: unknown power state object '%s' (known objects: {})\", object); return 0; end\n    endcase\n  endfunction\n",
             sv_str(&known_domains.join(", "))
         ));
     }
@@ -13962,6 +14119,33 @@ set_isolation ISO_VETO -domain PD -elements {u} -no_isolation
             !glue.items.contains("force y = '0;"),
             "equal-granularity -no_isolation must veto the clamp (IEEE 1801 §5.7.4.3):\n{}",
             glue.items
+        );
+    }
+
+    /// IEEE 1801 §9.3.1 / §11.2.3.3.7 / §11.2.3.3.9: package UPF must
+    /// declare `set_supply_state()` and `set_power_state()`.
+    #[test]
+    fn package_upf_declares_simulation_state_setters() {
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+add_power_state PD -state {ON -logic_expr {VDD == 1'b1} -simstate NORMAL}
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.package.contains("function automatic int set_supply_state("),
+            "set_supply_state() must be declared in package UPF:\n{}",
+            glue.package
+        );
+        assert!(
+            glue.package.contains("function automatic int set_power_state(")
+                && glue.package.contains("\"PD\":")
+                && glue.package.contains("top.upf_ps__"),
+            "set_power_state() must be declared and map declared state objects:\n{}",
+            glue.package
         );
     }
 
