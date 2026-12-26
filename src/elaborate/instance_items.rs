@@ -8140,7 +8140,13 @@ pub(super) fn inline_instantiation_items(
                         };
                         let mut new_cd = cd.as_ref().clone();
                         new_cd.name.name = cat2(&inst_prefix, &cd.name.name);
-                        if let Some(clk) = &cd.clock_signal {
+                        for (clk, new_clk) in [
+                            (&cd.clock_signal, &mut new_cd.clock_signal),
+                            (&cd.skew_clock, &mut new_cd.skew_clock),
+                        ] {
+                            let Some(clk) = clk else {
+                                continue;
+                            };
                             // §14.3, §25.3: a clocking event on a member
                             // of an interface port (`@(posedge tif.clk)`)
                             // is a dotted name; rewrite it segment by
@@ -8161,7 +8167,7 @@ pub(super) fn inline_instantiation_items(
                                     .join(".") },
                                 _ => cat2(&inst_prefix, &clk.name),
                             };
-                            new_cd.clock_signal = Some(crate::ast::Identifier {
+                            *new_clk = Some(crate::ast::Identifier {
                                 name,
                                 span: clk.span,
                             });

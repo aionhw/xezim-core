@@ -865,10 +865,12 @@ impl<'a> Parser<'a> {
                 // and sequence declared in the block takes as its leading
                 // clock. Read ahead, then read again by the capture below.
                 let mut cb_events: Vec<crate::ast::stmt::EventExpr> = Vec::new();
+                let mut cb_events_read = false;
                 if self.at(TokenKind::At) {
                     let (save_pos, save_diag) = (self.pos, self.diagnostics.len());
                     self.bump();
                     cb_events = self.parse_sva_clock_event();
+                    cb_events_read = self.diagnostics.len() == save_diag;
                     self.pos = save_pos;
                     self.diagnostics.truncate(save_diag);
                 }
@@ -916,6 +918,16 @@ impl<'a> Parser<'a> {
                             }
                             self.bump();
                         }
+                    }
+                }
+                let named_edge = matches!(cb_events.as_slice(), [e]
+                    if e.iff.is_none() && e.edge.is_some()
+                        && !matches!(e.expr.kind, ExprKind::Paren(_))
+                        && clocking_event_name(&e.expr).is_some());
+                if cb_events_read && !named_edge {
+                    // `@clk`, `@ev`: not read by the capture above.
+                    while !self.at(TokenKind::Semicolon) && !self.at(TokenKind::Eof) {
+                        self.bump();
                     }
                 }
                 self.expect(TokenKind::Semicolon);
@@ -1038,12 +1050,26 @@ impl<'a> Parser<'a> {
                     span: self.span_from(start),
                 });
                 self.hoist_clocking_block_declarations(&id.name, &cb_events, declared);
+                // §14.3: any other clocking event is the change of a hidden
+                // variable.
+                let mut skew_clock = None;
+                if cb_events_read && !named_edge && !cb_events.is_empty() {
+                    if default_output_edge.is_some()
+                        || signals.iter().any(|s| s.skew_edge.is_some())
+                    {
+                        skew_clock = Some(self.hoist_skew_clock(&id, &cb_events[0]));
+                    }
+                    clock_signal_id = Some(self.hoist_clocking_event(&id, cb_events));
+                    clock_edge = None;
+                }
                 Some(ModuleItem::ClockingDeclaration(Box::new(ClockingDeclaration {
                     name: id,
                     clock_signal: clock_signal_id,
                     clock_bound: Default::default(),
                     decl: Default::default(),
                     clock_edge,
+                    skew_clock,
+                    skew_clock_bound: Default::default(),
                     default_input_skew: default_input_skew.map(Box::new),
                     default_output_skew: default_output_skew.map(Box::new),
                     default_output_edge,
@@ -1276,6 +1302,8 @@ impl<'a> Parser<'a> {
                                 clock_bound: Default::default(),
                                 decl: Default::default(),
                                 clock_edge: None,
+                                skew_clock: None,
+                                skew_clock_bound: Default::default(),
                                 default_input_skew: None,
                                 default_output_skew: None,
                                 default_output_edge: None,
@@ -1799,6 +1827,115 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// §14.3: `bit <v>; always @(<events>) <v> <= !<v>;`, and the name of `<v>`.
+    /// The update is nonblocking, so that terms which occur together are one
+    /// clocking event.
+    fn hoist_clocking_event(
+        &mut self,
+        cb: &Identifier,
+        events: Vec<crate::ast::stmt::EventExpr>,
+    ) -> Identifier {
+        use crate::ast::stmt::{EventControl, Statement, StatementKind, TimingControl};
+        let span = events[0].span;
+        let id = Identifier {
+            name: format!("{}{}", crate::ast::decl::CLOCKING_EVENT_PREFIX, cb.name),
+            span,
+        };
+        self.hoist_hidden_variable(&id, crate::ast::types::IntegerVectorType::Bit);
+        let value = hidden_variable_ref(&id);
+        let toggle = Statement::new(
+            StatementKind::NonblockingAssign {
+                lvalue: value.clone(),
+                delay: None,
+                rvalue: Expression::new(
+                    ExprKind::Unary {
+                        op: UnaryOp::LogNot,
+                        operand: Box::new(value),
+                    },
+                    span,
+                ),
+            },
+            span,
+        );
+        let stmt = Statement::new(
+            StatementKind::TimingControl {
+                control: TimingControl::Event(EventControl::EventExpr(events)),
+                stmt: Box::new(toggle),
+            },
+            span,
+        );
+        self.pending_module_items
+            .push(ModuleItem::AlwaysConstruct(Box::new(AlwaysConstruct {
+                kind: AlwaysKind::Always,
+                stmt,
+                span,
+                gen_scope: String::new(),
+                label_decls: Vec::new(),
+            })));
+        id
+    }
+
+    /// §14.4: the signal whose edges an output skew of block `cb` names: the
+    /// one in the event, or a hidden variable that follows its expression.
+    fn hoist_skew_clock(
+        &mut self,
+        cb: &Identifier,
+        event: &crate::ast::stmt::EventExpr,
+    ) -> Identifier {
+        let span = event.span;
+        if let Some(name) = clocking_event_name(&event.expr) {
+            return Identifier { name, span };
+        }
+        let id = Identifier {
+            name: format!(
+                "{}{}$clock",
+                crate::ast::decl::CLOCKING_EVENT_PREFIX,
+                cb.name
+            ),
+            span,
+        };
+        self.hoist_hidden_variable(&id, crate::ast::types::IntegerVectorType::Logic);
+        self.pending_module_items
+            .push(ModuleItem::ContinuousAssign(ContinuousAssign {
+                strength: None,
+                delay: None,
+                delay_fall: None,
+                delay_off: None,
+                assignments: vec![(hidden_variable_ref(&id), event.expr.clone())],
+                span,
+            }));
+        id
+    }
+
+    fn hoist_hidden_variable(
+        &mut self,
+        id: &Identifier,
+        kind: crate::ast::types::IntegerVectorType,
+    ) {
+        self.pending_module_items.push(ModuleItem::DataDeclaration(
+            crate::ast::decl::DataDeclaration {
+                net_type: None,
+                const_kw: false,
+                var_kw: false,
+                lifetime: None,
+                data_type: crate::ast::types::DataType::IntegerVector {
+                    kind,
+                    signing: None,
+                    dimensions: Vec::new(),
+                    span: id.span,
+                },
+                declarators: vec![crate::ast::stmt::VarDeclarator {
+                    name: id.clone(),
+                    dimensions: Vec::new(),
+                    init: None,
+                    decl: Default::default(),
+                    span: id.span,
+                }],
+                span: id.span,
+            },
+        ));
+    }
+
     /// §17.7.2: a free checker variable not initialized in its declaration
     /// starts with an unconstrained random value. An integral scalar gets
     /// 128 random bits, truncated to its width on assignment; a checker
@@ -1863,4 +2000,43 @@ fn mark_program_initials(items: &mut [ModuleItem]) {
             _ => {}
         }
     }
+}
+
+/// The dotted name of a signal that a clocking event names without a select
+/// (`clk`, `tif.clk`).
+fn clocking_event_name(e: &Expression) -> Option<String> {
+    match &e.kind {
+        ExprKind::Paren(inner) => clocking_event_name(inner),
+        ExprKind::Ident(h)
+            if h.root.is_none() && h.path.iter().all(|s| s.selects.is_empty() && !s.scoped) =>
+        {
+            let names: Vec<&str> = h.path.iter().map(|s| s.name.name.as_str()).collect();
+            Some(names.join("."))
+        }
+        ExprKind::MemberAccess(m) if !m.scoped => Some(format!(
+            "{}.{}",
+            clocking_event_name(&m.expr)?,
+            m.member.name
+        )),
+        _ => None,
+    }
+}
+
+fn hidden_variable_ref(id: &Identifier) -> Expression {
+    Expression::new(
+        ExprKind::Ident(Box::new(HierarchicalIdentifier {
+            root: None,
+            module_scoped: false,
+            path: vec![crate::ast::expr::HierPathSegment {
+                name: id.clone(),
+                selects: Vec::new(),
+                scoped: false,
+            }],
+            span: id.span,
+            cached_signal_id: crate::ast::cache::SignalCache::new(None),
+            cached_resolved_name: crate::ast::cache::NameCache::new(),
+            bound: Default::default(),
+        })),
+        id.span,
+    )
 }
