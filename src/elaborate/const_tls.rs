@@ -289,6 +289,32 @@ pub(super) fn set_typedef_widths_tls(widths: &TypedefTable) {
     TYPEDEF_WIDTHS_TLS.with(|c| *c.borrow_mut() = Some(widths.shared_map()));
 }
 
+/// The tables `publish_typedefs` replaced, put back when this is dropped.
+pub(super) struct PublishedTypedefs {
+    types: Option<SharedMap<DataType>>,
+    widths: Option<Rc<HashMap<String, u32>>>,
+}
+
+impl Drop for PublishedTypedefs {
+    fn drop(&mut self) {
+        TYPEDEF_TYPES_TLS.with(|c| *c.borrow_mut() = self.types.take());
+        TYPEDEF_WIDTHS_TLS.with(|c| *c.borrow_mut() = self.widths.take());
+    }
+}
+
+/// §10.9, §26.3: let the constant evaluator read `elab`'s typedefs while it
+/// evaluates a package item (`localparam int N = $countones(word_t'{n: 1})`).
+/// The snapshots are otherwise taken once every package is complete, and the
+/// constant read 0. Hold the result for the evaluation only: a typedef
+/// written while the tables are shared copies them.
+#[must_use]
+pub(super) fn publish_typedefs(elab: &ElaboratedModule) -> PublishedTypedefs {
+    PublishedTypedefs {
+        types: TYPEDEF_TYPES_TLS.with(|c| c.replace(Some(elab.typedef_types.clone()))),
+        widths: TYPEDEF_WIDTHS_TLS.with(|c| c.replace(Some(elab.typedefs.shared_map()))),
+    }
+}
+
 /// Look up `name` in the global parameter fallback (package/$unit params).
 /// Read the package/$unit parameter table as a whole.
 pub(super) fn param_fallback_with<T>(read: impl FnOnce(&HashMap<String, Value>) -> T) -> T {

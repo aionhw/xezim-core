@@ -205,6 +205,7 @@ fn inline_instantiations_inner(
                     for item in &p.items {
                         match item {
                             crate::ast::decl::PackageItem::Parameter(pd) => {
+                                let _typedefs = publish_typedefs(elab);
                                 if let ParameterKind::Data {
                                     data_type,
                                     assignments,
@@ -357,10 +358,12 @@ fn inline_instantiations_inner(
                         crate::ast::decl::PackageItem::Class(c) => {
                             register_class_enum_members(c, elab);
                             register_class_scoped_typedef_aliases(c, Some(name.as_str()), elab);
+                            let typedefs = publish_typedefs(elab);
                             let cls = std::sync::Arc::new(elaborate_class_with_params(
                                 c,
                                 Some(&elab.parameters),
                             ));
+                            drop(typedefs);
                             let pkg_scoped = format!("{}::{}", name, c.name.name);
                             elab.classes.insert(pkg_scoped.clone(), cls.clone());
                             elab.classes.insert(c.name.name.clone(), cls);
@@ -383,6 +386,7 @@ fn inline_instantiations_inner(
                             register_scoped_typedef_alias(name, td, elab);
                         }
                         crate::ast::decl::PackageItem::Parameter(pd) => {
+                            let _typedefs = publish_typedefs(elab);
                             if let ParameterKind::Data {
                                 data_type,
                                 assignments,

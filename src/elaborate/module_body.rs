@@ -126,15 +126,22 @@ pub fn elaborate_module_with_defs(
             process_typedef(td, &mut elab);
         }
         // §6.20.2: aggregate array values need their element typedef layout.
+        // §10.9: so does a constant read from a typed pattern (`word_t'{...}`),
+        // which may size a typedef or a class of the loop below.
         // Scalar sizing parameters still hoist first; only designs with typed
-        // package arrays need the second fixpoint after typedef registration.
+        // package arrays or such constants need the second fixpoint after
+        // typedef registration.
         if defs.values().any(|d| {
             matches!(d, Definition::Package(p)
             if p.items.iter().any(|i| matches!(i, PackageItem::Parameter(pd)
                 if matches!(&pd.kind, ParameterKind::Data { data_type, assignments }
-                    if matches!(data_type, DataType::TypeReference { .. } | DataType::Struct(_))
-                    && assignments.iter().any(|a| !a.dimensions.is_empty())))))
+                    if (matches!(data_type, DataType::TypeReference { .. } | DataType::Struct(_))
+                        && assignments.iter().any(|a| !a.dimensions.is_empty()))
+                        || assignments.iter().any(|a| {
+                            a.init.as_ref().is_some_and(expr_has_typed_pattern)
+                        })))))
         }) {
+            let _typedefs = publish_typedefs(&elab);
             hoist_package_params(defs, &mut elab)?;
         }
         for def in defs.values() {
@@ -305,8 +312,11 @@ pub fn elaborate_module_with_defs(
         // (`localparam cache_type_t T = config_pkg::WT`) folded to 0 — and a
         // struct parameter built from it (CVA6's `DCacheType`) picked the
         // wrong generate branch. Then the struct parameters themselves.
-        hoist_package_params(defs, &mut elab)?;
-        hoist_package_struct_params(defs, &mut elab);
+        {
+            let _typedefs = publish_typedefs(&elab);
+            hoist_package_params(defs, &mut elab)?;
+            hoist_package_struct_params(defs, &mut elab);
+        }
         // §6.19, §26.3: a `$unit` enum member initialized from a package
         // parameter that this hoist has just settled (`A = p::K`, with
         // `localparam int K = E;` and `E` a member of `p`'s enum) read the
