@@ -4,6 +4,7 @@ mod always_property_parse;
 mod assertion_event_lists;
 mod clocking_block_property;
 mod first_match_match_items;
+mod property_operand_precedence;
 mod global_clocking_resolution;
 mod global_clocking_sampled_functions;
 mod multiclock_sequence_parse;
