@@ -4018,7 +4018,7 @@ impl Rw<'_> {
                 self.class_name_string(class_name);
                 items.iter_mut().for_each(|i| self.constraint(i));
             }
-            Description::TimeunitsDecl(_) | Description::Udp(_) => {}
+            Description::TimeunitsDecl(_) | Description::Udp(_) | Description::Config(_) => {}
         }
     }
 }
