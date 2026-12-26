@@ -680,6 +680,7 @@ impl<'a> Parser<'a> {
             // Member access: .ident, a keyword member (arr.and,
             // arr.unique), or a legacy-named member (u.int).
             if self.at(TokenKind::Dot) {
+                self.diagnose_class_new_receiver(&lhs);
                 self.bump();
                 let member = self.parse_binding_name();
                 // Method call: .method(args)
@@ -2904,6 +2905,34 @@ impl<'a> Parser<'a> {
             })),
             self.span_from(start),
         )
+    }
+
+    /// §8.7/A.2.4: `class_new` (`new`, `new(args)`, `new src`,
+    /// `Class::new(args)`) is not an expression — it appears only as an
+    /// assignment right-hand side or a declaration initializer, where the
+    /// left-hand side determines the type. A member selected on it
+    /// (`(new txn).set_addr(7)`) therefore has no legal meaning; it used
+    /// to parse and evaluate to a null handle.
+    fn diagnose_class_new_receiver(&mut self, lhs: &Expression) {
+        fn is_class_new(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::Paren(inner) => is_class_new(inner),
+                ExprKind::ShallowCopy { .. } => true,
+                ExprKind::Ident(h) => {
+                    h.path.len() == 1 && h.path[0].name.name == "new"
+                }
+                ExprKind::MemberAccess(bx) => bx.member.name == "new",
+                ExprKind::Call(bx) => is_class_new(&bx.func),
+                _ => false,
+            }
+        }
+        if crate::strict_checks() && is_class_new(lhs) {
+            self.diagnostics.push(Diagnostic::error(
+                "a class constructor ('new') is not an expression and cannot \
+                 be the receiver of a member select (IEEE 1800 §8.7)",
+                lhs.span,
+            ));
+        }
     }
 
     pub(super) fn parse_call_args(&mut self) -> Vec<Expression> {
