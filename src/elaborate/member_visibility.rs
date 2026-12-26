@@ -1085,6 +1085,9 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             &loop_vars,
                         ));
                     }
+                    if in_ctor {
+                        record(check_ctor_const_assigned_once(cd, &f.items, &locals, elab));
+                    }
                 }
                 ClassMethodKind::Task(t) => {
                     let mut locals = HashMap::default();
@@ -1342,9 +1345,48 @@ fn check_bare_new_rhs(
     }
 }
 
+/// The variables one assignment target writes: each operand of a
+/// concatenation or streaming concatenation (§11.4.12, §11.4.14), and, with
+/// `parts`, the variable a bit, part or element select belongs to.
+fn written_variables<'a>(lvalue: &'a Expression, parts: bool, out: &mut Vec<&'a Expression>) {
+    match &lvalue.kind {
+        ExprKind::Paren(inner) => written_variables(inner, parts, out),
+        ExprKind::Concatenation(items) => {
+            for e in items {
+                written_variables(e, parts, out);
+            }
+        }
+        ExprKind::StreamOp(s) => {
+            for e in &s.exprs {
+                written_variables(e, parts, out);
+            }
+        }
+        ExprKind::Index { expr, .. } if parts => written_variables(expr, parts, out),
+        ExprKind::RangeSelect(r) if parts => written_variables(&r.expr, parts, out),
+        _ => out.push(lvalue),
+    }
+}
+
 /// Reject writes to `const` class properties except single-assignment initialization
-/// of an instance constant inside its declaring class constructor (§8.19).
+/// of an instance constant inside its declaring class constructor (§8.19). A
+/// write to a part of the constant, or to it as an operand of a concatenation,
+/// is a write to it.
 fn check_const_write(
+    lvalue: &Expression,
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    in_ctor: bool,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    err: &mut Option<String>,
+) {
+    let mut written = Vec::new();
+    written_variables(lvalue, true, &mut written);
+    for v in written {
+        check_const_variable_write(v, elab, access_scope, in_ctor, locals, err);
+    }
+}
+
+fn check_const_variable_write(
     lvalue: &Expression,
     elab: &ElaboratedModule,
     access_scope: Option<&str>,
@@ -1357,7 +1399,7 @@ fn check_const_write(
     }
     let resolved: Option<(String, String, bool)> = match &lvalue.kind {
         ExprKind::Ident(bx_ident2)
-            if (&**bx_ident2).path.len() == 1 && (&**bx_ident2).root.is_none() && (&**bx_ident2).path[0].selects.is_empty() =>
+            if (&**bx_ident2).path.len() == 1 && (&**bx_ident2).root.is_none() =>
         { let h = &**bx_ident2;
             let name = &h.path[0].name.name;
             if let Some(cc) = access_scope {
@@ -1385,8 +1427,7 @@ fn check_const_write(
         }
         ExprKind::Ident(bx_ident3)
             if (&**bx_ident3).path.len() >= 2
-                && (&**bx_ident3).root.is_none()
-                && (&**bx_ident3).path.last().is_some_and(|s| s.selects.is_empty()) =>
+                && (&**bx_ident3).root.is_none() =>
         { let h = &**bx_ident3;
             let mut obj_class =
                 resolve_name_class(&h.path[0].name.name, access_scope, locals, elab)
@@ -1448,6 +1489,81 @@ fn check_const_write(
 /// Inspect ONE statement for constructor visibility and `const` write
 /// targets; the scoped walk drives recursion with lexically correct
 /// locals, so this does not descend into child statements.
+/// §8.19: an instance constant (a `const` property with no initial value)
+/// "can only be assigned once in the corresponding class constructor".
+/// Counts the writes the constructor body always runs: its straight-line
+/// statements, through nested `begin`-`end` blocks but not into branches,
+/// loops or forks, so one write in each arm of an `if` is one assignment.
+/// A second such write is an error. `check_const_write` covers every other
+/// illegal write.
+fn check_ctor_const_assigned_once(
+    cd: &ElaboratedClass,
+    items: &[Statement],
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    elab: &ElaboratedModule,
+) -> Result<(), String> {
+    fn writes<'a>(stmt: &'a Statement, out: &mut Vec<&'a Expression>) {
+        match &stmt.kind {
+            StatementKind::SeqBlock { stmts, .. } => {
+                for s in stmts {
+                    writes(s, out);
+                }
+            }
+            StatementKind::BlockingAssign { lvalue, .. }
+            | StatementKind::NonblockingAssign { lvalue, .. } => {
+                written_variables(lvalue, false, out);
+            }
+            StatementKind::Expr(e) => match &e.kind {
+                ExprKind::AssignExpr { lvalue, .. } => written_variables(lvalue, false, out),
+                ExprKind::Unary {
+                    op: UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr,
+                    operand,
+                } => out.push(operand),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    // `i` (not a local of the constructor) or `this.i`.
+    let target = |lv: &Expression| -> Option<String> {
+        match &lv.kind {
+            ExprKind::Ident(h) if h.root.is_none() && h.path.iter().all(|s| s.selects.is_empty()) => {
+                match h.path.as_slice() {
+                    [one] if !locals.contains_key(&one.name.name) => Some(one.name.name.clone()),
+                    [this, one] if this.name.name == "this" => Some(one.name.name.clone()),
+                    _ => None,
+                }
+            }
+            ExprKind::MemberAccess(ma) if matches!(ma.expr.kind, ExprKind::This) => {
+                Some(ma.member.name.clone())
+            }
+            _ => None,
+        }
+    };
+    let mut lvalues = Vec::new();
+    for s in items {
+        writes(s, &mut lvalues);
+    }
+    let mut seen: HashSet<String> = HashSet::default();
+    for lv in lvalues {
+        let Some(name) = target(lv) else { continue };
+        let instance_const = cd.properties.get(&name).is_some_and(|p| p.is_const)
+            && cd.property_types.contains_key(&name)
+            && !cd.static_properties.contains(&name)
+            && !cd.property_inits.contains_key(&name);
+        if instance_const && !seen.insert(name.clone()) {
+            let loc = span_location(elab, lv.span).map(|l| format!(" at {}", l)).unwrap_or_default();
+            return Err(format!(
+                "Cannot assign to const property '{}::{}'{}: it is already assigned in the \
+                 constructor (IEEE 1800-2023 §8.19)",
+                cd.name, name, loc
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Recursively inspect statements for constructor visibility and `const` write targets.
 fn check_stmt_ctors_and_consts(
     stmt: &Statement,
     elab: &ElaboratedModule,
@@ -1832,7 +1948,86 @@ fn check_expr_member_access(
         } => {
             check_const_write(operand, elab, access_scope, in_ctor, locals, err);
         }
+        ExprKind::Call(call) => {
+            check_const_actuals(&call.func, &call.args, elab, access_scope, in_ctor, locals, err);
+        }
         _ => {}
+    }
+}
+
+/// §13.5, §8.19: the subroutine writes the actual of an `output` or `inout`
+/// argument when it returns, so a class constant cannot be one. Checks a
+/// call whose declaration is certain: a method found through its object's or
+/// its own class, or a subroutine of the design named from module code. A
+/// `ref` formal is not checked: the syntax tree does not say whether it is
+/// `const ref`, which a constant may be passed to (§13.5.2).
+fn check_const_actuals(
+    func: &Expression,
+    args: &[Expression],
+    elab: &ElaboratedModule,
+    access_scope: Option<&str>,
+    in_ctor: bool,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    err: &mut Option<String>,
+) {
+    use crate::ast::types::PortDirection;
+    if args.is_empty() || err.is_some() {
+        return;
+    }
+    let (class, name) = match &func.kind {
+        ExprKind::Ident(h) if h.root.is_none() && h.path.iter().all(|s| s.selects.is_empty()) => {
+            match h.path.as_slice() {
+                [name] => (access_scope.map(str::to_string), &name.name.name),
+                [object, name] => {
+                    let n = &object.name.name;
+                    let class = resolve_name_class(n, access_scope, locals, elab)
+                        .or_else(|| resolve_known_class(elab, n));
+                    if class.is_none() {
+                        return;
+                    }
+                    (class, &name.name.name)
+                }
+                _ => return,
+            }
+        }
+        ExprKind::MemberAccess(ma) => {
+            let class = static_base_class(&ma.expr, access_scope, locals, elab);
+            if class.is_none() {
+                return;
+            }
+            (class, &ma.member.name)
+        }
+        _ => return,
+    };
+    let ports = match &class {
+        Some(c) => member_declaring_class(elab, c, name)
+            .and_then(|d| elab.classes.get(&d))
+            .and_then(|cd| cd.methods.get(name))
+            .map(|m| match &m.kind {
+                ClassMethodKind::Function(f)
+                | ClassMethodKind::PureVirtual(f)
+                | ClassMethodKind::Extern(f) => &f.ports,
+                ClassMethodKind::Task(t) => &t.ports,
+            }),
+        None => elab
+            .tasks
+            .get(name)
+            .map(|t| &t.ports)
+            .or_else(|| elab.functions.get(name).map(|f| &f.ports)),
+    };
+    let Some(ports) = ports else { return };
+    for (i, a) in args.iter().enumerate() {
+        let (formal, actual) = match &a.kind {
+            ExprKind::NamedArg(n) => {
+                (ports.iter().find(|p| p.name.name == n.name.name), n.expr.as_deref())
+            }
+            _ => (ports.get(i), Some(a)),
+        };
+        if let (Some(p), Some(actual)) = (formal, actual)
+            && matches!(p.direction, PortDirection::Output | PortDirection::Inout)
+        {
+            check_const_write(actual, elab, access_scope, in_ctor, locals, err);
+        }
     }
 }
 
