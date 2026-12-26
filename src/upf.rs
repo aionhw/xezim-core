@@ -6030,23 +6030,26 @@ fn supply_operand_net_with(
     net_of(&net).or(Some(net))
 }
 
-/// Translate one `-supply_expr` into an SV condition. `operand` resolves a
-/// reference to a supply net, `condition` turns (net, value) into the predicate
-/// for that value. Supports `==`, `!=`, `&&`, `||`, `!` and parentheses, which
-/// is the shape IEEE 1801 power-state expressions use.
-/// Rewrite every `` `{STATE, VOLTAGE} `` value in a power-state expression to
-/// `STATE@VOLTAGE`, keeping the voltage as a predicate operand. IEEE 1801 §6.5
-/// defines the second expression form as specifying both supply state and
-/// voltage; a missing voltage is a don't-care, but a specified one must match.
+/// Rewrite supply-value forms in a power-state expression to parseable tokens.
+/// IEEE 1801 §6.5.4 permits `` `{STATE, VOLTAGE} `` (the legacy comma form),
+/// `{STATE nom_voltage}` and `{STATE min_voltage max_voltage}` (the 2013
+/// voltage-range form); all become `STATE@VOLTAGE` or `STATE@MIN..MAX` so the
+/// condition builder checks the voltage too. A bare state name with no voltage
+/// leaves the voltage as a don't-care.
 fn normalize_state_values(expr: &str) -> String {
     let mut out = String::new();
     let mut chars = expr.chars().peekable();
     while let Some(c) = chars.next() {
-        if c != '`' || chars.peek() != Some(&'{') {
+        let braced = if c == '`' && chars.peek() == Some(&'{') {
+            chars.next();
+            true
+        } else {
+            c == '{'
+        };
+        if !braced {
             out.push(c);
             continue;
         }
-        chars.next();
         let mut inner = String::new();
         let mut depth = 1;
         for d in chars.by_ref() {
@@ -6065,26 +6068,46 @@ fn normalize_state_values(expr: &str) -> String {
                 _ => inner.push(d),
             }
         }
-        let mut parts = inner.split(',');
-        out.push_str(parts.next().unwrap_or("").trim());
-        if let Some(voltage) = parts.next() {
-            out.push('@');
-            out.push_str(voltage.trim());
+        let parts: Vec<&str> = if inner.contains(',') {
+            inner.split(',').map(str::trim).collect()
+        } else {
+            inner.split_whitespace().collect()
+        };
+        let mut parts = parts.into_iter().filter(|p| !p.is_empty());
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        out.push_str(state);
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(min), Some(max), None) => {
+                out.push('@');
+                out.push_str(min);
+                out.push_str("..");
+                out.push_str(max);
+            }
+            (Some(voltage), None, _) => {
+                out.push('@');
+                out.push_str(voltage);
+            }
+            _ => {}
         }
     }
     out
 }
 
+/// Translate a `-supply_expr` / `-logic_expr` into an SV condition following
+/// IEEE 1801 §5.4. `operand` resolves a supply reference, `condition` turns
+/// (net, value) into the predicate for that value, `voltage` returns the SV
+/// voltage field of a supply reference (for supply expressions), and `simple`
+/// evaluates an object name standing alone as a simple expression.
 fn supply_expr_predicate(
     expr: &str,
     operand: &impl Fn(&str) -> Option<String>,
     simple: &impl Fn(&str) -> Result<String, String>,
     condition: &impl Fn(&str, &str) -> Result<String, String>,
+    voltage: &impl Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
-    // A supply value may be written as a bare state name, as `{STATE, VOLTAGE}`
-    // or as a backticked `{STATE, VOLTAGE}`. The latter is normalized to
-    // `STATE@VOLTAGE` so the condition can check the voltage too (IEEE 1801 §6.5).
-    let expr = &normalize_state_values(expr);
+    let expr = normalize_state_values(expr);
     let mut tokens: Vec<String> = Vec::new();
     let chars: Vec<char> = expr.chars().collect();
     let mut i = 0;
@@ -6099,19 +6122,25 @@ fn supply_expr_predicate(
             // IEEE 1801 §5.4 accepts `!` or `~` as the negation operator.
             tokens.push("!".to_string());
             i += 1;
-        } else if c == '=' || c == '!' || c == '&' || c == '|' {
+        } else if matches!(c, '=' | '!' | '&' | '|' | '<' | '>') {
             let mut op = c.to_string();
             i += 1;
             if i < chars.len() && chars[i] == c {
                 op.push(c);
                 i += 1;
+            } else if matches!(c, '<' | '>') && i < chars.len() && chars[i] == '=' {
+                op.push('=');
+                i += 1;
             }
             tokens.push(op);
+        } else if c == '^' {
+            tokens.push("^".to_string());
+            i += 1;
         } else {
             let mut word = String::new();
             while i < chars.len()
                 && !chars[i].is_whitespace()
-                && !"()=!&|~".contains(chars[i])
+                && !"()=!&|~<>^".contains(chars[i])
             {
                 word.push(chars[i]);
                 i += 1;
@@ -6120,53 +6149,51 @@ fn supply_expr_predicate(
         }
     }
 
-    fn parse_or(
+    type Resolver<'a> = (
+        &'a dyn Fn(&str) -> Option<String>,
+        &'a dyn Fn(&str) -> Result<String, String>,
+        &'a dyn Fn(&str, &str) -> Result<String, String>,
+        &'a dyn Fn(&str) -> Option<String>,
+    );
+
+    fn level(
         tokens: &[String],
         pos: &mut usize,
-        operand: &impl Fn(&str) -> Option<String>,
-        simple: &impl Fn(&str) -> Result<String, String>,
-        condition: &impl Fn(&str, &str) -> Result<String, String>,
+        ops: &[&str],
+        next: fn(&[String], &mut usize, Resolver<'_>) -> Result<String, String>,
+        r: Resolver<'_>,
     ) -> Result<String, String> {
-        let mut parts = vec![parse_and(tokens, pos, operand, simple, condition)?];
-        while tokens.get(*pos).map(String::as_str) == Some("||") {
+        let mut parts = vec![next(tokens, pos, r)?];
+        while ops.contains(&tokens.get(*pos).map(String::as_str).unwrap_or("")) {
+            let op = tokens[*pos].clone();
             *pos += 1;
-            parts.push(parse_and(tokens, pos, operand, simple, condition)?);
+            parts.push(next(tokens, pos, r)?);
+            let right = parts.pop().unwrap();
+            let left = parts.pop().unwrap();
+            parts.push(format!("({left} {op} {right})"));
         }
-        Ok(if parts.len() == 1 {
-            parts.remove(0)
-        } else {
-            format!("({})", parts.join(" || "))
-        })
+        Ok(parts.remove(0))
     }
 
-    fn parse_and(
-        tokens: &[String],
-        pos: &mut usize,
-        operand: &impl Fn(&str) -> Option<String>,
-        simple: &impl Fn(&str) -> Result<String, String>,
-        condition: &impl Fn(&str, &str) -> Result<String, String>,
-    ) -> Result<String, String> {
-        let mut parts = vec![parse_unary(tokens, pos, operand, simple, condition)?];
-        while tokens.get(*pos).map(String::as_str) == Some("&&") {
-            *pos += 1;
-            parts.push(parse_unary(tokens, pos, operand, simple, condition)?);
-        }
-        Ok(if parts.len() == 1 {
-            parts.remove(0)
-        } else {
-            format!("({})", parts.join(" && "))
-        })
+    fn parse_or(tokens: &[String], pos: &mut usize, r: Resolver<'_>) -> Result<String, String> {
+        level(tokens, pos, &["||"], parse_and, r)
+    }
+    fn parse_and(tokens: &[String], pos: &mut usize, r: Resolver<'_>) -> Result<String, String> {
+        level(tokens, pos, &["&&"], parse_bit_or, r)
+    }
+    fn parse_bit_or(tokens: &[String], pos: &mut usize, r: Resolver<'_>) -> Result<String, String> {
+        level(tokens, pos, &["|"], parse_bit_xor, r)
+    }
+    fn parse_bit_xor(tokens: &[String], pos: &mut usize, r: Resolver<'_>) -> Result<String, String> {
+        level(tokens, pos, &["^"], parse_bit_and, r)
+    }
+    fn parse_bit_and(tokens: &[String], pos: &mut usize, r: Resolver<'_>) -> Result<String, String> {
+        level(tokens, pos, &["&"], parse_unary, r)
     }
 
     /// IEEE 1801 §5.4: a simple expression is an optional `!`/`~` followed by
     /// a single object name, or a parenthesized Boolean expression.
-    fn parse_unary(
-        tokens: &[String],
-        pos: &mut usize,
-        operand: &impl Fn(&str) -> Option<String>,
-        simple: &impl Fn(&str) -> Result<String, String>,
-        condition: &impl Fn(&str, &str) -> Result<String, String>,
-    ) -> Result<String, String> {
+    fn parse_unary(tokens: &[String], pos: &mut usize, r: Resolver<'_>) -> Result<String, String> {
         match tokens.get(*pos).map(String::as_str) {
             Some("!") => {
                 *pos += 1;
@@ -6175,25 +6202,25 @@ fn supply_expr_predicate(
                     tokens.get(*pos + 1).map(String::as_str),
                 ) {
                     (Some(word), Some(op))
-                        if word != "(" && word != "!" && word != ")" && op != "==" && op != "!=" =>
+                        if word != "("
+                            && word != "!"
+                            && word != ")"
+                            && !["==", "!=", "<", "<=", ">", ">="].contains(&op) =>
                     {
                         let word = tokens[*pos].clone();
                         *pos += 1;
-                        Some(simple(&word)?)
+                        Some(r.1(&word)?)
                     }
                     _ => None,
                 };
                 Ok(match negated_simple {
                     Some(pred) => format!("!({pred})"),
-                    None => format!(
-                        "!({})",
-                        parse_unary(tokens, pos, operand, simple, condition)?
-                    ),
+                    None => format!("!({})", parse_unary(tokens, pos, r)?),
                 })
             }
             Some("(") => {
                 *pos += 1;
-                let inner = parse_or(tokens, pos, operand, simple, condition)?;
+                let inner = parse_or(tokens, pos, r)?;
                 if tokens.get(*pos).map(String::as_str) != Some(")") {
                     return Err("unbalanced parentheses".into());
                 }
@@ -6204,32 +6231,61 @@ fn supply_expr_predicate(
             Some(_) => {
                 let left = tokens[*pos].clone();
                 *pos += 1;
-                match tokens.get(*pos).map(String::as_str) {
-                    Some("==") | Some("!=") => {
-                        let op = tokens[*pos].as_str();
-                        *pos += 1;
-                        let Some(right) = tokens.get(*pos).cloned() else {
-                            return Err(format!("missing value after '{left}{op}'"));
-                        };
-                        *pos += 1;
-                        let net = operand(&left)
-                            .ok_or_else(|| format!("cannot resolve supply reference '{left}'"))?;
-                        let cond = condition(&net, &right)?;
-                        Ok(if op == "!=" {
-                            format!("!({cond})")
-                        } else {
-                            cond
-                        })
-                    }
-                    None => simple(&left),
-                    Some(other) => Err(format!("unsupported operator '{other}' after '{left}'")),
+                let Some(op) = tokens.get(*pos).map(String::as_str) else {
+                    return r.1(&left);
+                };
+                if !["==", "!=", "<", "<=", ">", ">="].contains(&op) {
+                    return Err(format!("unsupported operator '{op}' after '{left}'"));
                 }
+                let op = op.to_string();
+                *pos += 1;
+                let Some(right) = tokens.get(*pos).cloned() else {
+                    return Err(format!("missing value after '{left}{op}'"));
+                };
+                *pos += 1;
+                // `<object>.voltage` / `<object>.state` field references
+                // (IEEE 1801 §5.4 example). Other dotted names are ordinary
+                // hierarchical supply-set handle functions such as
+                // `PD.primary.power`.
+                if let Some((base, field)) = left
+                    .rsplit_once('.')
+                    .filter(|(_, field)| matches!(*field, "voltage" | "state"))
+                {
+                    let net = r.0(base.trim())
+                        .ok_or_else(|| format!("cannot resolve supply reference '{left}'"))?;
+                    if field == "state" && matches!(op.as_str(), "==" | "!=") {
+                        let cond = r.2(&net, &right)?;
+                        return Ok(if op == "!=" { format!("!({cond})") } else { cond });
+                    }
+                    let sv = r.3(base.trim())
+                        .ok_or_else(|| format!("cannot compare '{left}' in this expression"))?;
+                    let other = right
+                        .strip_suffix(".voltage")
+                        .and_then(|base| r.3(base.trim()))
+                        .unwrap_or(right);
+                    return Ok(format!("({sv} {op} {other})"));
+                }
+                let net = r.0(&left)
+                    .ok_or_else(|| format!("cannot resolve supply reference '{left}'"))?;
+                if matches!(op.as_str(), "==" | "!=") {
+                    let cond = r.2(&net, &right)?;
+                    return Ok(if op == "!=" { format!("!({cond})") } else { cond });
+                }
+                // Relational comparisons of a supply value use its voltage.
+                let sv = r.3(&left)
+                    .ok_or_else(|| format!("cannot compare '{left}' with '{op}'"))?;
+                let other = right
+                    .strip_suffix(".voltage")
+                    .and_then(|base| r.3(base.trim()))
+                    .unwrap_or(right);
+                Ok(format!("({sv} {op} {other})"))
             }
         }
     }
 
+    let r: Resolver<'_> = (operand, simple, condition, voltage);
     let mut pos = 0;
-    let predicate = parse_or(&tokens, &mut pos, operand, simple, condition)?;
+    let predicate = parse_or(&tokens, &mut pos, r)?;
     if pos != tokens.len() {
         return Err(format!("unexpected '{}'", tokens[pos]));
     }
@@ -8046,25 +8102,38 @@ fn generate(
     // states are active at once. A supply set that matches no state is in the
     // predefined OFF state, a domain that matches none is UNDEFINED, which
     // `-complete` turns into an error (§6.5.6 n).
+    let supply_voltage_signal = |qualified: bool, net: &str| {
+        let s = sup(net);
+        if qualified {
+            format!("{top_name}.{s}_v")
+        } else {
+            format!("{s}_v")
+        }
+    };
     let supply_condition = |qualified: bool, net: &str, value: &str| -> String {
         let g = if qualified {
             format!("{top_name}.{}", sup(net))
         } else {
             sup(net)
         };
-        // `{STATE, VOLTAGE}` is normalized to `STATE@VOLTAGE`. An explicit
-        // voltage or a declared port-state voltage must match; a bare state
-        // name with no voltage is a don't-care (IEEE 1801 §6.5).
+        // `{STATE nom}` / `` `{STATE, VOLTAGE} `` normalize to `STATE@VOLTAGE`
+        // and `{STATE min max}` to `STATE@MIN..MAX` (IEEE 1801 §6.5.4). An
+        // explicit voltage must match; a bare state name leaves it a don't-care.
         let (state, explicit) = value
             .split_once('@')
-            .map(|(state, voltage)| (state, voltage.parse::<f64>().ok()))
-            .unwrap_or((value, None));
+            .unwrap_or((value, ""));
+        let range = explicit.split_once("..");
+        let explicit = if range.is_some() {
+            None
+        } else {
+            explicit.parse::<f64>().ok()
+        };
         let declared = port_state_value(net, state);
         let voltage = explicit.or_else(|| match declared {
             Some(PortStateValue::Voltage(v)) | Some(PortStateValue::PartialOn(v)) => Some(v),
             _ => None,
         }).or_else(|| state.parse::<f64>().ok());
-        if state.eq_ignore_ascii_case("off") || matches!(declared, Some(PortStateValue::Off)) {
+        let state_pred = if state.eq_ignore_ascii_case("off") || matches!(declared, Some(PortStateValue::Off)) {
             supply_is_off(&g)
         } else if state.eq_ignore_ascii_case("partial_on")
             || matches!(declared, Some(PortStateValue::PartialOn(_)))
@@ -8090,6 +8159,10 @@ fn generate(
             }
         } else {
             format!("({g} === 1'b1)")
+        };
+        match range {
+            Some((min, max)) => format!("({state_pred} && {g}_v >= {min} && {g}_v <= {max})"),
+            None => state_pred,
         }
     };
     /// One object's compiled states, in declaration order: the state name, the
@@ -8143,7 +8216,10 @@ fn generate(
                         })?;
                         Ok::<String, String>(supply_condition(qualified, &net, "full_on"))
                     };
-                    match supply_expr_predicate(expr, &operand, &simple, &condition) {
+                    let voltage = |reference: &str| {
+                        operand(reference).map(|net| supply_voltage_signal(qualified, &net))
+                    };
+                    match supply_expr_predicate(expr, &operand, &simple, &condition, &voltage) {
                         Ok(predicate) => supply_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
@@ -8189,7 +8265,8 @@ fn generate(
                         }
                         Ok(format!("({signal} == 1'b1)"))
                     };
-                    match supply_expr_predicate(expr, &operand, &simple, &condition) {
+                    let voltage = |_: &str| None::<String>;
+                    match supply_expr_predicate(expr, &operand, &simple, &condition, &voltage) {
                         Ok(predicate) => logic_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
@@ -8272,7 +8349,10 @@ fn generate(
                         })?;
                         Ok::<String, String>(supply_condition(qualified, &net, "full_on"))
                     };
-                    match supply_expr_predicate(expr, &operand, &simple, &condition) {
+                    let voltage = |reference: &str| {
+                        operand(reference).map(|net| supply_voltage_signal(qualified, &net))
+                    };
+                    match supply_expr_predicate(expr, &operand, &simple, &condition, &voltage) {
                         Ok(predicate) => supply_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
@@ -8329,7 +8409,8 @@ fn generate(
                         }
                         Ok::<String, String>(format!("({signal} == 1'b1)"))
                     };
-                    match supply_expr_predicate(expr, &operand, &simple, &condition) {
+                    let voltage = |_: &str| None::<String>;
+                    match supply_expr_predicate(expr, &operand, &simple, &condition, &voltage) {
                         Ok(predicate) => logic_pred = Some(predicate),
                         Err(why) => {
                             unresolved.push(format!("{state} ({why})"));
@@ -13741,6 +13822,48 @@ set_domain_supply_net PD -primary_power_net VDD2 -primary_ground_net VSS
         assert!(
             domain_net.contains("upf__VDD") && !domain_net.contains("upf__VDD2"),
             "the first primary power net must be kept:\n{domain_net}"
+        );
+    }
+
+    /// IEEE 1801 §6.5.4 + §5.4: `-supply_expr` is a Boolean expression that
+    /// supports `{STATE min max}` voltage ranges (IEEE 1801-2013 examples),
+    /// `.state`/`.voltage` field access and relational operators.
+    #[test]
+    fn supply_expr_supports_voltage_ranges_and_relational_operators() {
+        let base = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_port VDD
+create_supply_port VSS
+connect_supply_net VDD -ports {VDD}
+connect_supply_net VSS -ports {VSS}
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+create_supply_set SS -function {power VDD} -function {ground VSS}
+";
+        let range = format!(
+            "{base}\nadd_power_state SS -state {{LOW -supply_expr {{power == {{FULL_ON 0.8 1.0}}}} -simstate CORRUPT_STATE_ON_CHANGE}}\n"
+        );
+        let glue = glue_for(DESIGN, "top", &range, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("state 'LOW' (") && !report.contains("has neither -supply_expr"),
+            "voltage-range supply_expr must resolve:\n{report}"
+        );
+        assert!(
+            glue.items.contains("_v >= 0.8") && glue.items.contains("_v <= 1.0"),
+            "voltage range must become a bounded voltage predicate:\n{}",
+            glue.items
+        );
+        let relational = format!(
+            "{base}\nadd_power_state SS -state {{LOW -supply_expr {{power.state == FULL_ON && power.voltage >= 0.8 && power.voltage <= 1.0}} -simstate CORRUPT_STATE_ON_CHANGE}}\n"
+        );
+        let glue_rel = glue_for(DESIGN, "top", &relational, None);
+        let report_rel = glue_rel.report.join("\n");
+        assert!(
+            !report_rel.contains("state 'LOW' ("),
+            "relational supply_expr must resolve:\n{report_rel}"
         );
     }
 }
