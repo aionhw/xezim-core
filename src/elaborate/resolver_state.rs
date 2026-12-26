@@ -209,7 +209,10 @@ impl Walk<'_> {
     fn stmt(&mut self, s: &Statement, set: Written) -> Written {
         let mut set = set?;
         match &s.kind {
-            StatementKind::Null | StatementKind::Typedef(_) | StatementKind::ParamDecl { .. } => {}
+            StatementKind::Null
+            | StatementKind::Import(_)
+            | StatementKind::Typedef(_)
+            | StatementKind::ParamDecl { .. } => {}
             StatementKind::Expr(e) => self.read(e, &mut set),
             StatementKind::BlockingAssign { lvalue, rvalue } => {
                 self.read(rvalue, &mut set);
