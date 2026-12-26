@@ -1320,10 +1320,17 @@ pub(super) fn rewrite_expr_impl<'a>(
             if let Some(v) = query_of_bound_type_param(name, args) {
                 return Cow::Owned(make_i64_literal(v, expr.span));
             }
-            let args: Vec<Cow<'_, Expression>> = args
+            let mut args: Vec<Cow<'_, Expression>> = args
                 .iter()
                 .map(|a| rewrite_expr_impl(a, prefix, port_map, local_names, interface_map))
                 .collect();
+            if name == "$__xz_named_cast"
+                && args.len() == 2
+                && let Some(scoped) =
+                    bound_type_param_cast_target(&bx_system_call.args[0], &args[0], prefix)
+            {
+                args[0] = Cow::Owned(scoped);
+            }
             if args.iter().all(|c| matches!(c, Cow::Borrowed(_))) {
                 return Cow::Borrowed(expr);
             }

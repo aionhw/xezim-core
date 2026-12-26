@@ -40,6 +40,7 @@ mod struct_param_override;
 mod struct_pattern_replication;
 mod time_literal_exact_1299;
 mod type_param_array_queries;
+mod type_param_casts;
 mod type_param_decl_query_passthrough;
 mod type_param_header_defaults;
 mod type_param_packed_array_of_named_type;

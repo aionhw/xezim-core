@@ -448,6 +448,12 @@ pub(super) fn inline_instantiation_items(
                                         parent_local_names,
                                         interface_map,
                                     );
+                                    scope_actual_named_casts(
+                                        &mut rewritten_e,
+                                        prefix,
+                                        &parent_scope_types,
+                                        &elab.typedef_types,
+                                    );
                                     resolve_upward_module_name(
                                         &mut rewritten_e,
                                         parent_local_names,
@@ -652,6 +658,12 @@ pub(super) fn inline_instantiation_items(
                                         parent_port_map,
                                         parent_local_names,
                                         interface_map,
+                                    );
+                                    scope_actual_named_casts(
+                                        &mut rewritten_e,
+                                        prefix,
+                                        &parent_scope_types,
+                                        &elab.typedef_types,
                                     );
                                     // See the named-connection site above.
                                     let if_derived = path_head_name(e)
