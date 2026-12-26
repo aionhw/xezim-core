@@ -487,7 +487,7 @@ pub(super) fn inline_instantiation_items(
                                     // Whole-net identity actuals keep the plain
                                     // substitution machinery (port_aliases &
                                     // friends key on un-rooted idents).
-                                    if whole_net_ident_name(&rewritten_e).is_none() {
+                                    if !actual_names_whole_net(&rewritten_e, elab) {
                                         mark_actual_rooted(&mut rewritten_e, &|n| {
                                             elab.packages.contains(n)
                                         });
@@ -680,7 +680,7 @@ pub(super) fn inline_instantiation_items(
                                             rewritten_e = make_ident_expr(&flat);
                                         }
                                     }
-                                    if whole_net_ident_name(&rewritten_e).is_none() {
+                                    if !actual_names_whole_net(&rewritten_e, elab) {
                                         mark_actual_rooted(&mut rewritten_e, &|n| {
                                             elab.packages.contains(n)
                                         });

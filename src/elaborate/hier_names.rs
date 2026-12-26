@@ -434,6 +434,21 @@ pub(super) fn whole_net_ident_name(expr: &Expression) -> Option<String> {
     }
 }
 
+/// Does the port actual `e` name a whole net, so that the port can be collapsed
+/// onto it? §7.2.1: `s.f` of a packed structure is spelt like a net of a scope
+/// `s`, but it selects bits of `s`. Such an actual is an expression of the
+/// parent (§23.3.3), as `s[0]` is.
+pub(super) fn actual_names_whole_net(e: &Expression, elab: &ElaboratedModule) -> bool {
+    whole_net_ident_name(e).is_some_and(|name| {
+        elab.signals.contains_key(&name)
+            || !name.match_indices('.').any(|(dot, _)| {
+                elab.packed_struct_fields
+                    .get(&name[..dot])
+                    .is_some_and(|fields| fields.iter().any(|(f, _, _)| *f == name[dot + 1..]))
+            })
+    })
+}
+
 /// §27.4, §27.6: a hierarchical path that names a net INSIDE an indexed
 /// scope (`g[1].w`) denotes that WHOLE net — the `[1]` selects a
 /// generate-block INSTANCE (§27.6), not a bit of a vector and not an element
