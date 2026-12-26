@@ -2,6 +2,7 @@
 
 pub mod binding;
 pub mod cache;
+pub mod config;
 pub mod decl;
 pub mod expr;
 pub mod module;
@@ -98,4 +99,7 @@ pub enum Description {
         constraint_name: String,
         items: Vec<crate::ast::decl::ConstraintItem>,
     },
+    /// IEEE 1800-2023 §33.4 configuration. Applied before elaboration: it
+    /// rebinds the instances of its design (`instance top.u use alt;`).
+    Config(config::ConfigDeclaration),
 }

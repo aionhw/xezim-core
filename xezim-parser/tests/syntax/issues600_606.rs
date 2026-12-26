@@ -76,23 +76,82 @@ fn package_nets_are_package_data() {
     assert_eq!(names, ["t", "u", "v", "w", "x"]);
 }
 
-/// §33.4: a configuration is read through `endconfig` (and its end label),
-/// with a warning and no description; the design around it parses (#603).
+/// §33.4: a configuration parses into its design statement and rules,
+/// through `endconfig` and its end label; the design around it parses
+/// (#603).
 #[test]
-fn configuration_is_set_aside_with_a_warning() {
+fn configuration_is_parsed() {
+    use sv_parser::ast::config::{ConfigExpansion, ConfigSelector};
     let result = parse(
         "module top; endmodule\nconfig cfg;\n design work.top;\n default liblist work;\n \
          instance top.u use work.m;\nendconfig : cfg\nmodule other; endmodule\n",
     );
     assert!(result.errors.is_empty(), "{:?}", result.errors);
-    assert_eq!(result.source.descriptions.len(), 2);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    let descs = &result.source.descriptions;
+    assert_eq!(descs.len(), 3);
+    let Description::Config(c) = &descs[1] else {
+        panic!("{:?}", descs[1]);
+    };
+    assert_eq!(c.name.name, "cfg");
+    assert_eq!(c.design.len(), 1);
+    assert_eq!(c.design[0].library.as_ref().unwrap().name, "work");
+    assert_eq!(c.design[0].cell.name, "top");
+    assert!(matches!(
+        (&c.rules[0].selector, &c.rules[0].expansion),
+        (ConfigSelector::Default, ConfigExpansion::Liblist(l)) if l.len() == 1
+    ));
+    let (ConfigSelector::Instance(path), ConfigExpansion::Use(u)) =
+        (&c.rules[1].selector, &c.rules[1].expansion)
+    else {
+        panic!("{:?}", c.rules[1]);
+    };
+    let path: Vec<&str> = path.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(path, ["top", "u"]);
+    assert_eq!(u.cell.as_ref().unwrap().cell.name, "m");
+    assert!(!u.config && u.params.is_empty());
+}
+
+/// §33.4.1.6, §33.4.3: use clauses with parameters, a `:config` suffix and
+/// the bare named-parameter form; a mismatched end label is an error.
+#[test]
+fn configuration_use_clauses() {
+    use sv_parser::ast::config::ConfigExpansion;
+    let result = parse(
+        "config c; localparam S = 4; design top;\n\
+           instance top.a use #(.W(S), .D());\n\
+           instance top.b use lib.x #(.W(1)) : config;\n\
+           cell m use .W(2);\n\
+         endconfig",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let Description::Config(c) = &result.source.descriptions[0] else {
+        panic!();
+    };
+    assert_eq!(c.localparams.len(), 1);
+    let uses: Vec<(Option<&str>, usize, bool)> = c
+        .rules
+        .iter()
+        .map(|r| match &r.expansion {
+            ConfigExpansion::Use(u) => (
+                u.cell.as_ref().map(|c| c.cell.name.as_str()),
+                u.params.len(),
+                u.config,
+            ),
+            ConfigExpansion::Liblist(_) => panic!(),
+        })
+        .collect();
+    assert_eq!(
+        uses,
+        [(None, 2, false), (Some("x"), 1, true), (None, 1, false)]
+    );
+    let bad = parse("config c; design top; endconfig : d");
     assert!(
-        result
-            .warnings
+        bad.errors
             .iter()
-            .any(|w| format!("{w:?}").contains("configuration 'cfg' is ignored")),
+            .any(|e| format!("{e:?}").contains("end label 'd'")),
         "{:?}",
-        result.warnings
+        bad.errors
     );
 }
 

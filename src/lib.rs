@@ -80,6 +80,7 @@ pub mod bits2;
 pub mod decl_types;
 pub mod elaborate;
 mod body_const_params;
+mod config_bind;
 mod body_type_params;
 mod duplicate_definitions;
 mod param_override_lists;
@@ -2479,6 +2480,10 @@ fn parse_and_elaborate(
     ),
     String,
 > {
+    // §33.4: `-s cfg` naming a configuration elaborates its design with
+    // the configuration's bindings.
+    let config_top = config_bind::apply(&mut all_descriptions, top_module_name)?;
+    let top_module_name = config_top.as_deref().or(top_module_name);
     // Generate the power intent after the source and relaxed library
     // packages are available, so their types participate in corruption.
     let vhdl_top = if vhdl::configured() {
