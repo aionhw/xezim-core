@@ -33,6 +33,79 @@ use super::*;
 /// parameter initializer that calls one of these used to be DEFERRED with
 /// value 0 — every dependent parameter and port width then wrapped
 /// (`LOG_X - 6` → 4294967290) and whole buses collapsed to 1 bit.
+/// §10.9.1, §13.5: a pattern actual of an unpacked-array formal, packed as
+/// `eval_const_user_function` reads it (`array_params::packed` order).
+fn const_fn_array_pattern_actual<P: ParamLookup>(
+    port: &crate::ast::decl::FunctionPort,
+    expr: &Expression,
+    params: Option<&P>,
+    elab: &ElaboratedModule,
+) -> Option<Value> {
+    fn leaves<P: ParamLookup>(
+        e: &Expression,
+        dims: &[Vec<i64>],
+        elem: &Value,
+        env: &P,
+        out: &mut Vec<Value>,
+    ) -> Option<()> {
+        let mut types = const_context::Types::default();
+        let Some((dim, rest)) = dims.split_first() else {
+            let v = eval_const_expr_val_inner(e, env, &mut types);
+            let mut v = if v.is_real {
+                real_to_integral(v.to_f64(), elem.width)
+            } else {
+                v.resize_for_assign(elem.width)
+            };
+            v.is_signed = elem.is_signed;
+            out.push(v);
+            return Some(());
+        };
+        let ExprKind::AssignmentPattern(items) = &e.kind else {
+            return None;
+        };
+        let mut ordered = items.iter().filter_map(|it| match it {
+            AssignmentPatternItem::Ordered(v) => Some(v),
+            _ => None,
+        });
+        let default = items.iter().find_map(|it| match it {
+            AssignmentPatternItem::Default(v) => Some(v),
+            _ => None,
+        });
+        if items.len() > dim.len() + usize::from(default.is_some()) {
+            return None;
+        }
+        for _ in dim {
+            match ordered.next() {
+                Some(item) => leaves(item, rest, elem, env, out)?,
+                None => {
+                    let item = default?;
+                    if matches!(item.kind, ExprKind::AssignmentPattern(_)) {
+                        leaves(item, rest, elem, env, out)?;
+                    } else {
+                        for _ in 0..rest.iter().map(Vec::len).product::<usize>() {
+                            leaves(item, &[], elem, env, out)?;
+                        }
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+    let empty = HashMap::default();
+    let snapshot = params.map(ParamLookup::to_hashmap);
+    let geom = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: snapshot.as_deref().unwrap_or(&empty),
+    };
+    let (dims, width, signed) =
+        const_fn_array_shape(&port.data_type, &port.dimensions, &geom, elab)?;
+    let mut elem = Value::zero(width);
+    elem.is_signed = signed;
+    let mut out = Vec::new();
+    leaves(expr, &dims, &elem, &geom, &mut out)?;
+    Some(Value::concat_refs(out.iter()))
+}
+
 /// §13.3 / §10.7: an integral formal provides the assignment context for
 /// its actual expression, before the function body sees its converted value.
 /// A pattern actual (`pick('{b: 7, a: 5})`) of a packed-struct formal,
@@ -47,7 +120,13 @@ pub(super) fn const_fn_struct_pattern_actual<P: ParamLookup>(
     if !matches!(expr.kind, ExprKind::AssignmentPattern(_)) {
         return None;
     }
-    let port = port.filter(|p| p.dimensions.is_empty())?;
+    let port = port?;
+    if let Some(value) = const_fn_array_pattern_actual(port, expr, params, elab) {
+        return Some(value);
+    }
+    if !port.dimensions.is_empty() {
+        return None;
+    }
     let inlined = inline_instance_typedefs(&port.data_type);
     let empty = HashMap::default();
     let snapshot = params.map(ParamLookup::to_hashmap);
@@ -79,6 +158,22 @@ pub(super) fn const_function_actual<P: ParamLookup>(
     if port.is_some_and(|p| {
         !p.dimensions.is_empty() || typedef_array_dims(&p.data_type, elab).is_some()
     }) {
+        // An array local of a function being evaluated has only elements.
+        if let ExprKind::Ident(h) = &expr.kind
+            && let [name] = h.path.as_slice()
+            && name.selects.is_empty()
+            && let Some(p) = params
+            && let Some((nd, _, _)) =
+                CONST_FN_ARRAY_LOCALS.with(|c| c.borrow().get(&name.name.name).cloned())
+        {
+            let elements: Option<Vec<&Value>> = const_fn_array_tuples(&nd)
+                .iter()
+                .map(|t| p.get(&const_fn_array_key(&name.name.name, t)))
+                .collect();
+            if let Some(elements) = elements {
+                return Value::concat_refs(elements.into_iter());
+            }
+        }
         return value;
     }
     if let Some(port) = port.filter(|p| p.dimensions.is_empty()) {
@@ -374,21 +469,36 @@ fn const_fn_member_target(target: &Expression) -> Option<(String, String)> {
     }
 }
 
+/// §6.16, §6.18: is `dt` `string` or a typedef of it?
+fn is_string_type(dt: &DataType, elab: &ElaboratedModule) -> bool {
+    let inlined = inline_instance_typedefs(dt);
+    let dt = inlined.as_ref().unwrap_or_else(|| resolve_typedef_chain(dt, &elab.typedef_types));
+    is_string_data_type(dt)
+}
+
 /// §7.4.2: per-dimension index lists (left bound first, outermost first),
-/// element width and signedness of a typedef'd fixed unpacked-array type;
-/// None for scalars and non-fixed shapes.
+/// element width and signedness of a fixed unpacked array: the dimensions
+/// `declared` of the declaration, then those of a typedef'd array type. None
+/// for scalars and non-fixed shapes.
 fn const_fn_array_shape(
     dt: &DataType,
+    declared: &[UnpackedDimension],
     geom: &ParamEnv,
     elab: &ElaboratedModule,
 ) -> Option<(Vec<Vec<i64>>, u32, bool)> {
-    let dims = typedef_array_dims(dt, elab).or_else(|| {
-        let DataType::TypeReference { name, .. } = dt else {
-            return None;
-        };
-        let d = CONST_FN_LOCAL_DIMS.with(|c| c.borrow().as_ref()?.get(&name.name.name).cloned())?;
-        Some(normalize_unpacked_dims_env(&d, geom, &elab.typedef_types))
-    })?;
+    let mut dims = normalize_unpacked_dims_env(declared, geom, &elab.typedef_types);
+    dims.extend(
+        typedef_array_dims(dt, elab)
+            .or_else(|| {
+                let DataType::TypeReference { name, .. } = dt else {
+                    return None;
+                };
+                let d = CONST_FN_LOCAL_DIMS
+                    .with(|c| c.borrow().as_ref()?.get(&name.name.name).cloned())?;
+                Some(normalize_unpacked_dims_env(&d, geom, &elab.typedef_types))
+            })
+            .unwrap_or_default(),
+    );
     if dims.is_empty() {
         return None;
     }
@@ -425,6 +535,10 @@ fn const_fn_array_shape(
     let elem = inlined
         .as_ref()
         .unwrap_or_else(|| resolve_typedef_chain(dt, &elab.typedef_types));
+    // The elements are kept as integral values.
+    if is_type_real(elem) || is_string_data_type(elem) {
+        return None;
+    }
     let elem_w = resolve_type_width_env(elem, Some(geom), Some(&elab.typedefs));
     if elem_w == 0 {
         return None;
@@ -469,6 +583,8 @@ fn const_fn_array_key(name: &str, t: &[i64]) -> String {
 /// outermost dimension, each a row pattern when there are more dimensions.
 pub(super) enum ConstFnResult {
     Scalar(Value),
+    /// The value of a `string` function (§6.16).
+    Text(Value),
     Array(Vec<Expression>),
 }
 
@@ -496,6 +612,10 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         base: &elab.parameters,
         top: &geom_locals,
     };
+    let mut strings: HashSet<String> = HashSet::default();
+    if is_string_type(&fd.return_type, elab) {
+        strings.insert(fname.clone());
+    }
     for (i, port) in fd.ports.iter().enumerate() {
         let mut v = arg_vals.get(i).cloned().unwrap_or_else(|| Value::zero(32));
         // §13.3: the actual CONVERTS to the formal's declared type — a REAL
@@ -504,6 +624,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         if port.dimensions.is_empty() {
             let storage = declared_storage(&port.data_type, geom, elab)?;
             v = store_value(v, &storage);
+            if is_string_type(&port.data_type, elab) {
+                strings.insert(port.name.name.clone());
+            }
         }
         locals.insert(port.name.name.clone(), v);
     }
@@ -561,7 +684,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     // variable as per-element locals (`f[i]`) — the key shape
     // register_array_param uses — so body writes, element reads and the
     // folded pattern result share one storage.
-    let ret_array = const_fn_array_shape(&fd.return_type, &geom, elab);
+    let ret_array = const_fn_array_shape(&fd.return_type, &[], &geom, elab);
     if let Some((nd, elem_w, signed)) = &ret_array {
         for t in const_fn_array_tuples(nd) {
             let mut v = Value::zero(*elem_w);
@@ -571,6 +694,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     } else {
         let ret_init = if is_type_real(return_type) {
             Value::from_f64(0.0)
+        } else if is_string_data_type(return_type) {
+            Value::zero(0)
         } else {
             if return_width == 0 {
                 return None;
@@ -586,6 +711,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
 
     enum Flow {
         Normal,
+        /// §12.8: `break` and `continue`, up to the enclosing loop.
+        Break,
+        Continue,
         Returned,
     }
 
@@ -600,6 +728,10 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         if is_type_real(dt) {
             return Some(Value::from_f64(0.0));
         }
+        // §6.16: a string takes the length of what is assigned to it.
+        if is_string_data_type(dt) {
+            return Some(Value::zero(0));
+        }
         let width = resolve_type_width_env(dt, Some(&geom), Some(&elab.typedefs));
         if width == 0 {
             return None;
@@ -609,9 +741,22 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         Some(value)
     }
 
+    /// The storage of the local `name`, whose value is `old`: a string's
+    /// value has its own length (`declared_storage`).
+    fn local_storage(name: &str, old: &Value) -> Value {
+        if CONST_FN_STRING_LOCALS.with(|c| c.borrow().contains(name)) {
+            Value::zero(0)
+        } else {
+            old.clone()
+        }
+    }
+
     fn store_value(rhs: Value, storage: &Value) -> Value {
         if storage.is_real {
             return Value::from_f64(rhs.to_f64());
+        }
+        if storage.width == 0 {
+            return rhs.sv_string_strip_nul();
         }
         let mut value = if rhs.is_real {
             real_to_integral(rhs.to_f64(), storage.width)
@@ -636,7 +781,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             locals,
             elab,
             depth,
-            (!storage.is_real).then_some((storage.width, None)),
+            (!storage.is_real && storage.width != 0).then_some((storage.width, None)),
         )?;
         Some(store_value(value, storage))
     }
@@ -683,6 +828,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             && (&**bx_ident2).path[0].selects.is_empty()
             && let Some(storage) = locals.get(&(&**bx_ident2).path[0].name.name)
         { let h = &**bx_ident2;
+            let storage = &local_storage(&h.path[0].name.name, storage);
             if h.path[0].name.name == fd.name.name.name {
                 return eval_for_declared_storage(rhs, storage, &fd.return_type, locals, elab, depth);
             }
@@ -704,6 +850,37 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         depth: u32,
     ) -> Option<()> {
         match &e.kind {
+            // §10.9.1: a pattern for more dimensions has a pattern, a scalar
+            // for all elements or another array's row for each row.
+            ExprKind::AssignmentPattern(items) if tuples.first().is_some_and(|t| t.len() > 1) => {
+                let row = tuples.iter().take_while(|t| t[0] == tuples[0][0]).count();
+                let mut ordered = items.iter().filter_map(|it| match it {
+                    AssignmentPatternItem::Ordered(v) => Some(v),
+                    _ => None,
+                });
+                let default = items.iter().find_map(|it| match it {
+                    AssignmentPatternItem::Default(v) => Some(v),
+                    _ => None,
+                });
+                if items.len() > slots.len() / row + usize::from(default.is_some()) {
+                    return None;
+                }
+                for (slots, tuples) in slots.chunks_mut(row).zip(tuples.chunks(row)) {
+                    let item = ordered.next().or(default)?;
+                    if matches!(item.kind, ExprKind::AssignmentPattern(_)) {
+                        let inner: Vec<Vec<i64>> = tuples.iter().map(|t| t[1..].to_vec()).collect();
+                        array_fill_slots(item, slots, &inner, locals, elab, depth)?;
+                    } else if default.is_some_and(|d| std::ptr::eq(d, item)) {
+                        let val = eval_fn_expr(item, locals, elab, depth)?;
+                        for slot in slots {
+                            *slot = store_value(val.clone(), slot);
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                Some(())
+            }
             ExprKind::AssignmentPattern(items) => {
                 let mut covered = vec![false; slots.len()];
                 for it in items {
@@ -771,7 +948,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             ExprKind::Ident(bx_ident4) if (&**bx_ident4).path.len() == 1 && (&**bx_ident4).path[0].selects.is_empty() => { let h = &**bx_ident4;
                 let name = h.path[0].name.name.clone();
                 if let Some(old) = locals.get(&name) {
-                    let value = store_value(rhs, old);
+                    let value = store_value(rhs, &local_storage(&name, old));
                     locals.insert(name, value);
                 } else {
                     locals.insert(name, rhs);
@@ -931,8 +1108,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             SK::SeqBlock { stmts, .. } => {
                 let execute = |locals: &mut HashMap<String, Value>, fuel: &mut u32| {
                     for st in stmts {
-                        if let Flow::Returned = exec_stmt(st, locals, fd, geom, elab, depth, fuel)? {
-                            return Some(Flow::Returned);
+                        match exec_stmt(st, locals, fd, geom, elab, depth, fuel)? {
+                            Flow::Normal => {}
+                            other => return Some(other),
                         }
                     }
                     Some(Flow::Normal)
@@ -980,8 +1158,10 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             } => {
                 // §7.4.2: a typedef'd unpacked-array local keeps per-element
                 // slots, the same storage as the array return variable.
-                if let Some((nd, elem_w, signed)) = const_fn_array_shape(data_type, &geom, elab) {
-                    for d in declarators {
+                for d in declarators {
+                    if let Some((nd, elem_w, signed)) =
+                        const_fn_array_shape(data_type, &d.dimensions, &geom, elab)
+                    {
                         let tuples = const_fn_array_tuples(&nd);
                         let mut slots: Vec<Value> = tuples
                             .iter()
@@ -999,13 +1179,19 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         }
                         CONST_FN_ARRAY_LOCALS.with(|c| {
                             c.borrow_mut()
-                                .insert(d.name.name.clone(), (nd.clone(), elem_w, signed));
+                                .insert(d.name.name.clone(), (nd, elem_w, signed));
+                        });
+                        continue;
+                    }
+                    if !d.dimensions.is_empty() {
+                        return None;
+                    }
+                    let storage = declared_storage(data_type, geom, elab)?;
+                    if is_string_type(data_type, elab) {
+                        CONST_FN_STRING_LOCALS.with(|c| {
+                            c.borrow_mut().insert(d.name.name.clone());
                         });
                     }
-                    return Some(Flow::Normal);
-                }
-                let storage = declared_storage(data_type, geom, elab)?;
-                for d in declarators {
                     let v = match &d.init {
                         Some(e) => eval_for_declared_storage(e, &storage, data_type, locals, elab, depth)?,
                         None => storage.clone(),
@@ -1185,7 +1371,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     }
                     match exec_stmt(body, locals, fd, geom, elab, depth, fuel)? {
                         Flow::Returned => return Some(Flow::Returned),
-                        Flow::Normal => {}
+                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue => {}
                     }
                     // step entries are EXPRESSIONS: `i++`, `i = i + 1`.
                     for st in step {
@@ -1197,6 +1384,91 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 }
                 Some(Flow::Normal)
             }
+            // §12.7.3: `foreach` over the unpacked dimensions of an array.
+            SK::Foreach { array, vars, body } => {
+                let mut array = array;
+                while let ExprKind::Paren(inner) = &array.kind {
+                    array = inner;
+                }
+                let (name, idxs) = const_fn_index_chain(array)?;
+                let shape = CONST_FN_ARRAY_LOCALS
+                    .with(|c| c.borrow().get(&name).map(|(nd, _, _)| nd.clone()));
+                let nd = match shape {
+                    Some(nd) => nd,
+                    None if vars.len() == 1 && idxs.is_empty() => {
+                        let env = ParamEnv::Overlay { base: &elab.parameters, top: &*locals };
+                        vec![array_param_indices(array, &env)?]
+                    }
+                    None => return None,
+                };
+                if !idxs.is_empty() || vars.len() > nd.len() {
+                    return None;
+                }
+                let names: Vec<String> =
+                    vars.iter().flatten().map(|v| v.name.clone()).collect();
+                let saved: Vec<Option<Value>> =
+                    names.iter().map(|n| locals.remove(n)).collect();
+                let nd: Vec<Vec<i64>> = vars
+                    .iter()
+                    .zip(&nd)
+                    // An omitted variable is not iterated over.
+                    .map(|(v, dim)| if v.is_some() { dim.clone() } else { dim[..1].to_vec() })
+                    .collect();
+                let mut flow = Flow::Normal;
+                for tuple in const_fn_array_tuples(&nd) {
+                    for (var, i) in vars.iter().zip(&tuple) {
+                        if let Some(var) = var {
+                            let mut v = Value::from_u64(*i as u64, 32);
+                            v.is_signed = true;
+                            locals.insert(var.name.clone(), v);
+                        }
+                    }
+                    match exec_stmt(body, locals, fd, geom, elab, depth, fuel)? {
+                        Flow::Returned => {
+                            flow = Flow::Returned;
+                            break;
+                        }
+                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue => {}
+                    }
+                }
+                for (name, value) in names.into_iter().zip(saved) {
+                    match value {
+                        Some(v) => locals.insert(name, v),
+                        None => locals.remove(&name),
+                    };
+                }
+                Some(flow)
+            }
+            SK::Repeat { count, body } => {
+                let n = eval_fn_expr(count, locals, elab, depth)?.to_i64().unwrap_or(0);
+                for _ in 0..n {
+                    match exec_stmt(body, locals, fd, geom, elab, depth, fuel)? {
+                        Flow::Returned => return Some(Flow::Returned),
+                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue => {}
+                    }
+                }
+                Some(Flow::Normal)
+            }
+            SK::DoWhile { body, condition } => {
+                loop {
+                    match exec_stmt(body, locals, fd, geom, elab, depth, fuel)? {
+                        Flow::Returned => return Some(Flow::Returned),
+                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue => {}
+                    }
+                    if !eval_fn_expr(condition, locals, elab, depth)?.is_true() {
+                        break;
+                    }
+                    if *fuel == 0 {
+                        return None;
+                    }
+                }
+                Some(Flow::Normal)
+            }
+            SK::Break => Some(Flow::Break),
+            SK::Continue => Some(Flow::Continue),
             SK::While { condition, body } => {
                 loop {
                     if !eval_fn_expr(condition, locals, elab, depth)?.is_true() {
@@ -1204,7 +1476,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     }
                     match exec_stmt(body, locals, fd, geom, elab, depth, fuel)? {
                         Flow::Returned => return Some(Flow::Returned),
-                        Flow::Normal => {}
+                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue => {}
                     }
                     if *fuel == 0 {
                         return None;
@@ -1354,8 +1627,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     return Some(Flow::Returned);
                 }
                 if let Some(e) = e {
-                    let storage = locals.get(fname)?;
-                    let v = eval_for_declared_storage(e, storage, &fd.return_type, locals, elab, depth)?;
+                    let storage = local_storage(fname, locals.get(fname)?);
+                    let v = eval_for_declared_storage(e, &storage, &fd.return_type, locals, elab, depth)?;
                     locals.insert(fname.to_string(), v);
                 }
                 Some(Flow::Returned)
@@ -1672,6 +1945,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         Some(eval_const_expr_val_inner(e, &ParamEnv::Overlay { base: &elab.parameters, top: &*locals }, &mut types))
     }
 
+    let prev_strings = CONST_FN_STRING_LOCALS.with(|c| c.replace(strings));
     let prev_ret_arr = CONST_FN_RET_ARRAY.with(|c| c.replace(ret_array.clone()));
     let prev_arr_locals = CONST_FN_ARRAY_LOCALS.with(|c| {
         let mut m = HashMap::default();
@@ -1683,11 +1957,16 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     // §7.4.2: an unpacked-array FORMAL binds per-element locals, sliced from
     // the packed whole the caller passes (`array_params::packed` order: the
     // first index tuple at the MS end).
+    let mut bound = true;
     for (i, port) in fd.ports.iter().enumerate() {
-        if !port.dimensions.is_empty() {
-            continue;
-        }
-        let Some((nd, elem_w, signed)) = const_fn_array_shape(&port.data_type, &geom, elab) else {
+        let Some((nd, elem_w, signed)) =
+            const_fn_array_shape(&port.data_type, &port.dimensions, &geom, elab)
+        else {
+            // A formal of another shape (a queue, an open array) has no
+            // elements to read: leave the call to the caller's fallback.
+            if !port.dimensions.is_empty() {
+                bound = false;
+            }
             continue;
         };
         let Some(v) = arg_vals.get(i) else {
@@ -1696,6 +1975,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         let tuples = const_fn_array_tuples(&nd);
         let n = tuples.len();
         if (v.width as usize) < n * elem_w as usize {
+            bound &= port.dimensions.is_empty();
             continue;
         }
         locals.remove(&port.name.name);
@@ -1712,15 +1992,19 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     }
     let mut fuel: u32 = 100_000;
     let ran = (|| -> Option<()> {
+        if !bound {
+            return None;
+        }
         for st in &fd.items {
             match exec_stmt(st, &mut locals, fd, geom, elab, depth, &mut fuel)? {
-                Flow::Returned => break,
                 Flow::Normal => {}
+                _ => break,
             }
         }
         Some(())
     })();
     CONST_FN_RET_ARRAY.with(|c| *c.borrow_mut() = prev_ret_arr);
+    CONST_FN_STRING_LOCALS.with(|c| *c.borrow_mut() = prev_strings);
     CONST_FN_ARRAY_LOCALS.with(|c| *c.borrow_mut() = prev_arr_locals);
     ran?;
     if let Some((nd, _, _)) = &ret_array {
@@ -1758,6 +2042,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             Value::from_f64(v.to_f64())
         }));
     }
+    if is_string_data_type(return_type) {
+        return Some(ConstFnResult::Text(v));
+    }
     // §13.4.1: the result takes the DECLARED return type — a
     // `function [3:0]` returning 20 yields 4, not 20. Unresolvable return
     // widths bail (deferral) rather than guessing.
@@ -1778,7 +2065,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
 pub(super) fn const_fn_expr_supported(e: &Expression) -> bool {
     use crate::ast::expr::{BinaryOp, UnaryOp};
     match &e.kind {
-        ExprKind::Number(_) => true,
+        ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
         // 1 segment: local/param. 2 segments: a SCOPED package param
         // (`q::DEPTH`) — eval_const_expr_val resolves it via the `q::DEPTH`
         // alias, so `LOG2(q::DEPTH)` args are safe to admit.
@@ -2422,7 +2709,7 @@ fn const_class_static_call<P: ParamLookup>(
         ));
     }
     match eval_const_user_function(fd, &argv, Some(&env), elab, depth + 1)? {
-        ConstFnResult::Scalar(v) => Some(v),
+        ConstFnResult::Scalar(v) | ConstFnResult::Text(v) => Some(v),
         ConstFnResult::Array(_) => None,
     }
 }
@@ -2450,6 +2737,26 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
             // resolve, preferring the package-qualified registration.
             if let Some(v) = const_class_static_call(func, args, params, elab, depth) {
                 return const_value_literal(&v, expr.span);
+            }
+            // §11.2.1: a built-in method of a parameter, `STR.len()`.
+            let method = match params {
+                Some(p) => const_method_literal(expr, p, elab),
+                None => const_method_literal(expr, &elab.parameters, elab),
+            };
+            if method.is_some() {
+                return method;
+            }
+            // The same of a constant function's result, `f(X).len()`.
+            if let ExprKind::MemberAccess(access) = &func.kind
+                && matches!(access.expr.kind, ExprKind::Call(_))
+                && let Some(base) = sub(&access.expr)
+                && !matches!(base.kind, ExprKind::Call(_))
+            {
+                let mut access = access.clone();
+                access.expr = Box::new(base);
+                let func = Expression::new(ExprKind::MemberAccess(access), func.span);
+                let call = CallData { func: Box::new(func), args: args.clone() };
+                return sub(&rebuild(ExprKind::Call(Box::new(call))));
             }
             let (fname, scoped_key) = match &func.kind {
                 ExprKind::Ident(_) => const_fn_call_name(func)?,
@@ -2524,6 +2831,9 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
             CONST_FN_IN_UNIT.with(|c| c.set(prev_in_unit));
             match v? {
                 ConstFnResult::Scalar(v) => const_value_literal(&v, expr.span)?,
+                ConstFnResult::Text(v) => {
+                    Expression::new(ExprKind::StringLiteral(v.to_sv_string()), expr.span)
+                }
                 ConstFnResult::Array(items) => Expression::new(
                     ExprKind::AssignmentPattern(
                         items.into_iter().map(AssignmentPatternItem::Ordered).collect(),

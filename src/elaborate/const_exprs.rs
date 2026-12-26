@@ -226,6 +226,10 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
         }
         // System constant functions used in generate conditions ($bits, $clog2…).
         ExprKind::SystemCall(bx_system_call5) => { let args = &bx_system_call5.args; args.iter().all(|a| is_const_expr(a, params)) },
+        // §11.2.1: a built-in method of a parameter, `STR.len()`.
+        ExprKind::Call(_) | ExprKind::WithClause { .. } => {
+            const_method_value(expr, params).is_some()
+        }
         _ => false, // Calls (new()) etc. are not constant
     }
 }

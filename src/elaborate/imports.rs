@@ -626,6 +626,7 @@ pub(super) fn process_import(
                     crate::pkg_scope::member_is_qualified(nm)
                 });
             }
+            let _scope = ParamPackage::enter(&pkg.name.name);
             let mut imported_params: HashSet<String> = HashSet::default();
             if let Some(sym) = &ii.item {
                 let sym_name = &sym.name;

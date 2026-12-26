@@ -17,6 +17,7 @@ mod constant_function_value_param_size_casts;
 mod constant_return_type;
 mod constant_typedef_casts;
 mod defparam_cross_file;
+mod constant_method_calls;
 mod descending_struct_member;
 mod duplicate_typedef;
 mod empty_string_literal;

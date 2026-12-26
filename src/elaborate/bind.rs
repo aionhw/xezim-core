@@ -143,6 +143,7 @@ impl DesignNames {
 
     pub(crate) fn register_package(&mut self, p: &crate::ast::module::PackageDeclaration) {
         self.definitions.insert(p.name.name.clone());
+        let _scope = super::ParamPackage::enter(&p.name.name);
         let mut names = HashSet::default();
         let params = param_scope(
             p.items.iter().filter_map(|it| match it {

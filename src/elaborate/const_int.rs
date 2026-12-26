@@ -191,6 +191,14 @@ pub(super) fn const_eval_user_call(
     let ExprKind::Call(bx_call1) = &expr.kind else {
         return None;
     };let (func, args) = (&bx_call1.func, &bx_call1.args);
+    // §11.2.1: a built-in method of a parameter, `STR.len()`.
+    let method = match params {
+        Some(p) => const_method_value(expr, p),
+        None => param_fallback_with(|fallback| const_method_value(expr, fallback)),
+    };
+    if method.is_some() {
+        return method;
+    }
     // A SCOPED call (`p::LOG2(64)`) reaches here as either a 2-segment Ident
     // or MemberAccess{Ident(p), LOG2} — resolve the qualified registration
     // first so the right package's fn wins.
@@ -258,6 +266,16 @@ pub(super) fn const_eval_user_call(
     // top of that 32-bit word (zeros) instead of element 0.
     if let Some(widths) = TYPEDEF_WIDTHS_TLS.with(|c| c.borrow().clone()) {
         shell.typedefs = TypedefTable::from_shared(widths);
+    }
+    // And the dimensions, for a formal or result of an array typedef.
+    if fd
+        .ports
+        .iter()
+        .map(|port| &port.data_type)
+        .chain([&fd.return_type])
+        .any(|dt| matches!(dt, DataType::TypeReference { .. }))
+    {
+        shell.typedef_unpacked_dims = TYPEDEF_DIMS_TLS.with(|c| c.borrow().clone());
     }
     // §13.4.3, §26.3: the actuals are evaluated in the calling scope. A
     // package parameter its definition imports (`vbits(NA)` under
@@ -338,7 +356,7 @@ pub(super) fn const_eval_user_call(
     CONST_FN_PACKAGE.with(|c| *c.borrow_mut() = prev_owner);
     CONST_FN_IN_UNIT.with(|c| c.set(prev_in_unit));
     match v {
-        Some(ConstFnResult::Scalar(x)) => Some(x),
+        Some(ConstFnResult::Scalar(x) | ConstFnResult::Text(x)) => Some(x),
         _ => None,
     }
 }
@@ -656,6 +674,12 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
     expr: &Expression,
     params: Option<&P>,
 ) -> Option<i64> {
+    // §6.16, §7.12: `STR.len` without parentheses.
+    if matches!(&expr.kind, ExprKind::Ident(h) if h.path.len() > 1)
+        && let Some(value) = params.and_then(|p| const_method_value(expr, p))
+    {
+        return value.to_i64();
+    }
     if matches!(&expr.kind, ExprKind::Ident(h) if h.path.len() > 1)
         || matches!(&expr.kind, ExprKind::MemberAccess(_))
     {
@@ -1829,6 +1853,9 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
             ExprKind::Replication(_bx_replication2) => {
             const_concat_bits(expr, params).and_then(|(v, w)| (w > 0).then_some(v as i64))
          }
+        ExprKind::WithClause { .. } => {
+            params.and_then(|p| const_method_value(expr, p)).and_then(|v| v.to_i64())
+        }
         // §13.4.3: a user sizing function called directly in a dimension.
         // Interpret its REAL body (FUNCS_TLS) — the name-based ceil-log2
         // fallback below only fires when the declaration isn't visible, and

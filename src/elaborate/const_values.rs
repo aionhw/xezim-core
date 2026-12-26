@@ -316,6 +316,10 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             // from the struct param via its registered layout. Field path joins
             // path[1..] with '.' to match nested flatten keys (`pt.a.b`).
             if hier.path.len() > 1 {
+                // §6.16, §7.12: `STR.len` without parentheses.
+                if let Some(value) = const_method_value(expr, params) {
+                    return value;
+                }
                 let base = hier.path[0].name.name.as_str();
                 if let Some(base_val) = params.get(base).cloned() {
                     let field_path = hier.path[1..]
@@ -1224,6 +1228,9 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         // packed layout. Enables black-parrot's
         // `localparam icache_sets_p = proc_param_lp.icache_sets`.
         ExprKind::MemberAccess(bx_member_access6) => {let (base, member) = (&bx_member_access6.expr, &bx_member_access6.member);
+            if let Some(value) = const_method_value(expr, params) {
+                return value;
+            }
             // A whole parameter (`pkg::C`, `u.P`). An indexed field
             // (`ENC[i].exp_bits`) must be sliced from the element; a stored
             // `ENC[0].exp_bits` from an earlier, still-zero pack was winning
@@ -1448,6 +1455,10 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         // struct assignment-pattern field `'{x: x_bits_t'(router_x(r)), ...}`
         // in a generate-for body, which otherwise packed as 0. The result
         // keeps the function's declared return type.
+        // §7.12.4: `A.sum() with (item > 0)` of an array parameter.
+        ExprKind::WithClause { .. } => {
+            const_method_value(expr, params).unwrap_or_else(|| Value::zero(32))
+        }
         ExprKind::Call(_bx_call2) => {
             const_eval_user_call(expr, Some(&params.to_hashmap()))
                 .unwrap_or_else(|| Value::zero(32))
