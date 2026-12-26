@@ -311,6 +311,7 @@ impl<'a> Parser<'a> {
                 forward: false,
                 forward_kind: ForwardTypedefKind::InterfaceClass,
                 iface_selects: Vec::new(),
+                visibility: None,
                 decl: Default::default(),
             };
         }
@@ -325,6 +326,7 @@ impl<'a> Parser<'a> {
                 forward: false, // forward CLASS — resolved via a class decl, not checked here
                 forward_kind: ForwardTypedefKind::Class,
                 iface_selects: Vec::new(),
+                visibility: None,
                 decl: Default::default(),
             };
         }
@@ -363,6 +365,7 @@ impl<'a> Parser<'a> {
                 forward: true,
                 forward_kind,
                 iface_selects: Vec::new(),
+                visibility: None,
                 decl: Default::default(),
             };
         }
@@ -381,6 +384,7 @@ impl<'a> Parser<'a> {
                 forward: true,
                 forward_kind: ForwardTypedefKind::Bare,
                 iface_selects: Vec::new(),
+                visibility: None,
                 decl: Default::default(),
             };
         }
@@ -411,6 +415,7 @@ impl<'a> Parser<'a> {
                 forward: false,
                 forward_kind: ForwardTypedefKind::None,
                 iface_selects,
+                visibility: None,
                 decl: Default::default(),
             };
         }
@@ -426,6 +431,7 @@ impl<'a> Parser<'a> {
             forward: false,
             forward_kind: ForwardTypedefKind::None,
             iface_selects: Vec::new(),
+            visibility: None,
             decl: Default::default(),
         }
     }

@@ -49,6 +49,7 @@ fn aliases(pd: &ParameterDeclaration) -> Option<Vec<TypedefDeclaration>> {
                 forward: false,
                 forward_kind: Default::default(),
                 iface_selects: Vec::new(),
+                visibility: None,
                 decl: Default::default(),
             })
         })

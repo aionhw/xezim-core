@@ -421,12 +421,13 @@ pub static RELAX_CROSS_HIER_ITEM: RelaxFlag = RelaxFlag::new(
      binsof() (§19.6, §19.6.1)",
 );
 
-/// §6.5: a module net or variable used ahead of its declaration (checked
-/// at elaboration; the flag lives here with the others).
+/// §6.5, §6.18: a module net or variable, or a class or type, used ahead of its
+/// declaration (checked at elaboration; the flag lives here with the others).
 pub static RELAX_USE_BEFORE_DECL: RelaxFlag = RelaxFlag::new(
     "use-before-decl",
     "XEZIM_RELAX_USE_BEFORE_DECL",
-    "accept a net or variable that a module reads or writes ahead of its declaration (§6.5)",
+    "accept a net or variable that a module reads or writes, or a type that is used, ahead of \
+     its declaration (§6.5, §6.18)",
 );
 
 /// A `-v` library file's packages are compiled (a library file otherwise
