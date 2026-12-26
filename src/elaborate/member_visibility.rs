@@ -32,8 +32,255 @@ fn static_base_class(
                 return Some(nested);
             }
             let cd = elab.classes.get(&base_cls)?;
+            // A collection property is not a handle of its element class.
+            if is_collection_property(cd, &member.name) {
+                return None;
+            }
             // A property of a class-typed base with a declared class type.
             let dt = cd.property_types.get(&member.name)?;
+            let tn = get_type_name(dt)?;
+            if elab
+                .typedef_unpacked_dims
+                .get(&tn)
+                .is_some_and(|d| !d.is_empty())
+                || is_type_param_name(elab, &base_cls, &tn)
+                || current_class.is_some_and(|cc| is_type_param_name(elab, cc, &tn))
+            {
+                return None;
+            }
+            resolve_known_class(elab, &tn)
+        }
+        // §13.4/§8.14: a call receiver's static class is the callee's
+        // DECLARED return type, never the returned object's dynamic class.
+        ExprKind::Call(bx_call) => {
+            let (dt, callee_class) =
+                call_declared_return_type(&bx_call.func, current_class, locals, elab)?;
+            let tn = get_type_name(&dt)?;
+            if callee_class
+                .as_deref()
+                .is_some_and(|cc| is_type_param_name(elab, cc, &tn))
+                || current_class.is_some_and(|cc| is_type_param_name(elab, cc, &tn))
+                || elab
+                    .typedef_unpacked_dims
+                    .get(&tn)
+                    .is_some_and(|d| !d.is_empty())
+            {
+                return None;
+            }
+            resolve_known_class(elab, &tn)
+        }
+        ExprKind::Paren(inner) => static_base_class(inner, current_class, locals, elab),
+        // §7.4/§8.18: an indexed collection element carries the
+        // collection's element class, so `h.items[0].secret` is checked
+        // against the element class like `h.item.secret` is.
+        ExprKind::Index { expr, .. } => {
+            static_element_class(expr, current_class, locals, elab)
+        }
+        _ => None,
+    }
+}
+
+/// The declared element class of a collection expression being indexed:
+/// a collection property of a class-typed base, or a module collection
+/// variable. `None` for anything else (a packed-vector index, a local
+/// collection whose element type was not recorded).
+/// The element class of a one-dimensional collection property, or
+/// `None` when one index still leaves a collection (§7.4.5: `qq[0]`
+/// of `fifo qq[$][$]` is a queue, not a fifo) or the element type is
+/// a type parameter of the declaring/current class (§8.25: `T` must
+/// not resolve to a global class named `T`).
+fn element_class_of_property(
+    cd: &crate::elaborate::ElaboratedClass,
+    declaring: &str,
+    member: &str,
+    current_class: Option<&str>,
+    elab: &ElaboratedModule,
+) -> Option<String> {
+    if cd.prop_coll_shapes.contains_key(member)
+        || cd.array_nd_properties.contains_key(member)
+        || cd.static_nd_arrays.contains_key(member)
+        || cd.array_of_coll_properties.contains_key(member)
+        || cd.dynamic_assoc_properties.contains_key(member)
+        || cd.dynamic_tail_properties.contains_key(member)
+    {
+        return None;
+    }
+    let dt = cd.property_types.get(member)?;
+    let tn = get_type_name(dt)?;
+    if elab
+        .typedef_unpacked_dims
+        .get(&tn)
+        .is_some_and(|d| !d.is_empty())
+        || cd
+            .typedef_unpacked_dims
+            .get(&tn)
+            .is_some_and(|d| !d.is_empty())
+        || is_type_param_name(elab, declaring, &tn)
+        || current_class.is_some_and(|cc| is_type_param_name(elab, cc, &tn))
+    {
+        return None;
+    }
+    resolve_known_class(elab, &tn)
+}
+
+/// The class a declared type names, or `None` when it cannot be
+/// pinned: a collection typedef (unpacked dimensions remain) or a
+/// type parameter of the declaring/current class (§8.25 — `T` must
+/// not resolve to a global class named `T`).
+fn declared_type_class(
+    elab: &ElaboratedModule,
+    dt: &crate::ast::types::DataType,
+    declaring: Option<&str>,
+    current_class: Option<&str>,
+) -> Option<String> {
+    let tn = get_type_name(dt)?;
+    if elab
+        .typedef_unpacked_dims
+        .get(&tn)
+        .is_some_and(|d| !d.is_empty())
+        || declaring.is_some_and(|d| {
+            elab.classes
+                .get(d)
+                .is_some_and(|cd| {
+                    cd.typedef_unpacked_dims
+                        .get(&tn)
+                        .is_some_and(|dims| !dims.is_empty())
+                })
+                || is_type_param_name(elab, d, &tn)
+        })
+        || current_class.is_some_and(|cc| is_type_param_name(elab, cc, &tn))
+    {
+        return None;
+    }
+    resolve_known_class(elab, &tn)
+}
+
+fn static_element_class(
+    e: &Expression,
+    current_class: Option<&str>,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    elab: &ElaboratedModule,
+) -> Option<String> {
+    match &e.kind {
+        ExprKind::Paren(inner) => static_element_class(inner, current_class, locals, elab),
+        ExprKind::MemberAccess(bx_member_access) => {
+            let (base, member) = (&bx_member_access.expr, &bx_member_access.member);
+            let base_cls = static_base_class(base, current_class, locals, elab)?;
+            // Walk the extends chain: an inherited collection property
+            // is still a member of the derived class (§8.14).
+            let mut cur = Some(base_cls);
+            let mut guard = 0;
+            while let Some(cname) = cur {
+                guard += 1;
+                if guard > 64 {
+                    return None;
+                }
+                let cd = elab.classes.get(&cname)?;
+                if is_collection_property(cd, &member.name) {
+                    return element_class_of_property(
+                        cd,
+                        &cname,
+                        &member.name,
+                        current_class,
+                        elab,
+                    );
+                }
+                if cd.property_types.contains_key(&member.name) {
+                    return None;
+                }
+                cur = cd.extends.clone();
+            }
+            None
+        }
+        ExprKind::Ident(h) if h.path.len() >= 2 => {
+            // `h.items[0]`: the flattened path's last segment is the
+            // collection property; earlier segments are class-typed
+            // properties.
+            let mut cls = resolve_name_class(&h.path[0].name.name, current_class, locals, elab)
+                .or_else(|| resolve_known_class(elab, &h.path[0].name.name))?;
+            for seg in &h.path[1..h.path.len() - 1] {
+                let cd = elab.classes.get(&cls)?;
+                if is_collection_property(cd, &seg.name.name) {
+                    return None;
+                }
+                let dt = cd.property_types.get(&seg.name.name)?;
+                cls = declared_type_class(elab, dt, Some(&cls), current_class)?;
+            }
+            let member = &h.path.last()?.name.name;
+            let mut cur = Some(cls);
+            let mut guard = 0;
+            while let Some(cname) = cur {
+                guard += 1;
+                if guard > 64 {
+                    return None;
+                }
+                let cd = elab.classes.get(&cname)?;
+                if is_collection_property(cd, member) {
+                    return element_class_of_property(cd, &cname, member, current_class, elab);
+                }
+                if cd.property_types.contains_key(member) {
+                    return None;
+                }
+                cur = cd.extends.clone();
+            }
+            None
+        }
+        ExprKind::Ident(h) if h.path.len() == 1 => {
+            let name = &h.path[0].name.name;
+            if locals.contains_key(name) {
+                return None;
+            }
+            // A collection property of `this` shadows a same-name
+            // module collection (§8.14): walk the extends chain first.
+            if let Some(cc) = current_class {
+                let mut cur = Some(cc.to_string());
+                let mut guard = 0;
+                while let Some(cname) = cur {
+                    guard += 1;
+                    if guard > 64 {
+                        return None;
+                    }
+                    let Some(cd) = elab.classes.get(&cname) else {
+                        break;
+                    };
+                    if is_collection_property(cd, name) {
+                        return element_class_of_property(
+                            cd,
+                            &cname,
+                            name,
+                            current_class,
+                            elab,
+                        );
+                    }
+                    if cd.property_types.contains_key(name) {
+                        return None;
+                    }
+                    cur = cd.extends.clone();
+                }
+            }
+            if elab.coll_shapes.contains_key(name)
+                || elab.arrays_2d.contains_key(name)
+                || elab.arrays_nd.contains_key(name)
+            {
+                // One index into a multi-dimensional collection still
+                // leaves a collection (§7.4.5).
+                return None;
+            }
+            if !(elab.queue_vars.contains(name)
+                || elab.dynamic_arrays.contains(name)
+                || elab.arrays.contains_key(name)
+                || elab.associative_arrays.contains_key(name))
+            {
+                return None;
+            }
+            if let Some(tn) = elab
+                .signals
+                .get(name)
+                .and_then(|sig| sig.type_name.clone())
+            {
+                return resolve_known_class(elab, &tn);
+            }
+            let dt = elab.var_decl_types.get(name)?;
             let tn = get_type_name(dt)?;
             resolve_known_class(elab, &tn)
         }
@@ -53,6 +300,50 @@ fn resolve_known_class(elab: &ElaboratedModule, name: &str) -> Option<String> {
         return Some(base.to_string());
     }
     None
+}
+
+/// True when property `name` of class `cd` is a collection (queue,
+/// associative, dynamic or fixed array, static or instance), so it is
+/// not a handle of its element class.
+fn is_collection_property(cd: &crate::elaborate::ElaboratedClass, name: &str) -> bool {
+    cd.queue_properties.contains_key(name)
+        || cd.assoc_properties.contains_key(name)
+        || cd.array_properties.contains_key(name)
+        || cd.array_nd_properties.contains_key(name)
+        || cd.static_collections.iter().any(|(n, _, _)| n == name)
+        || cd.static_fixed_arrays.iter().any(|(n, _, _, _)| n == name)
+        || cd.static_nd_arrays.contains_key(name)
+}
+
+/// Span-free identity of a declared type, for telling whether two
+/// declarations of one name agree.
+fn type_identity(dt: &crate::ast::types::DataType) -> String {
+    use crate::ast::types::DataType as D;
+    match dt {
+        D::TypeReference { name, .. } => {
+            let scopes: Vec<&str> = name.scopes.iter().map(|s| s.name.name.as_str()).collect();
+            format!("ref:{}::{}", scopes.join("::"), name.name.name)
+        }
+        D::IntegerAtom { kind, .. } => format!("atom:{kind:?}"),
+        D::IntegerVector { kind, .. } => format!("vec:{kind:?}"),
+        D::Real { kind, .. } => format!("real:{kind:?}"),
+        D::Void(_) => "void".to_string(),
+        D::Implicit { .. } => "implicit".to_string(),
+        D::Simple { kind, .. } => format!("simple:{kind:?}"),
+        other => format!("other:{}", std::mem::discriminant(other).hash_value()),
+    }
+}
+
+trait HashValue {
+    fn hash_value(&self) -> u64;
+}
+impl HashValue for std::mem::Discriminant<crate::ast::types::DataType> {
+    fn hash_value(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
+    }
 }
 
 /// Search up the `extends` chain from `start` for the class that declares a
@@ -182,6 +473,390 @@ fn check_member_visibility(
     Ok(())
 }
 
+/// The declared return type of the method `mname` as seen from class
+/// `start`, walking the `extends` and `implements` chains, with the class
+/// that declares it (for resolving type parameters and class-local
+/// typedefs in the return type). `None` when the method is not found or
+/// is a task (tasks return no value).
+fn method_declared_return_type(
+    elab: &ElaboratedModule,
+    start: &str,
+    mname: &str,
+) -> Option<(crate::ast::types::DataType, String)> {
+    let mut queue = vec![start.to_string()];
+    let mut seen: HashSet<String> = HashSet::default();
+    while let Some(cname) = queue.pop() {
+        if !seen.insert(cname.clone()) || seen.len() > 128 {
+            continue;
+        }
+        let Some(cd) = elab.classes.get(&cname) else {
+            continue;
+        };
+        if let Some(m) = cd.methods.get(mname) {
+            return match &m.kind {
+                ClassMethodKind::Function(f)
+                | ClassMethodKind::PureVirtual(f)
+                | ClassMethodKind::Extern(f) => Some((f.return_type.clone(), cname)),
+                ClassMethodKind::Task(_) => None,
+            };
+        }
+        // Extends before implements: an inherited concrete method
+        // (possibly covariant) wins over an interface prototype.
+        queue.extend(cd.implements.iter().cloned());
+        if let Some(ext) = &cd.extends {
+            queue.push(ext.clone());
+        }
+    }
+    None
+}
+
+/// Whether a handle of class `start` may legally select `member`.
+/// Three-valued: `Unknown` whenever the member could arrive through a
+/// base this pass cannot resolve (a type-parameter base such as UVM's
+/// `uvm_reg_sequence #(type BASE) extends BASE`, a scoped name), so only
+/// a definite `Absent` is ever rejected.
+#[derive(PartialEq)]
+enum MemberVerdict {
+    Present,
+    Absent,
+    Unknown,
+}
+
+fn class_member_verdict(elab: &ElaboratedModule, start: &str, member: &str) -> MemberVerdict {
+    let mut queue = vec![start.to_string()];
+    let mut seen: HashSet<String> = HashSet::default();
+    let mut unknown = false;
+    while let Some(cname) = queue.pop() {
+        if !seen.insert(cname.clone()) || seen.len() > 128 {
+            continue;
+        }
+        let Some(cd) = elab.classes.get(&cname) else {
+            // An unresolvable base may declare the member.
+            unknown = true;
+            continue;
+        };
+        if cd.properties.contains_key(member)
+            || cd.methods.contains_key(member)
+            || cd.static_methods.contains(member)
+            || cd.static_properties.contains(member)
+            || cd.constraints.contains_key(member)
+            || cd.typedef_names.iter().any(|t| t == member)
+            // §8.25: a class header parameter is selectable through a
+            // handle; it deliberately has no `properties` entry.
+            || cd.param_order.iter().any(|t| t == member)
+            || cd.param_defaults.iter().any(|(t, _)| t == member)
+            || elab
+                .covergroups
+                .contains_key(&format!("{}::{}", cname, member))
+            // §6.19/§8.6: an enum literal declared in the class (typedef'd
+            // or anonymous) is selectable through a handle; literals are
+            // registered as `Class::LITERAL` parameters and under the
+            // enum's `Class::enum_t` member list, not in `properties`.
+            || elab.parameters.contains_key(&format!("{}::{}", cname, member))
+            || elab.enum_members.iter().any(|(k, members)| {
+                k.starts_with(&format!("{}::", cname))
+                    && members.iter().any(|(n, _)| n == member)
+            })
+        {
+            return MemberVerdict::Present;
+        }
+        // Extends before implements: an inherited concrete method
+        // (possibly covariant) wins over an interface prototype.
+        queue.extend(cd.implements.iter().cloned());
+        if let Some(ext) = &cd.extends {
+            queue.push(ext.clone());
+        }
+    }
+    if unknown {
+        MemberVerdict::Unknown
+    } else {
+        MemberVerdict::Absent
+    }
+}
+
+/// True when `name` is a type parameter of class `start` or an ancestor:
+/// its binding is the specialization's, not any global class or typedef
+/// that happens to share the name.
+fn is_type_param_name(elab: &ElaboratedModule, start: &str, name: &str) -> bool {
+    let mut queue = vec![start.to_string()];
+    let mut seen: HashSet<String> = HashSet::default();
+    while let Some(cname) = queue.pop() {
+        if !seen.insert(cname.clone()) || seen.len() > 128 {
+            continue;
+        }
+        let Some(cd) = elab.classes.get(&cname) else {
+            continue;
+        };
+        if cd.type_param_names.iter().any(|t| t == name) {
+            return true;
+        }
+        // Extends before implements: an inherited concrete method
+        // (possibly covariant) wins over an interface prototype.
+        queue.extend(cd.implements.iter().cloned());
+        if let Some(ext) = &cd.extends {
+            queue.push(ext.clone());
+        }
+    }
+    false
+}
+
+/// The DECLARED return type of a call's callee (§13.4), when it can be
+/// pinned from elaboration-time information alone: a method of a
+/// statically-known receiver class, a method of the enclosing class, or a
+/// free function. The second element is the class declaring the callee,
+/// when there is one. `None` leaves the call unchecked.
+fn call_declared_return_type(
+    func: &Expression,
+    current_class: Option<&str>,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    elab: &ElaboratedModule,
+) -> Option<(crate::ast::types::DataType, Option<String>)> {
+    match &func.kind {
+        ExprKind::Paren(inner) => call_declared_return_type(inner, current_class, locals, elab),
+        ExprKind::MemberAccess(bx_member_access) => {
+            let (base, member) = (&bx_member_access.expr, &bx_member_access.member);
+            let base_cls = static_base_class(base, current_class, locals, elab)?;
+            method_declared_return_type(elab, &base_cls, &member.name)
+                .map(|(dt, decl)| (dt, Some(decl)))
+        }
+        ExprKind::Ident(h) if h.path.len() == 1 => {
+            let name = &h.path[0].name.name;
+            if let Some(cc) = current_class {
+                if let Some((dt, decl)) = method_declared_return_type(elab, cc, name) {
+                    return Some((dt, Some(decl)));
+                }
+            }
+            elab.functions
+                .get(name)
+                .map(|f| (f.return_type.clone(), None))
+        }
+        ExprKind::Ident(h) if h.path.len() >= 2 => {
+            let method = &h.path.last()?.name.name;
+            // Walk the receiver segments to the class that owns the method:
+            // the head names a variable, `this`/`super`, or a class (static
+            // call); intermediate segments are class-typed properties.
+            let mut cls = resolve_name_class(&h.path[0].name.name, current_class, locals, elab)
+                .or_else(|| resolve_known_class(elab, &h.path[0].name.name))?;
+            for seg in &h.path[1..h.path.len() - 1] {
+                let cd = elab.classes.get(&cls)?;
+                if is_collection_property(cd, &seg.name.name) {
+                    return None;
+                }
+                let dt = cd.property_types.get(&seg.name.name)?;
+                cls = declared_type_class(elab, dt, Some(&cls), current_class)?;
+            }
+            method_declared_return_type(elab, &cls, method).map(|(dt, decl)| (dt, Some(decl)))
+        }
+        _ => None,
+    }
+}
+
+/// A class-local typedef target, searched up the extends/implements
+/// chain (§8.14: an inherited typedef is a member of the derived class).
+fn class_typedef_target(
+    elab: &ElaboratedModule,
+    start: &str,
+    name: &str,
+) -> Option<crate::ast::types::DataType> {
+    let mut queue = vec![start.to_string()];
+    let mut seen: HashSet<String> = HashSet::default();
+    while let Some(cname) = queue.pop() {
+        if !seen.insert(cname.clone()) || seen.len() > 128 {
+            continue;
+        }
+        let cd = elab.classes.get(&cname)?;
+        if let Some(dt) = cd.typedef_targets.get(name) {
+            return Some(dt.clone());
+        }
+        // Extends before implements: an inherited concrete method
+        // (possibly covariant) wins over an interface prototype.
+        queue.extend(cd.implements.iter().cloned());
+        if let Some(ext) = &cd.extends {
+            queue.push(ext.clone());
+        }
+    }
+    None
+}
+
+/// §8.14/§8.16/§6.13: a member selected on a CALL result resolves against
+/// the callee's declared return type, not the returned object's dynamic
+/// class. Reject the selections that type cannot support: any member of a
+/// `void` result (void is nonexistent data, §6.13), a member of a scalar
+/// result (scalars have no members), and a member the returned class
+/// definitely does not declare (a subclass-only name needs a `$cast`,
+/// §8.16). Conservative: type parameters, scoped or ambiguous names,
+/// typedefs with unpacked dimensions, strings, enums and structs are
+/// left unchecked, and an unresolvable base makes the verdict Unknown.
+fn check_call_result_member(
+    base: &Expression,
+    member_name: &str,
+    span: Span,
+    elab: &ElaboratedModule,
+    current_class: Option<&str>,
+    locals: &HashMap<String, crate::ast::types::DataType>,
+    err: &mut Option<String>,
+) {
+    if err.is_some() {
+        return;
+    }
+    let mut inner = base;
+    while let ExprKind::Paren(p) = &inner.kind {
+        inner = p;
+    }
+    let ExprKind::Call(bx_call) = &inner.kind else {
+        return;
+    };
+    let Some((mut dt, callee_class)) =
+        call_declared_return_type(&bx_call.func, current_class, locals, elab)
+    else {
+        return;
+    };
+    let loc = span_location(elab, span)
+        .map(|l| format!(" at {}", l))
+        .unwrap_or_default();
+    // Follow typedefs to the type they name (`typedef int word_t;`), a
+    // class-local typedef of the callee's class first. A typedef with
+    // unpacked dimensions names a collection (`typedef int q_t[$];`),
+    // whose element type is all `typedef_types` stores — leave it alone.
+    for _ in 0..8 {
+        let crate::ast::types::DataType::TypeReference { name, .. } = &dt else {
+            break;
+        };
+        if !name.scopes.is_empty() {
+            break;
+        }
+        // A type parameter shadows a global typedef/class of the same
+        // name, so this guard precedes every lookup below.
+        let is_param = callee_class
+            .as_deref()
+            .is_some_and(|cc| is_type_param_name(elab, cc, &name.name.name))
+            || current_class.is_some_and(|cc| is_type_param_name(elab, cc, &name.name.name));
+        if is_param {
+            return;
+        }
+        let tname = name.name.name.clone();
+        // §8.14/§23.9: a class-local typedef shadows a global class or
+        // typedef of the same name, so it is consulted first; only a
+        // name no enclosing class typedefs can be the global class.
+        let local_target = callee_class
+            .as_deref()
+            .and_then(|cc| class_typedef_target(elab, cc, &tname))
+            .or_else(|| {
+                current_class.and_then(|cc| class_typedef_target(elab, cc, &tname))
+            });
+        if local_target.is_none() && resolve_known_class(elab, &tname).is_some() {
+            break;
+        }
+        if elab
+            .typedef_unpacked_dims
+            .get(&tname)
+            .is_some_and(|d| !d.is_empty())
+        {
+            return;
+        }
+        match local_target.or_else(|| elab.typedef_types.get(&tname).cloned()) {
+            Some(target) => dt = target,
+            None => break,
+        }
+    }
+    match &dt {
+        crate::ast::types::DataType::Void(_) => {
+            *err = Some(format!(
+                "member '{}' selected on the void result of a call{} \
+                 (IEEE 1800-2023 §6.13, §13.4.1)",
+                member_name, loc
+            ));
+        }
+        crate::ast::types::DataType::IntegerAtom { .. }
+        | crate::ast::types::DataType::IntegerVector { .. }
+        | crate::ast::types::DataType::Real { .. }
+        | crate::ast::types::DataType::Implicit { .. } => {
+            *err = Some(format!(
+                "member '{}' selected on a scalar call result, which has no \
+                 members{} (IEEE 1800-2023 §8.14)",
+                member_name, loc
+            ));
+        }
+        crate::ast::types::DataType::TypeReference { name, .. } => {
+            // A scoped name (`pkg::cls`) resolves only as the full key;
+            // anything else is ambiguous from here and stays unchecked.
+            let cls = if name.scopes.is_empty() {
+                // A type parameter of the callee's or the enclosing class
+                // binds per specialization, whatever global name collides.
+                let is_param = callee_class
+                    .as_deref()
+                    .is_some_and(|cc| is_type_param_name(elab, cc, &name.name.name))
+                    || current_class
+                        .is_some_and(|cc| is_type_param_name(elab, cc, &name.name.name));
+                if is_param {
+                    return;
+                }
+                resolve_known_class(elab, &name.name.name)
+            } else {
+                let key = name
+                    .scopes
+                    .iter()
+                    .map(|s| s.name.name.as_str())
+                    .chain(std::iter::once(name.name.name.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("::");
+                elab.classes.contains_key(&key).then_some(key)
+            };
+            let Some(cls) = cls else {
+                return;
+            };
+            // Built-in methods every class object carries (§18.11, §18.13).
+            if matches!(
+                member_name,
+                "pre_randomize"
+                    | "post_randomize"
+                    | "randomize"
+                    | "rand_mode"
+                    | "constraint_mode"
+                    | "srandom"
+                    | "get_randstate"
+                    | "set_randstate"
+            ) {
+                return;
+            }
+            if class_member_verdict(elab, &cls, member_name) == MemberVerdict::Absent {
+                *err = Some(format!(
+                    "no member '{}' in class '{}', the declared return type \
+                     of the receiver call{} (IEEE 1800-2023 §8.14, §8.16)",
+                    member_name, cls, loc
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Record one declared type in the body-flat locals map. One name
+/// declared with two different types in sibling blocks is ambiguous:
+/// mark it unknown rather than letting the last declaration type
+/// every use.
+fn insert_declared_type(
+    out: &mut HashMap<String, crate::ast::types::DataType>,
+    name: &str,
+    entry: crate::ast::types::DataType,
+) {
+    match out.get(name) {
+        Some(prev) if type_identity(prev) != type_identity(&entry) => {
+            out.insert(
+                name.to_string(),
+                crate::ast::types::DataType::Implicit {
+                    signing: None,
+                    dimensions: Vec::new(),
+                    span: crate::ast::Span::dummy(),
+                },
+            );
+        }
+        _ => {
+            out.insert(name.to_string(), entry);
+        }
+    }
+}
+
 /// Collect the declared `DataType` of every variable declared in a statement
 /// subtree (a method body or a module block). Local class-typed variables are
 /// how a method names an instance of another class; knowing their declared
@@ -208,7 +883,20 @@ pub(super) fn collect_stmt_declared_types(
         } => {
             let dt = data_type.clone();
             for d in declarators {
-                out.insert(d.name.name.clone(), dt.clone());
+                // A collection declarator (`fifo q[$];`) is not a handle
+                // of the element class; record it as an unresolvable type
+                // so receiver resolution stays unknown instead of
+                // treating `q.pop_front()` as a fifo method call.
+                let entry = if d.dimensions.is_empty() {
+                    dt.clone()
+                } else {
+                    crate::ast::types::DataType::Implicit {
+                        signing: None,
+                        dimensions: Vec::new(),
+                        span: crate::ast::Span::dummy(),
+                    }
+                };
+                insert_declared_type(out, &d.name.name, entry);
             }
         }
         StatementKind::If {
@@ -227,11 +915,15 @@ pub(super) fn collect_stmt_declared_types(
             }
         }
         StatementKind::For { init, body, .. } => {
-            // for-loop init VarDecl carries (name, init); record the loop var
-            // type too for completeness (loop vars are rarely class-typed).
+            // §12.7.1: a for-loop init declaration is scoped to the loop;
+            // record its type so the loop variable is not typed by an
+            // outer name it shadows.
             for i in init {
-                if let crate::ast::stmt::ForInit::VarDecl { name, .. } = i {
-                    let _ = name;
+                if let crate::ast::stmt::ForInit::VarDecl {
+                    data_type, name, ..
+                } = i
+                {
+                    insert_declared_type(out, &name.name, data_type.clone());
                 }
             }
             collect_stmt_declared_types(body, out);
@@ -275,9 +967,6 @@ pub(super) fn collect_stmt_declared_types(
     }
 }
 
-/// Collect loop-index variable names declared inside `for (...)` initializers
-/// and `foreach (...[vars])` headers so nested-class identifier checks do not
-/// mistake a loop index for an enclosing class property.
 fn collect_stmt_loop_vars(stmt: &Statement, out: &mut HashSet<String>) {
     match &stmt.kind {
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
@@ -370,10 +1059,20 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                     let mut locals = HashMap::default();
                     let mut loop_vars = HashSet::default();
                     for p in &f.ports {
-                        locals.insert(p.name.name.clone(), p.data_type.clone());
+                        locals.insert(
+                            p.name.name.clone(),
+                            if p.dimensions.is_empty() {
+                                p.data_type.clone()
+                            } else {
+                                crate::ast::types::DataType::Implicit {
+                                    signing: None,
+                                    dimensions: Vec::new(),
+                                    span: crate::ast::Span::dummy(),
+                                }
+                            },
+                        );
                     }
                     for s in &f.items {
-                        collect_stmt_declared_types(s, &mut locals);
                         collect_stmt_loop_vars(s, &mut loop_vars);
                     }
                     for s in &f.items {
@@ -382,7 +1081,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             elab,
                             Some(&cd.name),
                             in_ctor,
-                            &locals,
+                            &mut locals,
                             &loop_vars,
                         ));
                     }
@@ -391,10 +1090,20 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                     let mut locals = HashMap::default();
                     let mut loop_vars = HashSet::default();
                     for p in &t.ports {
-                        locals.insert(p.name.name.clone(), p.data_type.clone());
+                        locals.insert(
+                            p.name.name.clone(),
+                            if p.dimensions.is_empty() {
+                                p.data_type.clone()
+                            } else {
+                                crate::ast::types::DataType::Implicit {
+                                    signing: None,
+                                    dimensions: Vec::new(),
+                                    span: crate::ast::Span::dummy(),
+                                }
+                            },
+                        );
                     }
                     for s in &t.items {
-                        collect_stmt_declared_types(s, &mut locals);
                         collect_stmt_loop_vars(s, &mut loop_vars);
                     }
                     for s in &t.items {
@@ -403,7 +1112,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                             elab,
                             Some(&cd.name),
                             false,
-                            &locals,
+                            &mut locals,
                             &loop_vars,
                         ));
                     }
@@ -424,10 +1133,20 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         let mut locals = HashMap::default();
         let mut loop_vars = HashSet::default();
         for p in &f.ports {
-            locals.insert(p.name.name.clone(), p.data_type.clone());
+            locals.insert(
+                            p.name.name.clone(),
+                            if p.dimensions.is_empty() {
+                                p.data_type.clone()
+                            } else {
+                                crate::ast::types::DataType::Implicit {
+                                    signing: None,
+                                    dimensions: Vec::new(),
+                                    span: crate::ast::Span::dummy(),
+                                }
+                            },
+                        );
         }
         for s in &f.items {
-            collect_stmt_declared_types(s, &mut locals);
             collect_stmt_loop_vars(s, &mut loop_vars);
         }
         for s in &f.items {
@@ -436,7 +1155,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                 elab,
                 mod_scope,
                 false,
-                &locals,
+                &mut locals,
                 &loop_vars,
             ));
         }
@@ -445,10 +1164,20 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
         let mut locals = HashMap::default();
         let mut loop_vars = HashSet::default();
         for p in &t.ports {
-            locals.insert(p.name.name.clone(), p.data_type.clone());
+            locals.insert(
+                            p.name.name.clone(),
+                            if p.dimensions.is_empty() {
+                                p.data_type.clone()
+                            } else {
+                                crate::ast::types::DataType::Implicit {
+                                    signing: None,
+                                    dimensions: Vec::new(),
+                                    span: crate::ast::Span::dummy(),
+                                }
+                            },
+                        );
         }
         for s in &t.items {
-            collect_stmt_declared_types(s, &mut locals);
             collect_stmt_loop_vars(s, &mut loop_vars);
         }
         for s in &t.items {
@@ -457,7 +1186,7 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
                 elab,
                 mod_scope,
                 false,
-                &locals,
+                &mut locals,
                 &loop_vars,
             ));
         }
@@ -465,28 +1194,26 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
     for ib in elab.initial_blocks.iter().chain(&elab.program_initial_blocks) {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
         let mut loop_vars = HashSet::default();
-        collect_stmt_declared_types(&ib.stmt, &mut locals);
         collect_stmt_loop_vars(&ib.stmt, &mut loop_vars);
         record(walk_stmt_member_visibility_inner(
             &ib.stmt,
             elab,
             mod_scope,
             false,
-            &locals,
+            &mut locals,
             &loop_vars,
         ));
     }
     for ab in &elab.always_blocks {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
         let mut loop_vars = HashSet::default();
-        collect_stmt_declared_types(&ab.stmt, &mut locals);
         collect_stmt_loop_vars(&ab.stmt, &mut loop_vars);
         record(walk_stmt_member_visibility_inner(
             &ab.stmt,
             elab,
             mod_scope,
             false,
-            &locals,
+            &mut locals,
             &loop_vars,
         ));
     }
@@ -513,28 +1240,26 @@ pub(super) fn validate_member_visibility(elab: &ElaboratedModule) -> Result<(), 
     for p in &elab.pending_initial {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
         let mut loop_vars = HashSet::default();
-        collect_stmt_declared_types(&p.source, &mut locals);
         collect_stmt_loop_vars(&p.source, &mut loop_vars);
         record(walk_stmt_member_visibility_inner(
             &p.source,
             elab,
             mod_scope,
             false,
-            &locals,
+            &mut locals,
             &loop_vars,
         ));
     }
     for p in &elab.pending_always {
         let mut locals: HashMap<String, crate::ast::types::DataType> = HashMap::default();
         let mut loop_vars = HashSet::default();
-        collect_stmt_declared_types(&p.source, &mut locals);
         collect_stmt_loop_vars(&p.source, &mut loop_vars);
         record(walk_stmt_member_visibility_inner(
             &p.source,
             elab,
             mod_scope,
             false,
-            &locals,
+            &mut locals,
             &loop_vars,
         ));
     }
@@ -571,7 +1296,15 @@ fn check_assign_member_visibility(
 ) -> Result<(), String> {
     let mut err: Option<String> = None;
     for_each_sub_expr(expr, &mut |x| {
-        check_expr_member_access(x, elab, access_scope, false, locals, loop_vars, &mut err);
+        check_expr_member_access(
+            x,
+            elab,
+            access_scope,
+            false,
+            locals,
+            loop_vars,
+            &mut err,
+        );
     });
     match err {
         Some(m) => Err(m),
@@ -667,9 +1400,9 @@ fn check_const_write(
                     }
                     elab.classes
                         .get(&oc)
+                        .filter(|cd| !is_collection_property(cd, member))
                         .and_then(|cd| cd.property_types.get(member))
-                        .and_then(|dt| get_type_name(dt))
-                        .and_then(|tn| resolve_known_class(elab, &tn))
+                        .and_then(|dt| declared_type_class(elab, dt, Some(&oc), access_scope))
                 });
                 if obj_class.is_none() {
                     break;
@@ -712,7 +1445,9 @@ fn check_const_write(
     }
 }
 
-/// Recursively inspect statements for constructor visibility and `const` write targets.
+/// Inspect ONE statement for constructor visibility and `const` write
+/// targets; the scoped walk drives recursion with lexically correct
+/// locals, so this does not descend into child statements.
 fn check_stmt_ctors_and_consts(
     stmt: &Statement,
     elab: &ElaboratedModule,
@@ -728,118 +1463,195 @@ fn check_stmt_ctors_and_consts(
         StatementKind::BlockingAssign { lvalue, rvalue }
         | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
             check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
-            let target_cls = static_base_class(lvalue, access_scope, locals, elab);
-            check_bare_new_rhs(target_cls, rvalue, elab, access_scope, err);
+            if err.is_none() {
+                let target_cls = static_base_class(lvalue, access_scope, locals, elab);
+                check_bare_new_rhs(target_cls, rvalue, elab, access_scope, err);
+            }
         }
         StatementKind::VarDecl {
             data_type,
             declarators,
             ..
         } => {
-            let target_cls = get_type_name(data_type).and_then(|tn| resolve_known_class(elab, &tn));
+            let target_cls =
+                get_type_name(data_type).and_then(|tn| resolve_known_class(elab, &tn));
             for d in declarators {
                 if let Some(init) = &d.init {
                     check_bare_new_rhs(target_cls.clone(), init, elab, access_scope, err);
                 }
             }
         }
-        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-            for s in stmts {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
-            }
-        }
-        StatementKind::If {
-            then_stmt,
-            else_stmt,
-            ..
-        } => {
-            check_stmt_ctors_and_consts(then_stmt, elab, access_scope, in_ctor, locals, err);
-            if let Some(e) = else_stmt {
-                check_stmt_ctors_and_consts(e, elab, access_scope, in_ctor, locals, err);
-            }
-        }
-        StatementKind::Case { items, .. } => {
-            for it in items {
-                check_stmt_ctors_and_consts(&it.stmt, elab, access_scope, in_ctor, locals, err);
-            }
-        }
-        StatementKind::For { init, body, .. } => {
+        StatementKind::For { init, .. } => {
             for i in init {
                 if let crate::ast::stmt::ForInit::Assign { lvalue, rvalue } = i {
                     check_const_write(lvalue, elab, access_scope, in_ctor, locals, err);
-                    let target_cls = static_base_class(lvalue, access_scope, locals, elab);
-                    check_bare_new_rhs(target_cls, rvalue, elab, access_scope, err);
+                    if err.is_none() {
+                        let target_cls = static_base_class(lvalue, access_scope, locals, elab);
+                        check_bare_new_rhs(target_cls, rvalue, elab, access_scope, err);
+                    }
                 }
-            }
-            check_stmt_ctors_and_consts(body, elab, access_scope, in_ctor, locals, err);
-        }
-        StatementKind::Foreach { body, .. }
-        | StatementKind::While { body, .. }
-        | StatementKind::DoWhile { body, .. }
-        | StatementKind::Repeat { body, .. }
-        | StatementKind::Forever { body }
-        | StatementKind::ForeverTail { body }
-        | StatementKind::RsAction { body } => {
-            check_stmt_ctors_and_consts(body, elab, access_scope, in_ctor, locals, err);
-        }
-        StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
-            check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, err);
-        }
-        StatementKind::RandCase { items } => {
-            for (_, s) in items {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
-            }
-        }
-        StatementKind::WaitOrder { pass, fail, .. } => {
-            if let Some(p) = pass {
-                check_stmt_ctors_and_consts(p, elab, access_scope, in_ctor, locals, err);
-            }
-            if let Some(f) = fail {
-                check_stmt_ctors_and_consts(f, elab, access_scope, in_ctor, locals, err);
-            }
-        }
-        StatementKind::Assertion(a) => {
-            if let Some(s) = &a.action {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
-            }
-            if let Some(s) = &a.else_action {
-                check_stmt_ctors_and_consts(s, elab, access_scope, in_ctor, locals, err);
             }
         }
         _ => {}
     }
 }
 
-/// The sub-expression walk for `validate_member_visibility` (propagates errors
-/// out rather than through the non-returning walk closures).
+/// The sub-expression walk for `validate_member_visibility`, with real
+/// lexical scoping: `locals` holds the declarations in scope at `stmt`
+/// (formals plus enclosing blocks), a block's declarations are added as
+/// they appear and dropped at block end, and a for-init declaration is
+/// scoped to its loop. A use is therefore typed by the innermost
+/// declaration that lexically encloses it (§12.7.1, §23.9) — never by a
+/// sibling block's declaration or an outer name the use shadows.
 fn walk_stmt_member_visibility_inner(
     stmt: &Statement,
     elab: &ElaboratedModule,
     access_scope: Option<&str>,
     in_ctor: bool,
-    locals: &HashMap<String, crate::ast::types::DataType>,
+    locals: &mut HashMap<String, crate::ast::types::DataType>,
     loop_vars: &HashSet<String>,
 ) -> Result<(), String> {
-    let mut err: Option<String> = None;
-    check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, &mut err);
-    if err.is_none() {
-        for_each_stmt_expr(stmt, &mut |e| {
-            for_each_sub_expr(e, &mut |x| {
-                if err.is_some() {
-                    return;
+    fn implicit() -> crate::ast::types::DataType {
+        crate::ast::types::DataType::Implicit {
+            signing: None,
+            dimensions: Vec::new(),
+            span: crate::ast::Span::dummy(),
+        }
+    }
+    fn check_own_exprs(
+        stmt: &Statement,
+        elab: &ElaboratedModule,
+        access_scope: Option<&str>,
+        in_ctor: bool,
+        locals: &HashMap<String, crate::ast::types::DataType>,
+        loop_vars: &HashSet<String>,
+        err: &mut Option<String>,
+    ) -> Vec<Statement> {
+        check_stmt_ctors_and_consts(stmt, elab, access_scope, in_ctor, locals, err);
+        let mut children: Vec<Statement> = Vec::new();
+        if err.is_none() {
+            super::walkers::for_each_stmt_expr_with_children(
+                stmt,
+                &mut |e| {
+                    for_each_sub_expr(e, &mut |x| {
+                        if err.is_none() {
+                            check_expr_member_access(
+                                x,
+                                elab,
+                                access_scope,
+                                in_ctor,
+                                locals,
+                                loop_vars,
+                                err,
+                            );
+                        }
+                    });
+                },
+                &mut |child, _f| children.push(child.clone()),
+            );
+        }
+        children
+    }
+    fn walk_scoped(
+        stmt: &Statement,
+        elab: &ElaboratedModule,
+        access_scope: Option<&str>,
+        in_ctor: bool,
+        locals: &mut HashMap<String, crate::ast::types::DataType>,
+        loop_vars: &HashSet<String>,
+        err: &mut Option<String>,
+    ) {
+        if err.is_some() {
+            return;
+        }
+        match &stmt.kind {
+            StatementKind::SeqBlock { stmts, .. }
+            | StatementKind::ParBlock { stmts, .. } => {
+                let mut scoped = locals.clone();
+                for s in stmts {
+                    walk_scoped(s, elab, access_scope, in_ctor, &mut scoped, loop_vars, err);
+                    if err.is_some() {
+                        return;
+                    }
                 }
-                check_expr_member_access(
-                    x,
+            }
+            StatementKind::VarDecl {
+                data_type,
+                declarators,
+                ..
+            }
+            | StatementKind::ParamDecl {
+                data_type,
+                declarators,
+                ..
+            } => {
+                for d in declarators {
+                    let entry = if d.dimensions.is_empty() {
+                        data_type.clone()
+                    } else {
+                        implicit()
+                    };
+                    locals.insert(d.name.name.clone(), entry);
+                }
+                let children =
+                    check_own_exprs(stmt, elab, access_scope, in_ctor, locals, loop_vars, err);
+                for c in &children {
+                    walk_scoped(c, elab, access_scope, in_ctor, locals, loop_vars, err);
+                }
+            }
+            StatementKind::For { init, body, .. } => {
+                let mut scoped = locals.clone();
+                for i in init {
+                    if let crate::ast::stmt::ForInit::VarDecl {
+                        data_type, name, ..
+                    } = i
+                    {
+                        scoped.insert(name.name.clone(), data_type.clone());
+                    }
+                }
+                let children = check_own_exprs(
+                    stmt,
                     elab,
                     access_scope,
                     in_ctor,
-                    locals,
+                    &scoped,
                     loop_vars,
-                    &mut err,
+                    err,
                 );
-            });
-        });
+                for c in &children {
+                    let _ = body;
+                    walk_scoped(c, elab, access_scope, in_ctor, &mut scoped, loop_vars, err);
+                }
+            }
+            StatementKind::Foreach { vars, .. } => {
+                let mut scoped = locals.clone();
+                for v in vars.iter().flatten() {
+                    scoped.insert(v.name.clone(), implicit());
+                }
+                let children = check_own_exprs(
+                    stmt,
+                    elab,
+                    access_scope,
+                    in_ctor,
+                    &scoped,
+                    loop_vars,
+                    err,
+                );
+                for c in &children {
+                    walk_scoped(c, elab, access_scope, in_ctor, &mut scoped, loop_vars, err);
+                }
+            }
+            _ => {
+                let children =
+                    check_own_exprs(stmt, elab, access_scope, in_ctor, locals, loop_vars, err);
+                for c in &children {
+                    walk_scoped(c, elab, access_scope, in_ctor, locals, loop_vars, err);
+                }
+            }
+        }
     }
+    let mut err: Option<String> = None;
+    walk_scoped(stmt, elab, access_scope, in_ctor, locals, loop_vars, &mut err);
     match err {
         Some(m) => Err(m),
         None => Ok(()),
@@ -937,8 +1749,17 @@ fn check_expr_member_access(
     use crate::ast::expr::UnaryOp;
     match &x.kind {
         ExprKind::MemberAccess(bx_member_access2) => {let (base, member) = (&bx_member_access2.expr, &bx_member_access2.member);
-            let bc = static_base_class(base, access_scope, locals, elab);
+            check_call_result_member(
+                base,
+                &member.name,
+                x.span,
+                elab,
+                access_scope,
+                locals,
+                err,
+            );
             if err.is_none() {
+                let bc = static_base_class(base, access_scope, locals, elab);
                 if let Err(m) =
                     check_member_visibility(elab, bc, &member.name, access_scope, x.span)
                 {
@@ -960,37 +1781,45 @@ fn check_expr_member_access(
         ExprKind::Ident(bx_ident5) if (&**bx_ident5).path.len() >= 2 => { let h = &**bx_ident5;
             // `a.b.c` — resolve each segment's object class, checking every
             // intermediate member too (`a.b` first, then `b.c`).
-            let mut obj_class =
-                resolve_name_class(&h.path[0].name.name, access_scope, locals, elab)
-                    .or_else(|| resolve_known_class(elab, &h.path[0].name.name));
-            for i in 1..h.path.len() {
-                let member = &h.path[i].name.name;
-                if err.is_none() {
-                    if let Err(m) = check_member_visibility(
-                        elab,
-                        obj_class.clone(),
-                        member,
-                        access_scope,
-                        x.span,
-                    ) {
-                        *err = Some(m);
+            let seg_err = |locals: &HashMap<String, crate::ast::types::DataType>| {
+                let mut obj_class =
+                    resolve_name_class(&h.path[0].name.name, access_scope, locals, elab)
+                        .or_else(|| resolve_known_class(elab, &h.path[0].name.name));
+                let mut first_err: Option<String> = None;
+                for i in 1..h.path.len() {
+                    let member = &h.path[i].name.name;
+                    if first_err.is_none() {
+                        if let Err(m) = check_member_visibility(
+                            elab,
+                            obj_class.clone(),
+                            member,
+                            access_scope,
+                            x.span,
+                        ) {
+                            first_err = Some(m);
+                        }
+                    }
+                    obj_class = obj_class.and_then(|oc| {
+                        let nested = format!("{}::{}", oc, member);
+                        if elab.classes.contains_key(&nested) {
+                            return Some(nested);
+                        }
+                        elab.classes
+                            .get(&oc)
+                            .and_then(|cd| cd.property_types.get(member))
+                            .and_then(|dt| {
+                                declared_type_class(elab, dt, Some(&oc), access_scope)
+                            })
+                    });
+                    if obj_class.is_none() {
+                        break;
                     }
                 }
-                // advance the object's class to this member's declared class
-                obj_class = obj_class.and_then(|oc| {
-                    let nested = format!("{}::{}", oc, member);
-                    if elab.classes.contains_key(&nested) {
-                        return Some(nested);
-                    }
-                    elab.classes
-                        .get(&oc)
-                        .and_then(|cd| cd.property_types.get(member))
-                        .and_then(|dt| get_type_name(dt))
-                        .and_then(|tn| resolve_known_class(elab, &tn))
-                });
-                if obj_class.is_none() {
-                    // remaining chain unresolved — stop (can't prove anything)
-                    break;
+                first_err
+            };
+            if err.is_none() {
+                if let Some(m) = seg_err(locals) {
+                    *err = Some(m);
                 }
             }
         }
@@ -1023,27 +1852,60 @@ fn resolve_name_class(
         }
         _ => {
             if let Some(dt) = locals.get(name) {
-                if let Some(tn) = get_type_name(dt) {
-                    if let Some(r) = resolve_known_class(elab, &tn) {
-                        return Some(r);
+                // A local shadows any outer name: if its type is not a
+                // known class (a type parameter, a collection), the
+                // receiver class is unknown, never an outer signal's or
+                // property's class.
+                return declared_type_class(elab, dt, None, access_scope);
+            }
+            if let Some(cc) = access_scope {
+                // §8.14: an inherited property is a member of the derived
+                // class too, and shadows a module signal of the same name
+                // just as an own property does — walk the extends chain
+                // before falling back to signals.
+                let mut cur = Some(cc.to_string());
+                let mut guard = 0;
+                while let Some(cname) = cur {
+                    guard += 1;
+                    if guard > 64 {
+                        break;
                     }
+                    let Some(cd) = elab.classes.get(&cname) else {
+                        break;
+                    };
+                    if is_collection_property(cd, name) {
+                        return None;
+                    }
+                    if let Some(dt) = cd.property_types.get(name) {
+                        let tn = get_type_name(dt)?;
+                        if elab
+                            .typedef_unpacked_dims
+                            .get(&tn)
+                            .is_some_and(|d| !d.is_empty())
+                            || is_type_param_name(elab, &cname, &tn)
+                            || is_type_param_name(elab, cc, &tn)
+                        {
+                            return None;
+                        }
+                        return resolve_known_class(elab, &tn);
+                    }
+                    cur = cd.extends.clone();
                 }
+            }
+            // A module-level collection is not a handle of its element.
+            if elab.queue_vars.contains(name)
+                || elab.dynamic_arrays.contains(name)
+                || elab.arrays.contains_key(name)
+                || elab.associative_arrays.contains_key(name)
+                || elab.arrays_2d.contains_key(name)
+                || elab.arrays_nd.contains_key(name)
+            {
+                return None;
             }
             if let Some(sig) = elab.signals.get(name) {
                 if let Some(tn) = sig.type_name.clone() {
                     if let Some(r) = resolve_known_class(elab, &tn) {
                         return Some(r);
-                    }
-                }
-            }
-            if let Some(cc) = access_scope {
-                if let Some(cd) = elab.classes.get(cc) {
-                    if let Some(dt) = cd.property_types.get(name) {
-                        if let Some(tn) = get_type_name(dt) {
-                            if let Some(r) = resolve_known_class(elab, &tn) {
-                                return Some(r);
-                            }
-                        }
                     }
                 }
             }
