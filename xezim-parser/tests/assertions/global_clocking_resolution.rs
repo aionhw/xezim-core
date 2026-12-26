@@ -95,15 +95,33 @@ endmodule
 }
 
 #[test]
-fn a_compound_event_is_reported_not_guessed() {
-    let (t, _, warnings) = run(r#"
-module m(input logic clk1, clk2);
+fn a_compound_event_resolves_to_its_terms() {
+    let (t, errors, warnings) = run(r#"
+module m(input logic clk1, clk2, en, d);
   int n = 0;
-  global clocking gck @(clk1 or clk2); endclocking
-  always @($global_clock) n++;
+  global clocking gck @(posedge clk1 iff en or clk2); endclocking
+  always @($global_clock iff d) if ($past_gclk(d)) n++;
 endmodule
 "#);
-    assert!(t.contains("$global_clock"), "left unresolved");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!t.contains("$global_clock"), "{t}");
+    assert!(
+        warnings.iter().all(|w| !w.contains("global_clock")),
+        "{warnings:?}"
+    );
+    // The guards of the declaration and of the use hold together.
+    assert!(t.contains("LogAnd"), "{t}");
+}
+
+/// §16.9.4: a future sampled value function takes one edge of one signal.
+#[test]
+fn a_future_function_on_a_compound_event_is_reported() {
+    let (_, _, warnings) = run(r#"
+module m(input logic clk1, clk2, a);
+  global clocking gck @(clk1 or clk2); endclocking
+  assert property (@(posedge clk1) $future_gclk(a) |-> a);
+endmodule
+"#);
     assert!(
         warnings.iter().any(|w| w.contains("single edge on a simple signal")),
         "{warnings:?}"
