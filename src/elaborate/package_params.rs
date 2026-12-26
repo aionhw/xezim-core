@@ -243,6 +243,7 @@ pub(super) fn hoist_package_struct_params(
     // Two passes: a struct parameter may be built from another package's.
     for _pass in 0..2 {
         for p in &pkgs {
+            let _scope = ParamPackage::enter(&p.name.name);
             let mut own_overlay = overlay_pkg_params(p, elab);
             for item in &p.items {
                 let crate::ast::decl::PackageItem::Parameter(pd) = item else {
@@ -526,9 +527,11 @@ pub(super) fn hoist_package_params(
         // nothing leaks past the hoist.
         let mut pass_overlay: Vec<(String, Option<Value>)> = Vec::new();
         for p in &pkgs {
+            let _scope = ParamPackage::enter(&p.name.name);
             pass_overlay.extend(overlay_pkg_params(p, elab));
         }
         for p in &pkgs {
+            let _scope = ParamPackage::enter(&p.name.name);
             // This package's OWN params win over a same-named param from
             // another package while its items are evaluated.
             let own_overlay = overlay_pkg_params(p, elab);

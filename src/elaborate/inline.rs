@@ -172,6 +172,7 @@ fn inline_instantiations_inner(
             }
             Definition::Package(p) => {
                 elab.packages.insert(name.clone());
+                let _scope = ParamPackage::enter(name);
                 // Forward-reference fixpoint: package items may reference
                 // parameters/localparams declared LATER in include order.
                 // black-parrot's bp_common_pkg includes aviary_pkgdef (which has
@@ -1173,6 +1174,7 @@ fn inline_instantiations_inner(
     set_param_fallback(&top_params);
     set_let_fallback(&elab.lets);
     set_typedef_types_tls(&elab.typedef_types);
+    TYPEDEF_DIMS_TLS.with(|c| c.borrow_mut().clone_from(&elab.typedef_unpacked_dims));
     set_typedef_widths_tls(&elab.typedefs);
     let mut cache = InlineCache {
         isolated_ports: isolated_ports.clone(),
