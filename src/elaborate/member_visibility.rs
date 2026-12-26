@@ -486,7 +486,7 @@ fn method_declared_return_type(
     let mut queue = vec![start.to_string()];
     let mut seen: HashSet<String> = HashSet::default();
     while let Some(cname) = queue.pop() {
-        if !seen.insert(cname.clone()) || seen.len() > 128 {
+        if !seen.insert(cname.clone()) {
             continue;
         }
         let Some(cd) = elab.classes.get(&cname) else {
@@ -527,7 +527,7 @@ fn class_member_verdict(elab: &ElaboratedModule, start: &str, member: &str) -> M
     let mut seen: HashSet<String> = HashSet::default();
     let mut unknown = false;
     while let Some(cname) = queue.pop() {
-        if !seen.insert(cname.clone()) || seen.len() > 128 {
+        if !seen.insert(cname.clone()) {
             continue;
         }
         let Some(cd) = elab.classes.get(&cname) else {
@@ -581,7 +581,7 @@ fn is_type_param_name(elab: &ElaboratedModule, start: &str, name: &str) -> bool 
     let mut queue = vec![start.to_string()];
     let mut seen: HashSet<String> = HashSet::default();
     while let Some(cname) = queue.pop() {
-        if !seen.insert(cname.clone()) || seen.len() > 128 {
+        if !seen.insert(cname.clone()) {
             continue;
         }
         let Some(cd) = elab.classes.get(&cname) else {
@@ -661,7 +661,7 @@ fn class_typedef_target(
     let mut queue = vec![start.to_string()];
     let mut seen: HashSet<String> = HashSet::default();
     while let Some(cname) = queue.pop() {
-        if !seen.insert(cname.clone()) || seen.len() > 128 {
+        if !seen.insert(cname.clone()) {
             continue;
         }
         let cd = elab.classes.get(&cname)?;
