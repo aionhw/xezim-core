@@ -241,6 +241,14 @@ fn find_byte(b: &[u8], targets: &[u8]) -> Option<usize> {
         .map(|p| i + p)
 }
 
+/// Whether the `"` at `b[i]` opens or closes a string literal: not when a
+/// backslash escapes it, and in `"\\"` the first backslash escapes the second
+/// (§5.9.1).
+fn is_string_quote(b: &[u8], i: usize) -> bool {
+    let escapes = b[..i].iter().rev().take_while(|&&c| c == b'\\').count();
+    escapes % 2 == 0
+}
+
 /// Whitespace bytes `char::is_whitespace` accepts in ASCII (note VT, which
 /// `u8::is_ascii_whitespace` does not).
 fn ascii_ws(b: u8) -> bool {
@@ -720,7 +728,7 @@ impl Preprocessor {
         };
         for (i, &b) in bytes.iter().enumerate() {
             match b {
-                b'"' if i == 0 || bytes[i - 1] != b'\\' => in_string = !in_string,
+                b'"' if is_string_quote(bytes, i) => in_string = !in_string,
                 b'(' if !in_string => depth += 1,
                 b')' if !in_string => depth = depth.saturating_sub(1),
                 b',' if !in_string && depth == 0 => {
@@ -750,10 +758,14 @@ impl Preprocessor {
         };
         let mut depth = 1i32;
         let mut in_str = false;
-        let mut prev = ' ';
+        let mut escaped = false;
         for c in list.chars() {
             if in_str {
-                if c == '"' && prev != '\\' {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
                     in_str = false;
                 }
             } else {
@@ -769,7 +781,6 @@ impl Preprocessor {
                     _ => {}
                 }
             }
-            prev = c;
         }
         true
     }
@@ -1495,7 +1506,7 @@ impl Preprocessor {
             let mut in_str = false;
             while i < b.len() {
                 let c = b[i];
-                if c == b'"' && (i == 0 || b[i - 1] != b'\\') {
+                if c == b'"' && is_string_quote(b, i) {
                     in_str = !in_str;
                     i += 1;
                     continue;
@@ -2504,7 +2515,7 @@ impl Preprocessor {
         let mut i = 0;
         while i < b.len() {
             match b[i] {
-                b'"' if i == 0 || b[i - 1] != b'\\' => in_str = !in_str,
+                b'"' if is_string_quote(b, i) => in_str = !in_str,
                 b'`' if !in_str => {
                     let start = i + 1;
                     let mut j = start;
@@ -3568,7 +3579,7 @@ impl Preprocessor {
         let mut arg_start = *i;
         while *i < bytes.len() && paren_depth > 0 {
             match bytes[*i] {
-                b'"' if *i == 0 || bytes[*i - 1] != b'\\' => {
+                b'"' if is_string_quote(bytes, *i) => {
                     in_string = !in_string;
                 }
                 b'(' if !in_string => paren_depth += 1,
@@ -3622,7 +3633,7 @@ impl Preprocessor {
         while let Some(off) = find_byte(&bytes[i..], b"\"(") {
             i += off;
             if bytes[i] == b'\"' {
-                if i == 0 || bytes[i - 1] != b'\\' {
+                if is_string_quote(bytes, i) {
                     in_string = !in_string;
                 }
                 i += 1;
