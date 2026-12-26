@@ -207,13 +207,21 @@ impl<'a> Parser<'a> {
                 Statement::new(StatementKind::Continue, self.span_from(start))
             }
             TokenKind::KwWait_order => {
-                // §15.5.3: wait_order ( event {, event} ) action_block
+                // §15.5.4: wait_order ( event {, event} ) action_block
                 // action_block ::= statement_or_null [ else statement ]
                 self.bump();
                 self.expect(TokenKind::LParen);
                 let mut events = Vec::new();
                 loop {
-                    events.push(self.parse_identifier());
+                    // §15.5.4 permits hierarchical event identifiers.
+                    let mut event = self.parse_identifier();
+                    while self.eat(TokenKind::Dot).is_some() {
+                        let part = self.parse_identifier();
+                        event.name.push('.');
+                        event.name.push_str(&part.name);
+                        event.span.end = part.span.end;
+                    }
+                    events.push(event);
                     if self.eat(TokenKind::Comma).is_none() {
                         break;
                     }
