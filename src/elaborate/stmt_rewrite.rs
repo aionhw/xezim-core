@@ -941,23 +941,70 @@ fn rewrite_disable(
     out
 }
 
-/// §17.2: the edge and the expression of a checker event actual written as
-/// `posedge x`, `negedge x` or `edge x`, which the instance carries as a
-/// marker call.
-fn edge_marker(e: &Expression) -> Option<(Edge, &Expression)> {
-    let ExprKind::SystemCall(bx_system_call) = &e.kind else {
-        return None;
-    };let (name, args) = (&bx_system_call.name, &bx_system_call.args);
-    let [inner] = args.as_slice() else {
+/// §16.8, §17.2: the terms of an event actual, which a sequence, property or
+/// checker instance carries as marker calls (`$__posedge(e)`,
+/// `$__event_or(...)`; the parser's `parse_event_actual`). None for any other
+/// actual.
+fn event_actual_terms(e: &Expression, span: Span) -> Option<Vec<EventExpr>> {
+    let ExprKind::SystemCall(call) = &e.kind else {
         return None;
     };
-    let edge = match name.as_str() {
-        "$__posedge" => Edge::Posedge,
-        "$__negedge" => Edge::Negedge,
-        "$__edge" => Edge::Edge,
+    let edge = match call.name.as_str() {
+        "$__posedge" => Some(Edge::Posedge),
+        "$__negedge" => Some(Edge::Negedge),
+        "$__edge" => Some(Edge::Edge),
+        "$__event" => None,
+        "$__event_or" => {
+            let terms: Option<Vec<_>> =
+                call.args.iter().map(|term| event_actual_terms(term, span)).collect();
+            return Some(terms?.concat());
+        }
         _ => return None,
     };
-    Some((edge, inner))
+    let (expr, iff) = match call.args.as_slice() {
+        [expr] => (expr, None),
+        [expr, iff] => (expr, Some(iff.clone())),
+        _ => return None,
+    };
+    // The actual may be a formal of the scope of the instance, bound to an
+    // event expression in its turn.
+    match (edge, event_actual_terms(expr, span)) {
+        (None, Some(terms)) => Some(guarded_terms(terms, iff.as_ref())),
+        _ => Some(vec![EventExpr { edge, expr: expr.clone(), iff, span }]),
+    }
+}
+
+/// `terms`, each with the guard `iff` on top of its own.
+fn guarded_terms(mut terms: Vec<EventExpr>, iff: Option<&Expression>) -> Vec<EventExpr> {
+    let Some(guard) = iff else {
+        return terms;
+    };
+    for term in &mut terms {
+        term.iff = Some(match term.iff.take() {
+            None => guard.clone(),
+            Some(own) => Expression::new(
+                ExprKind::Binary {
+                    op: BinaryOp::LogAnd,
+                    left: Box::new(own),
+                    right: Box::new(guard.clone()),
+                },
+                guard.span,
+            ),
+        });
+    }
+    terms
+}
+
+/// §16.8, §17.2: the terms that `event` stands for once its names are
+/// rewritten: those of the event actual, where it names a formal bound to one,
+/// and else `event` itself.
+pub(super) fn bound_event_terms(event: EventExpr) -> Vec<EventExpr> {
+    if event.edge.is_none()
+        && let Some(terms) = event_actual_terms(&event.expr, event.span)
+    {
+        return guarded_terms(terms, event.iff.as_ref());
+    }
+    vec![event]
 }
 
 fn rewrite_event_control(
@@ -974,13 +1021,10 @@ fn rewrite_event_control(
             // `always_ff @formal` waits for that edge on the actual's
             // expression. A bare name would keep the checker-local formal,
             // which is no signal, and the block never ran.
-            if let Some((edge, inner)) = port_map.get(&id.name).and_then(edge_marker) {
-                return EventControl::EventExpr(vec![EventExpr {
-                    edge: Some(edge),
-                    expr: inner.clone(),
-                    iff: None,
-                    span: id.span,
-                }]);
+            if let Some(terms) =
+                port_map.get(&id.name).and_then(|actual| event_actual_terms(actual, id.span))
+            {
+                return EventControl::EventExpr(terms);
             }
             let name = if let Some(mapped) = port_map.get(&id.name) {
                 whole_net_ident_name(mapped).unwrap_or_else(|| id.name.clone())
@@ -997,37 +1041,25 @@ fn rewrite_event_control(
         EventControl::HierIdentifier(expr) => {
             let rewritten = rewrite_expr(expr, prefix, port_map, local_names, interface_map);
             // §17.2: the same edge actual, reached as an expression.
-            match edge_marker(&rewritten) {
-                Some((edge, inner)) => EventControl::EventExpr(vec![EventExpr {
-                    edge: Some(edge),
-                    expr: inner.clone(),
-                    iff: None,
-                    span: expr.span,
-                }]),
+            match event_actual_terms(&rewritten, expr.span) {
+                Some(terms) => EventControl::EventExpr(terms),
                 None => EventControl::HierIdentifier(rewritten),
             }
         }
         EventControl::EventExpr(exprs) => EventControl::EventExpr(
             exprs
                 .iter()
-                .map(|e| {
-                    let rewritten =
-                        rewrite_expr(&e.expr, prefix, port_map, local_names, interface_map);
-                    // §17.2: the same edge actual in a parenthesized event
-                    // control (`always_ff @(formal)`, or an entry of an `or`
-                    // list) takes its edge from the marker.
-                    let (edge, expr) = match (e.edge, edge_marker(&rewritten)) {
-                        (None, Some((edge, inner))) => (Some(edge), inner.clone()),
-                        _ => (e.edge, rewritten),
-                    };
-                    EventExpr {
-                        edge,
-                        expr,
+                // §17.2: an event actual in a parenthesized event control
+                // (`always_ff @(formal)`, or an entry of an `or` list).
+                .flat_map(|e| {
+                    bound_event_terms(EventExpr {
+                        edge: e.edge,
+                        expr: rewrite_expr(&e.expr, prefix, port_map, local_names, interface_map),
                         iff: e.iff.as_ref().map(|i| {
                             rewrite_expr(i, prefix, port_map, local_names, interface_map)
                         }),
                         span: e.span,
-                    }
+                    })
                 })
                 .collect(),
         ),

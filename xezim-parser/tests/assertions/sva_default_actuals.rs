@@ -1,7 +1,7 @@
 //! §16.8, §16.12 (aionhw/xezim#1309): the default actual argument of a formal of a named
 //! sequence or property is kept with the declaration, parallel to the formal names. The
 //! default of an untyped formal that is an operator expression is cast to its
-//! self-determined type; a default that is not one expression is left out, as before.
+//! self-determined type; an event expression is kept as the marker of its edge.
 
 use sv_parser::ast::Description;
 use sv_parser::ast::decl::ModuleItem;
@@ -105,10 +105,13 @@ fn untyped_operator_default_is_cast_to_its_own_type() {
 }
 
 #[test]
-fn default_that_is_not_one_expression_is_left_out() {
+fn event_expression_default_is_kept() {
     let (names, defaults) =
         ports_and_defaults("property p(ev = posedge clk, x = a); @(ev) x; endproperty");
     assert_eq!(names, ["ev", "x"]);
-    assert!(defaults[0].is_none());
+    assert!(matches!(
+        defaults[0].as_ref().map(|d| &d.kind),
+        Some(ExprKind::SystemCall(call)) if call.name == "$__posedge"
+    ));
     assert!(is_name(&defaults[1], "a"));
 }

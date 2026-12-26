@@ -667,7 +667,12 @@ impl<'a> Parser<'a> {
         let name = self.parse_identifier();
         dimensions.extend(self.parse_unpacked_dimensions());
         let default = if self.eat(TokenKind::Assign).is_some() {
-            Some(Box::new(self.parse_expression()))
+            // §17.2: a checker's event formal may default to an event expression.
+            Some(Box::new(if self.at_event_actual() {
+                self.parse_event_actual()
+            } else {
+                self.parse_expression()
+            }))
         } else {
             None
         };

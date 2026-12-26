@@ -5,6 +5,7 @@ use super::{Parser, compact_syntax_list};
 use crate::ast::Identifier;
 use crate::ast::Span;
 use crate::ast::expr::*;
+use crate::ast::stmt::Edge;
 use crate::diagnostics::Diagnostic;
 use crate::lexer::token::TokenKind;
 
@@ -2873,38 +2874,84 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn at_edge_keyword(&self) -> bool {
-        matches!(
-            self.current_kind(),
-            TokenKind::KwPosedge | TokenKind::KwNegedge | TokenKind::KwEdge
-        )
+    /// §16.8, §17.2, A.2.10: does an event expression start here, as the
+    /// actual or the default of a formal of type `event`? An ordinary
+    /// expression holds no edge keyword outside the parentheses of a call, so
+    /// one before the end of the argument decides (`posedge clk`,
+    /// `rst or negedge clk`, `(posedge clk iff en)`).
+    pub(super) fn at_event_actual(&self) -> bool {
+        let edge = |k: TokenKind| {
+            matches!(k, TokenKind::KwPosedge | TokenKind::KwNegedge | TokenKind::KwEdge)
+        };
+        let mut n = 0;
+        while self.kind_ahead(n) == TokenKind::LParen {
+            n += 1;
+        }
+        if edge(self.kind_ahead(n)) {
+            return true;
+        }
+        let mut depth = 0usize;
+        for n in 0.. {
+            match self.kind_ahead(n) {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Comma | TokenKind::Semicolon | TokenKind::At if depth == 0 => {
+                    return false;
+                }
+                TokenKind::Eof => return false,
+                k if depth == 0 && edge(k) => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
-    /// §16.8.2, A.2.10: an actual argument of a sequence or property
-    /// instance may be an event_expression, `q(posedge clk2)` for a formal of
-    /// type `event`. It is carried as the `$__posedge(e)` / `$__negedge(e)` /
-    /// `$__edge(e)` marker a checker's event actual uses (§17.2); substituting
-    /// the formal into a clocking event folds the edge back in.
-    fn parse_sva_event_actual(&mut self) -> Expression {
+    /// §16.8.2, §17.2, A.2.10: an event expression as the actual argument of a
+    /// formal of type `event`, `q(posedge clk or negedge rst iff en)`. It is
+    /// carried as marker calls: `$__posedge(e)`, `$__negedge(e)` or
+    /// `$__edge(e)` for an edge, `$__event(e)` for any change, each with the
+    /// `iff` guard as a second argument, and `$__event_or(...)` around the
+    /// terms of a list. Substituting the formal into an event control turns
+    /// them back into its terms.
+    pub(super) fn parse_event_actual(&mut self) -> Expression {
         let start = self.current_span().start;
-        let name = match self.current_kind() {
-            TokenKind::KwPosedge => "$__posedge",
-            TokenKind::KwNegedge => "$__negedge",
-            _ => "$__edge",
-        };
-        self.bump();
-        // The edge's operand is an expression, not a sequence: `or` after it
-        // is not a sequence operator.
+        // An operand is an expression, not a sequence: `or` after it is not a
+        // sequence operator.
         let saved_sva = std::mem::replace(&mut self.in_sva_seq, false);
-        let e = self.parse_expression();
+        let mut events = self.parse_event_expression_term();
+        while self.eat(TokenKind::KwOr).is_some() {
+            events.extend(self.parse_event_expression_term());
+        }
         self.in_sva_seq = saved_sva;
-        Expression::new(
-            ExprKind::SystemCall(Box::new(SystemCallData {
-                name: name.to_string(),
-                args: vec![e],
-            })),
-            self.span_from(start),
-        )
+        let marker = |name: &str, args, span| {
+            Expression::new(
+                ExprKind::SystemCall(Box::new(SystemCallData { name: name.to_string(), args })),
+                span,
+            )
+        };
+        let mut terms: Vec<Expression> = events
+            .into_iter()
+            .map(|event| {
+                let name = match event.edge {
+                    Some(Edge::Posedge) => "$__posedge",
+                    Some(Edge::Negedge) => "$__negedge",
+                    Some(Edge::Edge) => "$__edge",
+                    None => "$__event",
+                };
+                let args = std::iter::once(event.expr).chain(event.iff).collect();
+                marker(name, args, event.span)
+            })
+            .collect();
+        if terms.len() == 1 {
+            terms.remove(0)
+        } else {
+            marker("$__event_or", terms, self.span_from(start))
+        }
     }
 
     /// §8.7/A.2.4: `class_new` (`new`, `new(args)`, `new src`,
@@ -2998,8 +3045,8 @@ impl<'a> Parser<'a> {
             } else if self.eat(TokenKind::Dot).is_some() {
                 let name = self.parse_binding_name();
                 let expr = if self.eat(TokenKind::LParen).is_some() {
-                    let e = if self.in_sva_seq && !sampled_clock && self.at_edge_keyword() {
-                        Some(Box::new(self.parse_sva_event_actual()))
+                    let e = if self.in_sva_seq && !sampled_clock && self.at_event_actual() {
+                        Some(Box::new(self.parse_event_actual()))
                     } else if !self.at(TokenKind::RParen) {
                         Some(Box::new(self.parse_expression()))
                     } else {
@@ -3014,8 +3061,8 @@ impl<'a> Parser<'a> {
                     ExprKind::NamedArg(Box::new(NamedArgData { name, expr })),
                     self.span_from(start),
                 ));
-            } else if self.in_sva_seq && !sampled_clock && self.at_edge_keyword() {
-                args.push(self.parse_sva_event_actual());
+            } else if self.in_sva_seq && !sampled_clock && self.at_event_actual() {
+                args.push(self.parse_event_actual());
             } else {
                 // §16.9.3: arguments are expressions even inside a property;
                 // an explicit @ clock is a sampled-function argument here.

@@ -110,7 +110,7 @@ impl<'a> Parser<'a> {
         std::mem::replace(&mut self.global_clock, scan.clock)
     }
 
-    fn kind_ahead(&self, n: usize) -> TokenKind {
+    pub(super) fn kind_ahead(&self, n: usize) -> TokenKind {
         self.tokens
             .get(self.pos + n)
             .map(|t| t.kind)
