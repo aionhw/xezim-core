@@ -9194,8 +9194,20 @@ fn generate(
             driver = upstream;
         }
         let s = sup(driver);
+        // IEEE 1801-2015 §9.3.1 / 2024 §11.2.3.3.5: `supply_off()` changes the
+        // supply state to OFF and leaves the voltage unchanged. IEEE 1801-2018
+        // §11.2.3.3.5 (UPF 3.1) instead specifies that the voltage is set to 0,
+        // so keep the legacy zeroing only for that revision.
+        let voltage_update = if model.std_version == Some(V3_1) {
+            format!("{t}.{s}_v = on ? v : 0.0;", t = top_name)
+        } else {
+            format!(
+                "{t}.{s}_v = (fn_name == \"supply_off\") ? {t}.{s}_v : (on ? v : 0.0);",
+                t = top_name
+            )
+        };
         pkg.push_str(&format!(
-            "      \"{}\", \"{}\", \"{}\": begin\n        {t}.{s}_v = on ? v : 0.0;\n        {t}.{s}_partial = partial_on;\n        {t}.{s} = on ? 1'b1 : 1'b0;\n      end\n",
+            "      \"{}\", \"{}\", \"{}\": begin\n        {voltage_update}\n        {t}.{s}_partial = partial_on;\n        {t}.{s} = on ? 1'b1 : 1'b0;\n      end\n",
             sv_str(&slash_path(path)),
             sv_str(&slash_path(path).trim_start_matches('/').replace('/', ".")),
             sv_str(path),
@@ -14055,6 +14067,35 @@ set_domain_supply_net PD -primary_power_net P -primary_ground_net VSS
         assert!(
             domain_net.contains("upf__VDD") && !domain_net.contains("upf__VDD2"),
             "the first supply connection must be kept:\n{domain_net}"
+        );
+    }
+
+    /// IEEE 1801-2015 §9.3.1 / 2024 §11.2.3.3.5: `supply_off()` changes the
+    /// supply state to OFF and leaves the voltage unchanged; IEEE 1801-2018
+    /// §11.2.3.3.5 (UPF 3.1) specifies that the voltage is set to 0.
+    #[test]
+    fn supply_off_voltage_follows_revision() {
+        let base = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_port VDD
+connect_supply_net VDD -ports {VDD}
+";
+        let upf4 = format!("{base}\nupf_version 4.0\n");
+        let glue4 = glue_for(DESIGN, "top", &upf4, None);
+        assert!(
+            glue4.package.contains("(fn_name == \"supply_off\") ? top.upf__VDD_v : (on ? v : 0.0);"),
+            "UPF 4.0 supply_off must leave the voltage unchanged:\n{}",
+            glue4.package
+        );
+        let upf31 = format!("{base}\nupf_version 3.1\n");
+        let glue31 = glue_for(DESIGN, "top", &upf31, None);
+        assert!(
+            glue31.package.contains("top.upf__VDD_v = on ? v : 0.0;")
+                && !glue31.package.contains("(fn_name == \"supply_off\") ? top.upf__VDD_v"),
+            "UPF 3.1 supply_off sets voltage to 0 per §11.2.3.3.5:\n{}",
+            glue31.package
         );
     }
 }
