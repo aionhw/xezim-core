@@ -8,6 +8,13 @@ use crate::ast::expr::*;
 use crate::diagnostics::Diagnostic;
 use crate::lexer::token::TokenKind;
 
+/// Table 16-3 (§16.12): the operand of `always`, `s_eventually`, `if`-`else`
+/// and the abort operators, the lowest of all, extends as far right as it can
+/// (`if (c) a |-> b` guards the whole implication).
+const SVA_PROPERTY_OPERAND: u8 = 1;
+/// The operand of `not` and `nexttime`, which bind tighter than `and`.
+const SVA_NOT_OPERAND: u8 = 5;
+
 impl<'a> Parser<'a> {
     pub(super) fn parse_expression(&mut self) -> Expression {
         self.parse_expr_bp(0)
@@ -2226,12 +2233,12 @@ impl<'a> Parser<'a> {
                         .to_string(),
                 );
                 self.bump();
-                self.parse_expr_bp(3)
+                self.parse_expr_bp(SVA_PROPERTY_OPERAND)
             }
             TokenKind::KwS_eventually => {
                 let start = self.current_span().start;
                 self.bump();
-                let operand = self.parse_expr_bp(3);
+                let operand = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
                 Expression::new(
                     ExprKind::Unary {
                         op: UnaryOp::SEventually,
@@ -2250,7 +2257,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwS_always | TokenKind::KwAlways => {
                 let start = self.current_span().start;
                 self.bump();
-                let operand = self.parse_expr_bp(3);
+                let operand = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
                 Expression::new(
                     ExprKind::Unary {
                         op: UnaryOp::SAlways,
@@ -2275,7 +2282,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Self::sva_int("1", self.span_from(start))
                 };
-                let operand = self.parse_expr_bp(3);
+                let operand = self.parse_expr_bp(SVA_NOT_OPERAND);
                 let span = self.span_from(start);
                 let strong = strong && !Self::sva_property_ast(&operand);
                 let delayed = Self::sva_bin(BinaryOp::HashHash, count, operand, span);
@@ -2297,7 +2304,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwNot => {
                 let start = self.current_span().start;
                 self.bump();
-                let operand = self.parse_expr_bp(3);
+                let operand = self.parse_expr_bp(SVA_NOT_OPERAND);
                 Self::sva_marker("$sva_not", vec![operand], self.span_from(start))
             }
             TokenKind::KwFirst_match => {
@@ -2379,7 +2386,7 @@ impl<'a> Parser<'a> {
                 }
                 let cond = self.parse_expr_bp(0);
                 let _ = self.eat(TokenKind::RParen);
-                let then_p = self.parse_expr_bp(3);
+                let then_p = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
                 let then_arm = Expression::new(
                     ExprKind::Binary {
                         op: BinaryOp::OrMinusArrow,
@@ -2392,7 +2399,7 @@ impl<'a> Parser<'a> {
                     return then_arm;
                 }
                 self.bump();
-                let else_p = self.parse_expr_bp(3);
+                let else_p = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
                 let not_cond = Expression::new(
                     ExprKind::Unary {
                         op: UnaryOp::LogNot,
@@ -3568,8 +3575,12 @@ impl<'a> Parser<'a> {
         };
         self.expect(TokenKind::RBracket);
         let unbounded = matches!(hi.kind, ExprKind::Dollar);
-        let operand = self.parse_expr_bp(3);
+        let operand = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
         let span = self.span_from(start);
+        let operand = match kind {
+            TokenKind::KwAlways | TokenKind::KwS_always => Self::sva_boolean_property(operand),
+            _ => operand,
+        };
         match kind {
             TokenKind::KwEventually | TokenKind::KwS_eventually => {
                 if kind == TokenKind::KwEventually && unbounded {
@@ -3636,6 +3647,42 @@ impl<'a> Parser<'a> {
                 };
                 Self::sva_marker(marker, vec![delayed], span)
             }
+        }
+    }
+
+    /// `e` with each `and`, `or` and `|->` of Boolean operands written as the
+    /// Boolean it is at one clock tick. A property built from these alone is
+    /// decided within the tick, so `always [m:n]` can repeat it.
+    fn sva_boolean_property(e: Expression) -> Expression {
+        let span = e.span;
+        match e.kind {
+            ExprKind::Paren(x) => {
+                Expression::new(ExprKind::Paren(Box::new(Self::sva_boolean_property(*x))), span)
+            }
+            ExprKind::Binary { op, left, right }
+                if matches!(op, BinaryOp::SvaAnd | BinaryOp::SeqOr | BinaryOp::OrMinusArrow) =>
+            {
+                let left = Self::sva_boolean_property(*left);
+                let right = Self::sva_boolean_property(*right);
+                if Self::sva_temporal_ast(&left) || Self::sva_temporal_ast(&right) {
+                    return Self::sva_bin(op, left, right, span);
+                }
+                match op {
+                    BinaryOp::SvaAnd => Self::sva_bin(BinaryOp::LogAnd, left, right, span),
+                    BinaryOp::SeqOr => Self::sva_bin(BinaryOp::LogOr, left, right, span),
+                    // An antecedent that is x does not match.
+                    _ => {
+                        let unmatched = Self::sva_bin(
+                            BinaryOp::CaseNeq,
+                            Self::sva_not(left, span),
+                            Self::sva_int("0", span),
+                            span,
+                        );
+                        Self::sva_bin(BinaryOp::LogOr, unmatched, right, span)
+                    }
+                }
+            }
+            kind => Expression::new(kind, span),
         }
     }
 
@@ -3774,7 +3821,7 @@ impl<'a> Parser<'a> {
         }
         let cond = self.parse_expr_bp(0);
         self.expect(TokenKind::RParen);
-        let body = self.parse_expr_bp(1);
+        let body = self.parse_expr_bp(SVA_PROPERTY_OPERAND);
         Self::sva_marker(marker, vec![cond, body], self.span_from(start))
     }
 
