@@ -1179,6 +1179,9 @@ struct Isolation {
     domain: String,
     /// IEEE 1801 §6.41: veto isolation on selected elements.
     disabled: bool,
+    /// IEEE 1801 §5.7.4.3 option-based precedence (0 = -no_isolation,
+    /// 1 = both -source and -sink, 2 = one of them, 3 = none).
+    option_rank: u8,
     applies_to: Option<String>,
     elements: Vec<String>,
     exclude_elements: Vec<String>,
@@ -3686,6 +3689,7 @@ fn parse_upf_file(
                             }
                         }
                         st.disabled |= disabled;
+                        st.option_rank = isolation_option_rank(&a, st.disabled);
                         if let Some(v) = &opt_power {
                             st.power = Some(v.clone());
                         }
@@ -3705,6 +3709,7 @@ fn parse_upf_file(
                     name: strat,
                     domain,
                     disabled,
+                    option_rank: isolation_option_rank(&a, disabled),
                     applies_to: a.opts.get("applies_to").cloned(),
                     elements,
                     exclude_elements,
@@ -4790,6 +4795,95 @@ fn within_element(signal: &str, element: &str) -> bool {
     element.is_empty()
         || signal == element
         || signal.strip_prefix(element).is_some_and(|tail| tail.starts_with(['.', '[']))
+}
+
+/// IEEE 1801 §5.7.4.3 option-based precedence for isolation strategies.
+fn isolation_option_rank(args: &Args, disabled: bool) -> u8 {
+    if disabled {
+        return 0;
+    }
+    match (
+        args.opts.contains_key("source"),
+        args.opts.contains_key("sink"),
+    ) {
+        (true, true) => 1,
+        (true, false) | (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+/// IEEE 1801 §5.7.4.2 granularity rank for a strategy's selectors. Smaller
+/// numbers have higher precedence: 0 = part of a multi-bit port, 1 = whole
+/// port, 2 = instance, 3 = domain (no explicit elements).
+fn strategy_granularity(elements: &[String], scope: &str) -> u8 {
+    if elements.is_empty() {
+        return 3;
+    }
+    let base = scope.trim_matches('/');
+    elements
+        .iter()
+        .map(|element| {
+            let element = element.trim_matches('/');
+            let rel = if base.is_empty() {
+                element
+            } else {
+                element.strip_prefix(base).unwrap_or(element).trim_start_matches('/')
+            };
+            if rel.is_empty() {
+                3
+            } else if rel.contains('[') {
+                0
+            } else if rel.contains('/') {
+                1
+            } else {
+                2
+            }
+        })
+        .min()
+        .unwrap_or(3)
+}
+
+/// Granularity of an element selector list against one concrete target port.
+/// `port_path` and `inst_path` are the target's dot- or slash-separated paths;
+/// `None` means the selector list does not match this target at all.
+fn target_granularity(elements: &[String], port_path: &str, inst_path: &str) -> Option<u8> {
+    if elements.is_empty() {
+        return Some(3);
+    }
+    let mut best = None;
+    for element in elements {
+        let trimmed = element.trim_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        for selector in [trimmed.to_string(), trimmed.replace('/', ".")] {
+            let is_part = selector.contains('[');
+            for port in [
+                port_path.trim_matches('/').to_string(),
+                port_path.trim_matches('/').replace('/', "."),
+            ] {
+                // A whole-port selector must name that port exactly (or a
+                // part-select of it); an instance selector is not a port match.
+                let exact = port == selector
+                    || port
+                        .strip_prefix(&selector)
+                        .is_some_and(|tail| tail.starts_with('['));
+                if exact {
+                    let level = if is_part { 0 } else { 1 };
+                    best = Some(best.map_or(level, |b: u8| b.min(level)));
+                }
+            }
+            for inst in [
+                inst_path.trim_matches('/').to_string(),
+                inst_path.trim_matches('/').replace('/', "."),
+            ] {
+                if within_element(&inst, &selector) {
+                    best = Some(best.map_or(2, |b: u8| b.min(2)));
+                }
+            }
+        }
+    }
+    best
 }
 
 /// Expand §6.54 named retention lists before hierarchical include/exclude
@@ -7123,7 +7217,9 @@ fn generate(
     }
     let mut iso_ports: Vec<IsoPort> = Vec::new();
     let mut isolated_ports = crate::hasher::HashSet::default();
-    let mut covered: Vec<String> = Vec::new();
+    // (port key, granularity, option rank, strategy name) for §5.7.4 conflict
+    // diagnostics and precedence resolution.
+    let mut covered: Vec<(String, u8, u8, String)> = Vec::new();
     let veto_rules: Vec<_> = model.isolations.iter().filter(|rule| rule.disabled).map(|rule| {
         // A veto in a loaded scope can name the parent actual or the
         // formal as seen from the design top.
@@ -7135,8 +7231,9 @@ fn generate(
         (rule, selectors(&rule.elements), selectors(&rule.exclude_elements))
     }).collect();
     let mut iso_sorted: Vec<&Isolation> = model.isolations.iter().collect();
-    // Element-specific strategies first: they take precedence.
-    iso_sorted.sort_by_key(|s| s.elements.is_empty());
+    // IEEE 1801 §5.7.4: granularity-based precedence first, then option-based
+    // precedence; declaration order is the stable tie-breaker.
+    iso_sorted.sort_by_key(|s| (strategy_granularity(&s.elements, &model.scope), s.option_rank));
     for iso in iso_sorted {
         if iso.disabled {
             continue;
@@ -7258,9 +7355,6 @@ fn generate(
             } else {
                 format!("{}/{}", inst_rel, port)
             };
-            if covered.contains(&key) {
-                continue;
-            }
             // Resolve from `top` so `-elements {.}` (empty `inst_rel`) under
             // a non-root scope (`/tb/dut`) isolates `dut`'s output ports on its
             // parent `tb`'s nets (IEEE 1801 §6.41, core#328).
@@ -7279,6 +7373,23 @@ fn generate(
             };
             let (parent_mod, sub_mod, hi) = (instance.owner, instance.module, instance.ast);
             let formal = Design::child_path(&full_segs.join("."), &port);
+            let inst_path = formal.rsplit_once('.').map(|(parent, _)| parent).unwrap_or("");
+            let iso_gran = target_granularity(&iso.elements, &formal, inst_path).unwrap_or(3);
+            if let Some((_, prev_gran, prev_rank, prev_name)) =
+                covered.iter().find(|(k, ..)| *k == key)
+            {
+                if *prev_gran == iso_gran
+                    && *prev_rank == iso.option_rank
+                    && *prev_name != iso.name
+                {
+                    report.push(format!(
+                        "error: isolation strategies '{prev_name}' and '{}' have equal precedence on '{}' (IEEE 1801 §5.7.4)",
+                        iso.name,
+                        slash_path(&key)
+                    ));
+                }
+                continue;
+            }
             let (mut targets, actual_name) = if input {
                 (design.isolation_targets(sub_mod, &port, &formal), None)
             } else {
@@ -7364,6 +7475,21 @@ fn generate(
                     } else {
                         continue;
                     };
+                    // IEEE 1801 §5.7.4.2: a veto only suppresses isolation at
+                    // the same or finer granularity. A coarser -no_isolation
+                    // cannot override a port-level strategy.
+                    let veto_port = formal_path.as_deref().unwrap_or(&formal);
+                    let veto_inst = veto_port.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+                    let veto_gran = [
+                        target_granularity(&rule.elements, &formal, inst_path),
+                        target_granularity(&rule.elements, veto_port, veto_inst),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                    if veto_gran.is_some_and(|gran| gran > iso_gran) {
+                        continue;
+                    }
                     match match_selectors(excludes).as_deref() {
                         Some("1'b1") => {}
                         Some(exclude) => vetoes.push(format!("(({include}) && !({exclude}))")),
@@ -7378,7 +7504,7 @@ fn generate(
                 continue;
             }
             isolated_ports.insert(formal);
-            covered.push(key.clone());
+            covered.push((key.clone(), iso_gran, iso.option_rank, iso.name.clone()));
             iso_ports.push(IsoPort {
                 strategy: iso.name.clone(),
                 port_path: slash_path(&key),
@@ -13762,35 +13888,68 @@ set_retention_elements RET_LIST -elements {q} -retention_purpose required
         );
     }
 
-    /// IEEE 1801 §6.14 / §6.29: connecting two different supply nets to the
-    /// same supply port is an error, not a silent last-wins overwrite.
+    // ---- Regression tests for the isolation-precedence / simulation-API batch ----
+
+    /// IEEE 1801 §5.7.4.2: granularity-based precedence resolves before
+    /// option-based precedence. A `-no_isolation` veto on the instance `u`
+    /// (level c) must not suppress a whole-port strategy on `u/y` (level b).
     #[test]
-    fn conflicting_connect_supply_net_reports_error_and_keeps_first() {
-        let upf = "
-set_design_top top
-create_power_domain PD -elements {.}
-create_supply_net VDD
-create_supply_net VDD2
-create_supply_net VSS
-create_supply_port P
-connect_supply_net VDD -ports {P}
-connect_supply_net VDD2 -ports {P}
-set_domain_supply_net PD -primary_power_net P -primary_ground_net VSS
+    fn port_level_isolation_beats_instance_level_no_isolation() {
+        let design = "
+module dut(input logic en, output logic y);
+  assign y = en;
+endmodule
+module tb;
+  logic en = 0, iso = 0, y;
+  dut u(.en(en), .y(y));
+endmodule
 ";
-        let glue = glue_for(DESIGN, "top", upf, None);
+        let upf = "
+set_design_top tb
+upf_version 3.0
+create_power_domain PD -elements {u}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO_VETO -domain PD -elements {u} -no_isolation
+set_isolation ISO_PORT -domain PD -elements {u/y} -applies_to outputs -isolation_signal iso -clamp_value 1
+";
+        let glue = glue_for(design, "tb", upf, None);
         assert!(
-            glue.report.iter().any(|r| r.contains("error:") && r.contains("VDD") && r.contains("VDD2")),
-            "conflicting supply connections must be reported as an error:\n{:?}",
-            glue.report
+            glue.items.contains("force y = '1;"),
+            "port-level clamp must win over a coarser -no_isolation (IEEE 1801 §5.7.4.2):\n{}",
+            glue.items
         );
-        let domain_net = glue
-            .items
-            .lines()
-            .find(|l| l.contains("wire upf_pd__PD ="))
-            .unwrap_or_default();
+    }
+
+    /// IEEE 1801 §5.7.4.3 / §6.48: at equal granularity, `-no_isolation`
+    /// (option rank a) wins over a strategy with no -source/-sink (rank d).
+    #[test]
+    fn equal_granularity_no_isolation_vetoes_positive_strategy() {
+        let design = "
+module dut(input logic en, output logic y);
+  assign y = en;
+endmodule
+module tb;
+  logic en = 0, iso = 0, y;
+  dut u(.en(en), .y(y));
+endmodule
+";
+        let upf = "
+set_design_top tb
+upf_version 3.0
+create_power_domain PD -elements {u}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation ISO_POS -domain PD -elements {u} -applies_to outputs -isolation_signal iso -clamp_value 0
+set_isolation ISO_VETO -domain PD -elements {u} -no_isolation
+";
+        let glue = glue_for(design, "tb", upf, None);
         assert!(
-            domain_net.contains("upf__VDD") && !domain_net.contains("upf__VDD2"),
-            "the first supply connection must be kept:\n{domain_net}"
+            !glue.items.contains("force y = '0;"),
+            "equal-granularity -no_isolation must veto the clamp (IEEE 1801 §5.7.4.3):\n{}",
+            glue.items
         );
     }
 
@@ -13864,6 +14023,38 @@ create_supply_set SS -function {power VDD} -function {ground VSS}
         assert!(
             !report_rel.contains("state 'LOW' ("),
             "relational supply_expr must resolve:\n{report_rel}"
+        );
+    }
+
+    /// IEEE 1801 §6.14 / §6.29: connecting two different supply nets to the
+    /// same supply port is an error, not a silent last-wins overwrite.
+    #[test]
+    fn conflicting_connect_supply_net_reports_error_and_keeps_first() {
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VDD2
+create_supply_net VSS
+create_supply_port P
+connect_supply_net VDD -ports {P}
+connect_supply_net VDD2 -ports {P}
+set_domain_supply_net PD -primary_power_net P -primary_ground_net VSS
+";
+        let glue = glue_for(DESIGN, "top", upf, None);
+        assert!(
+            glue.report.iter().any(|r| r.contains("error:") && r.contains("VDD") && r.contains("VDD2")),
+            "conflicting supply connections must be reported as an error:\n{:?}",
+            glue.report
+        );
+        let domain_net = glue
+            .items
+            .lines()
+            .find(|l| l.contains("wire upf_pd__PD ="))
+            .unwrap_or_default();
+        assert!(
+            domain_net.contains("upf__VDD") && !domain_net.contains("upf__VDD2"),
+            "the first supply connection must be kept:\n{domain_net}"
         );
     }
 }
