@@ -13,6 +13,7 @@ mod review_sva_implies_marker;
 mod sequence_delay_operand_parse;
 mod sequence_operator_parse;
 mod sva_abort_properties_parse;
+mod event_formal_actuals;
 mod sva_default_actuals;
 mod sva_property_operators_parse;
 mod sva_repetition_precedence;
