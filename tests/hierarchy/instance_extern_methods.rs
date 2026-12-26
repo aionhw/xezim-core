@@ -472,3 +472,28 @@ fn super_calls_stay_on_super() {
         }
     }
 }
+
+/// §8.24, §26.3: an interface instance imports the package class, including
+/// its out-of-block bodies, under both the bare and qualified names.
+#[test]
+fn interface_import_keeps_package_method() {
+    let design = |item: &str, definition: &str| {
+        format!(
+            "package p; class C; extern function void f(); endclass\n\
+               {definition}\n\
+             endpackage\n\
+             interface i; import p::{item}; C c;\n\
+               initial begin c = new; c.f(); end\n\
+             endinterface\n\
+             module top; i u(); endmodule"
+        )
+    };
+    let definition = r#"function void C::f(); $display("called"); endfunction"#;
+    for item in ["C", "*"] {
+        let elab = elaborate(&design(item, definition));
+        for name in ["C", "p::C"] {
+            assert!(body(&elab, name, "f").contains("called"), "{name}::f");
+        }
+    }
+    rejected(&design("C", ""), "C::f' has no out-of-block definition");
+}
