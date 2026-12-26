@@ -20,6 +20,7 @@ mod paren_size_cast;
 mod parenless_subroutine_call;
 mod port_decl_escaped_name_after_type;
 mod prototype_return_packed_dims;
+mod wait_order_event_names;
 mod size_probe;
 mod solve_before_size;
 mod tf_body_port_packed_user_type;
