@@ -1,6 +1,8 @@
 //! SystemVerilog statements (IEEE 1800-2017 §A.6)
 
-use super::expr::{Expression, HierarchicalIdentifier};
+use super::expr::{
+    ExprKind, Expression, HierPathSegment, HierarchicalIdentifier, NumberBase, NumberLiteral,
+};
 use super::shared_vec::SharedVec;
 use super::types::{DataType, Lifetime, UnpackedDimension};
 use super::{Identifier, Span};
@@ -189,6 +191,7 @@ pub enum StatementKind {
     /// executor re-pushes the statement with `armed = true` after parking on
     /// the remaining events, and `idx` is the next event expected to fire.
     WaitOrder {
+        /// Each a hierarchical identifier, spelled by `wait_order_name`.
         events: Vec<Identifier>,
         pass: Option<Box<Statement>>,
         fail: Option<Box<Statement>>,
@@ -210,6 +213,83 @@ pub enum StatementKind {
     /// for the binder and the package-scope pass; it does nothing when run.
     /// Appended LAST so existing bincode variant discriminants stay stable.
     Import(Box<crate::ast::decl::ImportDeclaration>),
+}
+
+/// §15.5.4: the hierarchical identifier `expr` as one event name of a
+/// `StatementKind::WaitOrder`: `ev` as itself, `u[1].ev` with its parts
+/// marked, so that an escaped name is not split. None when `expr` is no
+/// hierarchical identifier with literal selects.
+pub fn wait_order_name(expr: &Expression) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(h) => {
+            let mut name = String::new();
+            for (i, seg) in h.path.iter().enumerate() {
+                if i > 0 {
+                    name.push(if seg.scoped { '\u{2}' } else { '\u{1}' });
+                }
+                name.push_str(&seg.name.name);
+                for select in &seg.selects {
+                    name.push_str(&format!("\u{3}{}", literal_index(select)?));
+                }
+            }
+            h.root.is_none().then_some(name)
+        }
+        ExprKind::MemberAccess(access) => {
+            let sep = if access.scoped { '\u{2}' } else { '\u{1}' };
+            Some(format!("{}{sep}{}", wait_order_name(&access.expr)?, access.member.name))
+        }
+        ExprKind::Index { expr, index } => {
+            Some(format!("{}\u{3}{}", wait_order_name(expr)?, literal_index(index)?))
+        }
+        _ => None,
+    }
+}
+
+fn literal_index(expr: &Expression) -> Option<i64> {
+    match &expr.kind {
+        ExprKind::Paren(inner) => literal_index(inner),
+        ExprKind::Number(n) => match &**n {
+            NumberLiteral::Integer { base: NumberBase::Decimal, value, .. } => {
+                value.replace('_', "").parse().ok()
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The hierarchical identifier an event name of a `StatementKind::WaitOrder`
+/// spells (`wait_order_name`).
+pub fn wait_order_event(event: &Identifier) -> Expression {
+    let span = event.span;
+    let mut path = Vec::new();
+    let mut scoped = false;
+    for part in event.name.split_inclusive(['\u{1}', '\u{2}']) {
+        let mut words = part.trim_end_matches(['\u{1}', '\u{2}']).split('\u{3}');
+        let name = Identifier { name: words.next().unwrap_or_default().to_string(), span };
+        let index = |value: &str| {
+            let literal = NumberLiteral::Integer {
+                size: None,
+                signed: true,
+                base: NumberBase::Decimal,
+                value: value.to_string(),
+                cached_val: super::cache::LiteralCache::new(None),
+            };
+            Expression::new(ExprKind::Number(Box::new(literal)), span)
+        };
+        path.push(HierPathSegment { name, selects: words.map(index).collect(), scoped });
+        scoped = part.ends_with('\u{2}');
+    }
+    let path = HierarchicalIdentifier {
+        root: None,
+        path,
+        span,
+        module_scoped: false,
+        cached_signal_id: super::cache::SignalCache::new(None),
+        cached_resolved_name: super::cache::NameCache::new(),
+        bound: super::binding::Bound::UNSET,
+    };
+    Expression::new(ExprKind::Ident(Box::new(path)), span)
 }
 
 /// Runtime continuation payload for [`StatementKind::ForeachTail`].

@@ -213,7 +213,14 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::LParen);
                 let mut events = Vec::new();
                 loop {
-                    events.push(self.parse_identifier());
+                    let event = self.parse_expression();
+                    match crate::ast::stmt::wait_order_name(&event) {
+                        Some(name) => events.push(crate::ast::Identifier { name, span: event.span }),
+                        None => self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                            "an event of 'wait_order' must be a hierarchical identifier (IEEE 1800-2017 §15.5.4)",
+                            event.span,
+                        )),
+                    }
                     if self.eat(TokenKind::Comma).is_none() {
                         break;
                     }

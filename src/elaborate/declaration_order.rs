@@ -747,7 +747,7 @@ pub(super) fn check_module_use_before_decl(
                     events, pass, fail, ..
                 } => {
                     for id in events {
-                        self.name(&id.name, scope);
+                        self.expr(&crate::ast::stmt::wait_order_event(id), scope);
                     }
                     for s in [pass, fail].into_iter().flatten() {
                         self.stmt(s, scope);

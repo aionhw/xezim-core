@@ -703,7 +703,22 @@ pub(super) fn rewrite_stmt(
             idx,
             span,
         } => StatementKind::WaitOrder {
-            events: events.clone(),
+            events: events
+                .iter()
+                .map(|event| {
+                    let e = rewrite_expr(
+                        &crate::ast::stmt::wait_order_event(event),
+                        prefix,
+                        port_map,
+                        local_names,
+                        interface_map,
+                    );
+                    match crate::ast::stmt::wait_order_name(&e) {
+                        Some(name) => Identifier { name, span: event.span },
+                        None => event.clone(),
+                    }
+                })
+                .collect(),
             pass: pass.as_ref().map(|s| {
                 Box::new(rewrite_stmt(
                     s,
