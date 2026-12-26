@@ -5,17 +5,18 @@
 //! parsed. A use can come before the declaration, so the element is scanned
 //! ahead for it when its header has been read, and every event expression
 //! that names `$global_clock` is then resolved while it is parsed, to the
-//! declaration's edge and signal. Nothing about the declaration needs to be
-//! kept in the syntax tree.
+//! declaration's event: its edge and signal, or, for any other form
+//! (`@(clk1 or clk2)`, `iff`, a hierarchical name), its terms. Nothing about
+//! the declaration needs to be kept in the syntax tree.
 //!
 //! Not covered: a global clocking of an enclosing instance (§14.14 looks up
-//! the hierarchy), and an event that is more than one edge and one simple
-//! signal (`@(clk1 or clk2)`, `iff`, a hierarchical name). Those uses keep
-//! `$global_clock` unresolved and say so with a warning.
+//! the hierarchy), and a future sampled value function (§16.9.4) whose global
+//! clocking has more than one term or a guard. Those uses keep `$global_clock`
+//! unresolved and say so with a warning.
 
 use super::*;
-use crate::ast::expr::{ExprKind, Expression, SystemCallData};
-use crate::ast::stmt::Edge;
+use crate::ast::expr::{BinaryOp, ExprKind, Expression, SystemCallData};
+use crate::ast::stmt::{Edge, EventExpr};
 
 /// The event of a global clocking, as far as it can be resolved.
 #[derive(Clone, Debug)]
@@ -25,6 +26,8 @@ pub(crate) struct GlobalClock {
     /// The signal name, when the event is one edge keyword and one simple
     /// identifier.
     pub(super) signal: Option<String>,
+    /// The token after the declaration's `@`.
+    pub(super) event: Option<usize>,
 }
 
 /// What a look-ahead through a design element found.
@@ -120,9 +123,10 @@ impl<'a> Parser<'a> {
     /// The clocking event that starts at look-ahead offset `n` (after
     /// `global clocking`): `[name] @ ( [edge] signal )`.
     fn read_clocking_event(&self, mut n: usize) -> GlobalClock {
-        let unresolved = GlobalClock {
+        let mut unresolved = GlobalClock {
             edge: None,
             signal: None,
+            event: None,
         };
         if matches!(
             self.kind_ahead(n),
@@ -130,7 +134,11 @@ impl<'a> Parser<'a> {
         ) {
             n += 1;
         }
-        if self.kind_ahead(n) != TokenKind::At || self.kind_ahead(n + 1) != TokenKind::LParen {
+        if self.kind_ahead(n) != TokenKind::At {
+            return unresolved;
+        }
+        unresolved.event = Some(self.pos + n + 1);
+        if self.kind_ahead(n + 1) != TokenKind::LParen {
             return unresolved;
         }
         n += 2;
@@ -152,7 +160,11 @@ impl<'a> Parser<'a> {
             .tokens
             .get(self.pos + n)
             .map(|t| self.token_text(t).into_owned());
-        GlobalClock { edge, signal: name }
+        GlobalClock {
+            edge,
+            signal: name,
+            event: unresolved.event,
+        }
     }
 
     /// Whether `expr` is a call of `$global_clock`.
@@ -177,6 +189,7 @@ impl<'a> Parser<'a> {
             Some(GlobalClock {
                 edge: e,
                 signal: Some(name),
+                ..
             }) => {
                 *edge = e;
                 *expr = Expression::new(
@@ -210,6 +223,60 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The terms that an event term stands for: those of the global clocking's
+    /// event for `$global_clock`, each with the guards of both, and otherwise
+    /// the term itself.
+    pub(super) fn resolve_global_clock_event(&mut self, mut event: EventExpr) -> Vec<EventExpr> {
+        let declared = match &self.global_clock {
+            Some(GlobalClock {
+                signal: None,
+                event: Some(at),
+                ..
+            }) if event.edge.is_none() && Self::is_global_clock_call(&event.expr) => *at,
+            _ => {
+                self.resolve_global_clock_term(&mut event.edge, &mut event.expr);
+                return vec![event];
+            }
+        };
+        // Read the declaration again from here. `$global_clock` in its own
+        // event names nothing.
+        let (pos, diagnostics) = (self.pos, self.diagnostics.len());
+        let clock = self.global_clock.take();
+        self.pos = declared;
+        let terms = if self.at(TokenKind::LParen) {
+            self.parse_sva_clock_event()
+        } else {
+            self.parse_event_expression_term()
+        };
+        let read = self.diagnostics.len() == diagnostics && !terms.is_empty();
+        self.pos = pos;
+        self.diagnostics.truncate(diagnostics);
+        self.global_clock = clock;
+        if !read {
+            self.resolve_global_clock_term(&mut event.edge, &mut event.expr);
+            return vec![event];
+        }
+        let span = event.span;
+        terms
+            .into_iter()
+            .map(|mut term| {
+                term.iff = match (term.iff, event.iff.clone()) {
+                    (Some(left), Some(right)) => Some(Expression::new(
+                        ExprKind::Binary {
+                            op: BinaryOp::LogAnd,
+                            left: Box::new(left),
+                            right: Box::new(right),
+                        },
+                        span,
+                    )),
+                    (left, right) => left.or(right),
+                };
+                term.span = span;
+                term
+            })
+            .collect()
+    }
+
     /// §16.9.4: a global clocking past sampled value function is defined as
     /// the sampled value function clocked by the global clock:
     /// `$past_gclk(v)` is `$past(v,,, @$global_clock)` and `$rose_gclk(v)`
@@ -239,43 +306,29 @@ impl<'a> Parser<'a> {
         if args.len() != 1 {
             return;
         }
-        let mut edge = None;
-        let mut clk = Expression::new(
+        let mut global_clock = Expression::new(
             ExprKind::SystemCall(Box::new(SystemCallData {
                 name: "$global_clock".to_string(),
                 args: Vec::new(),
             })),
             span,
         );
-        self.resolve_global_clock_term(&mut edge, &mut clk);
-        if Self::is_global_clock_call(&clk) {
+        let events = self.resolve_global_clock_event(EventExpr {
+            edge: None,
+            expr: global_clock.clone(),
+            iff: None,
+            span,
+        });
+        if events.iter().any(|e| Self::is_global_clock_call(&e.expr)) {
             return;
         }
-        let code = match edge {
-            Some(Edge::Posedge) => 1,
-            Some(Edge::Negedge) => 2,
-            Some(Edge::Edge) => 3,
-            _ => 0,
-        };
-        let clocking = Expression::new(
-            ExprKind::SystemCall(Box::new(SystemCallData {
-                name: "$__xz_clocking_arg".to_string(),
-                args: vec![
-                    Expression::new(
-                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
-                            size: None,
-                            signed: false,
-                            base: crate::ast::expr::NumberBase::Decimal,
-                            value: code.to_string(),
-                            cached_val: crate::ast::cache::LiteralCache::new(None),
-                        })),
-                        span,
-                    ),
-                    clk,
-                ],
-            })),
-            span,
-        );
+        if Self::is_future_gclk(base)
+            && (events.len() > 1 || events.iter().any(|e| e.iff.is_some()))
+        {
+            self.resolve_global_clock_term(&mut None, &mut global_clock);
+            return;
+        }
+        let clocking = Self::clocking_argument(events, span);
         if base == "$past" {
             let empty = || Expression::new(ExprKind::Empty, span);
             args.extend([empty(), empty(), clocking]);

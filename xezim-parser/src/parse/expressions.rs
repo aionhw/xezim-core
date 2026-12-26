@@ -1301,6 +1301,41 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The marker call for a clocking argument (§16.9.3). One event without a
+    /// guard is `(edge, clock)`; each of several, or one with a guard, is
+    /// `(edge, clock, guard)`, the guard `null` where there is none.
+    pub(super) fn clocking_argument(
+        events: Vec<crate::ast::stmt::EventExpr>,
+        span: crate::ast::Span,
+    ) -> Expression {
+        let plain = matches!(events.as_slice(), [e] if e.iff.is_none());
+        let mut args = Vec::new();
+        for event in events {
+            let edge_code = match event.edge {
+                Some(crate::ast::stmt::Edge::Posedge) => "1",
+                Some(crate::ast::stmt::Edge::Negedge) => "2",
+                Some(crate::ast::stmt::Edge::Edge) => "3",
+                None => "0",
+            };
+            args.push(Self::sva_int(edge_code, span));
+            args.push(event.expr);
+            if !plain {
+                args.push(
+                    event
+                        .iff
+                        .unwrap_or_else(|| Expression::new(ExprKind::Null, span)),
+                );
+            }
+        }
+        Expression::new(
+            ExprKind::SystemCall(Box::new(SystemCallData {
+                name: "$__xz_clocking_arg".to_string(),
+                args,
+            })),
+            span,
+        )
+    }
+
     /// Parse prefix / primary expression.
     pub(super) fn parse_prefix(&mut self) -> Expression {
         // One primary only: a parenthesized count (`##(f(1))`) parses as usual.
@@ -1320,70 +1355,34 @@ impl<'a> Parser<'a> {
             // can key its sampled history on the explicit clock.
             TokenKind::At if !self.in_sva_seq => {
                 self.bump(); // @
-                let mut edge_code: u64 = 0;
-                let mut clk = Expression::new(ExprKind::Null, self.span_from(start));
-                if self.eat(TokenKind::LParen).is_some() {
-                    match self.current_kind() {
-                        TokenKind::KwPosedge => {
-                            edge_code = 1;
-                            self.bump();
-                        }
-                        TokenKind::KwNegedge => {
-                            edge_code = 2;
-                            self.bump();
-                        }
-                        TokenKind::KwEdge => {
-                            edge_code = 3;
-                            self.bump();
-                        }
-                        _ => {}
-                    }
-                    clk = self.parse_expression();
-                    self.expect(TokenKind::RParen);
-                } else if matches!(
-                    self.current_kind(),
-                    TokenKind::Identifier | TokenKind::EscapedIdentifier
-                ) {
+                let events = if self.at(TokenKind::LParen) {
+                    self.parse_sva_clock_event()
+                } else {
+                    let ev_start = self.current_span().start;
                     // §9.4.2, §16.9.3: `@clk` without parentheses names the
-                    // event, any change of it (#652).
-                    let hier = self.parse_hierarchical_identifier();
-                    clk = Expression::new(ExprKind::Ident(Box::new(hier)), self.span_from(start));
-                } else if self.at(TokenKind::SystemIdentifier) {
-                    // §16.9.4: `@$global_clock`.
-                    clk = self.parse_prefix();
-                }
-                // §14.14: `@$global_clock` is the global clocking's event.
-                let mut edge = match edge_code {
-                    1 => Some(crate::ast::stmt::Edge::Posedge),
-                    2 => Some(crate::ast::stmt::Edge::Negedge),
-                    3 => Some(crate::ast::stmt::Edge::Edge),
-                    _ => None,
-                };
-                self.resolve_global_clock_term(&mut edge, &mut clk);
-                edge_code = match edge {
-                    Some(crate::ast::stmt::Edge::Posedge) => 1,
-                    Some(crate::ast::stmt::Edge::Negedge) => 2,
-                    Some(crate::ast::stmt::Edge::Edge) => 3,
-                    _ => 0,
+                    // event, any change of it (#652). §16.9.4, §14.14:
+                    // `@$global_clock` is the global clocking's event.
+                    let expr = match self.current_kind() {
+                        TokenKind::Identifier | TokenKind::EscapedIdentifier => {
+                            let hier = self.parse_hierarchical_identifier();
+                            Expression::new(
+                                ExprKind::Ident(Box::new(hier)),
+                                self.span_from(ev_start),
+                            )
+                        }
+                        TokenKind::SystemIdentifier => self.parse_prefix(),
+                        _ => Expression::new(ExprKind::Null, self.span_from(start)),
+                    };
+                    let span = self.span_from(ev_start);
+                    self.resolve_global_clock_event(crate::ast::stmt::EventExpr {
+                        edge: None,
+                        expr,
+                        iff: None,
+                        span,
+                    })
                 };
                 let span = self.span_from(start);
-                let edge_lit = Expression::new(
-                    ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
-                        size: None,
-                        signed: false,
-                        base: crate::ast::expr::NumberBase::Decimal,
-                        value: edge_code.to_string(),
-                        cached_val: crate::ast::cache::LiteralCache::new(None),
-                    })),
-                    span,
-                );
-                return Expression::new(
-                    ExprKind::SystemCall(Box::new(SystemCallData {
-                        name: "$__xz_clocking_arg".to_string(),
-                        args: vec![edge_lit, clk],
-                    })),
-                    span,
-                );
+                return Self::clocking_argument(events, span);
             }
             TokenKind::At if self.in_sva_seq => {
                 self.bump(); // @

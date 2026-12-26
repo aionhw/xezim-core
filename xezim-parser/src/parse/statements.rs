@@ -2250,7 +2250,7 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         let parsed = self.parse_expression();
-        let (mut expr, iff) = match parsed.kind {
+        let (expr, iff) = match parsed.kind {
             ExprKind::Binary {
                 op: BinaryOp::Iff,
                 left,
@@ -2263,14 +2263,13 @@ impl<'a> Parser<'a> {
             }
         };
         // §14.14: `$global_clock` is the event of the global clocking.
-        let mut edge = edge;
-        self.resolve_global_clock_term(&mut edge, &mut expr);
-        vec![EventExpr {
+        let span = self.span_from(start);
+        self.resolve_global_clock_event(EventExpr {
             edge,
             expr,
             iff,
-            span: self.span_from(start),
-        }]
+            span,
+        })
     }
 
     /// §16.14.4 `restrict property ( property_spec ) ;`: a constraint for
