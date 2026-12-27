@@ -2916,6 +2916,7 @@ impl Rw<'_> {
             ConstraintItem::Soft(i) => self.constraint(i),
             ConstraintItem::Block(v) => v.iter_mut().for_each(|i| self.constraint(i)),
             ConstraintItem::Unique { exprs, .. } => exprs.iter_mut().for_each(|x| self.expr(x)),
+            ConstraintItem::DisableSoft { expr, .. } => self.expr(expr),
         }
     }
 

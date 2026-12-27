@@ -2276,6 +2276,7 @@ impl<'a> Binder<'a> {
             ConstraintItem::Soft(i) => self.constraint(i),
             ConstraintItem::Block(items) => self.constraints(items),
             ConstraintItem::Unique { exprs, .. } => exprs.iter_mut().for_each(|e| self.expr(e)),
+            ConstraintItem::DisableSoft { expr, .. } => self.expr(expr),
         }
     }
 

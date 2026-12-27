@@ -316,14 +316,25 @@ impl<'a> Parser<'a> {
                 ))
             }
             TokenKind::KwDisable => {
-                // `disable soft <expr>;` — accept and treat as a no-op block.
+                // §18.5.14.2: `disable soft <variable>;` discards the
+                // lower-priority soft constraints referencing that variable;
+                // keep the variable for the solver instead of dropping it.
                 self.bump();
                 if self.at(TokenKind::KwSoft) {
                     self.bump();
+                    let expr = self.parse_expression();
+                    self.expect(TokenKind::Semicolon);
+                    ConstraintItem::DisableSoft {
+                        expr,
+                        span: self.span_from(start),
+                    }
+                } else {
+                    // Not a constraint form the LRM admits; stay permissive
+                    // and skip it as before.
+                    let _expr = self.parse_expression();
+                    self.expect(TokenKind::Semicolon);
+                    ConstraintItem::Block(Vec::new())
                 }
-                let _expr = self.parse_expression();
-                self.expect(TokenKind::Semicolon);
-                ConstraintItem::Block(Vec::new())
             }
             TokenKind::KwUnique => {
                 // `unique { expr_list };` — LRM §18.5.5. Desugared at parse
