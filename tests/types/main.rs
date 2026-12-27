@@ -50,3 +50,4 @@ mod type_param_subroutine_locals;
 mod typed_param_dimension_894;
 mod typedef_overlay_674;
 mod literal_power_bound;
+mod enum_base_context;
