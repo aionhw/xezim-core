@@ -307,6 +307,17 @@ impl DesignNames {
         })
     }
 
+    pub(super) fn package_local(&self, owner: &str, name: &str) -> Option<bool> {
+        Some(self.packages.get(owner)?.contains(name) || self.unit_declares(name))
+    }
+
+    pub(super) fn imports_name(&self, import: &ImportDeclaration, name: &str) -> bool {
+        import.items.iter().any(|item| {
+            item.item.as_ref().is_none_or(|member| member.name == name)
+                && self.package_declares(&item.package.name, name)
+        })
+    }
+
     fn unit_declares(&self, name: &str) -> bool {
         self.unit.contains(name)
             || self

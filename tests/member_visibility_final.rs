@@ -50,3 +50,50 @@ fn public_members_are_visible_in_a_final_block() {
     ))
     .expect("public members and methods are visible");
 }
+
+#[test]
+fn package_indexed_writes_use_lexical_storage() {
+    let design = |prefix: &str, declaration: &str, local: &str| {
+        format!(
+            r#"
+        {prefix}
+        package p;
+          {declaration}
+          class consumer;
+            function void init();
+              {local}
+              for (int i=0; i<2; ++i) inbox[i][0] = new(0);
+            endfunction
+          endclass
+        endpackage
+        module top; initial begin p::consumer c = new; c.init(); end endmodule
+    "#
+        )
+    };
+    let storage = "mailbox #(int) inbox[2][3];";
+    let other = format!("package other; {storage} endpackage");
+    for prefix in ["", "module unrelated; int inbox; endmodule", &other] {
+        let result = elaborate(&design(prefix, "", ""));
+        assert!(
+            result
+                .err()
+                .is_some_and(|e| e.contains("Undeclared identifier 'inbox'")),
+            "{prefix}"
+        );
+    }
+    for (declaration, local) in [
+        (storage, ""),
+        ("import other::inbox;", ""),
+        ("import other::*;", ""),
+        ("", storage),
+        ("", "import other::*;"),
+    ] {
+        elaborate(&design(&other, declaration, local))
+            .unwrap_or_else(|e| panic!("{declaration} {local} {e}"));
+    }
+    elaborate(&design("", "", "").replace(
+        "class consumer;",
+        &format!("class parent; {storage} endclass class consumer extends parent;"),
+    ))
+    .unwrap();
+}

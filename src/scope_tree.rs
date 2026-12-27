@@ -883,6 +883,10 @@ pub fn build_all(descs: &mut [Description]) -> Vec<ScopeTree> {
     trees
 }
 
+pub(crate) fn design_names() -> Rc<DesignNames> {
+    DESIGN_NAMES.with(|names| names.borrow().clone())
+}
+
 /// Build and keep the trees of a design and bind its definitions. A later
 /// definition of a name replaces an earlier one, as in the definitions map
 /// (§3.3).
@@ -913,7 +917,7 @@ pub fn adopt(def: &mut crate::SourceDefinition) {
         return;
     }
     let mut trees = Vec::new();
-    let names = DESIGN_NAMES.with(|n| n.borrow().clone());
+    let names = design_names();
     let audit = bind::audit_enabled();
     macro_rules! adopt_definition {
         ($m:expr) => {{

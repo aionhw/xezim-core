@@ -223,6 +223,21 @@ struct SubroutineBody<'a> {
 }
 
 impl<'a> SubroutineBody<'a> {
+    fn local_names(&self) -> HashSet<String> {
+        let mut locals: HashSet<String> = HashSet::default();
+        locals.insert(self.name.to_string());
+        for p in self.ports {
+            locals.insert(p.name.name.clone());
+        }
+        for s in self.items {
+            collect_stmt_declared_names(s, &mut locals);
+        }
+        for s in self.items {
+            add_construct_bound_names(s, &mut locals);
+        }
+        locals
+    }
+
     fn task(owner: &'a str, class: &str, t: &'a TaskDeclaration) -> Self {
         let class = Self::class_scope(class, &t.name);
         SubroutineBody {
@@ -258,6 +273,154 @@ impl<'a> SubroutineBody<'a> {
             nested_scope_name(enclosing, &scope)
         }
     }
+}
+
+fn class_bodies<'a>(owner: &'a str, c: &'a ClassDeclaration, out: &mut Vec<SubroutineBody<'a>>) {
+    for it in &c.items {
+        match it {
+            ClassItem::Method(m) => match &m.kind {
+                ClassMethodKind::Function(f) => {
+                    out.push(SubroutineBody::function(owner, &c.name.name, f))
+                }
+                ClassMethodKind::Task(t) => out.push(SubroutineBody::task(owner, &c.name.name, t)),
+                _ => {}
+            },
+            ClassItem::Class(inner) => class_bodies(owner, inner, out),
+            _ => {}
+        }
+    }
+}
+
+/// §23.9, §26.3: a bare array written by a package class method cannot
+/// come from a module instance. Diagnose it before building the hierarchy,
+/// even if another definition happens to declare the same name (#721).
+pub(super) fn validate_package_writes(
+    elab: &ElaboratedModule,
+    definitions: &HashMap<String, Definition>,
+) -> Result<(), String> {
+    fn indexed_writes(
+        stmt: &Statement,
+        imports: &mut Vec<ImportDeclaration>,
+        visit: &mut dyn FnMut(&HierarchicalIdentifier, &[ImportDeclaration]),
+    ) {
+        if let StatementKind::Import(import) = &stmt.kind {
+            imports.push((**import).clone());
+            return;
+        }
+        let depth = imports.len();
+        if let StatementKind::BlockingAssign { lvalue, .. }
+        | StatementKind::NonblockingAssign { lvalue, .. } = &stmt.kind
+        {
+            let mut base = lvalue;
+            while let ExprKind::Index { expr, .. } = &base.kind {
+                base = expr;
+            }
+            if let ExprKind::Ident(h) = &base.kind
+                && h.root.is_none()
+                && h.path.len() == 1
+                && (matches!(lvalue.kind, ExprKind::Index { .. }) || !h.path[0].selects.is_empty())
+            {
+                visit(h, imports);
+            }
+        }
+        for_each_stmt_expr_with_children(stmt, &mut |_| {}, &mut |child, _| {
+            indexed_writes(child, imports, visit);
+        });
+        imports.truncate(depth);
+    }
+
+    let names = crate::scope_tree::design_names();
+    let mut packages: Vec<_> = definitions
+        .iter()
+        .filter_map(|(owner, def)| match def {
+            Definition::Package(p) => Some((owner, p)),
+            _ => None,
+        })
+        .collect();
+    packages.sort_by_key(|(owner, _)| *owner);
+    for (owner, pkg) in packages {
+        let mut bodies = Vec::new();
+        let mut classes = HashMap::default();
+        for item in &pkg.items {
+            match item {
+                PackageItem::Class(c) => {
+                    classes.insert(c.name.name.as_str(), c.as_ref());
+                    class_bodies(owner, c, &mut bodies);
+                }
+                PackageItem::Function(f) if f.name.has_scope() => {
+                    bodies.push(SubroutineBody::function(owner, "", f));
+                }
+                PackageItem::Task(t) if t.name.has_scope() => {
+                    bodies.push(SubroutineBody::task(owner, "", t));
+                }
+                _ => {}
+            }
+        }
+        for body in bodies {
+            // Leave nested or unresolved class contexts to the full checker.
+            let Some(class) = classes.get(body.class.as_str()) else {
+                continue;
+            };
+            let mut locals = None;
+            let mut missing = None;
+            let mut imports = Vec::new();
+            for stmt in body.items {
+                indexed_writes(stmt, &mut imports, &mut |h, imports| {
+                    let name = &h.path[0].name.name;
+                    if missing.is_some()
+                        || name.starts_with('$')
+                        || name.contains('.')
+                        || names.package_local(owner, name) != Some(false)
+                        || locals
+                            .get_or_insert_with(|| body.local_names())
+                            .contains(name)
+                        || imports.iter().any(|d| names.imports_name(d, name))
+                        || pkg.items.iter().any(
+                            |i| matches!(i, PackageItem::Import(d) if names.imports_name(d, name)),
+                        )
+                    {
+                        return;
+                    }
+                    let mut current = *class;
+                    for _ in 0..64 {
+                        if current.items.iter().any(|i| match i {
+                            ClassItem::Property(p) => {
+                                p.declarators.iter().any(|d| d.name.name == *name)
+                            }
+                            ClassItem::Import(d) => names.imports_name(d, name),
+                            _ => false,
+                        }) {
+                            return;
+                        }
+                        let Some(base) = &current.extends else {
+                            missing = Some((name.clone(), h.span));
+                            return;
+                        };
+                        if !base.scopes.is_empty() {
+                            return;
+                        }
+                        let Some(parent) = classes.get(base.name.name.as_str()) else {
+                            return;
+                        };
+                        current = parent;
+                    }
+                });
+            }
+            if let Some((name, span)) = missing {
+                if crate::oom_trace::enabled() {
+                    let known = collect_design_declared_names(definitions, false);
+                    trace_undeclared(elab, definitions, &name, owner, &body.class, 3, &known);
+                }
+                return Err(span_error_of(
+                    elab,
+                    span,
+                    owner,
+                    &format!("Undeclared identifier '{name}'"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// §13.3/§13.4 (and §8.6 class methods): the same "declared nowhere" bar for
@@ -317,7 +480,7 @@ fn validate_subroutine_bodies(
     extra_bodies: Vec<SubroutineBody>,
     include_definition_bodies: bool,
 ) -> Result<(), String> {
-    use crate::ast::decl::{ClassItem, ClassMethodKind, PackageItem};
+    use crate::ast::decl::{ClassItem, PackageItem};
 
     /// Module-level items of every generate branch, flattened.
     fn flat_items<'a>(items: &'a [ModuleItem], out: &mut Vec<&'a ModuleItem>) {
@@ -336,27 +499,6 @@ fn validate_subroutine_bodies(
                     }
                 }
                 _ => out.push(it),
-            }
-        }
-    }
-    fn class_bodies<'a>(
-        owner: &'a str,
-        c: &'a ClassDeclaration,
-        out: &mut Vec<SubroutineBody<'a>>,
-    ) {
-        for it in &c.items {
-            match it {
-                ClassItem::Method(m) => match &m.kind {
-                    ClassMethodKind::Function(f) => {
-                        out.push(SubroutineBody::function(owner, &c.name.name, f))
-                    }
-                    ClassMethodKind::Task(t) => {
-                        out.push(SubroutineBody::task(owner, &c.name.name, t))
-                    }
-                    _ => {}
-                },
-                ClassItem::Class(inner) => class_bodies(owner, inner, out),
-                _ => {}
             }
         }
     }
@@ -696,17 +838,7 @@ fn first_undeclared_in_subroutine(
     class_scope: Option<&HashSet<String>>,
     upward: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Span)> {
-    let mut locals: HashSet<String> = HashSet::default();
-    locals.insert(body.name.to_string());
-    for p in body.ports {
-        locals.insert(p.name.name.clone());
-    }
-    for s in body.items {
-        collect_stmt_declared_names(s, &mut locals);
-    }
-    for s in body.items {
-        add_construct_bound_names(s, &mut locals);
-    }
+    let locals = body.local_names();
     let mut first: Option<(String, Span)> = None;
     let mut roles = HeadRoles::new();
     for s in body.items {

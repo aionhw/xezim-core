@@ -51,6 +51,7 @@ fn inline_instantiations_core(
     let _oom_trace = crate::oom_trace::session();
     PACKED_WIDTH_ERROR.with(|slot| slot.take());
     let _oom_inline = crate::oom_trace::scope("inline hierarchy", "", &elab.name, &elab.name);
+    validate_package_writes(elab, definitions)?;
     port_elision_setup();
     let _port_elision_guard = PortElisionGuard;
     let needs_rebuild = inline_instantiations_inner(elab, definitions, isolated_ports, bind_driver)?;

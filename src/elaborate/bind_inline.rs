@@ -278,10 +278,27 @@ pub(super) fn unit_module_binds(
             }
             ModuleItem::GenerateRegion(region) => unambiguous(&region.items, binds, pending),
             ModuleItem::GenerateFor(loop_) => unambiguous(&loop_.items, binds, pending),
-            ModuleItem::GenerateIf(cond) => cond
-                .branches
-                .iter()
-                .all(|(_, branch)| unambiguous(branch, binds, pending)),
+            ModuleItem::GenerateIf(cond) => {
+                // §27.5: only a selected branch contributes a bind or
+                // defparam. A literal has the same value in every instance.
+                // Keep all possible paths through parameterized conditions.
+                for (condition, branch) in &cond.branches {
+                    let taken = match condition {
+                        None => Some(true),
+                        Some(e) if matches!(e.kind, ExprKind::Number(_)) => {
+                            Some(eval_const_expr(e, &HashMap::default()) != 0)
+                        }
+                        _ => None,
+                    };
+                    if taken != Some(false) && !unambiguous(branch, binds, pending) {
+                        return false;
+                    }
+                    if taken == Some(true) {
+                        break;
+                    }
+                }
+                true
+            }
             ModuleItem::GenerateCase(case) => case
                 .arms
                 .iter()
