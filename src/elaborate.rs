@@ -44,6 +44,8 @@ mod prepared_bodies;
 mod prepared_bodies_tests;
 pub(crate) mod unit_storage;
 #[cfg(test)]
+mod upward_path_heads_tests;
+#[cfg(test)]
 mod upward_scopes_tests;
 pub(crate) mod relaxed_static;
 
@@ -3219,6 +3221,8 @@ pub struct ElaboratedModule {
     /// 2D unpacked arrays: name -> ((dim1_lo,dim1_hi),(dim2_lo,dim2_hi),elem_width).
     pub arrays_2d: HashMap<String, ((i64, i64), (i64, i64), u32)>,
     pub packages: HashSet<String>,
+    /// §23.9: package and compilation-unit types indexed by Bound::external_type.
+    pub external_type_keys: Vec<String>,
     /// §26.3: declaring package of each package-scope subroutine's BARE key
     /// (`name` → `pkg`). Used by the runtime to keep a bare sibling call from
     /// inside a package subroutine in ITS package when two packages contest
@@ -3984,6 +3988,7 @@ impl ElaboratedModule {
             queue_vars: HashSet::default(),
             arrays_2d: HashMap::default(),
             packages: HashSet::default(),
+            external_type_keys: Vec::new(),
             pkg_subr_owner: HashMap::default(),
             pkg_var_decls: HashMap::default(),
             pkg_var_init_blocks: Vec::new(),

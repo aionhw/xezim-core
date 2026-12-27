@@ -11,7 +11,7 @@ use super::*;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 
 // Each field is counted once, including fields with eager and deferred paths.
-const ELABORATED_MODULE_FIELD_COUNT: usize = 137;
+const ELABORATED_MODULE_FIELD_COUNT: usize = 138;
 
 /// Returns `false` only when `p` is guaranteed not to trigger unpacked-array
 /// expansion (`expanded_array_assign_parts`), avoiding a redundant rewrite
@@ -257,6 +257,7 @@ impl Serialize for ElaboratedModule {
             queue_vars,
             arrays_2d,
             packages,
+            external_type_keys,
             pkg_subr_owner,
             pkg_var_decls,
             pkg_var_init_blocks,
@@ -464,6 +465,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("queue_vars", queue_vars)?;
         st.serialize_field("arrays_2d", arrays_2d)?;
         st.serialize_field("packages", packages)?;
+        st.serialize_field("external_type_keys", external_type_keys)?;
         st.serialize_field("pkg_subr_owner", pkg_subr_owner)?;
         st.serialize_field("pkg_var_decls", pkg_var_decls)?;
         st.serialize_field("pkg_var_init_blocks", pkg_var_init_blocks)?;

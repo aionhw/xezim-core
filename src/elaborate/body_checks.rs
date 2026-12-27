@@ -42,6 +42,9 @@ pub(super) fn validate_inlined_bodies(
     let mut seen: HashSet<usize> = HashSet::default();
     // Per body, its calls the binding leaves upward, checked per instance.
     let mut upward_calls: HashMap<usize, Vec<(String, Span)>> = HashMap::default();
+    // Per body, the heads of its hierarchical names the binding leaves
+    // upward (§23.8), checked per instance.
+    let mut upward_paths: HashMap<usize, Vec<(String, Span)>> = HashMap::default();
     let mut first: Option<(String, Span, String)> = None;
     let mut check_body =
         |source_ptr: usize,
@@ -53,6 +56,7 @@ pub(super) fn validate_inlined_bodies(
             }
             if seen.insert(source_ptr) {
                 let calls = upward_calls.entry(source_ptr).or_default();
+                let paths = upward_paths.entry(source_ptr).or_default();
                 let mut roles = HeadRoles::new();
                 let mut check_expr = |e: &Expression| {
                     for_each_sub_expr(e, &mut |x| {
@@ -81,7 +85,27 @@ pub(super) fn validate_inlined_bodies(
                         {
                             return;
                         }
-                        match head_verdict(h, roles.role(x)) {
+                        let role = roles.role(x);
+                        let verdict = head_verdict(h, role);
+                        // §23.8: the first segment of a hierarchical name
+                        // (`b.y`, written as a path or as the base of a
+                        // member select) that nothing here declares names a
+                        // scope found by searching upward from the instance.
+                        if !matches!(verdict, HeadVerdict::Undeclared)
+                            && h.root.is_none()
+                            && h.bound.is_upward()
+                            && h.path[0].selects.is_empty()
+                            && (h.path.len() > 1 || matches!(role, HeadRole::Path))
+                            && !ctx.local_names.contains(name)
+                            && !ctx.port_map.contains_key(name)
+                            && !ctx.interface_map.contains_key(name)
+                            && !ctx.type_binds.contains_key(name)
+                            && !locals.contains(name)
+                        {
+                            paths.push((name.to_string(), x.span));
+                            return;
+                        }
+                        match verdict {
                             HeadVerdict::Declared => return,
                             HeadVerdict::UpwardCall => {
                                 calls.push((name.to_string(), x.span));
@@ -117,6 +141,19 @@ pub(super) fn validate_inlined_bodies(
                 .into_iter()
                 .flatten()
                 .find(|(n, _)| upward.find_subroutine(inst, n).is_none())
+            {
+                first.get_or_insert((name.clone(), *span, ctx.owner.clone()));
+            }
+            if let Some((name, span)) =
+                upward_paths
+                    .get(&source_ptr)
+                    .into_iter()
+                    .flatten()
+                    .find(|(n, _)| {
+                        !upward.packages.contains(n.as_str())
+                            && matches!(upward.upward_head(inst, n), UpwardHead::Missing)
+                            && !upward.indexed_child_upward(inst, n)
+                    })
             {
                 first.get_or_insert((name.clone(), *span, ctx.owner.clone()));
             }
@@ -654,8 +691,13 @@ fn validate_subroutine_bodies(
                 .borrow()
                 .every_instance_finds(body.owner, n)
         };
+        let upward_scope = |n: &str| {
+            elab.upward_scopes
+                .borrow()
+                .every_instance_finds_scope(body.owner, n)
+        };
         let found = if class.is_empty() {
-            first_undeclared_in_subroutine(body, known, None, &upward)
+            first_undeclared_in_subroutine(body, known, None, &upward, &upward_scope)
         } else {
             let scope = scopes.entry(class).or_insert_with(|| class_scope(class));
             let outside = outside_classes.get_or_insert_with(|| {
@@ -663,7 +705,7 @@ fn validate_subroutine_bodies(
                 extend_elaborated_decl_leaves(elab, &mut names);
                 names
             });
-            first_undeclared_in_subroutine(body, outside, Some(scope), &upward)
+            first_undeclared_in_subroutine(body, outside, Some(scope), &upward, &|_| true)
         };
         if let Some((name, span)) = found {
             let site = if class.is_empty() { 2 } else { 3 };
@@ -837,6 +879,7 @@ fn first_undeclared_in_subroutine(
     known: &HashSet<String>,
     class_scope: Option<&HashSet<String>>,
     upward: &dyn Fn(&str) -> bool,
+    upward_scope: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Span)> {
     let locals = body.local_names();
     let mut first: Option<(String, Span)> = None;
@@ -855,7 +898,24 @@ fn first_undeclared_in_subroutine(
                 if name.starts_with('$') || name.contains('.') || is_builtin_bare_name(name) {
                     return;
                 }
-                match head_verdict(h, roles.role(x)) {
+                let role = roles.role(x);
+                let verdict = head_verdict(h, role);
+                // §23.8: the first segment of a hierarchical name nothing in
+                // the subroutine declares names a scope found upward from
+                // the instances of its module.
+                if !matches!(verdict, HeadVerdict::Undeclared)
+                    && h.root.is_none()
+                    && h.bound.is_upward()
+                    && h.path[0].selects.is_empty()
+                    && (h.path.len() > 1 || matches!(role, HeadRole::Path))
+                    && !locals.contains(name)
+                {
+                    if !upward_scope(name) {
+                        first = Some((name.to_string(), x.span));
+                    }
+                    return;
+                }
+                match verdict {
                     HeadVerdict::Declared => return,
                     HeadVerdict::UpwardCall if upward(name) => return,
                     HeadVerdict::UpwardCall | HeadVerdict::Undeclared => {

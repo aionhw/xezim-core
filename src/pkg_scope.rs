@@ -64,6 +64,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Persist the binding indices alongside the elaborated design. Runtime
+/// lookups may happen on a different thread or after loading a saved design.
+pub(crate) fn external_type_keys() -> Vec<String> {
+    EXTERNAL_TYPE_KEYS.with(|keys| keys.borrow().clone())
+}
+
 pub(crate) fn external_type_key(bound: Bound) -> Option<String> {
     EXTERNAL_TYPE_KEYS.with(|keys| keys.borrow().get(bound.external_type_index()?).cloned())
 }

@@ -807,40 +807,10 @@ pub(super) fn upward_scope_rewrite(
     if scopes.packages.contains(head) {
         return None;
     }
-    let declares = |p: &str| -> bool {
-        scopes
-            .defs
-            .get(p)
-            .and_then(|d| scopes.declared.get(&**d))
-            .is_some_and(|names| names.contains(head))
-    };
-    let child_named = |p: &str| scopes.child_named(p, head);
     let cur = prefix.trim_end_matches('.');
-    // Step a: the current design element's own scopes are downward.
-    if declares(cur) || child_named(cur).is_some() {
+    let UpwardHead::Found(scope, below) = scopes.upward_head(cur, head) else {
         return None;
-    }
-    let mut p = cur;
-    // The matched scope and what replaces the head below it: nothing when
-    // the head named `p`'s module, the child's name, or the label itself.
-    let hit: Option<(&str, Option<&str>)> = loop {
-        if !p.is_empty() && scopes.defs.get(p).is_some_and(|d| &**d == head) {
-            break Some((p, None));
-        }
-        if p != cur {
-            if let Some(leaf) = child_named(p) {
-                break Some((p, Some(leaf)));
-            }
-            if declares(p) {
-                break Some((p, Some(head)));
-            }
-        }
-        if p.is_empty() {
-            break None;
-        }
-        p = p.rsplit_once('.').map_or("", |(parent, _)| parent);
     };
-    let (scope, below) = hit?;
     let mut new_hier = hier.clone();
     let template = HierPathSegment {
         name: new_hier.path[0].name.clone(),

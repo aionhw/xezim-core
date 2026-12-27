@@ -91,6 +91,91 @@ pub(super) fn rewrite_typed_pattern_type(
     )
 }
 
+/// §6.24.1, §6.20.3: the target of a cast `T'(e)` (`$__xz_named_cast`) in
+/// the instance being rewritten, with `T` one of its type parameters: the
+/// instance-qualified alias elaboration keeps for the binding (`u.T`). A bare
+/// `T` is resolved against the design's tables after inlining, where it names
+/// no type (the cast keeps the operand's width and sign) or a type of the same
+/// name declared in another scope. `target` is the cast's target as written and
+/// `rewritten` what the generic rewrite made of it; None when the target is
+/// anything else, or when the generic rewrite gave the name another meaning.
+pub(super) fn bound_type_param_cast_target(
+    target: &Expression,
+    rewritten: &Expression,
+    prefix: &str,
+) -> Option<Expression> {
+    let bare = |e: &Expression| match &e.kind {
+        ExprKind::Ident(h)
+            if h.path.len() == 1 && h.path[0].selects.is_empty() && h.root.is_none() =>
+        {
+            Some(h.path[0].name.name.clone())
+        }
+        _ => None,
+    };
+    if prefix.is_empty() {
+        return None;
+    }
+    let t = bare(target)?;
+    if bare(rewritten).as_ref() != Some(&t)
+        || !TYPE_BIND_TYPES_TLS.with(|c| c.borrow().as_ref().is_some_and(|m| m.contains_key(&t)))
+    {
+        return None;
+    }
+    let ExprKind::Ident(h) = &rewritten.kind else {
+        return None;
+    };
+    let mut h = (**h).clone();
+    h.path[0].name.name = cat2(prefix, &t);
+    h.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+    h.cached_resolved_name = crate::ast::cache::NameCache::new();
+    Some(Expression::new(
+        ExprKind::Ident(Box::new(h)),
+        rewritten.span,
+    ))
+}
+
+/// §6.24.1, §23.3.2: the casts `T'(e)` in a connection actual rewritten in
+/// `prefix`'s instance, with `T` a type that instance declares (a type
+/// parameter or a local typedef, `scope_types`). The actual is rewritten after
+/// the instance's own type context is gone, so the bare `T` stayed and named
+/// no type after inlining, or a type of the same name declared in another
+/// scope. Each such target names the instance-qualified entry elaboration
+/// keeps for it (`u.T`) instead.
+pub(super) fn scope_actual_named_casts(
+    e: &mut Expression,
+    prefix: &str,
+    scope_types: &std::collections::HashSet<String>,
+    typedef_types: &HashMap<String, DataType>,
+) {
+    if prefix.is_empty() || scope_types.is_empty() {
+        return;
+    }
+    super::walkers::for_each_sub_expr_mut(e, &mut |x| {
+        let ExprKind::SystemCall(sc) = &mut x.kind else {
+            return;
+        };
+        if sc.name != "$__xz_named_cast" || sc.args.len() != 2 {
+            return;
+        }
+        let ExprKind::Ident(h) = &mut sc.args[0].kind else {
+            return;
+        };
+        if h.path.len() != 1 || !h.path[0].selects.is_empty() || h.root.is_some() {
+            return;
+        }
+        if !scope_types.contains(&h.path[0].name.name) {
+            return;
+        }
+        let scoped = cat2(prefix, &h.path[0].name.name);
+        if !typedef_types.contains_key(&scoped) {
+            return;
+        }
+        h.path[0].name.name = scoped;
+        h.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+        h.cached_resolved_name = crate::ast::cache::NameCache::new();
+    });
+}
+
 /// `$bits(T)` or a §20.7 array query (`$left(T)`, `$size(T, 2)`, …) with `T`
 /// a type parameter of the instance being materialized: its value, or None
 /// when the call is anything else or the dimension does not exist.

@@ -476,6 +476,26 @@ pub(super) fn package_exports(
     })
 }
 
+/// §26.6: does `pkg` export `sym` from `src` BY NAME (`export src::sym`)?
+/// Unlike a wildcard export, naming the symbol is itself the reference that
+/// imports it (§26.3), so no candidacy check applies.
+pub(super) fn package_exports_named(
+    pkg: &crate::ast::module::PackageDeclaration,
+    src: &str,
+    sym: &str,
+) -> bool {
+    pkg.items.iter().any(|pi| {
+        if let PackageItem::Export(e) = pi {
+            e.items.iter().any(|it| {
+                (it.package.name == "*" || it.package.name == src)
+                    && it.item.as_ref().is_some_and(|i| i.name == sym)
+            })
+        } else {
+            false
+        }
+    })
+}
+
 /// §26.6 candidacy: bare identifier names REFERENCED in the package's
 /// parameter/variable INITIALIZERS — only these become export candidates
 /// from a wildcard-exported nested import ("Failed to find" is the
@@ -634,6 +654,8 @@ pub(super) fn process_import(
                 for pi in &pkg.items {
                     match pi {
                         PackageItem::Parameter(pd) => {
+                            // An instance's import finds them published.
+                            let _typedefs = (!inline_only).then(|| publish_typedefs(elab));
                             if let ParameterKind::Data {
                                 data_type,
                                 assignments,
@@ -708,10 +730,13 @@ pub(super) fn process_import(
                                             let mut v = if is_string_data_type(data_type) {
                                                 string_param_value(init, &elab.parameters)
                                             } else {
-                                                eval_param_init(
+                                                // §10.9: use the same typed pattern packing
+                                                // as a wildcard import of this parameter.
+                                                eval_param_value(
                                                     data_type,
                                                     init,
                                                     &elab.parameters,
+                                                    &elab.typedefs,
                                                     &elab.typedef_types,
                                                     width,
                                                 )
@@ -1194,6 +1219,8 @@ pub(super) fn process_import(
                 for pi in &pkg.items {
                     match pi {
                         PackageItem::Parameter(pd) => {
+                            // An instance's import finds them published.
+                            let _typedefs = (!inline_only).then(|| publish_typedefs(elab));
                             if let ParameterKind::Data {
                                 data_type,
                                 assignments,
@@ -1639,19 +1666,41 @@ pub(super) fn process_import(
                                 continue;
                             };
                             for ii2 in &inner.items {
-                                if ii2.item.is_some() {
-                                    continue; // explicit member import: already visible via its own processing
-                                }
-                                if !package_exports(pkg, &ii2.package.name, None) {
+                                // §26.6: a name this package imported
+                                // EXPLICITLY (`import src::sym`) is actually
+                                // imported (§26.3), so a wildcard export
+                                // (`export src::*` / `export *::*`) or a
+                                // by-name export re-exposes it to importers
+                                // of this package. Skipping explicit nested
+                                // imports left exported constants unbound
+                                // (read as x/0) under `import pkg::*`.
+                                if let Some(sym) = &ii2.item {
+                                    if package_exports(pkg, &ii2.package.name, Some(&sym.name)) {
+                                        let synth = ImportDeclaration {
+                                            items: vec![ImportItem {
+                                                package: ii2.package.clone(),
+                                                item: Some(sym.clone()),
+                                                span: Span::dummy(),
+                                            }],
+                                            span: Span::dummy(),
+                                        };
+                                        let _ = process_import(&synth, elab, defs, inline_only);
+                                    }
                                     continue;
                                 }
-                                // Wildcard-exported source: import only the
-                                // REFERENCED candidates, per symbol.
+                                let wild_export =
+                                    package_exports(pkg, &ii2.package.name, None);
+                                // Wildcard-imported source: a by-name export
+                                // (`export src::sym`) imports and re-exposes
+                                // that symbol; a wildcard export covers only
+                                // the REFERENCED candidates, per symbol.
                                 if let Some(Definition::Package(src)) = defs.get(&ii2.package.name)
                                 {
                                     for spi in &src.items {
                                         for n in package_item_names(spi) {
-                                            if !referenced.contains(&n) {
+                                            if !package_exports_named(pkg, &ii2.package.name, &n)
+                                                && !(wild_export && referenced.contains(&n))
+                                            {
                                                 continue;
                                             }
                                             let synth = ImportDeclaration {
