@@ -4768,6 +4768,13 @@ fn parse_and_elaborate(
         // resident across the second expansion pass (#721).
         drop(bind_resolver);
         for pass in 0..64 {
+            for seed in &defparam_seeds {
+                if let [param] = seed.path.as_slice() {
+                    param_override_lists::check_defparam(
+                        &elab, elab_def, param, seed.span, &seed.owner,
+                    )?;
+                }
+            }
             let binds = std::mem::take(&mut elab.resolved_binds);
             let timescales = std::mem::take(&mut elab.module_timescale_exp);
             let without_timescale = std::mem::take(&mut elab.modules_without_timescale);

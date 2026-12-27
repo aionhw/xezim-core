@@ -543,7 +543,10 @@ pub const TIMING_NEGEDGE: u16 =
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SpecifyPath {
-    /// Input terminals (base names; a bit/part select is not kept).
+    /// First terminal descriptors including selects, for §30.7.1 matching.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub pulse_terminals: Option<(String, String)>,
+    /// Input terminal base names.
     pub srcs: Vec<Identifier>,
     /// Output terminals (base names).
     pub dsts: Vec<Identifier>,

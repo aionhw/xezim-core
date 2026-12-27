@@ -956,13 +956,23 @@ pub(super) fn rewrite_expr_impl<'a>(
                 new_hier.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 new_hier.cached_resolved_name = crate::ast::cache::NameCache::new();
                 ExprKind::Ident(Box::new(new_hier))
-            } else if let Some(upward) = upward_scope_rewrite(hier, prefix) {
-                // §23.8: a name headed by an enclosing scope (the bind
-                // target's module name, a sibling instance, ...) resolves
-                // there, not to whatever the runtime's scope hint suggests.
-                upward
             } else {
-                expr.kind.clone()
+                // A hierarchy qualifier does not change the scope in which
+                // its subscripts are evaluated (including genvar constants).
+                let mut path = upward_scope_rewrite(hier, prefix)
+                    .unwrap_or_else(|| expr.kind.clone());
+                if let ExprKind::Ident(h) = &mut path {
+                    for segment in &mut h.path {
+                        for index in &mut segment.selects {
+                            if let Cow::Owned(value) = rewrite_expr_impl(
+                                index, prefix, port_map, local_names, interface_map,
+                            ) {
+                                *index = value;
+                            }
+                        }
+                    }
+                }
+                path
             }
         }
         ExprKind::Unary { op, operand } => {

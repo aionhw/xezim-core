@@ -1531,6 +1531,14 @@ pub fn elaborate_module_with_defs(
                     elab.signals.remove(name);
                     elab.decl_sites.remove(name);
                 }
+                // A top-level defparam may bind a body parameter. Seed
+                // before the fixpoint so dependent widths see the override.
+                if matches!(item, ModuleItem::ParameterDeclaration(_))
+                    && let Some(value) = param_overrides.get(name)
+                {
+                    elab.set_param(line!(), name.to_string(), value.clone());
+                    preseed_dup_exempt.insert(name.to_string());
+                }
                 // Already bound => instantiation override; leave it alone.
                 if elab.parameters.contains_key(name) {
                     continue;
@@ -2374,6 +2382,26 @@ pub fn elaborate_module_with_defs(
                 if dd.declarators.is_empty() {
                     continue;
                 }
+                let type_decl;
+                let dd = if let DataType::TypeReference { name, type_args, .. } = &dd.data_type
+                    && name.name.name == "$__xz_type_op"
+                    && let [arg] = type_args.as_slice()
+                    && let Some(data_type) = (match &arg.kind {
+                        ExprKind::TypeLiteral(dt) => Some((**dt).clone()),
+                        _ => decl_shapes::decl_shape_operand_name(arg).and_then(|key| {
+                            elab.param_decl_types.get(&key)
+                                .or_else(|| elab.var_decl_types.get(&key))
+                                .or_else(|| elab.typedef_types.get(&key))
+                                .cloned()
+                                .or_else(|| instance_operand_type(module, all_defs?, &key))
+                        }),
+                    })
+                {
+                    type_decl = DataDeclaration { data_type, ..dd.clone() };
+                    &type_decl
+                } else {
+                    dd
+                };
                 // §7.2.1, §8.25: a packed struct named through a class
                 // specialization (`box#(PX)::item_t v;`) is declared as the
                 // struct that specialization defines; the `box::item_t`
@@ -5837,5 +5865,28 @@ fn packed_dims_known(dt: &DataType, params: &HashMap<String, Value>) -> bool {
                 && super::implicit_nets::expr_idents_all_known(right, params)
         }
         crate::ast::types::PackedDimension::Unsized(_) => true,
+    })
+}
+
+/// §6.23 A hierarchical type operand can precede instance inlining.
+/// Resolve a fixed declaration in the instance's own definition.
+fn instance_operand_type<'a>(
+    mut owner: Definition<'a>,
+    definitions: &HashMap<String, Definition<'a>>,
+    key: &str,
+) -> Option<DataType> {
+    let (scope, leaf) = key.rsplit_once('.')?;
+    for segment in scope.split('.') {
+        let child = owner.items().iter().find_map(|item| {
+            let ModuleItem::ModuleInstantiation(inst) = item else { return None };
+            inst.instances.iter().any(|i| i.name.name == segment)
+                .then_some(&inst.module_name.name)
+        })?;
+        owner = *definitions.get(child)?;
+    }
+    owner.items().iter().find_map(|item| {
+        let ModuleItem::DataDeclaration(decl) = item else { return None };
+        decl.declarators.iter().any(|d| d.name.name == leaf)
+            .then(|| decl.data_type.clone())
     })
 }

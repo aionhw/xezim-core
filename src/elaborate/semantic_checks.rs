@@ -1121,7 +1121,12 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
 
     // A variable can hide a module parameter as well as a block parameter.
     // Copy the visible environment only when the block changes a binding.
-    fn const_value(e: &Expression, locals: &HashMap<String, Value>) -> Option<i64> {
+    fn const_value(e: &Expression, locals: &HashMap<String, Value>, elab: &ElaboratedModule) -> Option<i64> {
+        if expr_mentions_bits(e) {
+            let bound = prebind_bits_of_signals(e, &elab.signals, locals, "", &elab.typedefs,
+                &elab.typedef_types, &elab.packed_struct_fields, &elab.arrays);
+            return const_eval_i64_with_params(&bound, Some(locals));
+        }
         const_eval_i64_with_params(e, Some(locals))
     }
     /// The rule applies to a PACKED vector only. A queue, dynamic, unpacked
@@ -1157,7 +1162,7 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                 }
                 match kind {
                     RangeKind::Constant => {
-                        if const_value(left, locals).is_none() || const_value(right, locals).is_none() {
+                        if const_value(left, locals, elab).is_none() || const_value(right, locals, elab).is_none() {
                             return Err(span_error(
                                 elab,
                                 e.span,
@@ -1168,7 +1173,7 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                         }
                     }
                     RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                        if const_value(right, locals).is_none() {
+                        if const_value(right, locals, elab).is_none() {
                             return Err(span_error(
                                 elab,
                                 e.span,
@@ -1285,7 +1290,7 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                         for d in declarators {
                             // An unresolved initializer cannot prove that a
                             // select is constant, even when an outer name is.
-                            let v = d.init.as_ref().and_then(|e| const_value(e, &inner));
+                            let v = d.init.as_ref().and_then(|e| const_value(e, &inner, elab));
                             if let Some(v) = v {
                                 let mut value = Value::from_u64(v as u64, 64);
                                 value.is_signed = true;

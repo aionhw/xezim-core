@@ -6402,10 +6402,12 @@ fn supply_operand_net_with(
     let bare = operand.to_ascii_lowercase();
     if bare == "power" || bare == "ground" {
         let own = if bare == "power" { own_power } else { own_ground };
-        return own.and_then(|net| net_of(&net).or(Some(net)));
+        // Keep the declaring port for state lookup. Only the live rail
+        // signals use the connected net (IEEE 1801 §6.5).
+        return own;
     }
-    if let Some(net) = net_of(operand) {
-        return Some(net);
+    if net_of(operand).is_some() {
+        return Some(operand.to_owned());
     }
     let (owner, function) = operand.rsplit_once('.')?;
     let function = function.to_ascii_lowercase();
@@ -6414,8 +6416,7 @@ fn supply_operand_net_with(
     }
     // Resolve either the explicit set or the domain's primary handle.
     let set = model.resolve_supply_set_in(owner, scope)?;
-    let net = model.supply_set_rail(&set, function == "power")?;
-    net_of(&net).or(Some(net))
+    model.supply_set_rail(&set, function == "power")
 }
 
 /// Rewrite supply-value forms in a power-state expression to parseable tokens.
@@ -6805,7 +6806,13 @@ struct Glue {
 /// IEEE 1801-2024 Annex A.12/A.12.1: a compact native HDL information
 /// model. Handles are stable integers, so object properties and iterator
 /// state work without a simulator-specific class ABI.
-fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) -> String {
+fn information_model_package(
+    model: &Model,
+    top_name: &str,
+    emitted: &[String],
+    root: &str,
+    has_pst: impl Fn(&str) -> bool,
+) -> String {
     const NAME: i64 = 1;
     const CREATION_SCOPE: i64 = 2;
     const CURRENT_VALUE: i64 = 3;
@@ -6832,7 +6839,8 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
                           state_counts: &mut String| {
         let id = next_id;
         next_id += 1000;
-        let pathname = format!("/{}/{}", top_name, upf_name.trim_start_matches('/'));
+        let pathname = format!("{root}/{}", upf_name.trim_start_matches('/'));
+        let scope = pathname.rsplit_once('/').map_or(root, |(prefix, _)| prefix);
         objects.push((id, class, upf_name.to_string(), pathname.clone()));
         type_cases.push_str(&format!("      {id}: return {class};\n"));
         path_cases.push_str(&format!("      {id}: return \"{}\";\n", sv_str(&pathname)));
@@ -6841,7 +6849,7 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
             id * 1000 + NAME,
             sv_str(upf_name),
             id * 1000 + CREATION_SCOPE,
-            sv_str(&format!("/{top_name}"))
+            sv_str(scope)
         ));
         if let Some(current) = current {
             string_cases.push_str(&format!(
@@ -6904,7 +6912,9 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
             .unwrap_or_else(Vec::new);
         add_object("upfPowerStateGroup", group, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
     }
-    for supply in model.supply_sets.keys() {
+    let mut supplies: Vec<_> = model.supply_sets.keys().collect();
+    supplies.sort_unstable();
+    for supply in supplies {
         let current = emitted.iter().position(|name| name == supply).map(|index| format!("{top_name}.upf_ps__{index}"));
         let names = model
             .state_objects
@@ -6916,10 +6926,7 @@ fn information_model_package(model: &Model, top_name: &str, emitted: &[String]) 
     }
     for pst in &model.psts {
         let names = pst.states.iter().map(|(name, _)| name.clone()).collect();
-        let current = pst
-            .supplies
-            .iter()
-            .all(|supply| model.nets.contains(supply))
+        let current = has_pst(&pst.name)
             .then(|| format!("UPF::get_pst_state(\"{}\")", sv_str(&pst.name)));
         add_object("upfPowerStateTable", &pst.name, current, names, &mut objects, &mut states, &mut type_cases, &mut path_cases, &mut string_cases, &mut int_cases, &mut state_counts);
     }
@@ -7223,9 +7230,11 @@ fn generate(
     }
 
     for repeater in &model.repeaters {
-        if let Some(set) = model.supply_sets.get(&repeater.supply_set) {
-            for net in [set.power.as_ref(), set.ground.as_ref()].into_iter().flatten() {
-                if !nets.contains(net) { nets.push(net.clone()); }
+        for power in [true, false] {
+            if let Some(net) = model.supply_set_rail(&repeater.supply_set, power)
+                && !nets.contains(&net)
+            {
+                nets.push(net);
             }
         }
     }
@@ -8624,14 +8633,16 @@ fn generate(
     // predefined OFF state, a domain that matches none is UNDEFINED, which
     // `-complete` turns into an error (§6.5.6 n).
     let supply_voltage_signal = |qualified: bool, net: &str| {
-        let s = sup(net);
+        let s = sup(net_of(net).as_deref().unwrap_or(net));
         if qualified {
             format!("{top_name}.{s}_v")
         } else {
             format!("{s}_v")
         }
     };
-    let supply_condition = |qualified: bool, net: &str, value: &str| -> String {
+    let supply_condition = |qualified: bool, source: &str, value: &str| -> String {
+        let resolved = net_of(source);
+        let net = resolved.as_deref().unwrap_or(source);
         let g = if qualified {
             format!("{top_name}.{}", sup(net))
         } else {
@@ -8649,7 +8660,7 @@ fn generate(
         } else {
             explicit.parse::<f64>().ok()
         };
-        let declared = port_state_value(net, state);
+        let declared = port_state_value(source, state).or_else(|| port_state_value(net, state));
         let (declared_voltage, declared_range) = match &declared {
             Some(PortStateValue::Voltage(v))
             | Some(PortStateValue::PartialOn(v))
@@ -9565,11 +9576,15 @@ fn generate(
         for candidate in candidates {
             if !repeater_targets.insert(candidate.clone()) { continue; }
             let target = hier(&candidate);
-            let Some(set) = model.supply_sets.get(&repeater.supply_set) else { continue };
+
             let mut rails = Vec::new();
             let mut on = Vec::new();
-            for net in [set.power.as_ref(), set.ground.as_ref()].into_iter().flatten() {
-                rails.push(sup(net)); on.push(fully_on(net));
+            for power in [true, false] {
+                if let Some(source) = model.supply_set_rail(&repeater.supply_set, power) {
+                    let net = net_of(&source).unwrap_or(source);
+                    rails.push(sup(&net));
+                    on.push(fully_on(&net));
+                }
             }
             if rails.is_empty() { continue; }
             let block = mangle(&format!("{}_{candidate}", repeater.name));
@@ -9880,7 +9895,10 @@ fn generate(
             sv_str(&known_domains.join(", "))
         ));
     }
-    pkg.push_str(&information_model_package(model, top_name, &emitted));
+    pkg.push_str(&information_model_package(
+        model, top_name, &emitted, &slash_path(""),
+        |name| pst_qualified.iter().any(|(pst, _, _)| pst == name),
+    ));
     pkg.push_str("endpackage\n");
 
     report.insert(

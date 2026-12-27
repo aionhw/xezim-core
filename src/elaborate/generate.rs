@@ -44,8 +44,8 @@ pub(crate) fn generate_for_next(gf: &GenerateFor, i: i64, params: &HashMap<Strin
         } => i - 1,
         _ => {
             // Try to evaluate as expression (e.g. i = i + 1 expanded by parser)
-            let new_val = eval_const_expr(&gf.incr, params) as i64;
-            if new_val == i { i + 1 } else { new_val }
+            // A stationary step must reach the repeated-index check.
+            eval_const_expr(&gf.incr, params) as i64
         }
     }
 }

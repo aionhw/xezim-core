@@ -960,6 +960,9 @@ fn inline_instantiations_inner(
                                     ) {
                                         if !fields.is_empty() {
                                             tls_register_struct_layout(&decl.name.name, &fields);
+                                            let owned = format!("{name}::{}", decl.name.name);
+                                            tls_register_struct_layout(&owned, &fields);
+                                            elab.packed_struct_fields.insert(owned, fields.clone());
                                             elab.packed_struct_fields
                                                 .entry(decl.name.name.clone())
                                                 .or_insert(fields);

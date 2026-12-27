@@ -570,7 +570,7 @@ fn collect_block_shapes(
 /// through generate blocks with constant indices (`g[0].arr`, parsed as
 /// `Ident` segments or as member selects), as the block's rename keys its
 /// declarations.
-fn decl_shape_operand_name(e: &Expression) -> Option<String> {
+pub(super) fn decl_shape_operand_name(e: &Expression) -> Option<String> {
     fn block_path(e: &Expression, out: &mut String) -> Option<()> {
         match &e.kind {
             ExprKind::Ident(bx_ident) if (&**bx_ident).root.is_none() => { let h = &**bx_ident;

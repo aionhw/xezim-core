@@ -18,12 +18,22 @@ pub fn flatten_pkg_member_refs(
     stmt: &Statement,
     pkgs: &std::collections::HashSet<String>,
 ) -> Statement {
-    PKG_FLATTEN_ONLY.with(|s| *s.borrow_mut() = Some(pkgs.clone()));
+    flatten_scope_member_refs(stmt, &mut pkgs.clone())
+}
+
+/// Normalize references rooted at visible packages and instances (§23.8).
+/// Move the lookup table into the rewriter for the duration of one statement
+/// so a large instance list is not copied at every call.
+pub fn flatten_scope_member_refs(
+    stmt: &Statement,
+    heads: &mut std::collections::HashSet<String>,
+) -> Statement {
+    let old = PKG_FLATTEN_ONLY.with(|s| s.replace(Some(std::mem::take(heads))));
     let empty_map: HashMap<String, Expression> = HashMap::default();
     let empty_locals: std::collections::HashSet<String> = std::collections::HashSet::new();
     let empty_iface: HashMap<String, String> = HashMap::default();
     let out = rewrite_stmt(stmt, "", &empty_map, &empty_locals, &empty_iface);
-    PKG_FLATTEN_ONLY.with(|s| *s.borrow_mut() = None);
+    *heads = PKG_FLATTEN_ONLY.with(|s| s.replace(old)).unwrap_or_default();
     out
 }
 

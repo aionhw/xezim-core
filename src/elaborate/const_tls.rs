@@ -1558,6 +1558,7 @@ pub(super) fn expr_mentions_bits(e: &Expression) -> bool {
             expr_mentions_bits(left) || expr_mentions_bits(right)
         }
         ExprKind::Unary { operand, .. } => expr_mentions_bits(operand),
+        ExprKind::Concatenation(parts) => parts.iter().any(expr_mentions_bits),
         ExprKind::Paren(inner) => expr_mentions_bits(inner),
         _ => false,
     }
@@ -1702,8 +1703,8 @@ pub(super) fn prebind_bits_of_signals(
                 )
             }) {
                 out.kind = ExprKind::Number(Box::new(NumberLiteral::Integer {
-                    size: None,
-                    signed: false,
+                    size: Some(32),
+                    signed: true,
                     base: crate::ast::expr::NumberBase::Decimal,
                     value: w.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
@@ -1728,6 +1729,9 @@ pub(super) fn prebind_bits_of_signals(
         };
     }
     match &mut out.kind {
+        ExprKind::Concatenation(parts) => {
+            for part in parts { *part = rb!(part); }
+        }
         ExprKind::Binary { left, right, .. } => {
             **left = rb!(left);
             **right = rb!(right);
@@ -1761,6 +1765,22 @@ fn bits_of_signal_expr(
     struct_fields: &crate::shared_names::SharedSliceMap<(String, u32, u32)>,
     arrays: &HashMap<String, (i64, i64, u32)>,
 ) -> Option<u32> {
+    // §11.6: arithmetic and conditional operands use the larger width.
+    // A real signal stores a floating value, but contributes 64 bits.
+    let width = |e: &Expression| {
+        bits_of_signal_expr(e, signals, params, prefix, typedefs, typedef_types, struct_fields, arrays)
+            .or_else(|| const_self_width(e, params))
+    };
+    match &arg.kind {
+        ExprKind::Paren(e) => return width(e),
+        ExprKind::Binary { op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul |
+            BinaryOp::Div | BinaryOp::Mod | BinaryOp::BitAnd | BinaryOp::BitOr |
+            BinaryOp::BitXor | BinaryOp::BitXnor, left, right } =>
+            return Some(width(left)?.max(width(right)?)),
+        ExprKind::Conditional { then_expr, else_expr, .. } =>
+            return Some(width(then_expr)?.max(width(else_expr)?)),
+        _ => {}
+    }
     // §20.6.2: a concatenation's width is the sum of its operands.
     // Instance-port substitution can leave operands named by their stored
     // signals or replaced by literals, so check both sources of width.
