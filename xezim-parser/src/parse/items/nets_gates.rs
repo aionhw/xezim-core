@@ -405,7 +405,30 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let _dims = self.parse_unpacked_dimensions(); // Gates can have arrays too
+            let dimensions = self.parse_unpacked_dimensions();
+            // §28.3.4: an array of instances shall be named by an
+            // identifier; only a single instance may be unnamed.
+            if name.is_none() && !dimensions.is_empty() {
+                self.error(
+                    "an array of gate instances shall be named by an identifier \
+                     (IEEE 1800-2017 §28.3.4)",
+                );
+            }
+            // §28.3.5: one identifier carries only one range; reusing the
+            // name for a second instance in the same declaration
+            // (`nand t[0:3] (...), t[4:7] (...);`) is illegal.
+            if let Some(n) = &name
+                && instances
+                    .iter()
+                    .any(|i: &GateInstance| i.name.as_ref().is_some_and(|m| m.name == n.name))
+            {
+                self.error(format!(
+                    "gate instance name '{}' is already used in this declaration; \
+                     one identifier shall carry only one range \
+                     (IEEE 1800-2017 §28.3.5)",
+                    n.name
+                ));
+            }
             let mut terminals = Vec::new();
             self.expect(TokenKind::LParen);
             loop {
@@ -417,6 +440,7 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::RParen);
             instances.push(GateInstance {
                 name,
+                dimensions,
                 terminals,
                 span: self.span_from(istart),
             });

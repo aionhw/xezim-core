@@ -1094,6 +1094,11 @@ pub struct GateInstantiation {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GateInstance {
     pub name: Option<Identifier>,
+    /// §28.3.5 array-of-instances range (`nand g[3:0] (...)`); empty for a
+    /// single instance. The elaborator expands it into one instance per
+    /// element, slicing or broadcasting each terminal per §28.3.6.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub dimensions: Vec<UnpackedDimension>,
     /// First element is output, rest are inputs (for most gates).
     /// For buf/not: first is output, last is input.
     pub terminals: Vec<Expression>,
