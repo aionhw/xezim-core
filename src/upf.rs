@@ -1182,6 +1182,7 @@ struct IsoRequirement {
 
 #[derive(Debug, Clone)]
 struct Isolation {
+    location: Option<String>,
     name: String,
     domain: String,
     /// IEEE 1801 §6.41: veto isolation on selected elements.
@@ -2293,6 +2294,17 @@ impl Model {
         }
     }
 
+    fn enclosing_domain(&self, instance: &str) -> Option<&Domain> {
+        let parent = instance.rsplit_once('/').map_or("", |(p, _)| p);
+        let contains = |root: &String| parent == root || hierarchical_descendant(parent, root);
+        self.domains.iter()
+            .filter(|d| !d.exclude_elements.iter().any(contains))
+            .filter_map(|d| d.elements.iter().filter(|e| contains(e))
+                .map(String::len).max().map(|depth| (depth, d)))
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, domain)| domain)
+    }
+
     fn domain_named(&self, name: &str, scope: Option<&str>) -> Option<&Domain> {
         resolve_upf_name(name, scope, self.domains.iter().map(|d| (d.name.as_str(), d)))
     }
@@ -2329,6 +2341,7 @@ impl Model {
 
     /// Explicit or implicit supply-set rails.
     fn supply_set_rail(&self, key: &str, power: bool) -> Option<String> {
+        let key = self.rail_source(key).ok()?;
         if let Some((_, set)) = self.supply_set_named(key, None) {
             return if power { set.power.clone() } else { set.ground.clone() };
         }
@@ -2345,14 +2358,26 @@ impl Model {
                 .map(|(_, set)| if power { set.power.clone() } else { set.ground.clone() })
                 .unwrap_or(None);
         }
-        let association = self
-            .associations
-            .iter()
-            .find(|association| association.object == domain.name && association.slot == slot)?;
-        if association.supply_set == key {
-            return None;
+        None
+    }
+
+    // Follow domain handles iteratively. A bare handle refers to itself
+    // until bound to a supply set. Longer cycles are invalid.
+    fn rail_source<'a>(&'a self, mut key: &'a str) -> Result<&'a str, &'a str> {
+        let mut seen = HashSet::new();
+        while self.supply_set_named(key, None).is_none() {
+            let Some((owner, slot)) = key.rsplit_once('.') else { break };
+            let Some(domain) = self.domain_named(owner, None) else { break };
+            if slot == "primary" { break; }
+            let Some(link) = self.associations.iter()
+                .find(|a| a.object == domain.name && a.slot == slot) else { break };
+            if link.supply_set == key { break; }
+            if !seen.insert(key) {
+                return Err(key);
+            }
+            key = &link.supply_set;
         }
-        self.supply_set_rail(&association.supply_set, power)
+        Ok(key)
     }
 
     /// Validate references that the subset can check without a full power-state
@@ -2461,6 +2486,10 @@ impl Model {
             }
         }
         for assoc in &self.associations {
+            if let Err(key) = self.rail_source(&assoc.supply_set) {
+                self.warnings.push(format!("cyclic supply handle reference at '{key}'"));
+                continue;
+            }
             if !set_known(self, &assoc.supply_set) {
                 self.warnings.push(format!(
                     "supply set '{}' referenced by associate_supply_set is not created",
@@ -2933,7 +2962,8 @@ fn isolation_requirements(model: &mut Model, a: &Args, strat: &str) -> Vec<IsoRe
         .len()
         .max(senses.len())
         .max(clamps.len())
-        .max(supplies.len());
+        .max(supplies.len())
+        .max(usize::from(supply_list_given));
     if len == 0 {
         return Vec::new();
     }
@@ -3855,6 +3885,9 @@ fn parse_upf_file(
                         .iter_mut()
                         .find(|st| st.name == strat && (domain.is_empty() || st.domain == domain))
                     {
+                        if let Some(v) = a.opts.get("location") {
+                            st.location = Some(v.clone());
+                        }
                         if let Some(v) = a.opts.get("applies_to") {
                             st.applies_to = Some(v.clone());
                         }
@@ -3890,6 +3923,7 @@ fn parse_upf_file(
                             }
                             if has_supply {
                                 existing.supply_set = new.supply_set;
+                                existing.supply_empty = new.supply_empty;
                             }
                         };
                         if !signal_given && !requirements.is_empty() {
@@ -3942,6 +3976,7 @@ fn parse_upf_file(
                     continue;
                 }
                 model.isolations.push(Isolation {
+                    location: a.opts.get("location").cloned(),
                     name: strat,
                     domain,
                     disabled,
@@ -3967,6 +4002,9 @@ fn parse_upf_file(
                     .find(|s| s.name == strat && (domain.is_empty() || s.domain == domain))
                 {
                     Some(s) => {
+                        if let Some(v) = a.opts.get("location") {
+                            s.location = Some(v.clone());
+                        }
                         if let Some(sig) = sig {
                             // UPF 2.1: `set_isolation_control` supplies the
                             // control signal for a strategy declared without
@@ -7471,6 +7509,7 @@ fn generate(
     }
     #[derive(Clone)]
     struct IsoRule {
+        implicit_supply: bool,
         signal: String,
         active: &'static str,
         clamp: Clamp,
@@ -7536,62 +7575,19 @@ fn generate(
                     continue;
                 }
             };
-            let powered = if req.supply_empty {
-                // IEEE 1801 §6.48: an empty `-isolation_supply {}` is not the
-                // same as omitting the option. The location domain (self by
-                // default) powers the isolation cell implicitly, so the rail
-                // required for the clamp value must be FULL_ON; otherwise the
-                // clamp output is corrupted.
-                let ss = domain_supply_set(model, dom);
-                let power = dom
-                    .power
-                    .clone()
-                    .or_else(|| ss.and_then(|s| s.power.clone()));
-                let ground = dom
-                    .ground
-                    .clone()
-                    .or_else(|| ss.and_then(|s| s.ground.clone()));
-                let clamp = req.clamp.to_ascii_lowercase();
-                let needs_power = clamp != "0";
-                let needs_ground = clamp != "1";
-                let mut nets = Vec::new();
-                for (needed, rail, option) in [
-                    (needs_power, power, "power"),
-                    (needs_ground, ground, "ground"),
-                ] {
-                    if !needed {
-                        continue;
-                    }
-                    if let Some(net) = rail {
-                        nets.push(net);
-                    } else {
-                        warnings.push(format!(
-                            "isolation strategy '{}': -isolation_supply {{}} cannot determine the primary {option} rail required for clamp '{}' (IEEE 1801 §6.48)",
-                            iso.name, req.clamp
-                        ));
-                    }
-                }
-                if nets.is_empty() {
-                    "1'b0".to_string()
-                } else {
-                    nets.iter()
-                        .map(|net| fully_on(net))
-                        .collect::<Vec<_>>()
-                        .join(" && ")
-                }
-            } else {
-                supply_is_on(
-                    req.supply_set.as_deref(),
-                    iso.power.as_ref(),
-                    iso.ground.as_ref(),
-                )
-            };
+            // An empty supply depends on the location of each target port.
+            let powered = supply_is_on(
+                req.supply_set.as_deref(),
+                iso.power.as_ref(),
+                iso.ground.as_ref(),
+            );
             let active = if req.sense.eq_ignore_ascii_case("low") {
                 "1'b0"
             } else {
                 "1'b1"
             };
             rules.push(IsoRule {
+                implicit_supply: req.supply_empty,
                 signal: hier(&req.signal),
                 active,
                 clamp,
@@ -7608,13 +7604,6 @@ fn generate(
                 iso.name, iso.domain, req.clamp, req.signal, req.sense
             ));
         }
-        let Some(dom) = model.domains.iter().find(|d| d.name == iso.domain) else {
-            warnings.push(format!(
-                "isolation strategy '{}': unknown domain '{}'",
-                iso.name, iso.domain
-            ));
-            continue;
-        };
         let applies = iso.applies_to.as_deref().unwrap_or("outputs");
         if !matches!(applies, "inputs" | "outputs" | "both") {
             warnings.push(format!(
@@ -7822,13 +7811,47 @@ fn generate(
             if targets.is_empty() {
                 continue;
             }
+            let mut rules = rules.clone();
+            if rules.iter().any(|r| r.implicit_supply) {
+                // IEEE 1801 §6.48: the cell is powered by its location
+                // domain. A strategy can cover children of different parents.
+                let location = match iso.location.as_deref().unwrap_or("self") {
+                    "self" => Some(dom),
+                    "parent" if !inst_rel.is_empty() => model.enclosing_domain(&inst_rel),
+                    _ => None,
+                };
+                let ss = location.and_then(|d| domain_supply_set(model, d));
+                let power = location.and_then(|d| d.power.as_ref())
+                    .or_else(|| ss.and_then(|s| s.power.as_ref()));
+                let ground = location.and_then(|d| d.ground.as_ref())
+                    .or_else(|| ss.and_then(|s| s.ground.as_ref()));
+                for rule in rules.iter_mut().filter(|r| r.implicit_supply) {
+                    let mut gates = Vec::new();
+                    for (needed, rail, kind) in [
+                        (!matches!(rule.clamp, Clamp::Const("'0")), power, "power"),
+                        (!matches!(rule.clamp, Clamp::Const("'1")), ground, "ground"),
+                    ] {
+                        if !needed { continue; }
+                        if let Some(net) = rail {
+                            gates.push(fully_on(net));
+                        } else {
+                            warnings.push(format!(
+                                "isolation strategy '{}': -isolation_supply {{}} cannot determine the primary {kind} rail at location '{}' for '{key}' (IEEE 1801 §6.48)",
+                                iso.name, iso.location.as_deref().unwrap_or("self")
+                            ));
+                            gates.push("1'b0".to_owned());
+                        }
+                    }
+                    rule.powered = gates.join(" && ");
+                }
+            }
             isolated_ports.insert(formal);
             covered.push((key.clone(), iso_gran, iso.option_rank, iso.name.clone()));
             iso_ports.push(IsoPort {
                 strategy: iso.name.clone(),
                 port_path: slash_path(&key),
                 targets,
-                rules: rules.clone(),
+                rules,
             });
         }
     }
@@ -15156,5 +15179,41 @@ add_power_state PD.ret -supply -state {ON -supply_expr {power == `{FULL_ON, 1.0}
             implicit_report.contains("ON declared"),
             "the handle state must be declared:\n{implicit_report}"
         );
+    }
+
+    #[test]
+    fn parent_isolation_uses_parent_rail_even_after_update() {
+        let base = "
+set_design_top top
+upf_version 3.0
+create_power_domain ROOT -elements {.}
+create_power_domain PD -elements {u}
+create_supply_net VTOP
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net ROOT -primary_power_net VTOP -primary_ground_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_isolation iso -domain PD -elements {u} -applies_to outputs -isolation_signal {en} -clamp_value 1";
+        for options in [
+            " -location parent -isolation_supply {}",
+            "\nset_isolation iso -domain PD -update -location parent -isolation_supply {}",
+        ] {
+            let glue = glue_for(ISO_DESIGN, "top", &format!("{base}{options}\n"), None);
+            let gate = glue.items.lines().find(|l| l.contains("en === 1'b1")).unwrap();
+            assert!(gate.contains("upf__VTOP === 1'b1"), "{gate}");
+            assert!(!gate.contains("upf__VDD"), "{gate}");
+        }
+    }
+
+    #[test]
+    fn cyclic_domain_handles_are_diagnosed() {
+        let path = temp_upf("cycle", "upf_version 3.0\ncreate_power_domain PD -elements {.} -supply {a PD.b} -supply {b PD.a}\n");
+        let mut model = Model::default();
+        parse_upf_file(path.to_str().unwrap(), &mut model, &mut HashMap::new(), 0).unwrap();
+        std::fs::remove_file(path).unwrap();
+        model.validate();
+        assert!(model.warnings.iter().any(|w| w.contains("cyclic supply handle")));
+        assert_eq!(model.supply_set_rail("PD.a", true), None);
+        assert_eq!(model.supply_set_rail("PD.b", false), None);
     }
 }
