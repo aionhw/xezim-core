@@ -1483,6 +1483,104 @@ pub fn elaborate_module_with_defs(
     }
     elab.shadowed_nettypes = hidden;
 
+    // §6.6.7(d), §6.7.2, §6.7.3: a user-defined nettype whose data type is a
+    // fixed-size unpacked array (`typedef real TR[5]; nettype TR wTR;`, the
+    // §6.7.2 example form) declares a net OF THAT ARRAY: `wTR w;` is a
+    // `real[5]` net, `w[0]` an element select, and an undriven element reads
+    // the data type's default (0.0 for real). Registration above recorded
+    // only the element type in `typedef_types`, so every declaration path
+    // that inherits a typedef's unpacked dimensions from
+    // `typedef_unpacked_dims` saw none for the nettype name and built a
+    // scalar real net: `w[0]` was rejected as a bit-select of a real and a
+    // whole-array copy read 0.0. Publish the underlying type's unpacked
+    // dimensions under the nettype name, exactly as `process_typedef` does
+    // for a typedef alias. Done here, after alias resolution, because a
+    // module-local typedef (`module t; typedef real TR[5]; nettype TR wTR;`)
+    // is not processed until the item walk below, so its dimensions are
+    // collected from the module's own typedef declarations; compilation-unit
+    // and package typedefs are already in `typedef_unpacked_dims`. A name
+    // this module hides with its own typedef/class (§6.18) is skipped: that
+    // declaration is a variable of the hiding type, whose dimensions
+    // `process_typedef` records itself.
+    {
+        let mut local_td_dims: HashMap<String, Vec<UnpackedDimension>> = HashMap::default();
+        for _ in 0..8 {
+            let mut changed = false;
+            for item in module.items() {
+                let ModuleItem::TypedefDeclaration(td) = item else {
+                    continue;
+                };
+                if td.forward {
+                    continue;
+                }
+                let mut dims = td.dimensions.clone();
+                if let DataType::TypeReference {
+                    name, dimensions, ..
+                } = &td.data_type
+                    && dimensions.is_empty()
+                    && name.qualified() != td.name.name
+                {
+                    let base = lookup_scoped_type(name, &elab.typedef_unpacked_dims)
+                        .cloned()
+                        .or_else(|| local_td_dims.get(&name.name.name).cloned());
+                    if let Some(base) = base {
+                        dims.extend(base);
+                    }
+                }
+                if !dims.is_empty()
+                    && local_td_dims.get(&td.name.name).map(Vec::len) != Some(dims.len())
+                {
+                    local_td_dims.insert(td.name.name.clone(), dims);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Fixpoint: a nettype alias chain with no resolver
+        // (`nettype wTR wTR2;`) still references the aliased nettype, whose
+        // dimensions this pass may publish after the alias is visited.
+        for _ in 0..8 {
+            let mut changed = false;
+            for (nt, (dt, _)) in &nettype_info {
+                if elab.shadowed_nettypes.contains(nt) {
+                    continue;
+                }
+                let DataType::TypeReference {
+                    name, dimensions, ..
+                } = dt
+                else {
+                    continue;
+                };
+                if !dimensions.is_empty() || name.qualified() == *nt {
+                    continue;
+                }
+                let dims = lookup_scoped_type(name, &elab.typedef_unpacked_dims)
+                    .cloned()
+                    .or_else(|| local_td_dims.get(&name.name.name).cloned())
+                    .or_else(|| {
+                        // A class-scoped nettype over a class typedef: the
+                        // typedef's dimensions are keyed `Cls::TR`.
+                        let (prefix, _) = nt.rsplit_once("::")?;
+                        elab.typedef_unpacked_dims
+                            .get(&format!("{prefix}::{}", name.name.name))
+                            .cloned()
+                    });
+                if let Some(dims) = dims
+                    && !dims.is_empty()
+                    && elab.typedef_unpacked_dims.get(nt).map(Vec::len) != Some(dims.len())
+                {
+                    elab.typedef_unpacked_dims.insert(nt.clone(), dims);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     // §6.20 — resolve the module's own parameters to a FIXPOINT before walking
     // the items, so a declaration whose width depends on one of them is sized
     // correctly no matter what ORDER the parameters appear in.
