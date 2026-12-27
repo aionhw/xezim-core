@@ -836,6 +836,13 @@ pub struct CoverBin {
     /// which `expr` holds, with `item` bound to the value, are in the bin.
     #[cfg_attr(feature = "serde", serde(default))]
     pub with_filter: Option<Expression>,
+    /// LRM §19.5.1.2 `bins b = set_covergroup_expression;` (also the
+    /// §19.5.1.1 own-coverpoint form `bins b[] = cp with (expr);`): the
+    /// expression whose array value, evaluated when the covergroup
+    /// instance is constructed, defines the bin's values. `values` is
+    /// empty when this is set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub set_expr: Option<Expression>,
 }
 
 /// One step of a §19.5.2 transition: a value set (`1, [3:4]`) with an
