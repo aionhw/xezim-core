@@ -42,6 +42,9 @@ pub(super) fn validate_inlined_bodies(
     let mut seen: HashSet<usize> = HashSet::default();
     // Per body, its calls the binding leaves upward, checked per instance.
     let mut upward_calls: HashMap<usize, Vec<(String, Span)>> = HashMap::default();
+    // Per body, the heads of its hierarchical names the binding leaves
+    // upward (§23.8), checked per instance.
+    let mut upward_paths: HashMap<usize, Vec<(String, Span)>> = HashMap::default();
     let mut first: Option<(String, Span, String)> = None;
     let mut check_body =
         |source_ptr: usize,
@@ -53,6 +56,7 @@ pub(super) fn validate_inlined_bodies(
             }
             if seen.insert(source_ptr) {
                 let calls = upward_calls.entry(source_ptr).or_default();
+                let paths = upward_paths.entry(source_ptr).or_default();
                 let mut roles = HeadRoles::new();
                 let mut check_expr = |e: &Expression| {
                     for_each_sub_expr(e, &mut |x| {
@@ -81,7 +85,27 @@ pub(super) fn validate_inlined_bodies(
                         {
                             return;
                         }
-                        match head_verdict(h, roles.role(x)) {
+                        let role = roles.role(x);
+                        let verdict = head_verdict(h, role);
+                        // §23.8: the first segment of a hierarchical name
+                        // (`b.y`, written as a path or as the base of a
+                        // member select) that nothing here declares names a
+                        // scope found by searching upward from the instance.
+                        if !matches!(verdict, HeadVerdict::Undeclared)
+                            && h.root.is_none()
+                            && h.bound.is_upward()
+                            && h.path[0].selects.is_empty()
+                            && (h.path.len() > 1 || matches!(role, HeadRole::Path))
+                            && !ctx.local_names.contains(name)
+                            && !ctx.port_map.contains_key(name)
+                            && !ctx.interface_map.contains_key(name)
+                            && !ctx.type_binds.contains_key(name)
+                            && !locals.contains(name)
+                        {
+                            paths.push((name.to_string(), x.span));
+                            return;
+                        }
+                        match verdict {
                             HeadVerdict::Declared => return,
                             HeadVerdict::UpwardCall => {
                                 calls.push((name.to_string(), x.span));
@@ -117,6 +141,19 @@ pub(super) fn validate_inlined_bodies(
                 .into_iter()
                 .flatten()
                 .find(|(n, _)| upward.find_subroutine(inst, n).is_none())
+            {
+                first.get_or_insert((name.clone(), *span, ctx.owner.clone()));
+            }
+            if let Some((name, span)) =
+                upward_paths
+                    .get(&source_ptr)
+                    .into_iter()
+                    .flatten()
+                    .find(|(n, _)| {
+                        !upward.packages.contains(n.as_str())
+                            && matches!(upward.upward_head(inst, n), UpwardHead::Missing)
+                            && !upward.indexed_child_upward(inst, n)
+                    })
             {
                 first.get_or_insert((name.clone(), *span, ctx.owner.clone()));
             }

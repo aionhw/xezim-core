@@ -44,6 +44,8 @@ mod prepared_bodies;
 mod prepared_bodies_tests;
 pub(crate) mod unit_storage;
 #[cfg(test)]
+mod upward_path_heads_tests;
+#[cfg(test)]
 mod upward_scopes_tests;
 pub(crate) mod relaxed_static;
 
