@@ -853,7 +853,7 @@ pub(super) fn process_import(
                                     .then(|| wide_enum_value_map(et, base_width, &elab.parameters));
                                 for member in &et.members {
                                     let (entries, nv) =
-                                        expand_enum_member(member, next_val, &elab.parameters);
+                                        expand_enum_member(member, next_val, base_width, &elab.parameters);
                                     next_val = nv;
                                     for (nm, val) in entries {
                                         if &nm == sym_name && parent_owned {
