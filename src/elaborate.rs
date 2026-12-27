@@ -2728,7 +2728,8 @@ pub struct ElaboratedClass {
     pub assoc_key_struct_props: HashMap<String, DataType>,
     #[serde(default)]
     pub static_assoc_key_struct_props: HashMap<String, DataType>,
-    /// §8.25: the KEY type of an instance assoc member whose packed range
+    /// §20.6.1: integral atom keys of static and instance associative properties.
+    /// Also §8.25: the key type of an instance assoc member whose packed range
     /// depends on a class parameter (`logic [7:0] m[a_t]` with
     /// `typedef logic [AW-1:0] a_t;`). `assoc_index_props` holds the width at
     /// the DEFAULT parameters; construction re-sizes the key from this type

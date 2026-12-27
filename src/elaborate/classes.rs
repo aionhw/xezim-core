@@ -1454,6 +1454,13 @@ fn elaborate_class_in_scope(
                     )
                     .unwrap_or_else(|| p.data_type.clone());
                     property_types.insert(decl.name.name.clone(), prop_dt);
+                    // §20.6.1: width and signing alone cannot distinguish
+                    // an integral atom from a packed vector in $typename.
+                    if let Some(UnpackedDimension::Associative { data_type, .. }) = effective_dims.first()
+                        && let Some(key @ DataType::IntegerAtom { .. }) = data_type.as_deref()
+                    {
+                        assoc_key_decl_types.insert(decl.name.name.clone(), key.clone());
+                    }
                     // Static member collections share one global store; route
                     // them out of the per-instance maps.
                     if is_static {
