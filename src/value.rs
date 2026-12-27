@@ -2528,6 +2528,96 @@ impl Value {
         out
     }
 
+    /// The INVERSE of [`Self::reverse_slices`]. `reverse_slices` is its own
+    /// inverse only when the slice size divides the width exactly (no short
+    /// final partial chunk). When packing and unpacking a stream whose width
+    /// is not a multiple of the slice size, the two directions use genuinely
+    /// different permutations — §11.4.14.2/§11.4.14.3 pack with
+    /// `reverse_slices` but an unpack `{<<S{target}} = rhs` must distribute
+    /// the INVERSE permutation so that re-streaming the written target
+    /// reproduces the rhs. Equivalently `revbits∘reverse_slices∘revbits`.
+    pub fn inverse_slices(&self, slice_bits: usize) -> Value {
+        let total_w = self.width as usize;
+        if total_w == 0 || slice_bits == 0 || slice_bits >= total_w {
+            let mut out = self.clone();
+            out.is_signed = false;
+            out.is_real = false;
+            out.is_fill = false;
+            return out;
+        }
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
+            let mask = Self::mask(self.width);
+            let sv = val_bits & mask;
+            let sx = xz_bits & mask;
+            let full = total_w / slice_bits;
+            let rem = total_w % slice_bits;
+            let chunk_mask = (1u64 << slice_bits) - 1;
+            let (mut ov, mut ox) = (0u64, 0u64);
+            for j in 0..full {
+                // dest chunk j (lower region) <- source chunk (full-1-j),
+                // whose top rem bits are the source's (start-of-window) tail.
+                let src_off = (full - 1 - j) * slice_bits + rem;
+                let dst_off = j * slice_bits;
+                ov |= ((sv >> src_off) & chunk_mask) << dst_off;
+                ox |= ((sx >> src_off) & chunk_mask) << dst_off;
+            }
+            if rem > 0 {
+                let rem_mask = (1u64 << rem) - 1;
+                ov |= (sv & rem_mask) << (full * slice_bits);
+                ox |= (sx & rem_mask) << (full * slice_bits);
+            }
+            return Self::raw_inline(ov, ox, self.width);
+        }
+
+        let bytes_words;
+        let (sv_words, sx_words): (&[u64], &[u64]) = if let Some(b) = self.as_bytes() {
+            bytes_words = ValueStorage::bytes_to_words(b, self.width);
+            (&bytes_words, &[])
+        } else {
+            let Some(planes) = self.wide_planes() else {
+                return Value::zero(self.width);
+            };
+            planes
+        };
+        let has_xz = self.has_xz();
+        let n = ValueStorage::wide_nwords(self.width);
+        let mut out = if has_xz {
+            Self::raw_wide4(vec![0u64; 2 * n].into_boxed_slice(), self.width, false, false)
+        } else {
+            Self::raw_wide2(vec![0u64; n].into_boxed_slice(), self.width, false, false)
+        };
+        let full = total_w / slice_bits;
+        let rem = total_w % slice_bits;
+        for j in 0..full {
+            let src_base = (full - 1 - j) * slice_bits + rem;
+            let dst_base = j * slice_bits;
+            let mut off = 0usize;
+            while off < slice_bits {
+                let take = (slice_bits - off).min(64);
+                let (v, x) = ValueStorage::wide_extract64(
+                    sv_words,
+                    sx_words,
+                    self.width,
+                    src_base + off,
+                    take,
+                );
+                out.wide_splice64(dst_base + off, v, x, take);
+                off += take;
+            }
+        }
+        if rem > 0 {
+            let mut off = 0usize;
+            while off < rem {
+                let take = (rem - off).min(64);
+                let (v, x) =
+                    ValueStorage::wide_extract64(sv_words, sx_words, self.width, off, take);
+                out.wide_splice64(full * slice_bits + off, v, x, take);
+                off += take;
+            }
+        }
+        out
+    }
+
     /// Get bit at position i.
     /// Hot-path; called per gate input from `exec_fused_gate` on
     /// gate-level netlists (>1 billion calls on picorv32 test_synth).
