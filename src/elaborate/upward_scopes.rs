@@ -281,6 +281,19 @@ impl UpwardScopes {
         insts.peek().is_some() && insts.all(|(p, _)| self.find_subroutine(p, name).is_some())
     }
 
+    /// §23.8: whether the first segment `head` of a hierarchical name in a
+    /// subroutine of definition `def` names a scope from every instance of
+    /// `def`: by the upward search, as an element of an enclosing instance
+    /// array, or as a package. True for a definition with no instance (a
+    /// package's subroutine), which no instance's search applies to.
+    pub(super) fn every_instance_finds_scope(&self, def: &str, head: &str) -> bool {
+        self.packages.contains(head)
+            || self.defs.iter().filter(|(_, d)| &***d == def).all(|(p, _)| {
+                !matches!(self.upward_head(p, head), UpwardHead::Missing)
+                    || self.indexed_child_upward(p, head)
+            })
+    }
+
     pub(super) fn declare(&mut self, def: &Definition) {
         if self.declared.contains_key(def.name()) {
             return;

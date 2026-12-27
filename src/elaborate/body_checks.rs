@@ -549,8 +549,13 @@ fn validate_subroutine_bodies(
                 .borrow()
                 .every_instance_finds(body.owner, n)
         };
+        let upward_scope = |n: &str| {
+            elab.upward_scopes
+                .borrow()
+                .every_instance_finds_scope(body.owner, n)
+        };
         let found = if class.is_empty() {
-            first_undeclared_in_subroutine(body, known, None, &upward)
+            first_undeclared_in_subroutine(body, known, None, &upward, &upward_scope)
         } else {
             let scope = scopes.entry(class).or_insert_with(|| class_scope(class));
             let outside = outside_classes.get_or_insert_with(|| {
@@ -558,7 +563,7 @@ fn validate_subroutine_bodies(
                 extend_elaborated_decl_leaves(elab, &mut names);
                 names
             });
-            first_undeclared_in_subroutine(body, outside, Some(scope), &upward)
+            first_undeclared_in_subroutine(body, outside, Some(scope), &upward, &|_| true)
         };
         if let Some((name, span)) = found {
             let site = if class.is_empty() { 2 } else { 3 };
@@ -732,6 +737,7 @@ fn first_undeclared_in_subroutine(
     known: &HashSet<String>,
     class_scope: Option<&HashSet<String>>,
     upward: &dyn Fn(&str) -> bool,
+    upward_scope: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Span)> {
     let mut locals: HashSet<String> = HashSet::default();
     locals.insert(body.name.to_string());
@@ -760,7 +766,24 @@ fn first_undeclared_in_subroutine(
                 if name.starts_with('$') || name.contains('.') || is_builtin_bare_name(name) {
                     return;
                 }
-                match head_verdict(h, roles.role(x)) {
+                let role = roles.role(x);
+                let verdict = head_verdict(h, role);
+                // §23.8: the first segment of a hierarchical name nothing in
+                // the subroutine declares names a scope found upward from
+                // the instances of its module.
+                if !matches!(verdict, HeadVerdict::Undeclared)
+                    && h.root.is_none()
+                    && h.bound.is_upward()
+                    && h.path[0].selects.is_empty()
+                    && (h.path.len() > 1 || matches!(role, HeadRole::Path))
+                    && !locals.contains(name)
+                {
+                    if !upward_scope(name) {
+                        first = Some((name.to_string(), x.span));
+                    }
+                    return;
+                }
+                match verdict {
                     HeadVerdict::Declared => return,
                     HeadVerdict::UpwardCall if upward(name) => return,
                     HeadVerdict::UpwardCall | HeadVerdict::Undeclared => {

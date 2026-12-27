@@ -90,3 +90,62 @@ module top; mid u(); endmodule
     )
     .expect("mid names the enclosing instance top.u");
 }
+
+const BELOW_SIBLING: &str = "
+module bm; logic y = 1; endmodule
+module cm; bm b(); endmodule
+";
+
+fn not_found_in(module_m: &str) {
+    let err = elaborate(&format!(
+        "{BELOW_SIBLING}{module_m}\nmodule top; m a(); cm c(); endmodule\n"
+    ))
+    .expect_err("b is not visible from top.a");
+    assert!(err.contains("Undeclared identifier 'b'"), "{err}");
+}
+
+#[test]
+fn a_function_body_searches_upward_only() {
+    not_found_in(
+        "module m;
+  function automatic int f(); return b.y; endfunction
+  initial #1 $display(\"%0d\", f());
+endmodule",
+    );
+}
+
+#[test]
+fn a_task_body_searches_upward_only() {
+    not_found_in(
+        "module m;
+  task t(); $display(\"%0d\", b.y); endtask
+  initial #1 t();
+endmodule",
+    );
+}
+
+#[test]
+fn a_continuous_assignment_searches_upward_only() {
+    not_found_in(
+        "module m;
+  wire w;
+  assign w = b.y;
+endmodule",
+    );
+}
+
+#[test]
+fn subroutines_find_upward_and_downward_scopes() {
+    elaborate(&format!(
+        "{BELOW_SIBLING}
+module m;
+  bm own();
+  function automatic int f(); return own.y + c.b.y + top.c.b.y; endfunction
+  task t(); $display(\"%0d\", c.b.y); endtask
+  initial begin #1 $display(\"%0d\", f()); t(); end
+endmodule
+module top; m a(); cm c(); endmodule
+"
+    ))
+    .expect("every head resolves");
+}
