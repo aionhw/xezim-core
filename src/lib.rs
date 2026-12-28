@@ -457,10 +457,11 @@ pub use value::Value;
 ///         v0xaf: persist external type bindings for function return defaults.
 ///         v0xb0: persist associative index state domains.
 ///         v0xb1: retain disable soft constraints.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb1";
+///         v0xb2: keep gate instance ranges.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb2";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
-const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf9";
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfa";
 
 fn artifact_magic() -> &'static [u8; 8] {
     if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }

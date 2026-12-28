@@ -378,11 +378,17 @@ fn type_bindings(
         .collect()
 }
 
-/// Whether any instantiation among `items` declares an array of instances.
+/// Whether any instantiation among `items` declares an array of instances
+/// (a module/UDP array, §23.3.2, or a gate array, §28.3.5).
 pub(super) fn has_instance_arrays(items: &[ModuleItem]) -> bool {
-    items.iter().any(|it| {
-        matches!(it, ModuleItem::ModuleInstantiation(inst)
-            if inst.instances.iter().any(|h| !h.dimensions.is_empty()))
+    items.iter().any(|it| match it {
+        ModuleItem::ModuleInstantiation(inst) => {
+            inst.instances.iter().any(|h| !h.dimensions.is_empty())
+        }
+        ModuleItem::GateInstantiation(gi) => {
+            gi.instances.iter().any(|g| !g.dimensions.is_empty())
+        }
+        _ => false,
     })
 }
 
@@ -513,6 +519,12 @@ pub(super) fn ai_expand_instance_arrays(
         input: false,
     };
     for item in items.iter_mut() {
+        if let ModuleItem::GateInstantiation(gi) = item {
+            if gi.instances.iter().any(|g| !g.dimensions.is_empty()) {
+                gi.instances = ai_expand_gate_instances(&gi.instances, cx);
+            }
+            continue;
+        }
         if let ModuleItem::ModuleInstantiation(inst) = item {
             if inst.instances.iter().any(|h| !h.dimensions.is_empty()) {
                 let def = definitions.get(&inst.module_name.name);

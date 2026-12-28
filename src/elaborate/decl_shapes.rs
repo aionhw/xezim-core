@@ -455,7 +455,7 @@ impl Drop for DeclShapesGuard {
 
 /// The declared shape of `name` in the scope being elaborated: the innermost
 /// generate block that declares it, else the module or instance.
-fn decl_shape_of(name: &str) -> Option<DeclShape> {
+pub(super) fn decl_shape_of(name: &str) -> Option<DeclShape> {
     DECL_SHAPE_LAYERS_TLS
         .with(|c| {
             c.borrow()

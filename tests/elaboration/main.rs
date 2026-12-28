@@ -5,6 +5,7 @@ mod clocking_edge_skew;
 mod coll_shapes;
 mod final_procedure_controls;
 mod flat_leaf_inlining;
+mod gate_instance_array;
 mod gated_clk_cell_passthrough;
 mod initializer_names_its_own_variable;
 mod lazy_always_forms;

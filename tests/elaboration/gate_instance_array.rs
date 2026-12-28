@@ -1,0 +1,70 @@
+//! IEEE 1800-2017 §28.3.5/§28.3.6: an array of gate instances expands to
+//! one instance per element. A terminal expression whose bit length equals
+//! the one-bit single-instance terminal is connected to every instance (a
+//! scalar input is broadcast, not zero-extended); an expression with one
+//! bit per instance gives each instance its part-select. §28.3.4: an array
+//! of instances shall be named. §28.3.5: one identifier carries one range.
+
+use xezim_core::ElaboratedModule;
+
+fn elaborate(source: &str) -> ElaboratedModule {
+    let (_, mut model) = xezim_core::parse_and_elaborate_multi(
+        &[source.to_string()],
+        Some("top"),
+        &[],
+        &["gate-array.sv".to_string()],
+        &[],
+    )
+    .expect("elaborate");
+    model.materialize_pending();
+    model
+}
+
+#[test]
+fn gate_array_expands_to_one_driver_per_element() {
+    // Scalar inputs broadcast to all four nand instances; the vector
+    // output is sliced per element, so elaboration yields four drivers
+    // (the discarded-range lowering yielded one whole-vector driver,
+    // which zero-extended the scalars and drove o=1110 for i=j=1).
+    let model = elaborate(
+        "module top; wire [1:4] o; logic i = 1, j = 1; \
+         nand #2 na[1:4] (o, i, j); endmodule",
+    );
+    assert_eq!(model.continuous_assigns.len(), 4, "{:?}", model.continuous_assigns);
+}
+
+#[test]
+fn gate_array_in_child_module_expands() {
+    let model = elaborate(
+        "module child(output wire [3:0] o, input logic i, j); \
+         nand g[3:0] (o, i, j); endmodule \
+         module top; wire [3:0] o; child c(o, 1'b1, 1'b1); endmodule",
+    );
+    // Four per-element gate drivers plus the three port connections.
+    assert_eq!(model.continuous_assigns.len(), 7, "{:?}", model.continuous_assigns);
+}
+
+#[test]
+fn unnamed_gate_array_is_rejected() {
+    let r = xezim_core::parse(
+        "module top; wire [3:0] o; logic i, j; nand #2 [0:3] (o, i, j); endmodule",
+    );
+    assert!(
+        r.errors.iter().any(|e| e.message.contains("28.3.4")),
+        "{:?}",
+        r.errors
+    );
+}
+
+#[test]
+fn reused_gate_array_name_is_rejected() {
+    let r = xezim_core::parse(
+        "module top; wire o; logic i, j; \
+         nand #2 tt[0:3] (o, i, j), tt[4:7] (o, i, j); endmodule",
+    );
+    assert!(
+        r.errors.iter().any(|e| e.message.contains("28.3.5")),
+        "{:?}",
+        r.errors
+    );
+}
