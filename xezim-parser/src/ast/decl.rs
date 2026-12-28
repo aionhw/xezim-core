@@ -723,6 +723,9 @@ impl CovergroupDeclaration {
                         f(g);
                     }
                     for b in &mut cp.bins {
+                        if let Some(set) = &mut b.set_expr {
+                            f(set);
+                        }
                         for r in &mut b.values {
                             r.for_each_expr_mut(f);
                         }

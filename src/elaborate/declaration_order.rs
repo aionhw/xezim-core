@@ -1009,7 +1009,7 @@ pub(super) fn check_module_use_before_decl(
                             for r in &b.values {
                                 self.range(r, &inner);
                             }
-                            for e in [&b.array_size, &b.iff_guard].into_iter().flatten() {
+                            for e in [&b.array_size, &b.set_expr, &b.iff_guard].into_iter().flatten() {
                                 self.expr(e, &inner);
                             }
                             let mut filter_scope = inner.clone();
