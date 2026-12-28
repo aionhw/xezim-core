@@ -1038,12 +1038,14 @@ impl<'a> Parser<'a> {
                     span: self.span_from(start),
                 });
                 self.hoist_clocking_block_declarations(&id.name, &cb_events, declared);
+                let event_iff = cb_events.first().and_then(|event| event.iff.clone());
                 Some(ModuleItem::ClockingDeclaration(Box::new(ClockingDeclaration {
                     name: id,
                     clock_signal: clock_signal_id,
                     clock_bound: Default::default(),
                     decl: Default::default(),
                     clock_edge,
+                    event_iff,
                     default_input_skew: default_input_skew.map(Box::new),
                     default_output_skew: default_output_skew.map(Box::new),
                     default_output_edge,
@@ -1276,6 +1278,7 @@ impl<'a> Parser<'a> {
                                 clock_bound: Default::default(),
                                 decl: Default::default(),
                                 clock_edge: None,
+                                event_iff: None,
                                 default_input_skew: None,
                                 default_output_skew: None,
                                 default_output_edge: None,

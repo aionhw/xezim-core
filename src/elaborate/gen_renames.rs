@@ -845,6 +845,9 @@ fn rename_item_refs(item: &ModuleItem) -> ModuleItem {
             if let Some(clk) = &mut c.clock_signal {
                 gen_rename(c.clock_bound, &mut clk.name);
             }
+            if let Some(guard) = &mut c.event_iff {
+                *guard = gen_expr(guard);
+            }
             for d in [&mut c.default_input_skew, &mut c.default_output_skew]
                 .into_iter()
                 .flatten()

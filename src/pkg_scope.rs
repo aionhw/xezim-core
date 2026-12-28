@@ -3830,6 +3830,7 @@ impl Rw<'_> {
             }
             ModuleItem::CovergroupDeclaration(cg) => self.covergroup(cg),
             ModuleItem::ClockingDeclaration(cd) => {
+                self.opt(&mut cd.event_iff);
                 self.opt_box(&mut cd.default_input_skew);
                 self.opt_box(&mut cd.default_output_skew);
                 for s in &mut cd.signals {
