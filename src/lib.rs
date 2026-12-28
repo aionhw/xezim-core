@@ -458,10 +458,11 @@ pub use value::Value;
 ///         v0xb0: persist associative index state domains.
 ///         v0xb1: retain disable soft constraints.
 ///         v0xb2: keep gate instance ranges.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb2";
+///         v0xb3: retain coverage bin set expressions.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb3";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
-const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfa";
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfb";
 
 fn artifact_magic() -> &'static [u8; 8] {
     if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }

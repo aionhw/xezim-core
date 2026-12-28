@@ -1458,6 +1458,26 @@ fn covergroup_iff_guard_unparenthesized() {
 }
 
 
+/// §19.5.1.2/§19.5.1.1: a set_covergroup_expression bin body (`bins g = A;`)
+/// and the own-coverpoint form (`bins q[] = cp with (expr);`) retain the
+/// expression (and the `with` filter) in the AST — they were gobbled to
+/// the terminating `;`, so the bins silently vanished.
+#[test]
+fn covergroup_set_expression_bins_retained() {
+    let result = parse(
+        "module top; int A[3]; int v; bit [2:0] y;\n\
+         covergroup cg;\n\
+           cp: coverpoint v { bins g = A; bins h[] = A with (item > 0); }\n\
+           b: coverpoint y { bins q[] = b with (item > 0); }\n\
+         endgroup\n\
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let ast = format!("{:?}", result.source);
+    assert_eq!(ast.matches("set_expr: Some").count(), 3, "{ast}");
+    assert_eq!(ast.matches("with_filter: Some").count(), 2, "{ast}");
+}
+
 /// §19.5/§19.6: a ternary on either side of a coverpoint `iff` guard, and
 /// a cross tuple-list bin's guard, land in the AST as guards — the
 /// expression parser's low-precedence `iff` op must not swallow them.
