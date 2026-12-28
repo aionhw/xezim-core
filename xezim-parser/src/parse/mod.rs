@@ -130,6 +130,9 @@ pub struct Parser<'a> {
     pub(super) global_clock: Option<global_clock::GlobalClock>,
     /// §16.9.4: the operand of a future sampled value function is being parsed.
     pub(super) in_future_gclk: bool,
+    /// Retargeted `(start, end)` spans of sampled-value calls inside expanded
+    /// `let` instances in the design element currently being parsed.
+    pub(super) let_sampled_usage_spans: Vec<(u32, u32)>,
     /// Nesting depth of an `always_comb` / `always_latch` process body being
     /// parsed. A blocking intra-assignment timing control (`y = #5 a`,
     /// `repeat(3) @(posedge clk) x = b`) is illegal there (§9.2.2.2/§9.2.2.3),
@@ -309,6 +312,7 @@ impl<'a> Parser<'a> {
             extern_headers: std::collections::HashMap::new(),
             global_clock: None,
             in_future_gclk: false,
+            let_sampled_usage_spans: Vec::new(),
             always_comb_latch_depth: 0,
         }
     }
@@ -1108,6 +1112,7 @@ impl<'a> Parser<'a> {
                 params: Vec::new(),
                 ports: crate::ast::module::PortList::NonAnsi(ports),
                 items: Vec::new(),
+                let_sampled_usage_spans: Vec::new(),
                 endlabel: None,
                 span,
             })

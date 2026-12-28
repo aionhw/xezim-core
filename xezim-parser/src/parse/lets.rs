@@ -150,7 +150,10 @@ impl<'a> Parser<'a> {
         };
         let span = self.span_from(start);
         match ld.expand(&args, span) {
-            Ok(e) => e,
+            Ok(e) => {
+                crate::ast::decl::collect_sampled_spans(&e, &mut self.let_sampled_usage_spans);
+                e
+            }
             Err(msg) => {
                 self.diagnostics.push(crate::diagnostics::Diagnostic::error(
                     format!("{} (IEEE 1800-2023 §11.13)", msg),

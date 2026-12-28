@@ -2956,6 +2956,7 @@ fn parse_and_elaborate(
                             params: n.params,
                             ports: n.ports,
                             items: n.items,
+                            let_sampled_usage_spans: n.let_sampled_usage_spans,
                             endlabel: n.endlabel,
                             span: n.span,
                         };
@@ -3118,6 +3119,7 @@ fn parse_and_elaborate(
                     params: Vec::new(),
                     ports: c.ports,
                     items: c.items,
+                    let_sampled_usage_spans: Vec::new(),
                     endlabel: c.endlabel,
                     span: c.span,
                 };
@@ -5759,6 +5761,7 @@ fn make_multi_top_wrapper(modules: &[String]) -> ast::module::ModuleDeclaration 
         params: vec![],
         ports: ast::module::PortList::Empty,
         items,
+        let_sampled_usage_spans: Vec::new(),
         endlabel: None,
         span: ast::Span::dummy(),
     }

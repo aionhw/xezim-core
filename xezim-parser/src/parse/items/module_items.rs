@@ -362,6 +362,7 @@ impl<'a> Parser<'a> {
                         params: i.params,
                         ports: i.ports,
                         items: i.items,
+                        let_sampled_usage_spans: i.let_sampled_usage_spans,
                         endlabel: i.endlabel,
                         span: i.span,
                     },

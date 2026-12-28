@@ -32,6 +32,10 @@ pub struct ModuleDeclaration {
     pub params: Vec<ParameterDeclaration>,
     pub ports: PortList,
     pub items: Vec<ModuleItem>,
+    /// Retargeted `(start, end)` spans of sampled-value calls inside expanded
+    /// `let` instances in this design element.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub let_sampled_usage_spans: Vec<(u32, u32)>,
     pub endlabel: Option<Identifier>,
     pub span: Span,
 }
@@ -51,6 +55,10 @@ pub struct InterfaceDeclaration {
     pub params: Vec<ParameterDeclaration>,
     pub ports: PortList,
     pub items: Vec<ModuleItem>,
+    /// Retargeted `(start, end)` spans of sampled-value calls inside expanded
+    /// `let` instances in this design element.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub let_sampled_usage_spans: Vec<(u32, u32)>,
     pub endlabel: Option<Identifier>,
     pub span: Span,
 }
@@ -66,6 +74,10 @@ pub struct ProgramDeclaration {
     pub params: Vec<ParameterDeclaration>,
     pub ports: PortList,
     pub items: Vec<ModuleItem>,
+    /// Retargeted `(start, end)` spans of sampled-value calls inside expanded
+    /// `let` instances in this design element.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub let_sampled_usage_spans: Vec<(u32, u32)>,
     pub endlabel: Option<Identifier>,
     pub span: Span,
 }
