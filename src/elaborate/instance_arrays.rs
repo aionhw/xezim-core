@@ -1378,6 +1378,87 @@ pub(super) fn ai_expand_instances(
     out
 }
 
+/// §28.3.5/§28.3.6: expand an array of gate instances (`nand g[3:0] (o, i, j);`)
+/// into one instance per element. A primitive terminal is one bit, so a
+/// terminal expression whose bit length equals the single-instance terminal
+/// (one bit) is connected to every instance — a scalar input is broadcast,
+/// not zero-extended — while an expression with one bit per instance gives
+/// each instance its part-select, the least significant bit going to the
+/// instance at the right-hand index of the range. That is exactly the
+/// `p = 1` case of the §23.3.3.5 slicing above, so reuse it.
+pub(super) fn ai_expand_gate_instances(
+    instances: &[crate::ast::decl::GateInstance],
+    cx: AiCtx<'_>,
+) -> Vec<crate::ast::decl::GateInstance> {
+    use crate::ast::decl::{GateInstance, PortConnection as PC};
+    let mut out = Vec::with_capacity(instances.len());
+    for inst in instances {
+        if inst.dimensions.is_empty() {
+            out.push(inst.clone());
+            continue;
+        }
+        let Some(dims) = declared_unpacked_dims(&inst.dimensions, cx.params) else {
+            out.push(inst.clone());
+            continue;
+        };
+        let Some(n) = dims
+            .iter()
+            .try_fold(1u32, |count, (left, right)| {
+                count.checked_mul(u32::try_from(left.abs_diff(*right) + 1).ok()?)
+            })
+            .filter(|n| *n <= 1 << 20)
+        else {
+            out.push(inst.clone());
+            continue;
+        };
+        let normalized: Vec<_> = dims.iter().map(|&(l, r)| (l.min(r), l.max(r))).collect();
+        for indices in shape_index_tuples(&normalized) {
+            let mut k = 0u32;
+            for (&index, &(left, right)) in indices.iter().zip(&dims) {
+                let count = (left.abs_diff(right) + 1) as u32;
+                let slot = if left >= right {
+                    index - right
+                } else {
+                    right - index
+                };
+                k = k * count + slot as u32;
+            }
+            let terminals = inst
+                .terminals
+                .iter()
+                .map(|t| {
+                    match ai_slice_conn(
+                        &PC::Ordered(Some(Box::new(t.clone()))),
+                        1,
+                        k,
+                        n,
+                        Some(&[]),
+                        &dims,
+                        cx,
+                    ) {
+                        PC::Ordered(Some(e)) => *e,
+                        _ => t.clone(),
+                    }
+                })
+                .collect();
+            let name = inst.name.clone().map(|mut ident| {
+                for index in &indices {
+                    use std::fmt::Write as _;
+                    let _ = write!(ident.name, "[{index}]");
+                }
+                ident
+            });
+            out.push(GateInstance {
+                name,
+                dimensions: vec![],
+                terminals,
+                span: inst.span,
+            });
+        }
+    }
+    out
+}
+
 /// §6.18: `TYPEDEF_SHAPES_TLS`'s type table as an owned snapshot, taken once
 /// per shape scan. `$unit` and package typedefs are registered before any
 /// module is elaborated, so a declaration whose shape is spelled through

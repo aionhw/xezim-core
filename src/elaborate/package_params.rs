@@ -718,25 +718,29 @@ pub(super) fn hoist_package_params(
                     match &ii2.item {
                         Some(sym) => {
                             if package_exports(p, &ii2.package.name, Some(&sym.name))
-                                && let Some(v) = elab.parameters.get(&sym.name).cloned()
+                                && let Some(v) = elab
+                                    .parameters
+                                    .get(&format!("{}::{}", ii2.package.name, sym.name))
+                                    .or_else(|| elab.parameters.get(&sym.name))
+                                    .cloned()
                             {
                                 alias_pkg_param(elab, &p.name.name, &sym.name, &v);
                             }
                         }
                         None => {
-                            if !package_exports(p, &ii2.package.name, None) {
-                                continue;
-                            }
+                            // §26.6: a by-name export (`export src::sym`)
+                            // re-exposes that symbol even without a wildcard
+                            // export; the wildcard export alone covers only
+                            // referenced candidates.
+                            let wild_export = package_exports(p, &ii2.package.name, None);
                             if let Some(src) = pkgs.iter().find(|q| q.name.name == ii2.package.name)
                             {
                                 for spi in &src.items {
                                     for n in package_item_names(spi) {
-                                        let explicit = p.items.iter().any(|pi| {
-                                            matches!(pi, PackageItem::Export(e) if e.items.iter().any(|it|
-                                                (it.package.name == "*" || it.package.name == ii2.package.name)
-                                                    && it.item.as_ref().is_some_and(|i| i.name == n)))
-                                        });
-                                        if (explicit || referenced.contains(&n))
+                                        let explicit =
+                                            package_exports_named(p, &ii2.package.name, &n);
+                                        if (explicit
+                                            || (wild_export && referenced.contains(&n)))
                                             && let Some(v) = elab
                                                 .parameters
                                                 .get(&format!("{}::{}", ii2.package.name, n))

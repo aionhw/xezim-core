@@ -21,9 +21,9 @@ pub(super) fn enum_member_4state(
 ) -> Value {
     if member.range.is_none() {
         if let Some(init) = &member.init {
-            let v = eval_const_expr_val(init, params);
+            let v = eval_const_expr_val_ctx(init, params, width);
             if v.has_xz() && !v.is_real {
-                return v.resize(width.max(1));
+                return v.resize_for_assign(width.max(1));
             }
         }
     }
@@ -33,11 +33,19 @@ pub(super) fn enum_member_4state(
 pub(super) fn expand_enum_member(
     member: &crate::ast::types::EnumMember,
     next_val: u64,
+    width: u32,
     params: &crate::hasher::HashMap<String, Value>,
 ) -> (Vec<(String, u64)>, u64) {
     let mut out = Vec::new();
     let mut val = if let Some(init) = &member.init {
-        eval_const_expr(init, params)
+        // §6.19: propagate the base width through the initializer before
+        // extending signed operands, filling literals and incrementing.
+        let value = eval_const_expr_val_ctx(init, params, width);
+        if value.is_real || value.has_xz() {
+            eval_const_expr(init, params)
+        } else {
+            value.resize_for_assign(width).to_u128() as u64
+        }
     } else {
         next_val
     };
@@ -76,11 +84,11 @@ fn expand_enum_member_wide(
 ) -> (Vec<(String, Value)>, Value) {
     let one = Value::from_u64(1, width);
     let mut val = if let Some(init) = &member.init {
-        let v = eval_const_expr_val(init, params);
+        let v = eval_const_expr_val_ctx(init, params, width);
         if v.is_real {
             Value::from_u64(eval_const_expr(init, params), width)
         } else {
-            v.resize(width)
+            v.resize_for_assign(width)
         }
     } else {
         next_val.clone()
@@ -172,9 +180,10 @@ pub fn anon_enum_members_ordered(
 ) -> Option<Vec<(String, u64)>> {
     if let DataType::Enum(et) = dt {
         let mut next_val: u64 = 0;
+        let base_width = resolve_type_width(dt, Some(params), None);
         let mut ordered: Vec<(String, u64)> = Vec::new();
         for member in &et.members {
-            let (entries, nv) = expand_enum_member(member, next_val, params);
+            let (entries, nv) = expand_enum_member(member, next_val, base_width, params);
             next_val = nv;
             for (nm, val) in entries {
                 ordered.push((nm, val));
@@ -199,7 +208,7 @@ pub fn enum_members_values(
     let wide_vals = (base_width > 64).then(|| wide_enum_value_map(et, base_width, params));
     let mut out = Vec::with_capacity(et.members.len());
     for member in &et.members {
-        let (entries, nv) = expand_enum_member(member, next_val, params);
+        let (entries, nv) = expand_enum_member(member, next_val, base_width, params);
         next_val = nv;
         for (nm, val) in entries {
             let mut v = enum_member_4state(member, val, base_width, params);
@@ -223,7 +232,7 @@ pub(super) fn enum_member_expanded_names(
     member: &crate::ast::types::EnumMember,
     params: &HashMap<String, Value>,
 ) -> Vec<String> {
-    expand_enum_member(member, 0, params)
+    expand_enum_member(member, 0, 32, params)
         .0
         .into_iter()
         .map(|(nm, _)| nm)

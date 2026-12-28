@@ -876,6 +876,7 @@ pub(super) fn check_module_use_before_decl(
                         self.expr(e, scope);
                     }
                 }
+                ConstraintItem::DisableSoft { expr, .. } => self.expr(expr, scope),
             }
         }
         fn class_scope(&self, c: &ClassDeclaration, scope: &Scope, static_only: bool) -> Scope {
@@ -1011,7 +1012,7 @@ pub(super) fn check_module_use_before_decl(
                             for r in &b.values {
                                 self.range(r, &inner);
                             }
-                            for e in [&b.array_size, &b.iff_guard].into_iter().flatten() {
+                            for e in [&b.array_size, &b.set_expr, &b.iff_guard].into_iter().flatten() {
                                 self.expr(e, &inner);
                             }
                             let mut filter_scope = inner.clone();
@@ -1311,8 +1312,12 @@ pub(super) fn check_module_use_before_decl(
                         }
                     }
                     ModuleItem::ClockingDeclaration(c) => {
-                        if let Some(id) = &c.clock_signal {
-                            self.name(&id.name, Some(id.span), scope);
+                        // The parser puts the variables of its own behind the
+                        // block.
+                        for id in [&c.clock_signal, &c.skew_clock].into_iter().flatten() {
+                            if !id.name.starts_with(crate::ast::decl::CLOCKING_EVENT_PREFIX) {
+                                self.name(&id.name, Some(id.span), scope);
+                            }
                         }
                         for e in [&c.default_input_skew, &c.default_output_skew]
                             .into_iter()

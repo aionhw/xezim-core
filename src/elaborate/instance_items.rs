@@ -448,6 +448,12 @@ pub(super) fn inline_instantiation_items(
                                         parent_local_names,
                                         interface_map,
                                     );
+                                    scope_actual_named_casts(
+                                        &mut rewritten_e,
+                                        prefix,
+                                        &parent_scope_types,
+                                        &elab.typedef_types,
+                                    );
                                     resolve_upward_module_name(
                                         &mut rewritten_e,
                                         parent_local_names,
@@ -481,7 +487,7 @@ pub(super) fn inline_instantiation_items(
                                     // Whole-net identity actuals keep the plain
                                     // substitution machinery (port_aliases &
                                     // friends key on un-rooted idents).
-                                    if whole_net_ident_name(&rewritten_e).is_none() {
+                                    if !actual_names_whole_net(&rewritten_e, elab) {
                                         mark_actual_rooted(&mut rewritten_e, &|n| {
                                             elab.packages.contains(n)
                                         });
@@ -653,6 +659,12 @@ pub(super) fn inline_instantiation_items(
                                         parent_local_names,
                                         interface_map,
                                     );
+                                    scope_actual_named_casts(
+                                        &mut rewritten_e,
+                                        prefix,
+                                        &parent_scope_types,
+                                        &elab.typedef_types,
+                                    );
                                     // See the named-connection site above.
                                     let if_derived = path_head_name(e)
                                         .is_some_and(|h| interface_map.contains_key(&h));
@@ -668,7 +680,7 @@ pub(super) fn inline_instantiation_items(
                                             rewritten_e = make_ident_expr(&flat);
                                         }
                                     }
-                                    if whole_net_ident_name(&rewritten_e).is_none() {
+                                    if !actual_names_whole_net(&rewritten_e, elab) {
                                         mark_actual_rooted(&mut rewritten_e, &|n| {
                                             elab.packages.contains(n)
                                         });
@@ -888,7 +900,7 @@ pub(super) fn inline_instantiation_items(
                         sub_param_decls.len()
                     );
                 }
-                let expr_as_type_ref = |v: &Expression| -> Option<DataType> {
+                let named_type_ref = |v: &Expression| -> Option<DataType> {
                     if let ExprKind::Ident(bx_ident) = &v.kind { let hier = &**bx_ident;
                         // §26.3 / §8.23: `T`, `pkg::T`, `pkg::cls::T` — the
                         // parser never fills `hier.root` for `::`, and every
@@ -947,6 +959,33 @@ pub(super) fn inline_instantiation_items(
                         });
                     }
                     module_class_scope::type_override(v)
+                };
+                let expr_as_type_ref = |v: &Expression| -> Option<DataType> {
+                    // A.2.2.1: `word_t [1:0]` is a packed array of the named
+                    // type. A parameter value that starts with a name parses
+                    // as an expression, where this is a part-select.
+                    let mut base = v;
+                    let mut packed = Vec::new();
+                    while let ExprKind::RangeSelect(rs) = &base.kind
+                        && rs.kind == crate::ast::expr::RangeKind::Constant
+                    {
+                        packed.push(PackedDimension::Range {
+                            left: rs.left.clone(),
+                            right: rs.right.clone(),
+                            span: base.span,
+                        });
+                        base = &rs.expr;
+                    }
+                    let mut dt = named_type_ref(base)?;
+                    if !packed.is_empty() {
+                        let DataType::TypeReference { dimensions, .. } = &mut dt else {
+                            return None;
+                        };
+                        packed.reverse();
+                        packed.append(dimensions);
+                        *dimensions = packed;
+                    }
+                    Some(dt)
                 };
                 let formal_is_type_param = |formal: &str| -> bool {
                     sub_param_decls.iter().any(|p| {
@@ -2972,6 +3011,15 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
 
+                // §27.4: a loop iteration's implicit localparam is a
+                // parameter of its block (`b[1].g`), collected and
+                // prefixed like a written one; it is in no item, so the
+                // collection above never saw it.
+                for (name, val) in implicit_localparams(sub_mod.items(), &sub_local_params) {
+                    elab.declared_parameters.insert(cat2(&inst_prefix, &name));
+                    sub_local_params.entry(name).or_insert(val);
+                }
+
                 // Inline all resolved parameters into global map with prefix
                 for (name, val) in &sub_local_params {
                     if name.contains('[') && elab.parameters.contains_key(&cat2(&inst_prefix, name)) {
@@ -3911,6 +3959,16 @@ pub(super) fn inline_instantiation_items(
                             );
                             let eff_td_dt: &DataType =
                                 spec_res.as_ref().map_or(&td.data_type, |r| &r.data_type);
+                            // §8.25, §23.10: `typedef c #(T) ct;` specializes
+                            // the class with this instance's types.
+                            let bound_td_dt = module_class_scope::bind_typedef_args(
+                                eff_td_dt,
+                                sub_typedef_names_all.iter(),
+                                &inst_prefix,
+                                &sub_merged_params,
+                                elab,
+                            );
+                            let eff_td_dt = bound_td_dt.as_ref().unwrap_or(eff_td_dt);
                             let w = match &td.data_type {
                                 DataType::TypeReference {
                                     name, dimensions, ..
@@ -4060,6 +4118,14 @@ pub(super) fn inline_instantiation_items(
                         }
                     }
                 }
+                // §8.25, §23.10: the types this instance binds its type names
+                // to, for the arguments of class specializations.
+                let own_types = module_class_scope::instance_type_args(
+                    sub_typedef_names_all.iter(),
+                    &inst_prefix,
+                    &sub_merged_params,
+                    elab,
+                );
                 // §23.2.2.1/§6.18: a non-ANSI port declaration lives in the
                 // BODY, so it may name a typedef declared there (`typedef
                 // logic [7:0] u8_t; output u8_t [0:7] o;`). Register the
@@ -4671,7 +4737,14 @@ pub(super) fn inline_instantiation_items(
                                 if !type_args.is_empty() {
                                     let args: Vec<Expression> = type_args
                                         .iter()
-                                        .map(|a| fold_class_param_arg(a, &sub_merged_params))
+                                        .map(|a| {
+                                            let bound =
+                                                module_class_scope::bind_type_arg(a, &own_types);
+                                            fold_class_param_arg(
+                                                bound.as_ref().unwrap_or(a),
+                                                &sub_merged_params,
+                                            )
+                                        })
                                         .collect();
                                     for decl in &dd.declarators {
                                         elab.class_type_args.insert(
@@ -5142,6 +5215,22 @@ pub(super) fn inline_instantiation_items(
                                                     &sub_merged_params,
                                                     &elab.typedef_types,
                                                 )
+                                            })
+                                            .or_else(|| {
+                                                packed_struct_array_info(
+                                                    &dd.data_type,
+                                                    &sub_merged_params,
+                                                    &elab.typedef_types,
+                                                )
+                                                .map(|(dims, _)| dims)
+                                            })
+                                            .or_else(|| {
+                                                packed_struct_array_info(
+                                                    &dd_resolved,
+                                                    &sub_merged_params,
+                                                    &elab.typedef_types,
+                                                )
+                                                .map(|(dims, _)| dims)
                                             })
                                     {
                                         elab.packed_full_dims.insert(sig_name.clone(), fdims);
@@ -7175,6 +7264,10 @@ pub(super) fn inline_instantiation_items(
                         Some((name.clone(), make_ident_expr(&cat2(&inst_prefix, name))))
                     })
                     .collect();
+                let class_bindings: HashMap<String, Expression> = class_bindings
+                    .into_iter()
+                    .chain(own_types.iter().map(|(k, dt)| (k.clone(), dt.clone())))
+                    .collect();
                 rewrite_port_map.extend(class_bindings.clone());
                 // The actuals themselves are read from the finished table
                 // below (`InputPortActual`), not copied out of it here.
@@ -8119,7 +8212,13 @@ pub(super) fn inline_instantiation_items(
                         };
                         let mut new_cd = cd.as_ref().clone();
                         new_cd.name.name = cat2(&inst_prefix, &cd.name.name);
-                        if let Some(clk) = &cd.clock_signal {
+                        for (clk, new_clk) in [
+                            (&cd.clock_signal, &mut new_cd.clock_signal),
+                            (&cd.skew_clock, &mut new_cd.skew_clock),
+                        ] {
+                            let Some(clk) = clk else {
+                                continue;
+                            };
                             // §14.3, §25.3: a clocking event on a member
                             // of an interface port (`@(posedge tif.clk)`)
                             // is a dotted name; rewrite it segment by
@@ -8140,7 +8239,7 @@ pub(super) fn inline_instantiation_items(
                                     .join(".") },
                                 _ => cat2(&inst_prefix, &clk.name),
                             };
-                            new_cd.clock_signal = Some(crate::ast::Identifier {
+                            *new_clk = Some(crate::ast::Identifier {
                                 name,
                                 span: clk.span,
                             });

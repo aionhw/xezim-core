@@ -39,7 +39,9 @@ pub(super) fn register_nested_classes(
                 &with_outer
             };
             register_class_enum_members(inner, elab);
+            let typedefs = publish_typedefs(elab);
             let mut cls = elaborate_class_with_params(inner, Some(&elab.parameters));
+            drop(typedefs);
             cls.enclosing = Some(outer.to_string());
             // pkg_scope may already have qualified a colliding inner name.
             // Do not repeat the enclosing scope: package aliases must remain

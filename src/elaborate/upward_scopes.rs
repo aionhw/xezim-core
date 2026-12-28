@@ -28,6 +28,19 @@ thread_local! {
         = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// §23.8: what the first segment of a hierarchical name names, searched
+/// upward from the instance it is written in (`UpwardScopes::upward_head`).
+pub(super) enum UpwardHead<'a> {
+    /// A scope the instance's own definition declares: a downward name.
+    Downward,
+    /// A scope at the path given, and what replaces the head below it:
+    /// nothing when the head names that scope's module, else the child's
+    /// instance name or the label.
+    Found(&'a str, Option<&'a str>),
+    /// No enclosing scope has it.
+    Missing,
+}
+
 /// Pops the `STMT_LOCALS_TLS` frame `push_stmt_locals` pushed.
 pub(super) struct StmtLocalsFrame;
 
@@ -104,6 +117,65 @@ impl UpwardScopes {
             .iter()
             .map(|path| Self::child_leaf(parent, path))
             .find(|leaf| *leaf == name)
+    }
+
+    /// Whether the definition of the instance at `path` declares the scope
+    /// name `name` anywhere in its body (§23.8 step a).
+    fn declares(&self, path: &str, name: &str) -> bool {
+        self.defs
+            .get(path)
+            .and_then(|d| self.declared.get(&**d))
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// Whether `cur` or a scope enclosing it has an element of an instance
+    /// array named `head` (`head[0]`, §23.3.3.5), which `upward_head` does
+    /// not match by name.
+    pub(super) fn indexed_child_upward(&self, cur: &str, head: &str) -> bool {
+        let mut p = cur;
+        loop {
+            let indexed = self.children.get(p).is_some_and(|kids| {
+                kids.iter().any(|path| {
+                    Self::child_leaf(p, path)
+                        .strip_prefix(head)
+                        .is_some_and(|rest| rest.starts_with('['))
+                })
+            });
+            if indexed {
+                return true;
+            }
+            if p.is_empty() {
+                return false;
+            }
+            p = p.rsplit_once('.').map_or("", |(parent, _)| parent);
+        }
+    }
+
+    /// §23.8: where the first segment `head` of a hierarchical name written
+    /// in the instance at `cur` leads, searching from `cur` up to the top.
+    pub(super) fn upward_head<'a>(&'a self, cur: &'a str, head: &'a str) -> UpwardHead<'a> {
+        // Step a: the current design element's own scopes are downward.
+        if self.declares(cur, head) || self.child_named(cur, head).is_some() {
+            return UpwardHead::Downward;
+        }
+        let mut p = cur;
+        loop {
+            if !p.is_empty() && self.defs.get(p).is_some_and(|d| &**d == head) {
+                return UpwardHead::Found(p, None);
+            }
+            if p != cur {
+                if let Some(leaf) = self.child_named(p, head) {
+                    return UpwardHead::Found(p, Some(leaf));
+                }
+                if self.declares(p, head) {
+                    return UpwardHead::Found(p, Some(head));
+                }
+            }
+            if p.is_empty() {
+                return UpwardHead::Missing;
+            }
+            p = p.rsplit_once('.').map_or("", |(parent, _)| parent);
+        }
     }
 
     /// The top module is an instance of `def` at the empty path.
@@ -207,6 +279,19 @@ impl UpwardScopes {
     pub(super) fn every_instance_finds(&self, def: &str, name: &str) -> bool {
         let mut insts = self.defs.iter().filter(|(_, d)| &***d == def).peekable();
         insts.peek().is_some() && insts.all(|(p, _)| self.find_subroutine(p, name).is_some())
+    }
+
+    /// §23.8: whether the first segment `head` of a hierarchical name in a
+    /// subroutine of definition `def` names a scope from every instance of
+    /// `def`: by the upward search, as an element of an enclosing instance
+    /// array, or as a package. True for a definition with no instance (a
+    /// package's subroutine), which no instance's search applies to.
+    pub(super) fn every_instance_finds_scope(&self, def: &str, head: &str) -> bool {
+        self.packages.contains(head)
+            || self.defs.iter().filter(|(_, d)| &***d == def).all(|(p, _)| {
+                !matches!(self.upward_head(p, head), UpwardHead::Missing)
+                    || self.indexed_child_upward(p, head)
+            })
     }
 
     pub(super) fn declare(&mut self, def: &Definition) {

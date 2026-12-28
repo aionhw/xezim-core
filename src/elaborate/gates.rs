@@ -570,7 +570,53 @@ pub(super) fn make_syscall(name: &str, args: Vec<Expression>, span: Span) -> Exp
     )
 }
 
+/// §28.3.5/§28.3.6: expand a gate array that reaches lowering still
+/// unexpanded (the top module and generate bodies do not pass through
+/// `ai_expand_instance_arrays`, which handles inlined children). The
+/// slicing context is the elaborated scope: signal widths, each signal's
+/// declared packed dimensions, and the parameters sizing the range.
+fn expand_gate_array(gi: &GateInstantiation, elab: &ElaboratedModule) -> GateInstantiation {
+    if !gi.instances.iter().any(|g| !g.dimensions.is_empty()) {
+        return gi.clone();
+    }
+    let widths: HashMap<String, u32> = elab
+        .signals
+        .iter()
+        .map(|(name, signal)| (name.clone(), signal.width))
+        .collect();
+    let unpacked: HashMap<String, Vec<(i64, i64)>> = elab
+        .arrays
+        .iter()
+        .map(|(name, &(lo, hi, _))| (name.clone(), vec![(lo, hi)]))
+        .collect();
+    let mut packed: HashMap<String, (Vec<(i64, i64)>, u32)> = HashMap::default();
+    for (name, signal) in &elab.signals {
+        if let Some(shape) = decl_shape_of(name)
+            && let Some(dims) = packed_full_dims_of(&shape.data_type, &elab.parameters)
+            && !dims.is_empty()
+        {
+            packed.insert(name.clone(), (dims, signal.width));
+        }
+    }
+    let structs: HashMap<String, DataType> = HashMap::default();
+    let typedefs: HashMap<String, u32> = HashMap::default();
+    let cx = AiCtx {
+        widths: &widths,
+        packed: &packed,
+        unpacked: &unpacked,
+        structs: &structs,
+        typedefs: &typedefs,
+        params: &elab.parameters,
+        input: false,
+    };
+    let mut expanded = gi.clone();
+    expanded.instances = ai_expand_gate_instances(&gi.instances, cx);
+    expanded
+}
+
 pub(super) fn gate_inst_to_assigns(gi: &GateInstantiation, elab: &mut ElaboratedModule) {
+    let expanded = expand_gate_array(gi, elab);
+    let gi = &expanded;
     // §28.8 bidirectional switches: record, don't lower to an assign.
     if record_tran_switches(gi, elab, elab.default_net_type, |e| e.clone()) {
         return;
@@ -590,13 +636,14 @@ pub(super) fn gate_inst_to_assigns(gi: &GateInstantiation, elab: &mut Elaborated
     let pairs = gate_inst_to_assign_pairs(gi);
     for (lhs, rhs) in pairs {
         // Mark the driven net as gate-driven so the runtime keeps §28.4 truth-
-        // table semantics for it and only for it.
-        if let Some(n) = ident_flat_name(&lhs) {
+        // table semantics for it and only for it. An expanded gate array
+        // drives one bit-select per element; the mark is the base net.
+        for n in cont_assign_lhs_names(&lhs) {
             elab.gate_driven_nets.insert(n);
         }
         if let Some(f) = fall {
             if f != delay {
-                if let Some(n) = ident_flat_name(&lhs) {
+                for n in cont_assign_lhs_names(&lhs) {
                     elab.gate_fall_delays.insert(n, f);
                 }
             }

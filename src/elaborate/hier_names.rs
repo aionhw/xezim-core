@@ -434,6 +434,21 @@ pub(super) fn whole_net_ident_name(expr: &Expression) -> Option<String> {
     }
 }
 
+/// Does the port actual `e` name a whole net, so that the port can be collapsed
+/// onto it? §7.2.1: `s.f` of a packed structure is spelt like a net of a scope
+/// `s`, but it selects bits of `s`. Such an actual is an expression of the
+/// parent (§23.3.3), as `s[0]` is.
+pub(super) fn actual_names_whole_net(e: &Expression, elab: &ElaboratedModule) -> bool {
+    whole_net_ident_name(e).is_some_and(|name| {
+        elab.signals.contains_key(&name)
+            || !name.match_indices('.').any(|(dot, _)| {
+                elab.packed_struct_fields
+                    .get(&name[..dot])
+                    .is_some_and(|fields| fields.iter().any(|(f, _, _)| *f == name[dot + 1..]))
+            })
+    })
+}
+
 /// §27.4, §27.6: a hierarchical path that names a net INSIDE an indexed
 /// scope (`g[1].w`) denotes that WHOLE net — the `[1]` selects a
 /// generate-block INSTANCE (§27.6), not a bit of a vector and not an element
@@ -807,40 +822,10 @@ pub(super) fn upward_scope_rewrite(
     if scopes.packages.contains(head) {
         return None;
     }
-    let declares = |p: &str| -> bool {
-        scopes
-            .defs
-            .get(p)
-            .and_then(|d| scopes.declared.get(&**d))
-            .is_some_and(|names| names.contains(head))
-    };
-    let child_named = |p: &str| scopes.child_named(p, head);
     let cur = prefix.trim_end_matches('.');
-    // Step a: the current design element's own scopes are downward.
-    if declares(cur) || child_named(cur).is_some() {
+    let UpwardHead::Found(scope, below) = scopes.upward_head(cur, head) else {
         return None;
-    }
-    let mut p = cur;
-    // The matched scope and what replaces the head below it: nothing when
-    // the head named `p`'s module, the child's name, or the label itself.
-    let hit: Option<(&str, Option<&str>)> = loop {
-        if !p.is_empty() && scopes.defs.get(p).is_some_and(|d| &**d == head) {
-            break Some((p, None));
-        }
-        if p != cur {
-            if let Some(leaf) = child_named(p) {
-                break Some((p, Some(leaf)));
-            }
-            if declares(p) {
-                break Some((p, Some(head)));
-            }
-        }
-        if p.is_empty() {
-            break None;
-        }
-        p = p.rsplit_once('.').map_or("", |(parent, _)| parent);
     };
-    let (scope, below) = hit?;
     let mut new_hier = hier.clone();
     let template = HierPathSegment {
         name: new_hier.path[0].name.clone(),

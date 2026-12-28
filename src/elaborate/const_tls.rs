@@ -327,6 +327,32 @@ pub(super) fn set_typedef_widths_tls(widths: &TypedefTable) {
     TYPEDEF_WIDTHS_TLS.with(|c| *c.borrow_mut() = Some(widths.shared_map()));
 }
 
+/// The tables `publish_typedefs` replaced, put back when this is dropped.
+pub(super) struct PublishedTypedefs {
+    types: Option<SharedMap<DataType>>,
+    widths: Option<Rc<HashMap<String, u32>>>,
+}
+
+impl Drop for PublishedTypedefs {
+    fn drop(&mut self) {
+        TYPEDEF_TYPES_TLS.with(|c| *c.borrow_mut() = self.types.take());
+        TYPEDEF_WIDTHS_TLS.with(|c| *c.borrow_mut() = self.widths.take());
+    }
+}
+
+/// §10.9, §26.3: let the constant evaluator read `elab`'s typedefs while it
+/// evaluates a package item (`localparam int N = $countones(word_t'{n: 1})`).
+/// The snapshots are otherwise taken once every package is complete, and the
+/// constant read 0. Hold the result for the evaluation only: a typedef
+/// written while the tables are shared copies them.
+#[must_use]
+pub(super) fn publish_typedefs(elab: &ElaboratedModule) -> PublishedTypedefs {
+    PublishedTypedefs {
+        types: TYPEDEF_TYPES_TLS.with(|c| c.replace(Some(elab.typedef_types.clone()))),
+        widths: TYPEDEF_WIDTHS_TLS.with(|c| c.replace(Some(elab.typedefs.shared_map()))),
+    }
+}
+
 /// Look up `name` in the global parameter fallback (package/$unit params).
 /// Read the package/$unit parameter table as a whole.
 pub(super) fn param_fallback_with<T>(read: impl FnOnce(&HashMap<String, Value>) -> T) -> T {
@@ -1626,6 +1652,7 @@ pub(super) fn expr_mentions_bits(e: &Expression) -> bool {
             expr_mentions_bits(left) || expr_mentions_bits(right)
         }
         ExprKind::Unary { operand, .. } => expr_mentions_bits(operand),
+        ExprKind::Concatenation(parts) => parts.iter().any(expr_mentions_bits),
         ExprKind::Paren(inner) => expr_mentions_bits(inner),
         _ => false,
     }
@@ -1770,8 +1797,8 @@ pub(super) fn prebind_bits_of_signals(
                 )
             }) {
                 out.kind = ExprKind::Number(Box::new(NumberLiteral::Integer {
-                    size: None,
-                    signed: false,
+                    size: Some(32),
+                    signed: true,
                     base: crate::ast::expr::NumberBase::Decimal,
                     value: w.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
@@ -1796,6 +1823,9 @@ pub(super) fn prebind_bits_of_signals(
         };
     }
     match &mut out.kind {
+        ExprKind::Concatenation(parts) => {
+            for part in parts { *part = rb!(part); }
+        }
         ExprKind::Binary { left, right, .. } => {
             **left = rb!(left);
             **right = rb!(right);
@@ -1829,6 +1859,22 @@ fn bits_of_signal_expr(
     struct_fields: &crate::shared_names::SharedSliceMap<(String, u32, u32)>,
     arrays: &HashMap<String, (i64, i64, u32)>,
 ) -> Option<u32> {
+    // §11.6: arithmetic and conditional operands use the larger width.
+    // A real signal stores a floating value, but contributes 64 bits.
+    let width = |e: &Expression| {
+        bits_of_signal_expr(e, signals, params, prefix, typedefs, typedef_types, struct_fields, arrays)
+            .or_else(|| const_self_width(e, params))
+    };
+    match &arg.kind {
+        ExprKind::Paren(e) => return width(e),
+        ExprKind::Binary { op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul |
+            BinaryOp::Div | BinaryOp::Mod | BinaryOp::BitAnd | BinaryOp::BitOr |
+            BinaryOp::BitXor | BinaryOp::BitXnor, left, right } =>
+            return Some(width(left)?.max(width(right)?)),
+        ExprKind::Conditional { then_expr, else_expr, .. } =>
+            return Some(width(then_expr)?.max(width(else_expr)?)),
+        _ => {}
+    }
     // §20.6.2: a concatenation's width is the sum of its operands.
     // Instance-port substitution can leave operands named by their stored
     // signals or replaced by literals, so check both sources of width.

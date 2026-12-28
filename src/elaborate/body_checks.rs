@@ -42,6 +42,9 @@ pub(super) fn validate_inlined_bodies(
     let mut seen: HashSet<usize> = HashSet::default();
     // Per body, its calls the binding leaves upward, checked per instance.
     let mut upward_calls: HashMap<usize, Vec<(String, Span)>> = HashMap::default();
+    // Per body, the heads of its hierarchical names the binding leaves
+    // upward (§23.8), checked per instance.
+    let mut upward_paths: HashMap<usize, Vec<(String, Span)>> = HashMap::default();
     let mut first: Option<(String, Span, String)> = None;
     let mut check_body =
         |source_ptr: usize,
@@ -53,6 +56,7 @@ pub(super) fn validate_inlined_bodies(
             }
             if seen.insert(source_ptr) {
                 let calls = upward_calls.entry(source_ptr).or_default();
+                let paths = upward_paths.entry(source_ptr).or_default();
                 let mut roles = HeadRoles::new();
                 let mut check_expr = |e: &Expression| {
                     for_each_sub_expr(e, &mut |x| {
@@ -81,7 +85,27 @@ pub(super) fn validate_inlined_bodies(
                         {
                             return;
                         }
-                        match head_verdict(h, roles.role(x)) {
+                        let role = roles.role(x);
+                        let verdict = head_verdict(h, role);
+                        // §23.8: the first segment of a hierarchical name
+                        // (`b.y`, written as a path or as the base of a
+                        // member select) that nothing here declares names a
+                        // scope found by searching upward from the instance.
+                        if !matches!(verdict, HeadVerdict::Undeclared)
+                            && h.root.is_none()
+                            && h.bound.is_upward()
+                            && h.path[0].selects.is_empty()
+                            && (h.path.len() > 1 || matches!(role, HeadRole::Path))
+                            && !ctx.local_names.contains(name)
+                            && !ctx.port_map.contains_key(name)
+                            && !ctx.interface_map.contains_key(name)
+                            && !ctx.type_binds.contains_key(name)
+                            && !locals.contains(name)
+                        {
+                            paths.push((name.to_string(), x.span));
+                            return;
+                        }
+                        match verdict {
                             HeadVerdict::Declared => return,
                             HeadVerdict::UpwardCall => {
                                 calls.push((name.to_string(), x.span));
@@ -117,6 +141,19 @@ pub(super) fn validate_inlined_bodies(
                 .into_iter()
                 .flatten()
                 .find(|(n, _)| upward.find_subroutine(inst, n).is_none())
+            {
+                first.get_or_insert((name.clone(), *span, ctx.owner.clone()));
+            }
+            if let Some((name, span)) =
+                upward_paths
+                    .get(&source_ptr)
+                    .into_iter()
+                    .flatten()
+                    .find(|(n, _)| {
+                        !upward.packages.contains(n.as_str())
+                            && matches!(upward.upward_head(inst, n), UpwardHead::Missing)
+                            && !upward.indexed_child_upward(inst, n)
+                    })
             {
                 first.get_or_insert((name.clone(), *span, ctx.owner.clone()));
             }
@@ -223,6 +260,21 @@ struct SubroutineBody<'a> {
 }
 
 impl<'a> SubroutineBody<'a> {
+    fn local_names(&self) -> HashSet<String> {
+        let mut locals: HashSet<String> = HashSet::default();
+        locals.insert(self.name.to_string());
+        for p in self.ports {
+            locals.insert(p.name.name.clone());
+        }
+        for s in self.items {
+            collect_stmt_declared_names(s, &mut locals);
+        }
+        for s in self.items {
+            add_construct_bound_names(s, &mut locals);
+        }
+        locals
+    }
+
     fn task(owner: &'a str, class: &str, t: &'a TaskDeclaration) -> Self {
         let class = Self::class_scope(class, &t.name);
         SubroutineBody {
@@ -258,6 +310,154 @@ impl<'a> SubroutineBody<'a> {
             nested_scope_name(enclosing, &scope)
         }
     }
+}
+
+fn class_bodies<'a>(owner: &'a str, c: &'a ClassDeclaration, out: &mut Vec<SubroutineBody<'a>>) {
+    for it in &c.items {
+        match it {
+            ClassItem::Method(m) => match &m.kind {
+                ClassMethodKind::Function(f) => {
+                    out.push(SubroutineBody::function(owner, &c.name.name, f))
+                }
+                ClassMethodKind::Task(t) => out.push(SubroutineBody::task(owner, &c.name.name, t)),
+                _ => {}
+            },
+            ClassItem::Class(inner) => class_bodies(owner, inner, out),
+            _ => {}
+        }
+    }
+}
+
+/// §23.9, §26.3: a bare array written by a package class method cannot
+/// come from a module instance. Diagnose it before building the hierarchy,
+/// even if another definition happens to declare the same name (#721).
+pub(super) fn validate_package_writes(
+    elab: &ElaboratedModule,
+    definitions: &HashMap<String, Definition>,
+) -> Result<(), String> {
+    fn indexed_writes(
+        stmt: &Statement,
+        imports: &mut Vec<ImportDeclaration>,
+        visit: &mut dyn FnMut(&HierarchicalIdentifier, &[ImportDeclaration]),
+    ) {
+        if let StatementKind::Import(import) = &stmt.kind {
+            imports.push((**import).clone());
+            return;
+        }
+        let depth = imports.len();
+        if let StatementKind::BlockingAssign { lvalue, .. }
+        | StatementKind::NonblockingAssign { lvalue, .. } = &stmt.kind
+        {
+            let mut base = lvalue;
+            while let ExprKind::Index { expr, .. } = &base.kind {
+                base = expr;
+            }
+            if let ExprKind::Ident(h) = &base.kind
+                && h.root.is_none()
+                && h.path.len() == 1
+                && (matches!(lvalue.kind, ExprKind::Index { .. }) || !h.path[0].selects.is_empty())
+            {
+                visit(h, imports);
+            }
+        }
+        for_each_stmt_expr_with_children(stmt, &mut |_| {}, &mut |child, _| {
+            indexed_writes(child, imports, visit);
+        });
+        imports.truncate(depth);
+    }
+
+    let names = crate::scope_tree::design_names();
+    let mut packages: Vec<_> = definitions
+        .iter()
+        .filter_map(|(owner, def)| match def {
+            Definition::Package(p) => Some((owner, p)),
+            _ => None,
+        })
+        .collect();
+    packages.sort_by_key(|(owner, _)| *owner);
+    for (owner, pkg) in packages {
+        let mut bodies = Vec::new();
+        let mut classes = HashMap::default();
+        for item in &pkg.items {
+            match item {
+                PackageItem::Class(c) => {
+                    classes.insert(c.name.name.as_str(), c.as_ref());
+                    class_bodies(owner, c, &mut bodies);
+                }
+                PackageItem::Function(f) if f.name.has_scope() => {
+                    bodies.push(SubroutineBody::function(owner, "", f));
+                }
+                PackageItem::Task(t) if t.name.has_scope() => {
+                    bodies.push(SubroutineBody::task(owner, "", t));
+                }
+                _ => {}
+            }
+        }
+        for body in bodies {
+            // Leave nested or unresolved class contexts to the full checker.
+            let Some(class) = classes.get(body.class.as_str()) else {
+                continue;
+            };
+            let mut locals = None;
+            let mut missing = None;
+            let mut imports = Vec::new();
+            for stmt in body.items {
+                indexed_writes(stmt, &mut imports, &mut |h, imports| {
+                    let name = &h.path[0].name.name;
+                    if missing.is_some()
+                        || name.starts_with('$')
+                        || name.contains('.')
+                        || names.package_local(owner, name) != Some(false)
+                        || locals
+                            .get_or_insert_with(|| body.local_names())
+                            .contains(name)
+                        || imports.iter().any(|d| names.imports_name(d, name))
+                        || pkg.items.iter().any(
+                            |i| matches!(i, PackageItem::Import(d) if names.imports_name(d, name)),
+                        )
+                    {
+                        return;
+                    }
+                    let mut current = *class;
+                    for _ in 0..64 {
+                        if current.items.iter().any(|i| match i {
+                            ClassItem::Property(p) => {
+                                p.declarators.iter().any(|d| d.name.name == *name)
+                            }
+                            ClassItem::Import(d) => names.imports_name(d, name),
+                            _ => false,
+                        }) {
+                            return;
+                        }
+                        let Some(base) = &current.extends else {
+                            missing = Some((name.clone(), h.span));
+                            return;
+                        };
+                        if !base.scopes.is_empty() {
+                            return;
+                        }
+                        let Some(parent) = classes.get(base.name.name.as_str()) else {
+                            return;
+                        };
+                        current = parent;
+                    }
+                });
+            }
+            if let Some((name, span)) = missing {
+                if crate::oom_trace::enabled() {
+                    let known = collect_design_declared_names(definitions, false);
+                    trace_undeclared(elab, definitions, &name, owner, &body.class, 3, &known);
+                }
+                return Err(span_error_of(
+                    elab,
+                    span,
+                    owner,
+                    &format!("Undeclared identifier '{name}'"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// §13.3/§13.4 (and §8.6 class methods): the same "declared nowhere" bar for
@@ -317,7 +517,7 @@ fn validate_subroutine_bodies(
     extra_bodies: Vec<SubroutineBody>,
     include_definition_bodies: bool,
 ) -> Result<(), String> {
-    use crate::ast::decl::{ClassItem, ClassMethodKind, PackageItem};
+    use crate::ast::decl::{ClassItem, PackageItem};
 
     /// Module-level items of every generate branch, flattened.
     fn flat_items<'a>(items: &'a [ModuleItem], out: &mut Vec<&'a ModuleItem>) {
@@ -336,27 +536,6 @@ fn validate_subroutine_bodies(
                     }
                 }
                 _ => out.push(it),
-            }
-        }
-    }
-    fn class_bodies<'a>(
-        owner: &'a str,
-        c: &'a ClassDeclaration,
-        out: &mut Vec<SubroutineBody<'a>>,
-    ) {
-        for it in &c.items {
-            match it {
-                ClassItem::Method(m) => match &m.kind {
-                    ClassMethodKind::Function(f) => {
-                        out.push(SubroutineBody::function(owner, &c.name.name, f))
-                    }
-                    ClassMethodKind::Task(t) => {
-                        out.push(SubroutineBody::task(owner, &c.name.name, t))
-                    }
-                    _ => {}
-                },
-                ClassItem::Class(inner) => class_bodies(owner, inner, out),
-                _ => {}
             }
         }
     }
@@ -512,8 +691,13 @@ fn validate_subroutine_bodies(
                 .borrow()
                 .every_instance_finds(body.owner, n)
         };
+        let upward_scope = |n: &str| {
+            elab.upward_scopes
+                .borrow()
+                .every_instance_finds_scope(body.owner, n)
+        };
         let found = if class.is_empty() {
-            first_undeclared_in_subroutine(body, known, None, &upward)
+            first_undeclared_in_subroutine(body, known, None, &upward, &upward_scope)
         } else {
             let scope = scopes.entry(class).or_insert_with(|| class_scope(class));
             let outside = outside_classes.get_or_insert_with(|| {
@@ -521,7 +705,7 @@ fn validate_subroutine_bodies(
                 extend_elaborated_decl_leaves(elab, &mut names);
                 names
             });
-            first_undeclared_in_subroutine(body, outside, Some(scope), &upward)
+            first_undeclared_in_subroutine(body, outside, Some(scope), &upward, &|_| true)
         };
         if let Some((name, span)) = found {
             let site = if class.is_empty() { 2 } else { 3 };
@@ -695,18 +879,9 @@ fn first_undeclared_in_subroutine(
     known: &HashSet<String>,
     class_scope: Option<&HashSet<String>>,
     upward: &dyn Fn(&str) -> bool,
+    upward_scope: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Span)> {
-    let mut locals: HashSet<String> = HashSet::default();
-    locals.insert(body.name.to_string());
-    for p in body.ports {
-        locals.insert(p.name.name.clone());
-    }
-    for s in body.items {
-        collect_stmt_declared_names(s, &mut locals);
-    }
-    for s in body.items {
-        add_construct_bound_names(s, &mut locals);
-    }
+    let locals = body.local_names();
     let mut first: Option<(String, Span)> = None;
     let mut roles = HeadRoles::new();
     for s in body.items {
@@ -723,7 +898,24 @@ fn first_undeclared_in_subroutine(
                 if name.starts_with('$') || name.contains('.') || is_builtin_bare_name(name) {
                     return;
                 }
-                match head_verdict(h, roles.role(x)) {
+                let role = roles.role(x);
+                let verdict = head_verdict(h, role);
+                // §23.8: the first segment of a hierarchical name nothing in
+                // the subroutine declares names a scope found upward from
+                // the instances of its module.
+                if !matches!(verdict, HeadVerdict::Undeclared)
+                    && h.root.is_none()
+                    && h.bound.is_upward()
+                    && h.path[0].selects.is_empty()
+                    && (h.path.len() > 1 || matches!(role, HeadRole::Path))
+                    && !locals.contains(name)
+                {
+                    if !upward_scope(name) {
+                        first = Some((name.to_string(), x.span));
+                    }
+                    return;
+                }
+                match verdict {
                     HeadVerdict::Declared => return,
                     HeadVerdict::UpwardCall if upward(name) => return,
                     HeadVerdict::UpwardCall | HeadVerdict::Undeclared => {

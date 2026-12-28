@@ -827,7 +827,10 @@ pub const TIMING_NEGEDGE: u16 =
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SpecifyPath {
-    /// Input terminals (base names; a bit/part select is not kept).
+    /// First terminal descriptors including selects, for §30.7.1 matching.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub pulse_terminals: Option<(String, String)>,
+    /// Input terminal base names.
     pub srcs: Vec<Identifier>,
     /// Output terminals (base names).
     pub dsts: Vec<Identifier>,
@@ -909,10 +912,18 @@ pub struct ClockingDeclaration {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub clock_bound: super::binding::Bound,
     /// LRM §14.3: the clock event's EDGE (`posedge`/`negedge`/`edge`). `None`
-    /// when unspecified — the simulator defaults to posedge. Without this the
+    /// when any change of `clock_signal` is the event. Without this the
     /// block would always sync on posedge even for `@(negedge clk)`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub clock_edge: Option<super::stmt::Edge>,
+    /// §14.4: the signal whose edges an output skew such as `output negedge`
+    /// names, when `clock_signal` is the hidden variable that a clocking event
+    /// of another form changes (`CLOCKING_EVENT_PREFIX`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skew_clock: Option<Identifier>,
+    /// §23.9: the binding of `skew_clock`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub skew_clock_bound: super::binding::Bound,
     /// §14.4 `default input #d` skew expression, if declared.
     #[cfg_attr(feature = "serde", serde(default))]
     pub default_input_skew: Option<Box<super::expr::Expression>>,
@@ -931,6 +942,11 @@ pub struct ClockingDeclaration {
     pub endlabel: Option<Identifier>,
     pub span: Span,
 }
+
+/// §14.3: the hidden variables of a clocking block whose event is no edge of a
+/// named signal: `<prefix><block>` changes at each event, and
+/// `<prefix><block>$clock` holds the clock for an edge skew.
+pub const CLOCKING_EVENT_PREFIX: &str = "__xz_clocking_event_";
 
 /// IEEE 1800-2023 §14.4: a `#1step` clocking skew is carried as an
 /// identifier expression with this name (no real identifier starts with a
@@ -1004,6 +1020,9 @@ impl CovergroupDeclaration {
                         f(g);
                     }
                     for b in &mut cp.bins {
+                        if let Some(set) = &mut b.set_expr {
+                            f(set);
+                        }
                         for r in &mut b.values {
                             r.for_each_expr_mut(f);
                         }
@@ -1117,6 +1136,13 @@ pub struct CoverBin {
     /// which `expr` holds, with `item` bound to the value, are in the bin.
     #[cfg_attr(feature = "serde", serde(default))]
     pub with_filter: Option<Expression>,
+    /// LRM §19.5.1.2 `bins b = set_covergroup_expression;` (also the
+    /// §19.5.1.1 own-coverpoint form `bins b[] = cp with (expr);`): the
+    /// expression whose array value, evaluated when the covergroup
+    /// instance is constructed, defines the bin's values. `values` is
+    /// empty when this is set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub set_expr: Option<Expression>,
 }
 
 /// One step of a §19.5.2 transition: a value set (`1, [3:4]`) with an
@@ -1375,6 +1401,11 @@ pub struct GateInstantiation {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GateInstance {
     pub name: Option<Identifier>,
+    /// §28.3.5 array-of-instances range (`nand g[3:0] (...)`); empty for a
+    /// single instance. The elaborator expands it into one instance per
+    /// element, slicing or broadcasting each terminal per §28.3.6.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub dimensions: Vec<UnpackedDimension>,
     /// First element is output, rest are inputs (for most gates).
     /// For buf/not: first is output, last is input.
     pub terminals: Vec<Expression>,
@@ -2222,6 +2253,14 @@ pub enum ConstraintItem {
         span: Span,
     },
     Soft(Box<ConstraintItem>),
+    /// LRM §18.5.14.2 `disable soft <variable>;` — discards every
+    /// lower-priority soft constraint that references the named random
+    /// variable. `expr` is the variable as written (a hierarchical
+    /// identifier, possibly with selects); it is never evaluated.
+    DisableSoft {
+        expr: Expression,
+        span: Span,
+    },
     Block(Vec<ConstraintItem>),
     /// LRM §18.5.5 `unique {expr_list}` where the list could not be fully
     /// desugared to pairwise `!=` at parse time — i.e. a single expression

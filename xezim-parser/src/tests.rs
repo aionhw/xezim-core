@@ -1458,6 +1458,28 @@ fn covergroup_iff_guard_unparenthesized() {
 }
 
 
+/// §19.5.1.2/§19.5.1.1: a set_covergroup_expression bin body (`bins g = A;`)
+/// and the own-coverpoint form (`bins q[] = cp with (expr);`) retain the
+/// expression (and the `with` filter) in the AST — they were gobbled to
+/// the terminating `;`, so the bins silently vanished.
+#[test]
+fn covergroup_set_expression_bins_retained() {
+    let result = parse(
+        "module top; int A[3]; int v; bit [2:0] y;\n\
+         covergroup cg;\n\
+           cp: coverpoint v { bins g = A; bins h[] = A iff (v > 0); }\n\
+           b: coverpoint y { bins q[] = b with (item > 0); }\n\
+         endgroup\n\
+         endmodule",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let bad = parse("module m; int v, A[2]; covergroup cg; cp: coverpoint v { bins b[] = A with (item>0); } endgroup endmodule");
+    assert!(!bad.errors.is_empty());
+    let ast = format!("{:?}", result.source);
+    assert_eq!(ast.matches("set_expr: Some").count(), 3, "{ast}");
+    assert_eq!(ast.matches("with_filter: Some").count(), 1, "{ast}");
+}
+
 /// §19.5/§19.6: a ternary on either side of a coverpoint `iff` guard, and
 /// a cross tuple-list bin's guard, land in the AST as guards — the
 /// expression parser's low-precedence `iff` op must not swallow them.
@@ -1850,4 +1872,98 @@ fn foreach_over_parameterized_class_scope() {
         "{:?}",
         result.errors
     );
+}
+
+/// §14.3: one edge of a named signal clocks the block itself. Any other
+/// clocking event changes a hidden variable, whose process holds the event,
+/// and an edge skew keeps the signal it names.
+#[test]
+fn clocking_event_forms() {
+    let block = |event: &str| {
+        let src =
+            format!("module m; clocking cb @{event}; output negedge o; endclocking endmodule");
+        let result = parse(&src);
+        assert!(result.errors.is_empty(), "{event}: {:?}", result.errors);
+        let Some(Description::Module(module)) = result.source.descriptions.first() else {
+            panic!("not a module")
+        };
+        let cb = module.items.iter().find_map(|item| match item {
+            ModuleItem::ClockingDeclaration(c) => Some(c.clone()),
+            _ => None,
+        });
+        let events = module.items.iter().find_map(|item| match item {
+            ModuleItem::AlwaysConstruct(a) => Some(format!("{:?}", a.stmt)),
+            _ => None,
+        });
+        (cb.expect("the block"), events)
+    };
+    for event in ["(posedge clk)", "(negedge i.clk)", "(edge clk)"] {
+        let (cb, events) = block(event);
+        assert!(cb.clock_signal.unwrap().name.ends_with("clk"), "{event}");
+        assert!(
+            cb.clock_edge.is_some() && cb.skew_clock.is_none() && events.is_none(),
+            "{event}"
+        );
+    }
+    for (event, skew_clock) in [
+        ("(posedge clk iff en)", "clk"),
+        ("(posedge clk or negedge en)", "clk"),
+        ("(posedge i.clk iff en)", "i.clk"),
+        ("(clk)", "clk"),
+        ("clk", "clk"),
+        ("(posedge v[1])", "__xz_clocking_event_cb$clock"),
+        ("(posedge (clk & en))", "__xz_clocking_event_cb$clock"),
+    ] {
+        let (cb, events) = block(event);
+        assert_eq!(
+            cb.clock_signal.unwrap().name,
+            "__xz_clocking_event_cb",
+            "{event}"
+        );
+        assert!(cb.clock_edge.is_none(), "{event}");
+        assert_eq!(cb.skew_clock.unwrap().name, skew_clock, "{event}");
+        assert_eq!(
+            events.unwrap().contains("iff: Some"),
+            event.contains("iff"),
+            "{event}"
+        );
+    }
+}
+
+/// §16.9.3: the clocking argument keeps a guard and every event of a list.
+#[test]
+fn sampled_clock_argument_forms() {
+    for (event, args) in [
+        ("@(posedge clk)", 2),
+        ("@clk", 2),
+        ("@(posedge v[1])", 2),
+        ("@(posedge clk iff en)", 3),
+        ("@(posedge clk or negedge en)", 6),
+        ("@(clk, posedge en iff a, v)", 9),
+    ] {
+        let src = format!("module m; initial r = $past(a, 1, , {event}); endmodule");
+        let result = parse(&src);
+        assert!(result.errors.is_empty(), "{event}: {:?}", result.errors);
+        let Some(Description::Module(module)) = result.source.descriptions.first() else {
+            panic!("not a module")
+        };
+        let Some(ModuleItem::InitialConstruct(initial)) = module.items.first() else {
+            panic!("not an initial procedure")
+        };
+        let crate::ast::stmt::StatementKind::BlockingAssign { rvalue, .. } = &initial.stmt.kind
+        else {
+            panic!("not an assignment")
+        };
+        let crate::ast::expr::ExprKind::SystemCall(past) = &rvalue.kind else {
+            panic!("not a call")
+        };
+        let crate::ast::expr::ExprKind::SystemCall(clock) = &past.args[3].kind else {
+            panic!("no clocking argument")
+        };
+        assert_eq!(
+            (clock.name.as_str(), clock.args.len()),
+            ("$__xz_clocking_arg", args),
+            "{event}"
+        );
+    }
 }

@@ -73,7 +73,7 @@ pub struct TypeName {
     pub name: Identifier,
     pub span: Span,
     /// §23.9: the binding of an unscoped name.
-    #[cfg_attr(feature = "serde", serde(skip))]
+    // Keep external type indices when a callable is restored from a checkpoint.
     pub bound: super::binding::Bound,
 }
 

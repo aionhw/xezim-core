@@ -38,6 +38,7 @@ pub enum DeclKind {
 /// §23.9, §26.3, §23.8.1: what the head of a name resolves to in its definition,
 /// in 4 bytes. The tree's `decls[d]` gives a declaration's scope and kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Bound(u32);
 
 impl Bound {

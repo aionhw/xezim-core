@@ -123,7 +123,12 @@ impl ForcedPorts {
             // Compared with a flat name that has its selects left out, so an
             // escaped segment's brackets (`u.\c[0] `) go too.
             Some(name) if name.contains('.') => {
-                self.dotted.push(without_selects(&name).into_owned())
+                // The head may be the module's own aggregate port.
+                let name = without_selects(&name).into_owned();
+                if let Some((head, _)) = name.split_once('.') {
+                    self.local.entry(definition.to_string()).or_default().insert(head.into());
+                }
+                self.dotted.push(name)
             }
             Some(name) => {
                 let ports = self.local.entry(definition.to_string()).or_default();
@@ -151,7 +156,18 @@ impl ForcedPorts {
             || self
                 .dotted
                 .iter()
-                .any(|d| ends_with(formal, d) || ends_with(d, formal))
+                .any(|d| {
+                    // A select of a struct member also names the port.
+                    let mut target = d.as_str();
+                    loop {
+                        if ends_with(formal, target) || ends_with(target, formal) {
+                            return true;
+                        }
+                        let Some((base, _)) = target.rsplit_once('.') else { return false };
+                        if !base.contains('.') { return false; }
+                        target = base;
+                    }
+                })
     }
 }
 
@@ -219,8 +235,9 @@ impl InlineCache {
     }
 }
 
-/// §23.3.3.7: whether a port joins two nets: the formal a net, and the
-/// actual a net, a select of one or a concatenation of those.
+/// §23.3.3.7: only a whole net can share one storage slot with a
+/// forced formal. A select or concatenation needs a separate target.
 fn joins_nets(elab: &ElaboratedModule, formal: &str, actual: &Expression) -> bool {
-    is_net_name(elab, formal) && is_net_lvalue(actual, &|n| is_net_name(elab, n))
+    matches!(&actual.kind, ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()))
+        && is_net_name(elab, formal) && is_net_lvalue(actual, &|n| is_net_name(elab, n))
 }

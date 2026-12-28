@@ -114,25 +114,28 @@ impl<'a> Parser<'a> {
                     span: self.span_from(start),
                 }
             }
-            // §6.23 type operator `type(expr_or_data_type)` — parse-accept and
-            // treat as implicit (the resolved type is not modelled).
+            // §6.23 Keep the operand until declaration binding, using the
+            // same representation as a type operator on a typed pattern.
             TokenKind::KwType if self.peek_kind() == TokenKind::LParen => {
-                self.bump(); // type
-                self.bump(); // (
-                let mut depth = 1i32;
-                while depth > 0 && !self.at(TokenKind::Eof) {
-                    match self.current_kind() {
-                        TokenKind::LParen => depth += 1,
-                        TokenKind::RParen => depth -= 1,
-                        _ => {}
-                    }
-                    self.bump();
+                use crate::ast::expr::ExprKind;
+                let expr = self.parse_expression();
+                let span = self.span_from(start);
+                if let ExprKind::SystemCall(call) = expr.kind
+                    && call.name == "$__xz_type_op"
+                {
+                    return DataType::TypeReference {
+                        name: Box::new(TypeName {
+                            scopes: Vec::new(),
+                            name: crate::ast::Identifier { name: call.name, span },
+                            span,
+                            bound: Default::default(),
+                        }),
+                        dimensions: Vec::new(),
+                        type_args: call.args,
+                        span,
+                    };
                 }
-                DataType::Implicit {
-                    signing: None,
-                    dimensions: Vec::new(),
-                    span: self.span_from(start),
-                }
+                DataType::Implicit { signing: None, dimensions: Vec::new(), span }
             }
             TokenKind::KwBit | TokenKind::KwLogic | TokenKind::KwReg => {
                 let kind = match self.bump().kind {

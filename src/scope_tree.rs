@@ -575,6 +575,12 @@ impl Builder<'_> {
                         indexed: true,
                     };
                     let child = self.open(Some(s), kind, Some(seg), None);
+                    // §27.4: each iteration's block implicitly declares a
+                    // localparam of the genvar's name and value, so a
+                    // hierarchical name (`b[1].g`) resolves to it. Bare
+                    // uses inside the block still bind as the genvar
+                    // (the binder hides the name there), not to this.
+                    self.declare(child, DeclKind::Param, &g.var, g.span);
                     self.loop_vars.push(g.var.clone());
                     self.fill(child, &mut g.items);
                     self.loop_vars.pop();
@@ -883,6 +889,10 @@ pub fn build_all(descs: &mut [Description]) -> Vec<ScopeTree> {
     trees
 }
 
+pub(crate) fn design_names() -> Rc<DesignNames> {
+    DESIGN_NAMES.with(|names| names.borrow().clone())
+}
+
 /// Build and keep the trees of a design and bind its definitions. A later
 /// definition of a name replaces an earlier one, as in the definitions map
 /// (§3.3).
@@ -913,7 +923,7 @@ pub fn adopt(def: &mut crate::SourceDefinition) {
         return;
     }
     let mut trees = Vec::new();
-    let names = DESIGN_NAMES.with(|n| n.borrow().clone());
+    let names = design_names();
     let audit = bind::audit_enabled();
     macro_rules! adopt_definition {
         ($m:expr) => {{

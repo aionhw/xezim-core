@@ -1969,6 +1969,9 @@ fn const_concat_bits<P: ParamLookup>(
             }
             (v, w)
         }
+        ExprKind::SystemCall(call) if matches!(call.name.as_str(), "$clog2" | "$bits") => {
+            (const_eval_i64_with_params_env(e, params)? as u64, 32)
+        }
         _ if is_constant_cast(e, params) || selects_constant(e, params) => {
             let v = constant_value(e, params);
             (v.to_u64().filter(|_| !v.has_xz() && !v.is_real)?, v.width)

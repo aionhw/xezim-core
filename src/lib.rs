@@ -454,10 +454,17 @@ pub use value::Value;
 ///         v0xac: randsequence interleaving and recursion limit (§18.17).
 ///         v0xad: retain scopes per resolved net and driver.
 ///         v0xae: shared specify data and explicit zero-delay stages.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xae";
+///         v0xaf: persist external type bindings for function return defaults.
+///         v0xb0: persist associative index state domains.
+///         v0xb1: retain disable soft constraints.
+///         v0xb2: keep gate instance ranges.
+///         v0xb3: retain coverage bin set expressions.
+///         v0xb5: charge-aware switch drivers.
+///         v0xb4: signal of a clocking block's output edge skews (§14.4).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb5";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
-const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf6";
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfc";
 
 fn artifact_magic() -> &'static [u8; 8] {
     if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }
@@ -2156,6 +2163,7 @@ fn parse_and_elaborate_multi_traced(
     let (texts, files) = elaborate::take_elab_sources();
     let maps = elaborate::take_elab_line_maps();
     let (defs, mut elab) = elaborated?;
+    elab.external_type_keys = pkg_scope::external_type_keys();
     elab.module_delay_modes = module_delay_modes.into_iter().collect();
     elab.source_texts = texts;
     elab.source_files = files;
@@ -4778,6 +4786,13 @@ fn parse_and_elaborate(
         // resident across the second expansion pass (#721).
         drop(bind_resolver);
         for pass in 0..64 {
+            for seed in &defparam_seeds {
+                if let [param] = seed.path.as_slice() {
+                    param_override_lists::check_defparam(
+                        &elab, elab_def, param, seed.span, &seed.owner,
+                    )?;
+                }
+            }
             let binds = std::mem::take(&mut elab.resolved_binds);
             let timescales = std::mem::take(&mut elab.module_timescale_exp);
             let without_timescale = std::mem::take(&mut elab.modules_without_timescale);

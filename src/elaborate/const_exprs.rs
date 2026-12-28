@@ -1,5 +1,15 @@
 use super::*;
 
+/// Whether `expr` holds a typed pattern (`word_t'{...}`, §10.9), whose value
+/// needs the typedef tables.
+pub(super) fn expr_has_typed_pattern(expr: &Expression) -> bool {
+    let mut found = false;
+    for_each_sub_expr(expr, &mut |e| {
+        found |= matches!(e.kind, ExprKind::TypedPattern { .. });
+    });
+    found
+}
+
 pub(super) fn expr_has_call(expr: &Expression) -> bool {
     use crate::ast::expr::ExprKind;
     match &expr.kind {

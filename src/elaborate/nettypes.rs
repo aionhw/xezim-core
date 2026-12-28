@@ -813,6 +813,29 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
     // or type parameter takes from an outer nettype is not a nettype net.
     let hidden =
         |name: &str, tn: &str| elab.shadowed_nettypes.contains(tn) && !elab.nets.contains(name);
+    // §6.6.7(d), §6.7.2: a net whose NETTYPE is a fixed-size unpacked array
+    // (`typedef real TR[5]; nettype TR wTR; wTR w;`) is ONE net of array
+    // type — its drivers are whole arrays and the resolution function folds
+    // them once, returning the whole array. That is the opposite shape from
+    // an unpacked array OF nets (`N a[2]`, scalar nettype `N`), whose
+    // elements resolve independently. The two are told apart by where the
+    // dimensions came from: for the whole-array net every declared
+    // dimension is the nettype's own (published in `typedef_unpacked_dims`
+    // under the nettype name); an array of nets has declarator dimensions
+    // beyond (or instead of) the nettype's.
+    let whole_array_net = |elab: &ElaboratedModule, name: &str| -> bool {
+        let Some(tn) = declared_type_name(elab, name) else {
+            return false;
+        };
+        let Some(tdims) = elab.typedef_unpacked_dims.get(&tn) else {
+            return false;
+        };
+        !tdims.is_empty()
+            && elab
+                .unpacked_decl_dims
+                .get(name)
+                .is_some_and(|d| d.len() == tdims.len())
+    };
     // net name -> resolver, for every signal whose declared type is a nettype.
     let mut net_resolver: HashMap<String, String> = HashMap::default();
     for (name, sig) in &elab.signals {
@@ -889,6 +912,10 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
     let mut elem_resolvers: Vec<(String, String)> = Vec::new();
     for (base, resolver) in &net_resolver {
         if resolver.is_empty() {
+            continue;
+        }
+        // §6.7.2: the elements of a whole-array net are not separate nets.
+        if whole_array_net(elab, base) {
             continue;
         }
         if hetero_interconnect_bases.contains(base) && elab.interconnect_nets.contains(base) {
@@ -1004,6 +1031,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
                 // delay stages are all per element.
                 let is_resolved_array = net.as_deref().is_some_and(|n| {
                     elab.arrays.contains_key(n)
+                        && !whole_array_net(elab, n)
                         && net_resolver.get(n).is_some_and(|r| !r.is_empty())
                 });
                 if is_resolved_array
@@ -1253,6 +1281,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
         // Split whole-array drivers (including delayed ones) into per-element
         // parts so they enter per-element resolution and `<elem>$drv<k>` staging.
         let whole_parts: Option<Vec<ContinuousAssignment>> = if elab.arrays.contains_key(&lhs_name)
+            && !whole_array_net(elab, &lhs_name)
             && net_resolver.get(&lhs_name).is_some_and(|r| !r.is_empty())
             && has_one_delay_value(&ca)
             && !matches!(ca.lhs_expr().kind, ExprKind::Index { .. })
@@ -1401,7 +1430,7 @@ pub fn resolve_user_nettype_drivers(elab: &mut ElaboratedModule) -> Result<(), S
         if dsu_rep[root_id as usize] == idx as u32
             && !net_resolver[name].is_empty()
             && !comp_drivers.contains_key(name)
-            && !is_unpacked_array_name(elab, name)
+            && (!is_unpacked_array_name(elab, name) || whole_array_net(elab, name))
             && !clock_driven.contains(&root_id)
         {
             comp_order.push(name.clone());

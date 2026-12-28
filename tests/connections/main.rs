@@ -45,6 +45,7 @@ mod resolver_short_circuit;
 mod review_block_implicit_nets;
 mod scope_select_member_no_implicit_net;
 mod sdf_iopath_retain;
+mod sdf_shared_parts;
 mod shared_net_initializer_targets;
 mod shared_specify;
 mod signed_port_substitution;
@@ -62,3 +63,4 @@ mod wildcard_import_unpacked_struct_layout;
 
 mod delayed_array_element_drivers;
 mod explicit_zero_delay;
+mod packed_member_actual_rooted;

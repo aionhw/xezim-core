@@ -422,7 +422,7 @@ pub(super) fn check_enum_member_duplicates(
     let mut seen: HashSet<String> = HashSet::default();
     let mut next_val: u64 = 0;
     for member in &et.members {
-        let (entries, nv) = expand_enum_member(member, next_val, &elab.parameters);
+        let (entries, nv) = expand_enum_member(member, next_val, 32, &elab.parameters);
         next_val = nv;
         for (nm, _) in entries {
             if !seen.insert(nm.clone()) {
@@ -818,7 +818,7 @@ pub(super) fn enum_member_names(
     member: &EnumMember,
     params: &HashMap<String, Value>,
 ) -> Vec<String> {
-    expand_enum_member(member, 0, params)
+    expand_enum_member(member, 0, 32, params)
         .0
         .into_iter()
         .map(|(name, _)| name)
@@ -854,6 +854,23 @@ pub fn drop_forward_class_placeholders(elab: &mut ElaboratedModule) {
 }
 
 pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
+    if let DataType::TypeReference { type_args, .. } = &td.data_type {
+        let folded: Vec<_> = type_args
+            .iter()
+            .map(|a| string_args::literal(a, &elab.parameters, &|_| false))
+            .collect();
+        if folded.iter().any(Option::is_some) {
+            let mut td = td.clone();
+            if let DataType::TypeReference { type_args, .. } = &mut td.data_type {
+                for (arg, literal) in type_args.iter_mut().zip(folded) {
+                    if let Some(literal) = literal {
+                        *arg = literal;
+                    }
+                }
+            }
+            return process_typedef(&td, elab);
+        }
+    }
     // §6.18/§8.26.4: a forward CLASS typedef (`typedef class Name;` /
     // `typedef interface class Name;`) must resolve to a real class; track it
     // so an unresolved one is diagnosed (the bare `typedef name;` promise is
@@ -907,7 +924,7 @@ pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
         let wide_vals =
             (base_width > 64).then(|| wide_enum_value_map(et, base_width, &elab.parameters));
         for member in &et.members {
-            let (entries, nv) = expand_enum_member(member, next_val, &elab.parameters);
+            let (entries, nv) = expand_enum_member(member, next_val, base_width, &elab.parameters);
             next_val = nv;
             for (nm, val) in entries {
                 let mut v = enum_member_4state(member, val, base_width, &elab.parameters);

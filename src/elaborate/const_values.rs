@@ -1712,9 +1712,9 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
 /// sign-extended per the expression's signedness (§11.8.1). So `int'(A + B)`
 /// over 8-bit parameters is 300, not the 8-bit-wrapped 44, and in
 /// `4'((A + B) / 3)` the sum is taken at the 32 bits the literal brings.
-pub(super) fn eval_const_expr_val_ctx(
+pub fn eval_const_expr_val_ctx<P: ParamLookup>(
     expr: &Expression,
-    params: &HashMap<String, Value>,
+    params: &P,
     ctx_w: u32,
 ) -> Value {
     eval_const_expr_val_with_ctx(

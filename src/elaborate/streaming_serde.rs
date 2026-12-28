@@ -11,7 +11,7 @@ use super::*;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 
 // Each field is counted once, including fields with eager and deferred paths.
-const ELABORATED_MODULE_FIELD_COUNT: usize = 137;
+const ELABORATED_MODULE_FIELD_COUNT: usize = 139;
 
 /// Returns `false` only when `p` is guaranteed not to trigger unpacked-array
 /// expansion (`expanded_array_assign_parts`), avoiding a redundant rewrite
@@ -219,6 +219,7 @@ impl Serialize for ElaboratedModule {
             associative_arrays,
             assoc_elem_widths,
             assoc_index_widths,
+            assoc_two_state_keys,
             wildcard_assoc_arrays,
             assoc_key_struct_types,
             classes,
@@ -257,6 +258,7 @@ impl Serialize for ElaboratedModule {
             queue_vars,
             arrays_2d,
             packages,
+            external_type_keys,
             pkg_subr_owner,
             pkg_var_decls,
             pkg_var_init_blocks,
@@ -346,7 +348,7 @@ impl Serialize for ElaboratedModule {
             source_orig_lines,
             source_line_maps,
             default_automatic: _,
-            constraint_scope_names: _, constraint_scope_stack: _,
+            constraint_scope_names: _, constraint_scope_stack: _, gen_scope_stack: _,
             adopted_libs,
         } = self;
 
@@ -406,6 +408,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("associative_arrays", associative_arrays)?;
         st.serialize_field("assoc_elem_widths", assoc_elem_widths)?;
         st.serialize_field("assoc_index_widths", assoc_index_widths)?;
+        st.serialize_field("assoc_two_state_keys", assoc_two_state_keys)?;
         st.serialize_field("wildcard_assoc_arrays", wildcard_assoc_arrays)?;
         st.serialize_field("assoc_key_struct_types", assoc_key_struct_types)?;
         st.serialize_field("classes", classes)?;
@@ -464,6 +467,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("queue_vars", queue_vars)?;
         st.serialize_field("arrays_2d", arrays_2d)?;
         st.serialize_field("packages", packages)?;
+        st.serialize_field("external_type_keys", external_type_keys)?;
         st.serialize_field("pkg_subr_owner", pkg_subr_owner)?;
         st.serialize_field("pkg_var_decls", pkg_var_decls)?;
         st.serialize_field("pkg_var_init_blocks", pkg_var_init_blocks)?;

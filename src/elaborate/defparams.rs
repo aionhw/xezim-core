@@ -360,6 +360,7 @@ pub(super) fn defparam_gen_scopes(items: &[ModuleItem], out: &mut HashMap<(u32, 
 /// hierarchical name, so a defparam headed with it is an error; a block
 /// the source explicitly labels `genblk1` stays usable.
 pub(super) fn names_unnamed_generate_block(items: &[ModuleItem], head: &str) -> bool {
+    let (head, _) = split_instance_index(head);
     fn walk(items: &[ModuleItem], head: &str) -> bool {
         for it in items {
             match it {

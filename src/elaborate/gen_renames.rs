@@ -845,6 +845,9 @@ fn rename_item_refs(item: &ModuleItem) -> ModuleItem {
             if let Some(clk) = &mut c.clock_signal {
                 gen_rename(c.clock_bound, &mut clk.name);
             }
+            if let Some(clk) = &mut c.skew_clock {
+                gen_rename(c.skew_clock_bound, &mut clk.name);
+            }
             for d in [&mut c.default_input_skew, &mut c.default_output_skew]
                 .into_iter()
                 .flatten()
@@ -1512,6 +1515,12 @@ pub(super) fn fold_class_param_arg(
             })),
             arg.span,
         );
+    }
+    // `C #(logic [W-1:0])`: the dimensions of a type argument.
+    if let ExprKind::TypeLiteral(dt) = &arg.kind {
+        let mut dt = dt.clone();
+        lsdd_data_type(&mut dt, params);
+        return Expression::new(ExprKind::TypeLiteral(dt), arg.span);
     }
     let mut reads_param = false;
     for_each_sub_expr(arg, &mut |e| {

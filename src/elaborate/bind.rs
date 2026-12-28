@@ -307,6 +307,17 @@ impl DesignNames {
         })
     }
 
+    pub(super) fn package_local(&self, owner: &str, name: &str) -> Option<bool> {
+        Some(self.packages.get(owner)?.contains(name) || self.unit_declares(name))
+    }
+
+    pub(super) fn imports_name(&self, import: &ImportDeclaration, name: &str) -> bool {
+        import.items.iter().any(|item| {
+            item.item.as_ref().is_none_or(|member| member.name == name)
+                && self.package_declares(&item.package.name, name)
+        })
+    }
+
     fn unit_declares(&self, name: &str) -> bool {
         self.unit.contains(name)
             || self
@@ -629,7 +640,14 @@ impl<'a> Binder<'a> {
             && s != *loop_scope
         {
             let scope = &self.tree.scopes[s.0 as usize];
-            if let Some(d) = scope.by_name.get(name) {
+            // §27.4: the loop block itself implicitly declares a
+            // localparam of the genvar's name; that declaration is the
+            // genvar, not a shadow of it, so a bare use in the block
+            // still binds as the genvar. A declaration in a block
+            // nested inside the loop does shadow it.
+            let loop_block = scope.parent == Some(*loop_scope)
+                && matches!(scope.kind, ScopeKind::Generate { indexed: true, .. });
+            if !loop_block && let Some(d) = scope.by_name.get(name) {
                 return Some(*d);
             }
             at = scope.parent;
@@ -1729,6 +1747,9 @@ impl<'a> Binder<'a> {
         if let Some(s) = &c.clock_signal {
             c.clock_bound = self.ident(s);
         }
+        if let Some(s) = &c.skew_clock {
+            c.skew_clock_bound = self.ident(s);
+        }
         [&mut c.default_input_skew, &mut c.default_output_skew]
             .into_iter()
             .flatten()
@@ -2265,6 +2286,7 @@ impl<'a> Binder<'a> {
             ConstraintItem::Soft(i) => self.constraint(i),
             ConstraintItem::Block(items) => self.constraints(items),
             ConstraintItem::Unique { exprs, .. } => exprs.iter_mut().for_each(|e| self.expr(e)),
+            ConstraintItem::DisableSoft { expr, .. } => self.expr(expr),
         }
     }
 

@@ -397,7 +397,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let srcs = self.parse_specify_terminals()?;
+        let (srcs, first_src) = self.parse_specify_terminals()?;
         // Parallel `=>` or full `*>` connection with optional polarity (a
         // per-net delay model needs neither). The lexer splits `+=>` into
         // `+=` `>` and `*>` into `*` `>`.
@@ -420,7 +420,7 @@ impl<'a> Parser<'a> {
                 return None;
             }
         }
-        let dsts = if self.eat(TokenKind::LParen).is_some() {
+        let (dsts, first_dst) = if self.eat(TokenKind::LParen).is_some() {
             // Edge-sensitive `( dst [+|-] : data_source )`.
             let dsts = self.parse_specify_terminals()?;
             match self.current_kind() {
@@ -444,6 +444,7 @@ impl<'a> Parser<'a> {
         let delays = self.parse_path_delay_value()?;
         self.eat(TokenKind::Semicolon)?;
         Some(SpecifyPath {
+            pulse_terminals: Some((first_src, first_dst)),
             srcs,
             dsts,
             cond,
@@ -459,7 +460,9 @@ impl<'a> Parser<'a> {
 
     /// `name [ [range] ] {, name [ [range] ]}` — the base names; a bit or
     /// part select only narrows the path to part of the net.
-    fn parse_specify_terminals(&mut self) -> Option<Vec<Identifier>> {
+    fn parse_specify_terminals(&mut self) -> Option<(Vec<Identifier>, String)> {
+        let start = self.pos;
+        let mut first = String::new();
         let mut out = Vec::new();
         loop {
             if !matches!(
@@ -469,21 +472,31 @@ impl<'a> Parser<'a> {
                 return None;
             }
             out.push(self.parse_identifier());
-            if self.eat(TokenKind::LBracket).is_some() {
-                let _ = self.parse_expression();
-                if matches!(
-                    self.current_kind(),
-                    TokenKind::Colon | TokenKind::PlusColon | TokenKind::MinusColon
-                ) {
-                    self.bump();
-                    let _ = self.parse_expression();
-                }
-                self.eat(TokenKind::RBracket)?;
+            self.parse_terminal_select()?;
+            if out.len() == 1 {
+                first = self.terminal_text(start);
             }
             if self.eat(TokenKind::Comma).is_none() {
-                return Some(out);
+                return Some((out, first));
             }
         }
+    }
+
+    fn terminal_text(&self, start: usize) -> String {
+        (start..self.pos).filter_map(|i| self.tokens.get(i))
+            .map(|t| self.tokens.text(t)).collect()
+    }
+
+    fn parse_terminal_select(&mut self) -> Option<()> {
+        if self.eat(TokenKind::LBracket).is_some() {
+            let _ = self.parse_expression();
+            if matches!(self.current_kind(), TokenKind::Colon | TokenKind::PlusColon | TokenKind::MinusColon) {
+                self.bump();
+                let _ = self.parse_expression();
+            }
+            self.eat(TokenKind::RBracket)?;
+        }
+        Some(())
     }
 
     /// A delay or limit value, `v` or the selected one of `min:typ:max`.
@@ -535,11 +548,20 @@ impl<'a> Parser<'a> {
         let mut assignments = Vec::new();
         loop {
             let astart = self.current_span().start;
+            let begin = self.pos;
             let name = self.parse_identifier();
-            self.expect(TokenKind::Assign);
             if name.name.starts_with("PATHPULSE$") {
-                limits.push((name.name.to_string(), self.parse_pulse_limits()));
+                // A select splits the identifier before the $output token.
+                if self.parse_terminal_select().is_none() { self.expect(TokenKind::RBracket); }
+                if self.at(TokenKind::SystemIdentifier) {
+                    self.bump();
+                    if self.parse_terminal_select().is_none() { self.expect(TokenKind::RBracket); }
+                }
+                let key = self.terminal_text(begin);
+                self.expect(TokenKind::Assign);
+                limits.push((key, self.parse_pulse_limits()));
             } else {
+                self.expect(TokenKind::Assign);
                 let init = Some(self.parse_mintypmax_value());
                 assignments.push(ParamAssignment {
                     decl: crate::ast::binding::Bound::UNSET,
@@ -599,7 +621,7 @@ impl<'a> Parser<'a> {
             _ => (PULSE_SHOWCANCELLED, false),
         };
         self.bump();
-        for out in self.parse_specify_terminals().unwrap_or_default() {
+        for out in self.parse_specify_terminals().unwrap_or_default().0 {
             let name = out.name.to_string();
             let k = match styles.iter().position(|(n, _)| *n == name) {
                 Some(k) => k,
@@ -628,11 +650,13 @@ impl<'a> Parser<'a> {
     ) {
         let find = |name: &str| limits.iter().rev().find(|(n, _)| n == name);
         for p in paths {
+            let selected = p.pulse_terminals.as_ref()
+                .and_then(|(s, d)| find(&format!("PATHPULSE${s}${d}")));
             let own = match (p.srcs.first(), p.dsts.first()) {
                 (Some(s), Some(d)) => find(&format!("PATHPULSE${}${}", s.name, d.name)),
                 _ => None,
             };
-            if let Some((_, l)) = own.or_else(|| find("PATHPULSE$")) {
+            if let Some((_, l)) = selected.or(own).or_else(|| find("PATHPULSE$")) {
                 p.pulse_limits = l.clone();
             }
             let of = |d: &Identifier| {

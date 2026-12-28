@@ -571,6 +571,9 @@ impl<'a> Parser<'a> {
                                 let mut values: Vec<crate::ast::decl::ConstraintRange> = Vec::new();
                                 let mut transitions: Vec<Vec<crate::ast::decl::TransStep>> =
                                     Vec::new();
+                                let mut set_expr = None;
+                                let mut set_with = None;
+                                let mut set_guard = None;
                                 let mut bin_kind = k;
                                 if self.at(TokenKind::LBrace) {
                                     self.bump();
@@ -603,9 +606,32 @@ impl<'a> Parser<'a> {
                                         self.bump();
                                     }
                                 } else {
-                                    // Forms we don't handle yet — gobble to
-                                    // the terminating `;` (depth-aware).
-                                    self.skip_bin_body_to_semicolon();
+                                    // §19.5.1.2 set_covergroup_expression
+                                    // (`bins g = A;`), and the §19.5.1.1
+                                    // own-coverpoint form (`bins q[] = cp
+                                    // with (expr);`): retain the expression
+                                    // for evaluation at construction; it
+                                    // was gobbled to the `;`, so the bin
+                                    // (and any `with`) silently vanished.
+                                    let parsed = self.parse_expression();
+                                    let (e, guard) = self.split_cover_iff(parsed);
+                                    set_guard = guard;
+                                    if matches!(e.kind, crate::ast::expr::ExprKind::Empty) {
+                                        self.skip_bin_body_to_semicolon();
+                                    } else if let crate::ast::expr::ExprKind::WithClause {
+                                        expr,
+                                        filter,
+                                    } = e.kind
+                                    {
+                                        // The expression parser reads a
+                                        // trailing `with (expr)` as an
+                                        // array-method clause; in a bin
+                                        // body it is the §19.5.1.1 filter.
+                                        set_expr = Some(*expr);
+                                        set_with = Some(*filter);
+                                    } else {
+                                        set_expr = Some(e);
+                                    }
                                 }
                                 // §19.5.1.1: `with (expr)` filters the bin's
                                 // values; it comes before any `iff` (#611).
@@ -615,16 +641,27 @@ impl<'a> Parser<'a> {
                                     self.expect(TokenKind::RParen);
                                     Some(f)
                                 } else {
-                                    None
+                                    set_with
                                 };
                                 // §19.5: `iff (expr)` after the bin's values.
                                 // Unparsed, its tokens were skipped one by one
                                 // and the guard was lost, or tripped the
                                 // covergroup parser on an `inside` (#605).
-                                let iff_guard = self.parse_cover_iff_guard();
+                                let iff_guard = self.parse_cover_iff_guard().or(set_guard);
+                                // §19.5.1.1: only the enclosing coverpoint can
+                                // stand for its domain before a with filter.
+                                if let Some(set) = &set_expr
+                                    && with_filter.is_some()
+                                    && !matches!(&set.kind, crate::ast::expr::ExprKind::Ident(h)
+                                        if h.path.len() == 1 && name.as_ref().is_some_and(|n|
+                                            n.name == h.path[0].name.name))
+                                {
+                                    self.error("a set expression cannot have a with filter (§19.5.1.2)".to_string());
+                                }
                                 bins.push(crate::ast::decl::CoverBin {
                                     iff_guard,
                                     with_filter,
+                                    set_expr,
                                     name: bin_name,
                                     kind: bin_kind,
                                     values,

@@ -956,13 +956,23 @@ pub(super) fn rewrite_expr_impl<'a>(
                 new_hier.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 new_hier.cached_resolved_name = crate::ast::cache::NameCache::new();
                 ExprKind::Ident(Box::new(new_hier))
-            } else if let Some(upward) = upward_scope_rewrite(hier, prefix) {
-                // §23.8: a name headed by an enclosing scope (the bind
-                // target's module name, a sibling instance, ...) resolves
-                // there, not to whatever the runtime's scope hint suggests.
-                upward
             } else {
-                expr.kind.clone()
+                // A hierarchy qualifier does not change the scope in which
+                // its subscripts are evaluated (including genvar constants).
+                let mut path = upward_scope_rewrite(hier, prefix)
+                    .unwrap_or_else(|| expr.kind.clone());
+                if let ExprKind::Ident(h) = &mut path {
+                    for segment in &mut h.path {
+                        for index in &mut segment.selects {
+                            if let Cow::Owned(value) = rewrite_expr_impl(
+                                index, prefix, port_map, local_names, interface_map,
+                            ) {
+                                *index = value;
+                            }
+                        }
+                    }
+                }
+                path
             }
         }
         ExprKind::Unary { op, operand } => {
@@ -1196,6 +1206,7 @@ pub(super) fn rewrite_expr_impl<'a>(
                 type_args_text: module_class_scope::spec_args_text(
                     type_args_text,
                     prefix,
+                    port_map,
                     local_names,
                 ),
             }))
@@ -1320,10 +1331,17 @@ pub(super) fn rewrite_expr_impl<'a>(
             if let Some(v) = query_of_bound_type_param(name, args) {
                 return Cow::Owned(make_i64_literal(v, expr.span));
             }
-            let args: Vec<Cow<'_, Expression>> = args
+            let mut args: Vec<Cow<'_, Expression>> = args
                 .iter()
                 .map(|a| rewrite_expr_impl(a, prefix, port_map, local_names, interface_map))
                 .collect();
+            if name == "$__xz_named_cast"
+                && args.len() == 2
+                && let Some(scoped) =
+                    bound_type_param_cast_target(&bx_system_call.args[0], &args[0], prefix)
+            {
+                args[0] = Cow::Owned(scoped);
+            }
             if args.iter().all(|c| matches!(c, Cow::Borrowed(_))) {
                 return Cow::Borrowed(expr);
             }
@@ -1956,6 +1974,10 @@ pub(super) fn rewrite_constraint_item(
         ),
         ConstraintItem::Unique { exprs, span } => ConstraintItem::Unique {
             exprs: exprs.iter().map(rx).collect(),
+            span: *span,
+        },
+        ConstraintItem::DisableSoft { expr, span } => ConstraintItem::DisableSoft {
+            expr: rx(expr),
             span: *span,
         },
     }

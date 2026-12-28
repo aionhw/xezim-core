@@ -1456,8 +1456,9 @@ fn elaborate_class_in_scope(
                     property_types.insert(decl.name.name.clone(), prop_dt);
                     // §20.6.1: width and signing alone cannot distinguish
                     // an integral atom from a packed vector in $typename.
+                    // §7.8.4 also needs the key's state domain for X/Z conversion.
                     if let Some(UnpackedDimension::Associative { data_type, .. }) = effective_dims.first()
-                        && let Some(key @ DataType::IntegerAtom { .. }) = data_type.as_deref()
+                        && let Some(key @ (DataType::IntegerAtom { .. } | DataType::IntegerVector { .. })) = data_type.as_deref()
                     {
                         assoc_key_decl_types.insert(decl.name.name.clone(), key.clone());
                     }
@@ -2413,10 +2414,18 @@ fn elaborate_class_in_scope(
                     // Capture the default type as a textual fragment, and
                     // the AST itself for per-specialization width resolution.
                     if let Some(dt) = &a.init {
-                        if let Some(frag) = data_type_to_spec_fragment(dt) {
+                        // §23.9: `logic [W-1:0]` with `W` of the enclosing
+                        // scope, which a specialization no longer sees.
+                        let dt = match scope_params {
+                            Some(outer) => fold_outer_dims(dt, outer, &|n| {
+                                param_types.contains_key(n)
+                            }),
+                            None => dt.clone(),
+                        };
+                        if let Some(frag) = data_type_to_spec_fragment(&dt) {
                             type_param_defaults.push((a.name.name.clone(), frag));
                         }
-                        type_param_default_types.push((a.name.name.clone(), dt.clone()));
+                        type_param_default_types.push((a.name.name.clone(), dt));
                     }
                 }
             }
@@ -2427,34 +2436,34 @@ fn elaborate_class_in_scope(
             }
         }
     }
+    // §8.13: a string argument of the base is folded in the scope of the class.
+    let base_args: Vec<ParamValue> = c.extends.as_ref().map_or_else(Vec::new, |base| {
+        base.args
+            .iter()
+            .map(|arg| match arg {
+                ParamValue::Expr(e) => {
+                    let own = |n: &str| param_types.contains_key(n);
+                    let folded = scope_params.and_then(|outer| string_args::literal(e, outer, &own));
+                    ParamValue::Expr(folded.unwrap_or_else(|| e.clone()))
+                }
+                ParamValue::Type(_) => arg.clone(),
+            })
+            .collect()
+    });
     ElaboratedClass {
         name: c.name.name.clone(),
         enclosing: None,
         declaring_module: None,
         extends: c.extends.as_ref().map(|e| e.name.name.clone()),
-        extends_args: c
-            .extends
-            .as_ref()
-            .map(|e| {
-                e.args
-                    .iter()
-                    .filter_map(|a| match a {
-                        ParamValue::Expr(ex) => Some(ex.clone()),
-                        ParamValue::Type(_) => None,
-                    })
-                    .collect()
+        extends_args: base_args
+            .iter()
+            .filter_map(|a| match a {
+                ParamValue::Expr(ex) => Some(ex.clone()),
+                ParamValue::Type(_) => None,
             })
-            .unwrap_or_default(),
-        extends_type_args: c
-            .extends
-            .as_ref()
-            .map(|e| e.args.iter().map(param_value_to_arg_string).collect())
-            .unwrap_or_default(),
-        extends_param_values: c
-            .extends
-            .as_ref()
-            .map(|e| e.args.clone())
-            .unwrap_or_default(),
+            .collect(),
+        extends_type_args: base_args.iter().map(param_value_to_arg_string).collect(),
+        extends_param_values: base_args,
         properties,
         property_types,
         param_types,

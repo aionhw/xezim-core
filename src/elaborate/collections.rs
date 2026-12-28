@@ -80,7 +80,7 @@ pub enum KeyKind {
     /// `[string]` (§7.8.2).
     String,
     /// An integral index type of the given width and signedness (§7.8.4).
-    Integral { width: u32, signed: bool },
+    Integral { width: u32, signed: bool, two_state: bool },
     /// A named index type not resolved here — a class (§7.8.5), an enum,
     /// or a type parameter bound per specialization.
     Typed(String),
@@ -204,6 +204,7 @@ pub fn coll_key_kind(
         dt => match resolve_type_width(dt, params, typedefs) {
             0 => KeyKind::Unknown,
             width => KeyKind::Integral {
+                two_state: super::is_type_two_state_resolved(dt, typedef_types.unwrap_or(&HashMap::default())),
                 width,
                 signed: is_type_signed_resolved(dt, typedef_types.unwrap_or(&HashMap::default())),
             },
@@ -297,7 +298,10 @@ pub(super) fn register_assoc_key_kind_meta(
         None => {
             elab.wildcard_assoc_arrays.insert(name.to_string());
         }
-        Some(_) => {
+        Some(dt) => {
+            if super::is_type_two_state_resolved(dt, &elab.typedef_types) {
+                elab.assoc_two_state_keys.insert(name.to_string());
+            }
             if let Some(st) = resolve_unpacked_struct_key_type(kdt, &elab.typedef_types) {
                 elab.assoc_key_struct_types.insert(name.to_string(), st);
             }
