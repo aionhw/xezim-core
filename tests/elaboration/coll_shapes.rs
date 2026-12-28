@@ -60,6 +60,7 @@ endmodule
 
 fn int32() -> Dim {
     Dim::Assoc(KeyKind::Integral {
+        two_state: true,
         width: 32,
         signed: true,
     })
@@ -92,6 +93,7 @@ fn every_scope_records_each_dimension() {
     let wild = Dim::Assoc(KeyKind::Wildcard);
     assert_eq!(dims(s, "wq"), Some(vec![wild, Dim::Queue]));
     let short = Dim::Assoc(KeyKind::Integral {
+        two_state: true,
         width: 16,
         signed: true,
     });
@@ -99,6 +101,7 @@ fn every_scope_records_each_dimension() {
     // §7.8.4: each key keeps its declared width and signedness.
     let t = vec![
         Dim::Assoc(KeyKind::Integral {
+            two_state: true,
             width: 4,
             signed: false,
         }),
@@ -125,6 +128,7 @@ fn every_scope_records_each_dimension() {
     assert_eq!(dims(dk, "pk"), Some(vec![Dim::Fixed(None), Dim::Queue]));
     // A class typedef'd key resolves to its width.
     let k12 = Dim::Assoc(KeyKind::Integral {
+        two_state: true,
         width: 12,
         signed: false,
     });

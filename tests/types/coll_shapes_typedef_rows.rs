@@ -50,6 +50,7 @@ fn class_property_of_typedef_rows_records_both_levels() {
     let d = elaborate(SRC);
     let c = &d.classes["C"].prop_coll_shapes;
     let int32 = Dim::Assoc(KeyKind::Integral {
+        two_state: true,
         width: 32,
         signed: true,
     });

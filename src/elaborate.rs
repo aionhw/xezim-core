@@ -3075,6 +3075,9 @@ pub struct ElaboratedModule {
     /// arrays are excluded (handled by the `bool` flag above).
     #[serde(default)]
     pub assoc_index_widths: HashMap<String, (u32, bool)>,
+    /// Integral keys that discard X/Z during assignment conversion (§7.8.4).
+    #[serde(default)]
+    pub assoc_two_state_keys: HashSet<String>,
     /// Wildcard `[*]` associative arrays (§7.8.1).
     #[serde(default)]
     pub wildcard_assoc_arrays: HashSet<String>,
@@ -3949,6 +3952,7 @@ impl ElaboratedModule {
             associative_arrays: HashMap::default(),
             assoc_elem_widths: HashMap::default(),
             assoc_index_widths: HashMap::default(),
+            assoc_two_state_keys: HashSet::default(),
             wildcard_assoc_arrays: HashSet::default(),
             assoc_key_struct_types: HashMap::default(),
             classes: HashMap::default(),

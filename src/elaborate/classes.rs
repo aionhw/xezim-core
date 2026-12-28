@@ -1456,8 +1456,9 @@ fn elaborate_class_in_scope(
                     property_types.insert(decl.name.name.clone(), prop_dt);
                     // §20.6.1: width and signing alone cannot distinguish
                     // an integral atom from a packed vector in $typename.
+                    // §7.8.4 also needs the key's state domain for X/Z conversion.
                     if let Some(UnpackedDimension::Associative { data_type, .. }) = effective_dims.first()
-                        && let Some(key @ DataType::IntegerAtom { .. }) = data_type.as_deref()
+                        && let Some(key @ (DataType::IntegerAtom { .. } | DataType::IntegerVector { .. })) = data_type.as_deref()
                     {
                         assoc_key_decl_types.insert(decl.name.name.clone(), key.clone());
                     }

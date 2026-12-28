@@ -455,10 +455,11 @@ pub use value::Value;
 ///         v0xad: retain scopes per resolved net and driver.
 ///         v0xae: shared specify data and explicit zero-delay stages.
 ///         v0xaf: persist external type bindings for function return defaults.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xaf";
+///         v0xb0: persist associative index state domains.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb0";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
-const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf7";
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xf8";
 
 fn artifact_magic() -> &'static [u8; 8] {
     if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }
