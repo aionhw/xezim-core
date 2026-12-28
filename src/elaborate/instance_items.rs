@@ -8189,6 +8189,7 @@ pub(super) fn inline_instantiation_items(
                         // instance's scope as the class's own do.
                         let cd = &*extern_bodies.complete(sub_item_at, cd, &elab.typedef_types)?;
                         let mut scoped = module_class_scope::class(cd, &inst_prefix, &bindings);
+                        module_class_scope::bind_base_type_param(&mut scoped, &inst_prefix, &elab.typedef_types);
                         module_class_scope::bind_enclosing_dimensions(&mut scoped, &sub_merged_params);
                         for item in &mut scoped.items {
                             if let ClassItem::Method(method) = item {
