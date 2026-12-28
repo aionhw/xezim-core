@@ -1,7 +1,7 @@
 //! IEEE 1800-2023 §23.3.3 / §7.2: connections to struct members must
 //! reach the selected member's leaf storage, including §7.4 array elements.
 
-use xezim_core::ast::expr::{ExprKind, Expression};
+use xezim_core::ast::expr::{ExprKind, Expression, HierRoot};
 
 fn design(src: &str) -> xezim_core::elaborate::ElaboratedModule {
     xezim_core::parse_and_elaborate_multi(
@@ -101,5 +101,33 @@ endmodule
             .continuous_assigns
             .iter()
             .any(|ca| { matches!(name(&ca.rhs_expr()).as_deref(), Some("u.o.a" | "u.o.b")) })
+    );
+}
+
+/// §23.3.3: a packed-struct member actual belongs to the parent scope. After
+/// rewriting it folds into a dotted Ident, but the receiver must remain rooted
+/// so a same-named declaration in the child cannot shadow the parent member.
+#[test]
+fn packed_member_actual_stays_parent_rooted() {
+    let src = r#"
+module leaf(input q); logic a = 0; endmodule
+module top;
+  struct packed { logic x; logic y; } a = 2;
+  leaf u(.q(a.y));
+endmodule
+"#;
+    let model = design(src);
+    let actual = model
+        .input_port_actuals
+        .iter()
+        .find(|port| port.formal().ends_with(".q"))
+        .expect("input port actual");
+    let ExprKind::Ident(hier) = &actual.actual().kind else {
+        panic!("packed member actual was not retained as an identifier: {:?}", actual.actual());
+    };
+    assert_eq!(hier.root, Some(HierRoot::Root));
+    assert_eq!(
+        hier.path.iter().map(|seg| seg.name.name.as_str()).collect::<Vec<_>>(),
+        ["a", "y"]
     );
 }
