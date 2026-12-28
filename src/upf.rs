@@ -8756,6 +8756,12 @@ fn generate(
         let mut collection_watches = String::new();
         let mut holds = String::new();
         let mut releases = String::new();
+        // IEEE 1801-2024 §9.6.7: on the transition to NORMAL the level-sensitive
+        // logic is re-evaluated. A released variable keeps its value (IEEE 1800-2023
+        // §10.6.2), so each release gets a request to re-run the level-sensitive
+        // blocks that write it. The requests follow every release, so the blocks
+        // see all the released inputs.
+        let mut reevals = String::new();
         // §6.50 limits a strategy to its own domain and makes
         // -no_retention override positive selections.
         let mut corruptible_count = 0;
@@ -8919,6 +8925,7 @@ fn generate(
                 }
                 if scalar {
                     releases.push_str(&target.statement(&format!("release {}", target.path), None));
+                    reevals.push_str(&target.statement(&format!("$__xz_upf_reeval({})", target.path), None));
                 }
             } else {
                 corruptible_count += 1;
@@ -8928,6 +8935,8 @@ fn generate(
                 if scalar {
                     let release = format!("release {}", target.path);
                     releases.push_str(&target.statement(&release, Some(&format!("!({excluded})"))));
+                    let reeval = format!("$__xz_upf_reeval({})", target.path);
+                    reevals.push_str(&target.statement(&reeval, Some(&format!("!({excluded})"))));
                     if !kept.is_empty() {
                         let hold = format!("force {0} = {0}", target.path);
                         holds.push_str(
@@ -9047,7 +9056,7 @@ fn generate(
         // that may already power up in the first simulation slot.
         items.push_str(&format!(
             "  always @({pd}) begin\n    if ({pd} === 1'b1) begin\n{rel}      $display(\"[UPF] Time: %0t, Power domain '{d}' is powered up\", $time);\n    end else if ({pd}__startup_done) begin\n      if ($time != 0) begin\n{iso}{hold}      end\n{frc}      if ($time != 0) $display(\"[UPF] Time: %0t, Power domain '{d}' is powered down\", $time);\n    end\n  end\n  initial begin\n    #0;\n    {pd}__startup_done = 1;\n    if ({pd} !== 1'b1) begin\n{frc}    end\n  end\n",
-            pd = pd, d = dom.name, rel = releases, frc = forces, iso = iso_checks.concat(), hold = holds
+            pd = pd, d = dom.name, rel = format!("{releases}{reevals}"), frc = forces, iso = iso_checks.concat(), hold = holds
         ));
         runtime_domains.push(RuntimeDomain {
             name: dom.name.clone(),
@@ -13092,6 +13101,45 @@ set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
             "u_dut.aa.delete();",
         ] {
             assert!(glue.items.contains(want), "missing `{want}`:\n{}", glue.items);
+        }
+    }
+
+    /// IEEE 1801-2024 §9.6.7 (core#760): on the transition to NORMAL the
+    /// level-sensitive logic is re-evaluated. A released variable keeps its
+    /// value (IEEE 1800-2023 §10.6.2), so every release in the power-up branch
+    /// is followed by a request to re-run the blocks that write it, after all
+    /// the releases and before the power-up message.
+    #[test]
+    fn power_up_asks_for_the_level_sensitive_blocks_to_rerun() {
+        let design = "
+module dut(input logic clk);
+  logic [3:0] a, b;
+  always_comb a = 4'h5;
+  always_latch if (clk) b = 4'h6;
+endmodule
+module top;
+  logic clk = 1;
+  dut u_dut(.clk(clk));
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {u_dut}
+create_supply_net VDD -domain PD
+create_supply_net VSS -domain PD
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+";
+        let glue = glue_for(design, "top", upf, None);
+        let items = &glue.items;
+        let up = items.find("is powered up").expect("power-up message");
+        let last_release = items.rfind("release u_dut.").expect("a release");
+        for var in ["u_dut.a", "u_dut.b"] {
+            let want = format!("$__xz_upf_reeval({var});");
+            let at = items
+                .find(&want)
+                .unwrap_or_else(|| panic!("missing `{want}`:\n{items}"));
+            assert!(at > last_release, "re-run before the last release:\n{items}");
+            assert!(at < up, "re-run after the power-up message:\n{items}");
         }
     }
 
