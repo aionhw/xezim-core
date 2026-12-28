@@ -1082,7 +1082,21 @@ impl<'a> Parser<'a> {
                 }
                 // Any other constant expression sizes the cast too:
                 // `(W+1)'(x)`, `$clog2(N)'(x)`, `(N > 4 ? 8 : 4)'(x)`.
-                if matches!(
+                if Self::is_type_op_expr(&lhs) {
+                    // §6.23 / §6.24.1: `type(T)'(v)` is a TYPE cast to the
+                    // operand expression's/type-argument's declared type, NOT
+                    // a size cast. Resolve the type-op's operand to its width
+                    // at runtime (`$__xz_type_cast` below) rather than folding
+                    // `$__xz_type_op` to 0 bits (`type(6'd5)'(8'hd5)` truncated
+                    // to 0 bits gave 1 instead of 8'hd5 narrowed to 6 bits).
+                    lhs = Expression::new(
+                        ExprKind::SystemCall(Box::new(SystemCallData {
+                            name: "$__xz_type_cast".to_string(),
+                            args: vec![lhs, inner],
+                        })),
+                        self.span_from(start),
+                    );
+                } else if matches!(
                     lhs.kind,
                     ExprKind::Number(_)
                         | ExprKind::Binary { .. }

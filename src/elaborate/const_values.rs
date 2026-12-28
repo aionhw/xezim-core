@@ -1,5 +1,73 @@
 use super::*;
 
+/// §6.23 `type(expr_or_type)` in a constant expression: a canonical per-type
+/// u64 key (shared with the runtime §11.4.3 type-op keys) so `type(SAMPLE) ==
+/// type(six_t)` folds to 1 and `type(SAMPLE) != type(logic [5:0])` to 1.
+/// `SAMPLE` (a typed localparam) and the `six_t` typedef both expand to the
+/// `bit [5:0]` key; `logic [5:0]` differs in its two-state bit.
+pub(super) fn const_type_op_key_arg<P: ParamLookup>(
+    arg: Option<&Expression>,
+    params: &P,
+) -> u64 {
+    let Some(arg) = arg else { return 0 };
+    let dt: Option<DataType> = match &arg.kind {
+        ExprKind::TypeLiteral(d) => Some((**d).clone()),
+        ExprKind::Ident(h)
+            if h.root.is_none()
+                && h.path.len() == 1
+                && h.path[0].selects.is_empty() =>
+        {
+            let nm = h.path[0].name.name.as_str();
+            // (a) a typedef name written directly (`type(six_t)`).
+            let typedef =
+                TYPEDEF_TYPES_TLS.with(|c| c.borrow().as_ref().and_then(|tt| tt.get(nm).cloned()));
+            // (b) a parameter's declared type (typed localparam `six_t SAMPLE`).
+            let param = const_declared_type(arg, params);
+            typedef.or(param).or_else(|| {
+                // Neither spelled as a resolvable typedef nor a typed param:
+                // fall back to a self-reference so `type(my_t)` still gets a
+                // stable, distinct name-derived key consistent with any
+                // `type(param_of_that_typedef)` spelling.
+                Some(DataType::TypeReference {
+                    name: Box::new(crate::ast::types::TypeName {
+                        scopes: h
+                            .path
+                            .iter()
+                            .take(h.path.len() - 1)
+                            .map(|s| crate::ast::types::TypeScope {
+                                name: s.name.clone(),
+                                type_args: Vec::new(),
+                            })
+                            .collect(),
+                        name: h.path[0].name.clone(),
+                        span: h.path[0].name.span,
+                        bound: Default::default(),
+                    }),
+                    dimensions: Vec::new(),
+                    type_args: Vec::new(),
+                    span: arg.span,
+                })
+            })
+        }
+        _ => None,
+    };
+    let dt = match dt {
+        None => return 0,
+        Some(dt) => dt,
+    };
+    let k = TYPEDEF_TYPES_TLS.with(|c| {
+        let b = c.borrow();
+        match b.as_ref() {
+            Some(tt) => {
+                let expanded = resolve_typedef_chain(&dt, tt);
+                type_op_key(expanded, tt)
+            }
+            None => type_op_key(&dt, &Default::default()),
+        }
+    });
+    k
+}
+
 // §11.8.2: a real destination converts the completed integral RHS;
 // its 64-bit representation is not an integral operand width.
 pub(super) fn eval_init_for_target(
@@ -1066,9 +1134,14 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             };
             Value::from_u64(result, w)
         }
-        // §6.23: `type(expr_or_type)` as a value expression evaluates cleanly
-        // to `1'b0` so constant type comparisons continue to fold.
-        ExprKind::SystemCall(bx_system_call13) if bx_system_call13.name == "$__xz_type_op" => { let _name = &bx_system_call13.name; Value::zero(1) },
+        // §6.23: `type(expr_or_type)` yields a canonical per-type constant
+        // (§11.4.3) so equality/inequality comparisons fold correctly: `bit`
+        // vs `logic`, differing widths/signedness, and every distinct enum/
+        // struct flow distinct keys regardless of spelling.
+        ExprKind::SystemCall(bx_system_call13) if bx_system_call13.name == "$__xz_type_op" => {let (_name, args) = (&bx_system_call13.name, &bx_system_call13.args);
+            let key = const_type_op_key_arg(args.first(), params);
+            Value::from_u64(key & 0x1_ffff_ffff_ffff, 53)
+        },
         // LRM §20.7 array-introspection in constant expressions: supports
         // explicit types, `$__xz_type_op(...)`, declared fixed-size variables,
         // `ARRAYS_TLS`, and typedef/keyword types. Out-of-range / 0 / 'x

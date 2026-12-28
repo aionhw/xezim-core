@@ -681,6 +681,36 @@ pub(super) fn enum_param_type<P: ParamLookup + ?Sized>(
         .or_else(|| matches!(declared, DataType::Enum(_)).then(|| declared.clone()))
 }
 
+/// §6.23 `type(base)`: the declared type that the parameter `base` names,
+/// typedef-expanded via the TLS tables, by the same scope rules as
+/// `enum_param_type`. Returns the resolved concrete type (not just enums),
+/// for building the canonical per-type key.
+pub(super) fn const_declared_type<P: ParamLookup + ?Sized>(
+    base: &Expression,
+    params: &P,
+) -> Option<DataType> {
+    let declared = declared_param(
+        base,
+        params,
+        |_| None,
+        |def, name| {
+            DEF_TYPED_PARAMS_TLS.with(|c| c.borrow().get(&format!("{def}.{name}")).cloned())
+        },
+        |key| DEF_TYPED_PARAMS_TLS.with(|c| c.borrow().get(key).cloned()),
+    )?;
+    let resolve = |types: &SharedMap<DataType>| {
+        let ty = resolve_typedef_chain(&declared, types);
+        if std::ptr::eq(ty, &declared) {
+            None
+        } else {
+            Some(ty.clone())
+        }
+    };
+    TYPEDEF_TYPES_TLS
+        .with(|c| c.borrow().as_ref().and_then(resolve))
+        .or(Some(declared))
+}
+
 /// What `own(definition, name)` and `in_package("pkg::name")` record about
 /// the parameter `base` names (`P`, `pkg::P`), by the definition that wrote
 /// the expression, then by its imports (§26.3).
