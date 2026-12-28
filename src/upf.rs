@@ -4394,6 +4394,12 @@ fn parse_upf_file(
             "set_retention" | "set_retention_control" => {
                 let mut event = |option: &str| -> Option<RetentionEvent> {
                     let args = lst(option);
+                    // An option that is not given has no sensitivity to check:
+                    // a strategy may carry no control, or take it from a
+                    // later `set_retention_control`.
+                    if args.is_empty() {
+                        return None;
+                    }
                     // IEEE 1801-2009 §6.47 (UPF 2.0): the sensitivity defaults
                     // to `high` when omitted. Later revisions require it.
                     let sense = match args
@@ -11578,7 +11584,14 @@ create_supply_net VSS
 set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
 set_retention ret -domain PD -elements {q}
 ";
-        let items = glue_for(design, "top", upf, None).items;
+        let glue = glue_for(design, "top", upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("unknown save_signal edge")
+                && !report.contains("unknown restore_signal edge"),
+            "a strategy with no controls has no event to check:\n{report}"
+        );
+        let items = glue.items;
         assert!(
             items.contains("upf_kept__0 = q;") && items.contains("upf_kept__0_valid = 1;"),
             "the power-down value must be kept:\n{items}"
