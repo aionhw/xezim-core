@@ -155,6 +155,9 @@ fn validate_constraint_item_names(
             validate_constraint_item_names(item, names, &inner)?;
         }
         ConstraintItem::Soft(inner) => validate_constraint_item_names(inner, names, locals)?,
+        ConstraintItem::DisableSoft { expr, .. } => {
+            validate_class_constraint_expr(expr, names, locals)?
+        }
         ConstraintItem::Unique { exprs, .. } => {
             for e in exprs {
                 validate_class_constraint_expr(e, names, locals)?;

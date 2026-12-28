@@ -1941,6 +1941,14 @@ pub enum ConstraintItem {
         span: Span,
     },
     Soft(Box<ConstraintItem>),
+    /// LRM §18.5.14.2 `disable soft <variable>;` — discards every
+    /// lower-priority soft constraint that references the named random
+    /// variable. `expr` is the variable as written (a hierarchical
+    /// identifier, possibly with selects); it is never evaluated.
+    DisableSoft {
+        expr: Expression,
+        span: Span,
+    },
     Block(Vec<ConstraintItem>),
     /// LRM §18.5.5 `unique {expr_list}` where the list could not be fully
     /// desugared to pairwise `!=` at parse time — i.e. a single expression

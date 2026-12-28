@@ -1975,6 +1975,10 @@ pub(super) fn rewrite_constraint_item(
             exprs: exprs.iter().map(rx).collect(),
             span: *span,
         },
+        ConstraintItem::DisableSoft { expr, span } => ConstraintItem::DisableSoft {
+            expr: rx(expr),
+            span: *span,
+        },
     }
 }
 

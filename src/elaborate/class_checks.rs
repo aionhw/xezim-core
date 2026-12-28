@@ -1743,6 +1743,7 @@ fn collect_constraint_idents(item: &ConstraintItem, out: &mut HashSet<String>) {
             }
         }
         ConstraintItem::Solve { .. } => {}
+        ConstraintItem::DisableSoft { expr, .. } => collect_expr_idents(expr, out),
     }
 }
 

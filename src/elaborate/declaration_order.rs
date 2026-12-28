@@ -873,6 +873,7 @@ pub(super) fn check_module_use_before_decl(
                         self.expr(e, scope);
                     }
                 }
+                ConstraintItem::DisableSoft { expr, .. } => self.expr(expr, scope),
             }
         }
         fn class_scope(&self, c: &ClassDeclaration, scope: &Scope, static_only: bool) -> Scope {
