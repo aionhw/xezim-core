@@ -1467,15 +1467,17 @@ fn covergroup_set_expression_bins_retained() {
     let result = parse(
         "module top; int A[3]; int v; bit [2:0] y;\n\
          covergroup cg;\n\
-           cp: coverpoint v { bins g = A; bins h[] = A with (item > 0); }\n\
+           cp: coverpoint v { bins g = A; bins h[] = A iff (v > 0); }\n\
            b: coverpoint y { bins q[] = b with (item > 0); }\n\
          endgroup\n\
          endmodule",
     );
     assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let bad = parse("module m; int v, A[2]; covergroup cg; cp: coverpoint v { bins b[] = A with (item>0); } endgroup endmodule");
+    assert!(!bad.errors.is_empty());
     let ast = format!("{:?}", result.source);
     assert_eq!(ast.matches("set_expr: Some").count(), 3, "{ast}");
-    assert_eq!(ast.matches("with_filter: Some").count(), 2, "{ast}");
+    assert_eq!(ast.matches("with_filter: Some").count(), 1, "{ast}");
 }
 
 /// §19.5/§19.6: a ternary on either side of a coverpoint `iff` guard, and
