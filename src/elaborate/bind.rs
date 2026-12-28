@@ -640,7 +640,14 @@ impl<'a> Binder<'a> {
             && s != *loop_scope
         {
             let scope = &self.tree.scopes[s.0 as usize];
-            if let Some(d) = scope.by_name.get(name) {
+            // §27.4: the loop block itself implicitly declares a
+            // localparam of the genvar's name; that declaration is the
+            // genvar, not a shadow of it, so a bare use in the block
+            // still binds as the genvar. A declaration in a block
+            // nested inside the loop does shadow it.
+            let loop_block = scope.parent == Some(*loop_scope)
+                && matches!(scope.kind, ScopeKind::Generate { indexed: true, .. });
+            if !loop_block && let Some(d) = scope.by_name.get(name) {
                 return Some(*d);
             }
             at = scope.parent;

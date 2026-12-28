@@ -2984,6 +2984,15 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
 
+                // §27.4: a loop iteration's implicit localparam is a
+                // parameter of its block (`b[1].g`), collected and
+                // prefixed like a written one; it is in no item, so the
+                // collection above never saw it.
+                for (name, val) in implicit_localparams(sub_mod.items(), &sub_local_params) {
+                    elab.declared_parameters.insert(cat2(&inst_prefix, &name));
+                    sub_local_params.entry(name).or_insert(val);
+                }
+
                 // Inline all resolved parameters into global map with prefix
                 for (name, val) in &sub_local_params {
                     if name.contains('[') && elab.parameters.contains_key(&cat2(&inst_prefix, name)) {

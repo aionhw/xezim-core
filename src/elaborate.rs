@@ -3012,6 +3012,13 @@ pub struct ElaboratedModule {
     /// checker elaborators; not serialized.
     #[serde(skip)]
     pub(crate) constraint_scope_stack: Vec<HashSet<String>>,
+    /// §27.6: the generate-block scopes enclosing the item slice being
+    /// elaborated, outermost first (`g`, `h[1]`), so a declaration the
+    /// elaborator itself registers for a block — a loop iteration's
+    /// implicit localparam (§27.4) — takes the block's full flat key.
+    /// Pushed/popped by the generate elaborators; not serialized.
+    #[serde(skip)]
+    pub(crate) gen_scope_stack: Vec<String>,
     /// Static/package-scope variable initializers. Scheduled at time 0 ahead of
     /// any `initial` block (and the lazy-prefix `pending_initial`), so package
     /// globals (e.g. riscv-dv's `supported_isa[$] = {...}`) are populated before
@@ -3936,6 +3943,7 @@ impl ElaboratedModule {
             default_automatic: false,
             constraint_scope_names: HashSet::default(),
             constraint_scope_stack: Vec::new(),
+            gen_scope_stack: Vec::new(),
             static_init_blocks: Vec::new(),
             late_static_init_blocks: Vec::new(),
             program_initial_blocks: Vec::new(),
