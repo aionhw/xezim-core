@@ -1929,3 +1929,41 @@ fn clocking_event_forms() {
         );
     }
 }
+
+/// §16.9.3: the clocking argument keeps a guard and every event of a list.
+#[test]
+fn sampled_clock_argument_forms() {
+    for (event, args) in [
+        ("@(posedge clk)", 2),
+        ("@clk", 2),
+        ("@(posedge v[1])", 2),
+        ("@(posedge clk iff en)", 3),
+        ("@(posedge clk or negedge en)", 6),
+        ("@(clk, posedge en iff a, v)", 9),
+    ] {
+        let src = format!("module m; initial r = $past(a, 1, , {event}); endmodule");
+        let result = parse(&src);
+        assert!(result.errors.is_empty(), "{event}: {:?}", result.errors);
+        let Some(Description::Module(module)) = result.source.descriptions.first() else {
+            panic!("not a module")
+        };
+        let Some(ModuleItem::InitialConstruct(initial)) = module.items.first() else {
+            panic!("not an initial procedure")
+        };
+        let crate::ast::stmt::StatementKind::BlockingAssign { rvalue, .. } = &initial.stmt.kind
+        else {
+            panic!("not an assignment")
+        };
+        let crate::ast::expr::ExprKind::SystemCall(past) = &rvalue.kind else {
+            panic!("not a call")
+        };
+        let crate::ast::expr::ExprKind::SystemCall(clock) = &past.args[3].kind else {
+            panic!("no clocking argument")
+        };
+        assert_eq!(
+            (clock.name.as_str(), clock.args.len()),
+            ("$__xz_clocking_arg", args),
+            "{event}"
+        );
+    }
+}
