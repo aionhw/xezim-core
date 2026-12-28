@@ -3429,12 +3429,73 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
             ))),
             span,
         );
-        let rhs_a = make_syscall(
-            "$__tranif",
-            vec![own_a.clone(), own_b.clone(), ctl.clone(), active.clone()],
-            span,
-        );
-        let rhs_b = make_syscall("$__tranif", vec![own_b, own_a, ctl, active], span);
+        // §6.6.4.1: a capacitive network's trireg terminals share charge
+        // by size — the larger charge wins, equal charges with different
+        // values resolve to x. The charge itself is only added later, as
+        // the fold's self-driver, so a plain `$__tranif` of the raw
+        // drivers never sees it (both sides read z while capacitive).
+        // Fill each trireg terminal's raw drivers with the net's own
+        // held value and let `$__tranif_charge` resolve the two sides
+        // by strength: a driven side counts at its drive strength, a
+        // capacitive side at its declared charge level (0 for a plain
+        // net, whose undriven value is z).
+        let charge_level = |name: &str| match elab.resolved_net_kinds.get(name) {
+            Some(ResolvedNetKind::ChargeStorage(level)) => Some(*level),
+            _ => None,
+        };
+        let (level_a, level_b) = (charge_level(&sw.na), charge_level(&sw.nb));
+        let (rhs_a, rhs_b) = if level_a.is_some() || level_b.is_some() {
+            let filled = |own: &Expression, name: &str, level: Option<u8>| match level {
+                Some(_) => make_syscall(
+                    "$__wres_pull",
+                    vec![own.clone(), make_ident_expr(name)],
+                    span,
+                ),
+                None => own.clone(),
+            };
+            let filled_a = filled(&own_a, &sw.na, level_a);
+            let filled_b = filled(&own_b, &sw.nb, level_b);
+            let level = |l: Option<u8>| strength_code_literal(l.unwrap_or(0), span);
+            (
+                make_syscall(
+                    "$__tranif_charge",
+                    vec![
+                        filled_a.clone(),
+                        filled_b.clone(),
+                        ctl.clone(),
+                        active.clone(),
+                        level(level_a),
+                        level(level_b),
+                        own_a.clone(),
+                        own_b.clone(),
+                    ],
+                    span,
+                ),
+                make_syscall(
+                    "$__tranif_charge",
+                    vec![
+                        filled_b,
+                        filled_a,
+                        ctl,
+                        active,
+                        level(level_b),
+                        level(level_a),
+                        own_b,
+                        own_a,
+                    ],
+                    span,
+                ),
+            )
+        } else {
+            (
+                make_syscall(
+                    "$__tranif",
+                    vec![own_a.clone(), own_b.clone(), ctl.clone(), active.clone()],
+                    span,
+                ),
+                make_syscall("$__tranif", vec![own_b, own_a, ctl, active], span),
+            )
+        };
         if emitted_seen.insert(sw.na.clone()) {
             emitted_order.push(sw.na.clone());
         }
