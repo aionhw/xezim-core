@@ -19,6 +19,20 @@ fn with_constraint_scope<R>(
     r
 }
 
+/// §27.6: elaborate one generate block with its scope segment on the
+/// stack, so a name registered for the block itself (a loop iteration's
+/// implicit localparam, §27.4) takes the full flat key (`a.g[1].i`).
+fn with_gen_scope<R>(
+    elab: &mut ElaboratedModule,
+    scope: &str,
+    f: impl FnOnce(&mut ElaboratedModule) -> R,
+) -> R {
+    elab.gen_scope_stack.push(scope.to_string());
+    let r = f(elab);
+    elab.gen_scope_stack.pop();
+    r
+}
+
 /// §27.4: a generate-for genvar's start value. The initializer is a constant
 /// expression — a parameter, a negative number, `$low(a)` — folded against
 /// the enclosing parameters (outer genvars included); the parser could only
@@ -147,8 +161,10 @@ pub(super) fn elaborate_generate_if(
         let scope = gen_scope_name(label, &gi.implicit_name);
         let mut renamed = rename_decls_in_iter(items, &scope);
         stamp_gen_scope(&mut renamed, &scope);
-        with_constraint_scope(elab, &renamed, None, |elab| {
-            elaborate_block_items(&renamed, elab, all_defs)
+        with_gen_scope(elab, &scope, |elab| {
+            with_constraint_scope(elab, &renamed, None, |elab| {
+                elaborate_block_items(&renamed, elab, all_defs)
+            })
         })
     };
     for (bi, (cond, items)) in gi.branches.iter().enumerate() {
@@ -226,8 +242,10 @@ fn elaborate_generate_case_arm(
     let scope = gen_scope_name(arm.label.as_ref(), &gc.implicit_name);
     let mut renamed = rename_decls_in_iter(&arm.items, &scope);
     stamp_gen_scope(&mut renamed, &scope);
-    with_constraint_scope(elab, &renamed, None, |elab| {
-        elaborate_block_items(&renamed, elab, all_defs)
+    with_gen_scope(elab, &scope, |elab| {
+        with_constraint_scope(elab, &renamed, None, |elab| {
+            elaborate_block_items(&renamed, elab, all_defs)
+        })
     })
 }
 
@@ -291,8 +309,24 @@ pub(super) fn elaborate_generate_for(
         );
         let mut renamed = rename_decls_in_iter(&subst, &scope);
         stamp_gen_scope(&mut renamed, &scope);
-        with_constraint_scope(elab, &renamed, Some(var), |elab| {
-            elaborate_block_items(&renamed, elab, all_defs)
+        // §27.4: the iteration implicitly declares a localparam of the
+        // genvar's name in its block, referenceable by hierarchical name
+        // (`b[1].g` is 1). Register it under the block's flat key, like a
+        // localparam written in the block; it stays after the loop, as
+        // the block does. Only the bare genvar entry is removed below.
+        let implicit = elab
+            .gen_scope_stack
+            .iter()
+            .map(String::as_str)
+            .chain([scope.as_str(), var.as_str()])
+            .collect::<Vec<_>>()
+            .join(".");
+        elab.set_param(line!(), implicit.clone(), genvar_value(i));
+        elab.declared_parameters.insert(implicit);
+        with_gen_scope(elab, &scope, |elab| {
+            with_constraint_scope(elab, &renamed, Some(var), |elab| {
+                elaborate_block_items(&renamed, elab, all_defs)
+            })
         })?;
         if trace && (iter_count % 8) == 0 {
             let rss = std::fs::read_to_string("/proc/self/statm")
@@ -338,4 +372,132 @@ pub(super) fn elaborate_generate_for(
         }
     }
     Ok(())
+}
+
+/// §27.4: the implicit localparams of every loop iteration in `items`,
+/// by flat key relative to the definition (`b[1].g`, `a.c[0].j`), for
+/// the instance path, which collects a child's parameters from its
+/// items and prefixes them with the instance name. The direct path
+/// registers the same keys in `elaborate_generate_for`. `params` holds
+/// the definition's parameters as this instance bound them, so a bound
+/// or condition that reads one (or an enclosing genvar) folds as it
+/// does in `expand_generates`.
+pub(super) fn implicit_localparams(
+    items: &[ModuleItem],
+    params: &HashMap<String, Value>,
+) -> Vec<(String, Value)> {
+    fn walk(
+        items: &[ModuleItem],
+        env: &mut HashMap<String, Value>,
+        scope: &mut Vec<String>,
+        out: &mut Vec<(String, Value)>,
+    ) {
+        // A bound or condition inside a block may read the block's own
+        // localparams by bare name; they are in `env` under the block's
+        // flat key. Alias them for this level, then restore.
+        let mut aliased: Vec<(String, Option<Value>)> = Vec::new();
+        if !scope.is_empty() {
+            let prefix = format!("{}.", scope.join("."));
+            let leaves: Vec<(String, Value)> = env
+                .iter()
+                .filter_map(|(k, v)| {
+                    let leaf = k.strip_prefix(&prefix)?;
+                    (!leaf.contains(['.', '['])).then(|| (leaf.to_string(), v.clone()))
+                })
+                .collect();
+            for (leaf, v) in leaves {
+                aliased.push((leaf.clone(), env.insert(leaf, v)));
+            }
+        }
+        for item in items {
+            match item {
+                ModuleItem::GenerateRegion(gr) => walk(&gr.items, env, scope, out),
+                ModuleItem::GenerateIf(gi) => {
+                    for (bi, (cond, branch)) in gi.branches.iter().enumerate() {
+                        let take = match cond {
+                            Some(c) => eval_generate_const(c, env) != 0,
+                            None => true,
+                        };
+                        if !take {
+                            continue;
+                        }
+                        if gi.branch_direct.get(bi) == Some(&true) {
+                            walk(branch, env, scope, out);
+                        } else {
+                            let label = gi.branch_labels.get(bi).and_then(|l| l.as_ref());
+                            scope.push(gen_scope_name(label, &gi.implicit_name));
+                            walk(branch, env, scope, out);
+                            scope.pop();
+                        }
+                        break;
+                    }
+                }
+                ModuleItem::GenerateCase(gc) => {
+                    let sel = eval_generate_const(&gc.selector, env);
+                    let chosen = gc
+                        .arms
+                        .iter()
+                        .find(|arm| {
+                            !arm.values.is_empty()
+                                && arm
+                                    .values
+                                    .iter()
+                                    .any(|v| eval_generate_const(v, env) == sel)
+                        })
+                        .or_else(|| gc.arms.iter().find(|arm| arm.values.is_empty()));
+                    if let Some(arm) = chosen {
+                        if arm.direct {
+                            walk(&arm.items, env, scope, out);
+                        } else {
+                            scope.push(gen_scope_name(arm.label.as_ref(), &gc.implicit_name));
+                            walk(&arm.items, env, scope, out);
+                            scope.pop();
+                        }
+                    }
+                }
+                ModuleItem::GenerateFor(gf) => {
+                    let Ok(values) = generate_for_values(gf, env) else {
+                        continue;
+                    };
+                    let saved = env.get(&gf.var).cloned();
+                    for i in values {
+                        env.insert(gf.var.clone(), genvar_value(i));
+                        scope.push(format!(
+                            "{}[{}]",
+                            gen_scope_name(gf.name.as_ref(), &gf.implicit_name),
+                            i
+                        ));
+                        out.push((
+                            format!("{}.{}", scope.join("."), gf.var),
+                            genvar_value(i),
+                        ));
+                        walk(&gf.items, env, scope, out);
+                        scope.pop();
+                    }
+                    match saved {
+                        Some(v) => {
+                            env.insert(gf.var.clone(), v);
+                        }
+                        None => {
+                            env.remove(&gf.var);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (leaf, saved) in aliased.into_iter().rev() {
+            match saved {
+                Some(v) => {
+                    env.insert(leaf, v);
+                }
+                None => {
+                    env.remove(&leaf);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(items, &mut params.clone(), &mut Vec::new(), &mut out);
+    out
 }

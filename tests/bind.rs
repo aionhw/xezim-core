@@ -1634,7 +1634,10 @@ fn a_name_found_another_way_is_not_an_implicit_net() {
     let l = audit(src);
     assert_eq!(why(at(&l, "K", 0)), Hide::Import);
     assert_eq!(why(at(&l, "j", 2)), Hide::Genvar);
-    assert_eq!(at(&l, "j", 2).target, None);
+    // §27.4: the iteration's block implicitly declares a localparam of the
+    // genvar's name, so that declaration is the innermost target even
+    // though the bare use binds as the genvar.
+    assert_eq!(at(&l, "j", 2).target, Some(DeclKind::Param));
 }
 
 #[test]

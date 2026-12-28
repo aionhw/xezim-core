@@ -575,6 +575,12 @@ impl Builder<'_> {
                         indexed: true,
                     };
                     let child = self.open(Some(s), kind, Some(seg), None);
+                    // §27.4: each iteration's block implicitly declares a
+                    // localparam of the genvar's name and value, so a
+                    // hierarchical name (`b[1].g`) resolves to it. Bare
+                    // uses inside the block still bind as the genvar
+                    // (the binder hides the name there), not to this.
+                    self.declare(child, DeclKind::Param, &g.var, g.span);
                     self.loop_vars.push(g.var.clone());
                     self.fill(child, &mut g.items);
                     self.loop_vars.pop();
