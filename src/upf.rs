@@ -5393,7 +5393,7 @@ fn retention_snapshot(
     // the trailing edge of the active level in every revision.
     // An edge at time 0 is the save signal's initialization, not an event.
     out.push_str(&format!(
-        "  always @({} {save_signal}) begin\n    if ({powered} && ({backup}){save_gate}) begin\n{store}      {id}_valid = 1;\n    end else begin\n      if ({id}_off_at != $realtime) #0;\n      if ({id}_off_at == $realtime && ({backup}){save_gate}) begin\n{store_down}        {id}_valid = 1;\n      end else begin\n        if (!({powered})) {id}_valid = 0;\n        if ($time != 0) $display(\"[UPF] Warning: Time: %0t, retention '{name}': save event with the domain powered %b and the retention supply %b\", $time, {powered}, {backup});\n      end\n    end\n  end\n",
+        "  always @({} {save_signal}) begin\n    if ({powered} && ({backup}){save_gate}) begin\n{store}      {id}_valid = 1;\n    end else begin\n      if ({id}_off_at != $realtime) #0;\n      if ({id}_off_at == $realtime && ({backup}){save_gate}) begin\n{store_down}        {id}_valid = 1;\n      end else begin\n        if (!({powered}){save_gate}) {id}_valid = 0;\n        if ($time != 0{save_gate}) $display(\"[UPF] Warning: Time: %0t, retention '{name}': save event with the domain powered %b and the retention supply %b\", $time, {powered}, {backup});\n      end\n    end\n  end\n",
         save_sense.edge()
     ));
     if continuous_level_restore
@@ -11395,6 +11395,43 @@ set_retention ret -domain PD -elements {q} -save_signal {save_sig posedge} -rest
         assert!(
             items.contains("if (!(upf_pd__PD)) upf_ret__0_valid = 0;"),
             "a save while off must destroy the saved copy:\n{items}"
+        );
+    }
+
+    /// IEEE 1801-2024 §9.7.4, 2018/2015 §9.7.2, 2013 §9.6.1 (core#746): the
+    /// retained value is corrupted when the domain is off and the save signal
+    /// is active AND the save condition is true. A save event whose condition is
+    /// false while the domain is off leaves the earlier copy intact, and prints
+    /// no warning either.
+    #[test]
+    fn a_save_while_off_with_a_false_condition_keeps_the_saved_copy() {
+        let design = "
+module top;
+  logic clk = 0; logic save_sig = 0; logic restore_sig = 0; logic en = 1;
+  logic [3:0] q;
+  always @(posedge clk) q <= q + 4'd1;
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention ret -domain PD -elements {q} -save_signal {save_sig posedge} -restore_signal {restore_sig posedge} -save_condition {en}
+";
+        let items = glue_for(design, "top", upf, None).items;
+        assert!(
+            items.contains("if (!(upf_pd__PD) && (en)) upf_ret__0_valid = 0;"),
+            "the invalidation must wait for the save condition:\n{items}"
+        );
+        assert!(
+            !items.contains("if (!(upf_pd__PD)) upf_ret__0_valid = 0;"),
+            "an ungated invalidation destroys the copy on a false condition:\n{items}"
+        );
+        assert!(
+            items.contains("if ($time != 0 && (en)) $display"),
+            "the warning follows the same condition:\n{items}"
         );
     }
 
