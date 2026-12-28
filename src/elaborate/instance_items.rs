@@ -5164,6 +5164,22 @@ pub(super) fn inline_instantiation_items(
                                                     &elab.typedef_types,
                                                 )
                                             })
+                                            .or_else(|| {
+                                                packed_struct_array_info(
+                                                    &dd.data_type,
+                                                    &sub_merged_params,
+                                                    &elab.typedef_types,
+                                                )
+                                                .map(|(dims, _)| dims)
+                                            })
+                                            .or_else(|| {
+                                                packed_struct_array_info(
+                                                    &dd_resolved,
+                                                    &sub_merged_params,
+                                                    &elab.typedef_types,
+                                                )
+                                                .map(|(dims, _)| dims)
+                                            })
                                     {
                                         elab.packed_full_dims.insert(sig_name.clone(), fdims);
                                     }
