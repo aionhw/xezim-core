@@ -116,6 +116,10 @@ pub struct Parser<'a> {
     /// (module / interface / program / package) body. Free identifiers of a
     /// `let` declared in such a scope bind there (§11.13), not at a call site.
     pub(super) let_scope_is_design: Vec<bool>,
+    /// The name of the package whose items are being parsed (None elsewhere).
+    /// Free identifiers in a package `let` body bind in the package scope, so
+    /// the parser qualifies them `pkg::name` at declaration time (§11.13).
+    pub(super) current_pkg_name: Option<String>,
     /// §18.17.7: the productions of the randsequence rule being parsed. A
     /// code block of the rule reads each as an implicit variable.
     pub(super) rs_values: Vec<String>,
@@ -300,6 +304,7 @@ impl<'a> Parser<'a> {
             let_scopes: Vec::new(),
             let_live: 0,
             let_scope_is_design: Vec::new(),
+            current_pkg_name: None,
             rs_values: Vec::new(),
             extern_headers: std::collections::HashMap::new(),
             global_clock: None,

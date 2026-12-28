@@ -205,13 +205,14 @@ pub struct LetDeclaration {
 }
 
 impl LetDeclaration {
-    /// The formal arguments: name, declared type (None when untyped) and
+    /// The formal arguments: name, declared type (None when untyped), the
+    /// unpacked array dimensions written after the type (`int v [3]`) and
     /// default actual.
-    pub fn formals(&self) -> Vec<(&Identifier, Option<&DataType>, Option<&Expression>)> {
+    pub fn formals(&self) -> Vec<(&Identifier, Option<&DataType>, &[UnpackedDimension], Option<&Expression>)> {
         use super::module::PortList;
         match &self.ports {
             PortList::Empty => Vec::new(),
-            PortList::NonAnsi(names) => names.iter().map(|n| (n, None, None)).collect(),
+            PortList::NonAnsi(names) => names.iter().map(|n| (n, None, &[][..], None)).collect(),
             PortList::Ansi(ports) => ports
                 .iter()
                 .map(|p| {
@@ -220,7 +221,7 @@ impl LetDeclaration {
                         !matches!(dt, DataType::Implicit { signing: None, dimensions, .. }
                             if dimensions.is_empty())
                     });
-                    (&p.name, ty, p.default.as_deref())
+                    (&p.name, ty, &p.dimensions[..], p.default.as_deref())
                 })
                 .collect(),
         }
@@ -268,7 +269,7 @@ impl LetDeclaration {
         }
         let mut map: std::collections::HashMap<String, Expression> =
             std::collections::HashMap::new();
-        for (i, (name, ty, default)) in formals.iter().enumerate() {
+        for (i, (name, ty, dims, default)) in formals.iter().enumerate() {
             let Some(actual) = bound[i].take().or_else(|| default.cloned()) else {
                 return Err(format!(
                     "missing argument for formal '{}' of let '{}'",
@@ -278,16 +279,25 @@ impl LetDeclaration {
             let aspan = actual.span;
             let mut actual = Expression::new(ExprKind::Paren(Box::new(actual)), aspan);
             if let Some(dt) = ty {
-                actual = Expression::new(
-                    ExprKind::SystemCall(Box::new(SystemCallData {
-                        name: "$__xz_type_cast".to_string(),
-                        args: vec![
-                            Expression::new(ExprKind::TypeLiteral(Box::new((*dt).clone())), aspan),
-                            actual,
-                        ],
-                    })),
-                    aspan,
-                );
+                // A typed formal casts its actual to the formal's type so the
+                // body sees the actual in the formal's type. For a formal with
+                // an UNPACKED ARRAY dimension (`int v [3]`) the whole-array
+                // shape is what the body indexes (`v[1]` selects element 1, §11.13
+                // / §6.24.3), not a packed element-width cast: a `$__xz_type_cast`
+                // to the bare element type would pack the array into a scalar
+                // and wrong-select a bit. Pass such an actual through as-is.
+                if dims.is_empty() {
+                    actual = Expression::new(
+                        ExprKind::SystemCall(Box::new(SystemCallData {
+                            name: "$__xz_type_cast".to_string(),
+                            args: vec![
+                                Expression::new(ExprKind::TypeLiteral(Box::new((*dt).clone())), aspan),
+                                actual,
+                            ],
+                        })),
+                        aspan,
+                    );
+                }
             }
             map.insert(name.name.clone(), actual);
         }

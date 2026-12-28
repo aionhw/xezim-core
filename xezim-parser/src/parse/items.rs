@@ -590,6 +590,7 @@ impl<'a> Parser<'a> {
 
         let mut items = Vec::new();
         self.push_design_let_scope();
+        let prev_pkg = self.current_pkg_name.replace(name.name.clone());
         while !self.at(TokenKind::KwEndpackage) && !self.at(TokenKind::Eof) {
             if self.at(TokenKind::KwConstraint) {
                 self.parse_package_ooc_constraint(&mut items);
@@ -603,6 +604,7 @@ impl<'a> Parser<'a> {
             }
             self.release_consumed_tokens();
         }
+        self.current_pkg_name = prev_pkg;
         self.pop_let_scope();
         if lifetime == Some(Lifetime::Automatic) {
             for it in &mut items {

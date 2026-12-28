@@ -1283,10 +1283,10 @@ pub(super) fn check_module_use_before_decl(
                     }
                     ModuleItem::LetDeclaration(l) => {
                         let mut inner = scope.clone();
-                        for (name, _, _) in l.formals() {
+                        for (name, _, _, _) in l.formals() {
                             inner.locals.insert(name.name.clone());
                         }
-                        for (_, ty, e) in l.formals() {
+                        for (_, ty, _, e) in l.formals() {
                             if let Some(ty) = ty {
                                 self.ty(ty, &inner);
                             }
@@ -2000,7 +2000,7 @@ pub(super) fn validate_package_let_recursion(
                 let fs = l
                     .formals()
                     .into_iter()
-                    .map(|(i, _, _)| i.name.clone())
+                    .map(|(i, _, _, _)| i.name.clone())
                     .collect();
                 (*n, fs)
             })
