@@ -2,6 +2,7 @@
 
 mod checker_event_formal_edge_actual;
 mod clocking_edge_skew;
+mod clocking_event_expression;
 mod coll_shapes;
 mod final_procedure_controls;
 mod flat_leaf_inlining;
