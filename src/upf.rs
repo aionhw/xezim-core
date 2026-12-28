@@ -1264,14 +1264,18 @@ struct Retention {
 }
 
 impl Retention {
-    /// No save or restore event and no condition: nothing controls when the
-    /// retained value is stored or loaded.
+    /// No save or restore event, no condition and none of the 2024 period or
+    /// async-reset options: nothing controls when the retained value is stored
+    /// or loaded.
     fn is_uncontrolled(&self) -> bool {
         self.save.is_none()
             && self.restore.is_none()
             && self.save_condition.is_none()
             && self.restore_condition.is_none()
             && self.retention_condition.is_none()
+            && self.powerdown_period_condition.is_none()
+            && self.restore_period_condition.is_none()
+            && self.async_set_reset_effect.is_none()
     }
 }
 
@@ -5309,11 +5313,15 @@ struct RetentionEventGlue<'a> {
 /// off, so the kept copy is taken just before the corruption (the `holds`
 /// slot of the power-down block) and loaded after the release on power-up.
 /// A copy that was never taken (the domain starts off) is not loaded.
+/// IEEE 1801-2013 §9.6.1 a), 2015/2018 §9.7.2 a), 2024 §9.7.4 a): the kept value
+/// is corrupted when the retention supply is off, so a copy taken while it is
+/// off is not valid and a copy loses validity when it falls.
 /// Returns the declarations, the capture statement and the restore statement.
 fn retention_kept(
     target: &CorruptSignal,
     guard: Option<&str>,
     index: usize,
+    backup: &str,
 ) -> (String, String, String) {
     let data_type = match target.value {
         CorruptValue::Scalar("0.0") => "real".to_owned(),
@@ -5337,9 +5345,19 @@ fn retention_kept(
             format!("{id}[$sformatf(\"{format}\", {indices})]"),
         )
     };
-    let declaration = format!("  {data_type} {id}{dimension};\n  bit {id}_valid = 0;\n");
+    let loss = if backup == "1'b1" {
+        String::new()
+    } else {
+        format!("  always @({backup}) if (!({backup})) {id}_valid = 0;\n")
+    };
+    let declaration = format!("  {data_type} {id}{dimension};\n  bit {id}_valid = 0;\n{loss}");
+    let taken = if backup == "1'b1" {
+        "1".to_owned()
+    } else {
+        format!("({backup})")
+    };
     let capture = format!(
-        "{}        {id}_valid = 1;\n",
+        "{}        {id}_valid = {taken};\n",
         target.statement(&format!("{selection} = {path}"), guard)
     );
     let loaded = match guard {
@@ -8624,6 +8642,24 @@ fn generate(
     }
     let mut runtime_domains: Vec<RuntimeDomain> = Vec::new();
     let mut snapshot_index = 0;
+    // IEEE 1801-2009 §6.47 allows a retention strategy with no save or restore
+    // signal. 2013 §6.49, 2015 §6.49 and 2018 §6.50 make it an error unless
+    // -retention_condition is given, and 2024 §6.53 requires the signals. It is
+    // still modelled (the value at power-down comes back at power-up), as the
+    // reference simulator does, and reported.
+    for rule in model.retentions.iter().filter(|r| !r.disabled && r.is_uncontrolled()) {
+        if model.std_version.is_some_and(|v| v < V2_1) {
+            report.push(format!(
+                "set_retention '{}': no -save_signal/-restore_signal; IEEE 1801-2009 §6.47 allows it, the register keeps its power-down value while the retention supply stays on",
+                rule.name
+            ));
+        } else {
+            report.push(format!(
+                "set_retention '{}': no -save_signal/-restore_signal and no -retention_condition is an error in IEEE 1801-2013 §6.49, 2015 §6.49 and 2018 §6.50, and 2024 §6.53 requires the signals; modelled as keeping the power-down value across power-down",
+                rule.name
+            ));
+        }
+    }
     for dom in &model.domains {
         let ss = dom.primary_supply_set.as_deref().and_then(|k| {
             model
@@ -8908,8 +8944,13 @@ fn generate(
                     if rule.is_uncontrolled() {
                         let guard = (!target.indices.is_empty())
                             .then(|| format!("!({excluded}) && !({veto}) && ({selected})"));
+                        let backup = supply_is_on(
+                            rule.supply_set.as_deref(),
+                            rule.power.as_ref(),
+                            rule.ground.as_ref(),
+                        );
                         let (declaration, capture, restore) =
-                            retention_kept(target, guard.as_deref(), snapshot_index);
+                            retention_kept(target, guard.as_deref(), snapshot_index, &backup);
                         items.push_str(&declaration);
                         holds.push_str(&capture);
                         releases.push_str(&restore);
@@ -11613,6 +11654,118 @@ set_retention ret -domain PD -elements {q}
         assert!(release < load, "the load must follow the release:\n{items}");
     }
 
+    const UNCONTROLLED_DESIGN: &str = "
+module top;
+  logic clk = 0;
+  logic mode = 1;
+  logic [3:0] q;
+  always @(posedge clk) q <= q + 4'd1;
+endmodule
+";
+
+    /// IEEE 1801-2009 §6.47 allows a retention strategy with no save or restore
+    /// signal; 2013 §6.49, 2015 §6.49 and 2018 §6.50 make it an error unless
+    /// -retention_condition is given, and 2024 §6.53 requires the signals
+    /// (core#745). It is modelled in every revision and reported by revision.
+    #[test]
+    fn uncontrolled_retention_is_reported_by_revision() {
+        let body = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention ret -domain PD -elements {q}
+";
+        for version in ["", "upf_version 2.1\n", "upf_version 3.0\n", "upf_version 3.1\n", "upf_version 4.0\n"] {
+            let glue = glue_for(UNCONTROLLED_DESIGN, "top", &format!("{version}{body}"), None);
+            let report = glue.report.join("\n");
+            assert!(
+                report.contains("set_retention 'ret': no -save_signal/-restore_signal and no -retention_condition is an error in IEEE 1801-2013"),
+                "{version:?}: report:\n{report}"
+            );
+            assert!(glue.items.contains("upf_kept__0 = q;"), "{version:?}:\n{}", glue.items);
+        }
+        let glue = glue_for(UNCONTROLLED_DESIGN, "top", &format!("upf_version 2.0\n{body}"), None);
+        let report = glue.report.join("\n");
+        assert!(
+            report.contains("set_retention 'ret': no -save_signal/-restore_signal; IEEE 1801-2009 §6.47 allows it"),
+            "report:\n{report}"
+        );
+        assert!(!report.contains("is an error in IEEE 1801-2013"), "report:\n{report}");
+        assert!(glue.items.contains("upf_kept__0 = q;"), "{}", glue.items);
+    }
+
+    /// IEEE 1801-2013 §9.6.1 a), 2015/2018 §9.7.2 a), 2024 §9.7.4 a) (core#745):
+    /// the kept value is corrupted when the retention supply is off. A copy
+    /// taken while that supply is off is not valid, a copy loses validity when
+    /// the supply falls, and a domain that starts off has no copy to load.
+    #[test]
+    fn uncontrolled_retention_follows_the_retention_supply() {
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+create_supply_net VDD_R
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention ret -domain PD -elements {q} -retention_power_net VDD_R -retention_ground_net VSS
+";
+        let items = glue_for(UNCONTROLLED_DESIGN, "top", upf, None).items;
+        assert!(
+            items.contains("bit upf_kept__0_valid = 0;"),
+            "a copy that was never taken must not be loaded:\n{items}"
+        );
+        assert!(
+            items.contains("always @(") && items.contains(") if (!(") && items.contains("upf_kept__0_valid = 0;\n"),
+            "the copy must lose validity when the retention supply falls:\n{items}"
+        );
+        assert!(
+            !items.contains("upf_kept__0_valid = 1;"),
+            "the copy is valid only while the retention supply is on:\n{items}"
+        );
+        assert!(
+            items.contains("upf_kept__0_valid = (") && items.contains("VDD_R"),
+            "the capture must test the retention supply:\n{items}"
+        );
+    }
+
+    /// A retention strategy with a condition or one of the 2024 period options
+    /// has a control, so it is not the no-controls form and keeps the earlier
+    /// behaviour (core#745).
+    #[test]
+    fn retention_with_a_condition_or_period_is_not_uncontrolled() {
+        for option in [
+            "-retention_condition {mode}",
+            "-save_condition {mode}",
+            "-powerdown_period_condition {mode}",
+            "-restore_period_condition {mode}",
+            "-async_set_reset_effect ignored",
+        ] {
+            let upf = format!(
+                "
+set_design_top top
+create_power_domain PD -elements {{.}}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention ret -domain PD -elements {{q}} {option}
+"
+            );
+            let glue = glue_for(UNCONTROLLED_DESIGN, "top", &upf, None);
+            assert!(
+                !glue.items.contains("upf_kept__"),
+                "`{option}` is a control:\n{}",
+                glue.items
+            );
+            assert!(
+                !glue.report.join("\n").contains("is an error in IEEE 1801-2013"),
+                "`{option}`: {:?}",
+                glue.report
+            );
+        }
+    }
+
     /// IEEE 1801 §6.18: `create_logic_net` and `create_logic_port` are modelled
     /// so `connect_logic_net` can be validated; before this change both were
     /// reported as unmodelled and every connection was accepted unreported.
@@ -12437,6 +12590,16 @@ set_retention ret0 -domain PD_SW -elements {u_ret/r}
         assert!(
             glue.items.contains("force u.u_ret.w = 'x;"),
             "sibling w must still be corrupted:\n{}",
+            glue.items
+        );
+        assert!(
+            glue.items.contains("force u.u_ret.r = 'x;"),
+            "retained leaf r reads X while off, as a controlled strategy does:\n{}",
+            glue.items
+        );
+        assert!(
+            !glue.items.contains("force u.u_ret.r = u.u_ret.r;"),
+            "retained leaf r must not be held while off:\n{}",
             glue.items
         );
         assert!(
