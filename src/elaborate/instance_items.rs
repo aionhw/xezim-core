@@ -486,8 +486,17 @@ pub(super) fn inline_instantiation_items(
                                     }
                                     // Whole-net identity actuals keep the plain
                                     // substitution machinery (port_aliases &
-                                    // friends key on un-rooted idents).
-                                    if whole_net_ident_name(&rewritten_e).is_none() {
+                                    // friends key on un-rooted idents). A packed
+                                    // struct/union member folds into a dotted
+                                    // Ident after rewriting, but it is still an
+                                    // expression actual: its receiver must stay
+                                    // parent-rooted instead of resolving to a
+                                    // same-named child declaration.
+                                    let original_member_access =
+                                        matches!(e.kind, ExprKind::MemberAccess(..));
+                                    if whole_net_ident_name(&rewritten_e).is_none()
+                                        || original_member_access
+                                    {
                                         mark_actual_rooted(&mut rewritten_e, &|n| {
                                             elab.packages.contains(n)
                                         });
