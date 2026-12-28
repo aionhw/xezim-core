@@ -632,6 +632,11 @@ pub struct ClockingDeclaration {
     /// block would always sync on posedge even for `@(negedge clk)`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub clock_edge: Option<super::stmt::Edge>,
+    /// The complete clocking event list, including selects, members, array
+    /// elements, expressions, event lists and named events. `clock_signal`
+    /// remains the legacy simple-identifier fallback for existing consumers.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub clock_events: Vec<super::stmt::EventExpr>,
     /// §14.4 `default input #d` skew expression, if declared.
     #[cfg_attr(feature = "serde", serde(default))]
     pub default_input_skew: Option<Box<super::expr::Expression>>,
