@@ -464,7 +464,7 @@ pub use value::Value;
 pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb5";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
-const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfb";
+const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfc";
 
 fn artifact_magic() -> &'static [u8; 8] {
     if vhdl::configured() { VHDL_MAGIC } else { XEZIM_BYTECODE_MAGIC }
