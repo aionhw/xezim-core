@@ -137,7 +137,7 @@ pub use sv_parser::{self, ParseResult, ast, diagnostics, lexer, parse, preproces
 pub use value::Value;
 
 /// Magic bytes identifying a xezim compiled artifact.
-/// Version byte: \x21 = \x20 + ElaboratedModule.alias_slice_groups
+/// \x21 = \x20 + ElaboratedModule.alias_slice_groups
 /// (§10.11 bit-overlay select/concat aliases, item 10); \x20 = \x1f + ContinuousAssignment.origin (source span
 /// and scope of an `assign` or net declaration assignment, for code
 /// coverage); \x1f = \x1e + PackageItem::Covergroup (package and
@@ -459,7 +459,9 @@ pub use value::Value;
 ///         v0xb1: retain disable soft constraints.
 ///         v0xb2: keep gate instance ranges.
 ///         v0xb3: retain coverage bin set expressions.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb3";
+///         v0xb4: trireg switch terminals elaborated as
+///         `$__tranif_charge` (§6.6.4.1 capacitive charge sharing).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb4";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
 const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfb";
