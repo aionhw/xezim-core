@@ -5393,7 +5393,7 @@ fn retention_snapshot(
     // the trailing edge of the active level in every revision.
     // An edge at time 0 is the save signal's initialization, not an event.
     out.push_str(&format!(
-        "  always @({} {save_signal}) begin\n    if ({powered} && ({backup}){save_gate}) begin\n{store}      {id}_valid = 1;\n    end else begin\n      if ({id}_off_at != $realtime) #0;\n      if ({id}_off_at == $realtime && ({backup}){save_gate}) begin\n{store_down}        {id}_valid = 1;\n      end else if ($time != 0) $display(\"[UPF] Warning: Time: %0t, retention '{name}': save event with the domain powered %b and the retention supply %b\", $time, {powered}, {backup});\n    end\n  end\n",
+        "  always @({} {save_signal}) begin\n    if ({powered} && ({backup}){save_gate}) begin\n{store}      {id}_valid = 1;\n    end else begin\n      if ({id}_off_at != $realtime) #0;\n      if ({id}_off_at == $realtime && ({backup}){save_gate}) begin\n{store_down}        {id}_valid = 1;\n      end else begin\n        if (!({powered})) {id}_valid = 0;\n        if ($time != 0) $display(\"[UPF] Warning: Time: %0t, retention '{name}': save event with the domain powered %b and the retention supply %b\", $time, {powered}, {backup});\n      end\n    end\n  end\n",
         save_sense.edge()
     ));
     if continuous_level_restore
@@ -11366,6 +11366,35 @@ set_retention ret -domain PD -elements {.} -save_signal {save_sig posedge} -rest
         assert!(
             items.contains("retention 'ret': restore event with the domain powered"),
             "restore edge-case warning missing:\n{items}"
+        );
+    }
+
+    /// IEEE 1801 §9.7 (core#26): a save event that arrives while the domain is
+    /// powered off captures the corrupted state, so the saved copy is destroyed
+    /// and a later restore gives X. It used to be ignored (with a warning),
+    /// which left the earlier copy to be restored. A save that a condition
+    /// gates off while the domain is powered does not touch the copy.
+    #[test]
+    fn a_save_while_the_domain_is_off_destroys_the_saved_copy() {
+        let design = "
+module top;
+  logic clk = 0; logic save_sig = 0; logic restore_sig = 0;
+  logic [3:0] q;
+  always @(posedge clk) q <= q + 4'd1;
+endmodule
+";
+        let upf = "
+set_design_top top
+create_power_domain PD -elements {.}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PD -primary_power_net VDD -primary_ground_net VSS
+set_retention ret -domain PD -elements {q} -save_signal {save_sig posedge} -restore_signal {restore_sig posedge}
+";
+        let items = glue_for(design, "top", upf, None).items;
+        assert!(
+            items.contains("if (!(upf_pd__PD)) upf_ret__0_valid = 0;"),
+            "a save while off must destroy the saved copy:\n{items}"
         );
     }
 
