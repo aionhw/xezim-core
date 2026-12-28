@@ -628,10 +628,18 @@ pub struct ClockingDeclaration {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub clock_bound: super::binding::Bound,
     /// LRM §14.3: the clock event's EDGE (`posedge`/`negedge`/`edge`). `None`
-    /// when unspecified — the simulator defaults to posedge. Without this the
+    /// when any change of `clock_signal` is the event. Without this the
     /// block would always sync on posedge even for `@(negedge clk)`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub clock_edge: Option<super::stmt::Edge>,
+    /// §14.4: the signal whose edges an output skew such as `output negedge`
+    /// names, when `clock_signal` is the hidden variable that a clocking event
+    /// of another form changes (`CLOCKING_EVENT_PREFIX`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skew_clock: Option<Identifier>,
+    /// §23.9: the binding of `skew_clock`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub skew_clock_bound: super::binding::Bound,
     /// §14.4 `default input #d` skew expression, if declared.
     #[cfg_attr(feature = "serde", serde(default))]
     pub default_input_skew: Option<Box<super::expr::Expression>>,
@@ -650,6 +658,11 @@ pub struct ClockingDeclaration {
     pub endlabel: Option<Identifier>,
     pub span: Span,
 }
+
+/// §14.3: the hidden variables of a clocking block whose event is no edge of a
+/// named signal: `<prefix><block>` changes at each event, and
+/// `<prefix><block>$clock` holds the clock for an edge skew.
+pub const CLOCKING_EVENT_PREFIX: &str = "__xz_clocking_event_";
 
 /// IEEE 1800-2023 §14.4: a `#1step` clocking skew is carried as an
 /// identifier expression with this name (no real identifier starts with a

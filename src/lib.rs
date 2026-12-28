@@ -459,7 +459,8 @@ pub use value::Value;
 ///         v0xb1: retain disable soft constraints.
 ///         v0xb2: keep gate instance ranges.
 ///         v0xb3: retain coverage bin set expressions.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb3";
+///         v0xb4: signal of a clocking block's output edge skews (§14.4).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb4";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
 const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfb";

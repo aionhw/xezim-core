@@ -1309,8 +1309,12 @@ pub(super) fn check_module_use_before_decl(
                         }
                     }
                     ModuleItem::ClockingDeclaration(c) => {
-                        if let Some(id) = &c.clock_signal {
-                            self.name(&id.name, scope);
+                        // The parser puts the variables of its own behind the
+                        // block.
+                        for id in [&c.clock_signal, &c.skew_clock].into_iter().flatten() {
+                            if !id.name.starts_with(crate::ast::decl::CLOCKING_EVENT_PREFIX) {
+                                self.name(&id.name, scope);
+                            }
                         }
                         for e in [&c.default_input_skew, &c.default_output_skew]
                             .into_iter()

@@ -1873,3 +1873,59 @@ fn foreach_over_parameterized_class_scope() {
         result.errors
     );
 }
+
+/// §14.3: one edge of a named signal clocks the block itself. Any other
+/// clocking event changes a hidden variable, whose process holds the event,
+/// and an edge skew keeps the signal it names.
+#[test]
+fn clocking_event_forms() {
+    let block = |event: &str| {
+        let src =
+            format!("module m; clocking cb @{event}; output negedge o; endclocking endmodule");
+        let result = parse(&src);
+        assert!(result.errors.is_empty(), "{event}: {:?}", result.errors);
+        let Some(Description::Module(module)) = result.source.descriptions.first() else {
+            panic!("not a module")
+        };
+        let cb = module.items.iter().find_map(|item| match item {
+            ModuleItem::ClockingDeclaration(c) => Some(c.clone()),
+            _ => None,
+        });
+        let events = module.items.iter().find_map(|item| match item {
+            ModuleItem::AlwaysConstruct(a) => Some(format!("{:?}", a.stmt)),
+            _ => None,
+        });
+        (cb.expect("the block"), events)
+    };
+    for event in ["(posedge clk)", "(negedge i.clk)", "(edge clk)"] {
+        let (cb, events) = block(event);
+        assert!(cb.clock_signal.unwrap().name.ends_with("clk"), "{event}");
+        assert!(
+            cb.clock_edge.is_some() && cb.skew_clock.is_none() && events.is_none(),
+            "{event}"
+        );
+    }
+    for (event, skew_clock) in [
+        ("(posedge clk iff en)", "clk"),
+        ("(posedge clk or negedge en)", "clk"),
+        ("(posedge i.clk iff en)", "i.clk"),
+        ("(clk)", "clk"),
+        ("clk", "clk"),
+        ("(posedge v[1])", "__xz_clocking_event_cb$clock"),
+        ("(posedge (clk & en))", "__xz_clocking_event_cb$clock"),
+    ] {
+        let (cb, events) = block(event);
+        assert_eq!(
+            cb.clock_signal.unwrap().name,
+            "__xz_clocking_event_cb",
+            "{event}"
+        );
+        assert!(cb.clock_edge.is_none(), "{event}");
+        assert_eq!(cb.skew_clock.unwrap().name, skew_clock, "{event}");
+        assert_eq!(
+            events.unwrap().contains("iff: Some"),
+            event.contains("iff"),
+            "{event}"
+        );
+    }
+}
