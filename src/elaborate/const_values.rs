@@ -196,6 +196,101 @@ fn const_fold_zero_arg_let<P: ParamLookup>(
     Some(v)
 }
 
+/// §21.3.3: constant-evaluate `$sformatf`/`$psprintf` with constant arguments
+/// (the reachable USAGE in constant expressions, e.g. a `localparam string`).
+/// Supports the decimal (`%[0]<width>d`, `%u`), hex (`%h`/`%x`/`%0h`), binary
+/// (`%b`) and string (`%s`) directives with optional width and `%0` minimal
+/// form; any unsupported directive is emitted verbatim like the runtime does.
+fn const_sformatf<P: ParamLookup>(
+    args: &[Expression],
+    params: &P,
+    types: &mut const_context::Types,
+) -> Value {
+    let Some(fmt) = args.first() else {
+        return Value::from_string("");
+    };
+    let fmt_str = eval_const_expr_val_inner(fmt, params, types).to_string();
+    let vals: Vec<Value> = args[1..]
+        .iter()
+        .map(|a| eval_const_expr_val_inner(a, params, types))
+        .collect();
+    let mut out = String::new();
+    let mut ai = 0usize;
+    let mut chars = fmt_str.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        // Width / `%0` minimal form.
+        let mut spec = String::from("%");
+        let mut zero_min = false;
+        loop {
+            match chars.peek() {
+                Some('0') if spec == "%" => {
+                    zero_min = true;
+                    chars.next();
+                }
+                Some('0'..='9') => {
+                    spec.push(chars.next().unwrap());
+                }
+                Some('-') => {
+                    spec.push(chars.next().unwrap());
+                }
+                _ => break,
+            }
+        }
+        let Some(d) = chars.next() else {
+            out.push_str(&spec);
+            break;
+        };
+        let spec = format!("{spec}{d}");
+        let Some(v) = vals.get(ai) else {
+            out.push_str(&spec);
+            continue;
+        };
+        ai += 1;
+        let w: usize = spec
+            .trim_start_matches('%')
+            .trim_start_matches('0')
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        let field = |core: String| {
+            if w == 0 || core.chars().count() >= w {
+                core
+            } else {
+                format!("{}{}", " ".repeat(w - core.chars().count()), core)
+            }
+        };
+        let core = match d {
+            's' => v.to_string(),
+            'c' => v.to_string().chars().next().map(String::from).unwrap_or_default(),
+            'b' => field(format!("{:b}", v.to_u64().unwrap_or(0))),
+            'o' => field(format!("{:o}", v.to_u64().unwrap_or(0))),
+            'h' | 'x' => {
+                let s = format!("{:X}", v.to_u64().unwrap_or(0));
+                if zero_min { s } else { field(s) }
+            }
+            'u' => v.to_u64().unwrap_or(0).to_string(),
+            'd' => {
+                // §21.2.1.4: `%d`/`%0d` print signed with the minimal form
+                // (no padding); other widths space-pad.
+                let s = v.to_i64().unwrap_or(0).to_string();
+                if zero_min || w == 0 { s } else { field(s) }
+            }
+            'f' => format!("{:.6}", v.to_f64()),
+            'e' => format!("{:.6e}", v.to_f64()),
+            'g' => format!("{}e{}", v.to_f64(), 0),
+            _ => spec, // unknown directive: emit verbatim
+        };
+        out.push_str(&core);
+    }
+    Value::from_string(&out)
+}
+
 pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
     expr: &Expression,
     params: &P,
@@ -493,6 +588,15 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         }
         ExprKind::Dollar => Value::from_u64(u32::MAX as u64, 32),
         ExprKind::Paren(inner) => eval_const_expr_val_inner(inner, params, types),
+        // §21.3.3: `$sformatf` with constant arguments is a constant system
+        // function call usable in a `localparam string`. The runtime formatter
+        // is stateful, so we implement the subset of directives that is reachable
+        // from literal const arguments (the packed and decimal/string forms used
+        // by constant expressions). Unknown directives emit their token verbatim.
+        ExprKind::SystemCall(bx_sf)
+            if matches!(bx_sf.name.as_str(), "$sformatf" | "$psprintf") => {let (_name, args) = (&bx_sf.name, &bx_sf.args);
+            const_sformatf(args, params, types)
+        }
         ExprKind::SystemCall(bx_system_call1) if bx_system_call1.name == "$clog2" => {let (_name, args) = (&bx_system_call1.name, &bx_system_call1.args);
             if let Some(arg) = args.first() {
                 let v = eval_const_expr_val_inner(arg, params, types);
