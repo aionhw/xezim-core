@@ -854,6 +854,23 @@ pub fn drop_forward_class_placeholders(elab: &mut ElaboratedModule) {
 }
 
 pub fn process_typedef(td: &TypedefDeclaration, elab: &mut ElaboratedModule) {
+    if let DataType::TypeReference { type_args, .. } = &td.data_type {
+        let folded: Vec<_> = type_args
+            .iter()
+            .map(|a| string_args::literal(a, &elab.parameters, &|_| false))
+            .collect();
+        if folded.iter().any(Option::is_some) {
+            let mut td = td.clone();
+            if let DataType::TypeReference { type_args, .. } = &mut td.data_type {
+                for (arg, literal) in type_args.iter_mut().zip(folded) {
+                    if let Some(literal) = literal {
+                        *arg = literal;
+                    }
+                }
+            }
+            return process_typedef(&td, elab);
+        }
+    }
     // §6.18/§8.26.4: a forward CLASS typedef (`typedef class Name;` /
     // `typedef interface class Name;`) must resolve to a real class; track it
     // so an unresolved one is diagnosed (the bare `typedef name;` promise is

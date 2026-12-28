@@ -118,6 +118,7 @@ mod semantic_checks;
 mod spans;
 mod specify;
 mod stmt_rewrite;
+mod string_args;
 mod streaming_serde;
 mod type_param_subst;
 mod type_props;
