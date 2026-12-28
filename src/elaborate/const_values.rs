@@ -1651,6 +1651,31 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             })
             .unwrap_or_else(|| Value::zero(32))
         }
+        // §20.4 / §11.2.1: the argument-free `$timeunit`/`$timeprecision`
+        // return the time unit/precision of the CURRENT SCOPE as power-of-ten
+        // exponents, and a call with constant arguments is a CONSTANT system
+        // function call evaluated during elaboration. A localparam initializer
+        // reads the timescale of the module being elaborated, advertised by
+        // `MODULE_TIMESCALE_TLS` (`with_module_timescale` in lib.rs). Gated on
+        // SystemVerilog-2023 like the runtime (calls.rs) and the instantiation
+        // fold, since the call is new in 1800-2023 §20.4.
+        ExprKind::SystemCall(bx_ts)
+            if sv_parser::is_sv2023()
+                && bx_ts.args.is_empty()
+                && matches!(
+                    bx_ts.name.as_str(),
+                    "$timeunit" | "$timeprecision"
+                ) =>
+        {let name = &bx_ts.name;
+            if let Some((u, p)) = super::module_timescale() {
+                let v = if name == "$timeunit" { u } else { p };
+                let mut out = Value::from_u64(v as i64 as u64, 32);
+                out.is_signed = true;
+                out
+            } else {
+                Value::zero(32)
+            }
+        }
         _ => Value::zero(32),
     };
     // §20.6.2, §20.7, §20.8.1, §20.9: the size, array query, `$clog2` and

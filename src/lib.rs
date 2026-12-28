@@ -4706,6 +4706,14 @@ fn parse_and_elaborate(
         .parameters
     };
     let mut phase_t = std::time::Instant::now();
+    // §20.4 / §11.2.1: while the top module elaborates, its const-eval of
+    // `$timeunit`/`$timeprecision` ($20.4, sv-2023) reads its own timescale
+    // from `module_timescale_exp` (the `` `timescale ``/`timeunit`/CLI-derived
+    // per-design-element table) via `MODULE_TIMESCALE_TLS`. Without the bind, a
+    // `localparam int TU = $timeunit;` folded to 0.
+    let _ts_guard = elaborate::ModuleTimescaleGuard::new(
+        module_timescale_exp.get(elab_def.name()).copied().unwrap_or((-9, -9)),
+    );
     let mut elab = elaborate::elaborate_module_with_defs(
         elab_def,
         &params,
