@@ -3094,6 +3094,9 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         resistive: bool,
     }
     let mut parsed: Vec<ParsedSwitch> = Vec::with_capacity(switches.len());
+    // §28.8: successive switches of one kind between the same two nets (an
+    // array) are one, which conducts when any does. Each one folded doubled the drivers.
+    let mut controls: Vec<Vec<Option<Expression>>> = Vec::new();
     let mut all_terminals: HashSet<String> = HashSet::default();
     let mut cond_terminals: HashSet<String> = HashSet::default();
     for sw in switches {
@@ -3112,14 +3115,48 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
             cond_terminals.insert(na.clone());
             cond_terminals.insert(nb.clone());
         }
+        if let (Some(last), Some(ctls)) = (parsed.last(), controls.last_mut())
+            && ((&last.na, &last.nb) == (&na, &nb) || (&last.na, &last.nb) == (&nb, &na))
+            && (last.active_high, last.resistive) == (sw.active_high, sw.resistive)
+        {
+            ctls.push(sw.ctl);
+            continue;
+        }
+        controls.push(vec![sw.ctl]);
         parsed.push(ParsedSwitch {
             na,
             nb,
             span: sw.a.span,
-            ctl: sw.ctl,
+            ctl: None,
             active_high: sw.active_high,
             resistive: sw.resistive,
         });
+    }
+    for (sw, ctls) in parsed.iter_mut().zip(controls) {
+        // `None` always conducts
+        let Some(mut ctls) = ctls.into_iter().collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        let op = if sw.active_high { BinaryOp::BitOr } else { BinaryOp::BitAnd };
+        while ctls.len() > 1 {
+            let mut rest = ctls.into_iter();
+            let mut halved = Vec::new();
+            while let Some(left) = rest.next() {
+                halved.push(match rest.next() {
+                    Some(right) => Expression::new(
+                        ExprKind::Binary {
+                            op,
+                            left: Box::new(left),
+                            right: Box::new(right),
+                        },
+                        sw.span,
+                    ),
+                    None => left,
+                });
+            }
+            ctls = halved;
+        }
+        sw.ctl = ctls.pop();
     }
     if parsed.is_empty() {
         return;
@@ -3597,5 +3634,57 @@ mod tran_switch_dsu_tests {
             })
             .count();
         assert!(tranif_count >= 2, "conditional island must keep $__tranif");
+    }
+
+    /// §28.8: switches between the same two nets are one switch, so
+    /// their number does not grow the drivers.
+    #[test]
+    fn parallel_switches_are_one_switch() {
+        for active_high in [true, false] {
+            let mut elab = ElaboratedModule::new("top".into());
+            for i in 0..8 {
+                let (a, b) = if i % 2 == 0 { ("a", "b") } else { ("b", "a") };
+                elab.tran_switches.push(crate::elaborate::TranSwitch {
+                    a: make_ident_expr(a),
+                    b: make_ident_expr(b),
+                    ctl: Some(make_ident_expr(&format!("en{i}"))),
+                    active_high,
+                    resistive: false,
+                });
+            }
+            resolve_bidirectional_switches(&mut elab);
+            assert_eq!(elab.continuous_assigns.len(), 2);
+            for ca in &elab.continuous_assigns {
+                let rhs = format!("{:?}", ca.rhs_expr());
+                assert_eq!(rhs.matches("$__tranif").count(), 1, "{rhs}");
+                assert_eq!(rhs.matches(if active_high { "BitOr" } else { "BitAnd" }).count(), 7, "{rhs}");
+                assert!((0..8).all(|i| rhs.contains(&format!("en{i}"))), "{rhs}");
+            }
+        }
+    }
+
+    /// §28.8: a later switch between the same nets also passes the
+    /// drivers that a switch in between brought.
+    #[test]
+    fn a_repeated_switch_passes_what_came_between() {
+        let mut elab = ElaboratedModule::new("top".into());
+        elab.continuous_assigns.push(ContinuousAssignment::plain_scoped(
+            make_ident_expr("c"),
+            make_ident_expr("d"),
+            false,
+        ));
+        for (a, b, en) in [("a", "b", "e1"), ("b", "c", "e2"), ("a", "b", "e3")] {
+            elab.tran_switches.push(crate::elaborate::TranSwitch {
+                a: make_ident_expr(a),
+                b: make_ident_expr(b),
+                ctl: Some(make_ident_expr(en)),
+                active_high: true,
+                resistive: false,
+            });
+        }
+        resolve_bidirectional_switches(&mut elab);
+        let a = elab.continuous_assigns.iter().find(|ca| ca.lhs_ident_name().as_deref() == Some("a"));
+        let rhs = format!("{:?}", a.unwrap().rhs_expr());
+        assert!(["\"d\"", "\"e2\"", "\"e3\""].iter().all(|n| rhs.contains(n)), "{rhs}");
     }
 }
