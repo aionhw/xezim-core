@@ -49,6 +49,7 @@ mod sdf_shared_parts;
 mod shared_net_initializer_targets;
 mod shared_specify;
 mod switch_strength_conduction;
+mod tranif_turn_on_off_delay;
 mod signed_port_substitution;
 mod struct_nettype_leaf_assigns;
 mod submodule_nets_and_delays;

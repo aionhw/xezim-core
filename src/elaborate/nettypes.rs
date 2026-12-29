@@ -2424,6 +2424,70 @@ where
         };
         let a = map(&inst.terminals[0]);
         let b = map(&inst.terminals[1]);
+        // §28.8, §28.16: a `tranif0`/`tranif1` delay list is
+        // `#(turn-on, turn-off)` — it delays the change of conduction, not
+        // the signal that passes while the switch is on. Model it as a
+        // hidden control net driven through a delayed continuous assign:
+        // for `tranif1` the control's rise is the turn-on and its fall the
+        // turn-off; for `tranif0` the two swap. The switch then reads the
+        // delayed control, so an on-state signal still passes undelayed.
+        let ctl = match ctl {
+            Some(ctl) if gi.delay.is_some() || gi.delay_fall.is_some() => {
+                let on = gi.delay.as_deref().map(&map);
+                let off = gi
+                    .delay_fall
+                    .as_deref()
+                    .map(&map)
+                    .or_else(|| on.clone());
+                let (rise, fall) = if active_high {
+                    (on, off)
+                } else {
+                    (off, on)
+                };
+                let (delay, delay_fall, _, delay_exprs) = cont_assign_delays(
+                    [rise.as_ref(), fall.as_ref(), None],
+                    &elab.parameters,
+                );
+                if delay == 0 && delay_fall.unwrap_or(0) == 0 && delay_exprs.is_none() {
+                    Some(ctl)
+                } else {
+                    let base = ident_flat_name(&a).unwrap_or_else(|| "tran".to_string());
+                    let mut name = format!("{base}$tranctl{}", elab.tran_switches.len());
+                    while elab.signals.contains_key(&name) {
+                        name.push('_');
+                    }
+                    elab.signals.insert(
+                        name.clone(),
+                        Signal {
+                            name: name.clone().into(),
+                            width: 1,
+                            is_signed: false,
+                            is_real: false,
+                            is_const: false,
+                            direction: None,
+                            value: Value::all_z(1).into(),
+                            type_name: None,
+                        },
+                    );
+                    elab.nets.insert(name.clone());
+                    elab.continuous_assigns
+                        .push(ContinuousAssignment::with_extras(
+                            make_ident_expr(&name),
+                            ctl,
+                            delay,
+                            true,
+                            delay_fall,
+                            None,
+                            None,
+                            delay_exprs,
+                            None,
+                            None,
+                        ));
+                    Some(make_ident_expr(&name))
+                }
+            }
+            other => other,
+        };
         for (original, mapped) in inst
             .terminals
             .iter()
