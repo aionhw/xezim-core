@@ -4968,6 +4968,7 @@ fn parse_and_elaborate(
     // Link `function ClassName::m(); ...` out-of-class bodies into their
     // classes — must run after inline_instantiations repopulates classes.
     elaborate::link_extern_methods(&mut elab, &def_refs, unit_fns, unit_tasks)?;
+    elaborate::validate_out_of_block_visibility(&elab)?;
     // Multi-top hoist: a synthetic `__xezim_multi_top` wrapper flattens each
     // top-level module as a child instance (so its signals/initials are
     // namespaced and run), but the child-inline path drops module-LOCAL static

@@ -169,6 +169,7 @@ use instance_arrays::*;
 use instance_items::*;
 use items::*;
 use literal_dims::*;
+pub use member_visibility::validate_out_of_block_visibility;
 use member_visibility::*;
 pub use module_body::*;
 use nested_scopes::*;
