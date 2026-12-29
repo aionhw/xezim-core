@@ -1296,6 +1296,7 @@ impl<'a> Binder<'a> {
                     .flatten()
                     .for_each(|e| b.expr(e));
                 for i in &mut g.instances {
+                    b.unpacked(&mut i.dimensions);
                     i.terminals.iter_mut().for_each(|t| b.expr(t));
                 }
             }),
