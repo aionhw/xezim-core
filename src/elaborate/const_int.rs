@@ -1153,8 +1153,8 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
             // evaluator applies the cast width as the operand's context. A
             // cast in a dimension (`logic [int'(A + B) - 1:0]`) left the range
             // unresolved.
-            "$__xz_size_cast" | "$__xz_type_cast" | "$__xz_named_cast" => {
-                let check_start = if name.as_str() == "$__xz_size_cast" { 0 } else { 1 };
+            "$__xz_size_cast" | "$__xz_type_cast" | "$__xz_named_cast" | "$__xz_const_cast" => {
+                let check_start = if matches!(name.as_str(), "$__xz_size_cast" | "$__xz_const_cast") { 0 } else { 1 };
                 for arg in args.iter().skip(check_start) {
                     if expr_has_unbound_ident(arg, params) {
                         return None;
