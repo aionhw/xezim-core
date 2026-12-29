@@ -1080,6 +1080,26 @@ impl<'a> Parser<'a> {
                 while let ExprKind::Paren(peeled) = lhs.kind {
                     lhs = *peeled;
                 }
+                // §6.23/§6.24.1: `type(T)'(v)` is a TYPE cast to T, not a
+                // size cast. The type operator lowers to a system call, so
+                // without this check it fell into the size-cast branch
+                // below and the "size" evaluated to 0 (`type(int)'(3.7)`
+                // gave 0 instead of rounding to 4).
+                if Self::is_type_op_expr(&lhs) {
+                    if let ExprKind::SystemCall(call) = &lhs.kind
+                        && matches!(call.args[0].kind, ExprKind::TypeLiteral(_))
+                    {
+                        let ty = call.args[0].clone();
+                        lhs = Expression::new(
+                            ExprKind::SystemCall(Box::new(SystemCallData {
+                                name: "$__xz_type_cast".to_string(),
+                                args: vec![ty, inner],
+                            })),
+                            self.span_from(start),
+                        );
+                        continue;
+                    }
+                }
                 // Any other constant expression sizes the cast too:
                 // `(W+1)'(x)`, `$clog2(N)'(x)`, `(N > 4 ? 8 : 4)'(x)`.
                 if Self::is_type_op_expr(&lhs) {
