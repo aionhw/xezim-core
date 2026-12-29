@@ -5621,6 +5621,9 @@ pub fn elaborate_module_with_defs(
     // control in the body is illegal.
     validate_process_controls(&elab)?;
     validate_constant_part_select_bounds(&elab)?;
+    // IEEE 1800-2017 §28.8: pass-switch bidirectional terminals shall be
+    // scalar nets or bit-selects of vector nets, not part-selects.
+    validate_tran_switch_terminals(&elab)?;
 
     // IEEE 1800-2017 §13.5.2: arguments to `ref` formals must be
     // variables (i.e. assignable lvalues), not arbitrary expressions.

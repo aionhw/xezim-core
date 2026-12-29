@@ -1869,3 +1869,39 @@ pub(super) fn validate_final_method_overrides(elab: &ElaboratedModule) -> Result
     }
     Ok(())
 }
+
+/// IEEE 1800-2017 §28.8: "The bidirectional terminals of the pass switches
+/// shall be connected only to scalar nets or bit-selects of vector nets."
+/// A part-select (constant or indexed) as a `tran`/`tranif` terminal is
+/// therefore illegal and must be diagnosed, not silently dropped by
+/// `resolve_bidirectional_switches`. A whole vector net and a concatenation
+/// of scalar nets/bit-selects stay accepted, as they are today.
+pub(super) fn validate_tran_switch_terminals(elab: &ElaboratedModule) -> Result<(), String> {
+    use crate::ast::expr::{ExprKind, Expression};
+
+    fn check_terminal(elab: &ElaboratedModule, e: &Expression) -> Result<(), String> {
+        match &e.kind {
+            ExprKind::RangeSelect(_) => Err(span_error(
+                elab,
+                e.span,
+                "a part-select is not a legal bidirectional terminal of a pass \
+                 switch; the terminals shall be connected only to scalar nets \
+                 or bit-selects of vector nets (IEEE 1800-2017 §28.8)",
+            )),
+            ExprKind::Paren(inner) => check_terminal(elab, inner),
+            ExprKind::Concatenation(parts) => {
+                for part in parts {
+                    check_terminal(elab, part)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    for sw in &elab.tran_switches {
+        check_terminal(elab, &sw.a)?;
+        check_terminal(elab, &sw.b)?;
+    }
+    Ok(())
+}
