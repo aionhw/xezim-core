@@ -2,16 +2,14 @@
 //! or `protected` one is used where it is visible.
 //!
 //! `X v;` ahead of `class X` or `typedef ... X` names no type, unless a
-//! forward typedef or an outer declaration of the name comes first. Without
-//! this check the later declaration was used in silence, and another tool
-//! rejects the source.
+//! forward typedef or an outer declaration of the name comes first. A static
+//! call also requires the class name to be visible at the call site.
 //!
 //! A use is reported only when the name is declared later in a scope around
 //! it, and nothing earlier can have supplied it: not a scope further out, a
 //! file before this one, an import, or a base class. When one of these is not
 //! known (a wildcard import, a base class from elsewhere) nothing is reported.
-//! The name of a base class (§8.13) is not checked, nor is the class of a
-//! method call (`X::f()`), which other tools find later in the source.
+//! The name of a base class (§8.13) is checked separately.
 //!
 //! A `local` typedef of a class is a type of that class alone, a `protected`
 //! one of its derived classes too. `C::t` elsewhere was taken.
@@ -519,23 +517,10 @@ impl<'a> Walk<'a, '_> {
         }
     }
 
-    /// `X::member` in an expression, but for the function of a call.
+    /// Check the qualifier of a scoped expression, including static calls.
     fn expression(&mut self, e: &Expression) {
-        let mut called: HashSet<*const Expression> = HashSet::default();
         let mut uses: Vec<Identifier> = Vec::new();
         for_each_sub_expr(e, &mut |e| match &e.kind {
-            ExprKind::Call(c) => {
-                let mut func = &*c.func;
-                loop {
-                    called.insert(func);
-                    func = match &func.kind {
-                        ExprKind::MemberAccess(m) => &m.expr,
-                        ExprKind::Specialization(s) => &s.base,
-                        _ => break,
-                    };
-                }
-            }
-            _ if called.contains(&std::ptr::from_ref(e)) => {}
             ExprKind::Ident(h)
                 if h.path.len() > 1 && h.path[1].scoped && h.path[0].selects.is_empty() =>
             {

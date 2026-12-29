@@ -15,6 +15,7 @@ fn verdict(src: &str) -> Result<(), String> {
 #[test]
 fn a_type_used_before_its_declaration_is_an_error() {
     for src in [
+        "module top; initial C::go(); class C; static function void go(); endfunction endclass endmodule",
         "C c; class C; endclass module top; endmodule",
         "module top; C c; class C; int i; endclass endmodule",
         "package p; C c; class C; endclass endpackage module top; endmodule",
@@ -46,9 +47,9 @@ fn a_type_that_an_earlier_declaration_supplies_is_legal() {
         "package p; typedef int t; endpackage module top; import p::t; t v; endmodule",
         "class B; typedef int t; endclass class D extends B; t v; endclass module top; endmodule",
         "class C #(type T = int); T v; endclass module top; C #(byte) c; endmodule",
-        // A class names itself, and a method that is called is found later.
+        // A class names itself, and a forward declaration makes the qualifier visible.
         "class C; C next; static C all[$]; endclass module top; C c; endmodule",
-        "module top; initial C::go(); class C; static function void go(); endfunction endclass endmodule",
+        "module top; typedef class C; initial C::go(); class C; static function void go(); endfunction endclass endmodule",
         // A definition is not a type.
         "module top; s u(); endmodule module s; endmodule",
     ] {
