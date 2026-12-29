@@ -1373,11 +1373,15 @@ impl<'a> Parser<'a> {
                 let name = self.parse_identifier();
                 let ports = self.parse_port_list();
                 self.expect(TokenKind::Semicolon);
+                // §14.14: a checker may declare the global clocking for
+                // its body, and is a scope of its own for `$global_clock`.
+                let outer_global_clock = self.enter_global_clock_scope(TokenKind::KwEndchecker);
                 self.push_let_scope();
                 self.checker_depth += 1;
                 let items = self.parse_module_items_until(TokenKind::KwEndchecker);
                 self.checker_depth -= 1;
                 self.pop_let_scope();
+                self.global_clock = outer_global_clock;
                 self.expect(TokenKind::KwEndchecker);
                 let endlabel = self.parse_end_label();
                 Some(ModuleItem::CheckerDeclaration(Box::new(CheckerDeclaration {
