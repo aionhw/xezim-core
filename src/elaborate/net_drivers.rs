@@ -649,8 +649,7 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
             // their existing path; extra stages can lose their strengths.
             // Keep existing names that would collide with the new stage.
             let gate_delay = gate_delay
-                && gate_tristate_parts(ca).is_none()
-                && !pulled_tristate_gate(ca)
+                && (gate_tristate_parts(ca).is_none() || tristate_takes_stage(ca))
                 && !elab.supply_nets.contains(n)
                 && !matches!(
                     elab.resolved_net_kinds.get(n),
@@ -725,7 +724,10 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
             }
             continue;
         }
-        if gate_staged.contains(&net) && !per_bit {
+        if gate_staged.contains(&net)
+            && !per_bit
+            && gate_tristate_parts(&elab.continuous_assigns[drivers[&net][0]]).is_none()
+        {
             // §28.4/§28.5: retain z→x even on the delayed evaluator path.
             // A conditional ending in z could be a MOS or a buf input;
             // those indistinguishable lowered forms keep the old path.
@@ -899,6 +901,26 @@ pub fn apply_net_delays(elab: &mut ElaboratedModule) {
 /// switches): elaboration lowers each to `ctl ? data : 'z` and marks it as
 /// synthesized (no `origin`). Returns `(ctl, data)`. A user-written `assign
 /// w = en ? d : 'z` has an origin and keeps the ordinary `?:` semantics.
+/// §28.12: a primitive that drives at a strength of its own is the same
+/// conditional inside a strength marker, `$__pull(ctl ? data : 'z, pair)`.
+fn gate_tristate_parts(ca: &ContinuousAssignment) -> Option<(&Expression, &Expression)> {
+    let f = ca.as_full()?;
+    if f.origin().is_some() {
+        return None;
+    }
+    match &super::nettypes::unmarked_driver(&f.rhs)?.kind {
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } if is_unbased_z(else_expr) =>
+        {
+            Some((condition, then_expr))
+        }
+        _ => None,
+    }
+}
+
 /// §10.3.3, §28.16: does this driver delay its own transitions? A primitive
 /// with a zero rise delay and a fall delay (`buf #(0, 5)`) does, and so does
 /// one with an explicit zero delay (`buf #0`, §4.9.1).
@@ -919,51 +941,16 @@ pub(super) fn cont_assign_delays_are_zero(ca: &ContinuousAssignment) -> bool {
         && ca.delay_exprs().is_none()
 }
 
-fn gate_tristate_parts(ca: &ContinuousAssignment) -> Option<(&Expression, &Expression)> {
-    let f = ca.as_full()?;
-    if f.origin().is_some() {
-        return None;
-    }
-    match &f.rhs.kind {
-        ExprKind::Conditional {
-            condition,
-            then_expr,
-            else_expr,
-        } if is_unbased_z(else_expr) =>
-        {
-            Some((condition, then_expr))
-        }
-        _ => None,
-    }
+/// §10.3.3, §28.16: does a tristate primitive on a delayed net get a stage
+/// for its own fall delay? One that drives strong or at pull keeps the net's
+/// delays on its own path, with its strength.
+fn tristate_takes_stage(ca: &ContinuousAssignment) -> bool {
+    matches!(&ca.rhs_expr().kind, ExprKind::SystemCall(sc) if sc.name == "$__drive" || sc.name == "$__weak")
 }
 
 /// True if `e` is the unbased unsized `'z` literal.
 fn is_unbased_z(e: &Expression) -> bool {
     matches!(&e.kind, ExprKind::Number(n) if matches!(&**n, NumberLiteral::UnbasedUnsized('z')))
-}
-
-/// §28.14: a resistive MOS switch is a tristate gate whose value is driven
-/// at pull strength, `$__pull(ctl ? data : 'z, code)`. Like an unwrapped
-/// tristate gate, it keeps its turn-off delay on its own path rather than
-/// taking a zero-rise stage, which would lose both the z and the strength.
-fn pulled_tristate_gate(ca: &ContinuousAssignment) -> bool {
-    let Some(f) = ca.as_full() else { return false };
-    if f.origin().is_some() {
-        return false;
-    }
-    match &f.rhs.kind {
-        ExprKind::SystemCall(bx_system_call) => {
-            let (name, args) = (&bx_system_call.name, &bx_system_call.args);
-            name == "$__pull"
-                && args.first().is_some_and(|v| {
-                    matches!(
-                        &v.kind,
-                        ExprKind::Conditional { else_expr, .. } if is_unbased_z(else_expr)
-                    )
-                })
-        }
-        _ => false,
-    }
 }
 
 /// The signal a driver stage of `net` starts from: the net's own entry. An
@@ -2256,13 +2243,14 @@ pub fn resolve_multi_driver_nets(elab: &mut ElaboratedModule) {
             continue;
         }
         if let Some((ctl, data)) = gate_tristate_parts(ca) {
+            let code = driver_strength_code(&f.rhs);
             single.push((
                 n,
                 StrengthDriver {
                     value: data.clone(),
                     ctl: Some(ctl.clone()),
-                    s0: 6,
-                    s1: 6,
+                    s0: code / 8,
+                    s1: code % 8,
                 },
             ));
         } else if let ExprKind::SystemCall(bx_system_call9) = &f.rhs.kind
@@ -3081,7 +3069,8 @@ fn passed_strength_code(code: u8, hops: usize, resistive: bool) -> u8 {
 }
 
 /// IEEE 1800 §28.8 and §28.13/§28.14: pass one driver through a switch,
-/// reducing its strength as the switch kind requires.
+/// reducing its strength as the switch kind requires. A value that leaves
+/// the switch strong takes no marker: that is what an unmarked driver is.
 fn attenuate_switch_driver(
     value: &Expression,
     hops: usize,
@@ -3089,128 +3078,286 @@ fn attenuate_switch_driver(
     span: Span,
     gate: impl FnOnce(Expression) -> Expression,
 ) -> Expression {
-    let (inner, code) = match &value.kind {
-        ExprKind::SystemCall(sc)
-            if matches!(sc.name.as_str(), "$__supply" | "$__drive" | "$__pull" | "$__weak")
-                && sc.args.len() >= 2 =>
-        {
-            let code = const_eval_i64_with_params(&sc.args[1], None)
-                .map(|c| c as u8)
-                .unwrap_or(6 * 8 + 6);
-            (sc.args[0].clone(), code)
+    let inner = super::nettypes::unmarked_driver(value).unwrap_or(value).clone();
+    drive_unless_strong(gate(inner), passed_strength_code(driver_strength_code(value), hops, resistive), span)
+}
+
+/// `value` driven at `code`, left unmarked at the default strong pair.
+fn drive_unless_strong(value: Expression, code: u8, span: Span) -> Expression {
+    if code == 6 * 8 + 6 {
+        value
+    } else {
+        drive_at_code(value, code, span)
+    }
+}
+
+/// The strength pair a net carries by its declaration alone (§28.15).
+fn implicit_strength_code(kind: Option<&ResolvedNetKind>) -> Option<u8> {
+    match kind? {
+        ResolvedNetKind::Supply0 | ResolvedNetKind::Supply1 => Some(63),
+        ResolvedNetKind::Tri0 | ResolvedNetKind::Tri1 => Some(5 * 8 + 5),
+        &ResolvedNetKind::ChargeStorage(charge) => Some(charge * 8 + charge),
+        _ => None,
+    }
+}
+
+/// The two strength pairs' larger level for each value.
+fn stronger_code(a: u8, b: u8) -> u8 {
+    (a / 8).max(b / 8) * 8 + (a % 8).max(b % 8)
+}
+
+/// The value and data terminal of a MOS output tagged by gate lowering, and
+/// whether the switch is resistive.
+fn mos_tag(e: &Expression) -> Option<(&Expression, &Expression, bool)> {
+    match &e.kind {
+        ExprKind::SystemCall(sc) if sc.name == "$__mos" || sc.name == "$__rmos" => {
+            Some((sc.args.first()?, sc.args.get(1)?, sc.name == "$__rmos"))
         }
-        _ => (value.clone(), 6 * 8 + 6),
+        _ => None,
+    }
+}
+
+/// §28.7, Table 28-6: high-impedance data leaves a MOS output at z for every
+/// control, an unknown one included, where `ctl ? data : 'z` merges two z
+/// branches to x (§11.4.11, Table 11-21). Turn the switch off for such data.
+fn mos_tristate(value: &Expression, data: &Expression) -> Expression {
+    let ExprKind::Conditional {
+        condition,
+        then_expr,
+        else_expr,
+    } = &value.kind
+    else {
+        return value.clone();
     };
-    let code = passed_strength_code(code, hops, resistive);
-    drive_at_code(gate(inner), code, span)
+    let span = value.span;
+    let binary = |op, left, right| {
+        Expression::new(
+            ExprKind::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            span,
+        )
+    };
+    let driven = binary(BinaryOp::CaseNeq, data.clone(), (**else_expr).clone());
+    let condition = binary(BinaryOp::LogAnd, (**condition).clone(), driven);
+    make_tristate(condition, (**then_expr).clone(), span)
 }
 
 /// §28.13/§28.14: a MOS switch passes its data terminal's strength —
 /// supply reduced to strong through `nmos`/`pmos`/`cmos`, Table 28-8
 /// through the resistive forms. Gate lowering tags the output
 /// `$__mos(value, data)` / `$__rmos(value, data)`; here, with every driver
-/// in hand, the tag becomes the strength marker the data net actually
-/// carries. A data net whose drivers disagree in strength, or that no
-/// driver reaches, keeps the strong (resistive: pull) default.
+/// in hand, the tag becomes the strength marker the data net carries.
+///
+/// The strength follows the net back through other MOS switches, through
+/// bidirectional switches and through port connections. Where the drivers of
+/// a net differ in strength, each value takes the strongest level any of
+/// them gives it, which is the level the winning driver has. An output that
+/// is strong keeps the plain tristate form: it needs no strength resolution,
+/// and its delays and its unknown control (§28.7) stay on the usual path.
 pub fn resolve_mos_strengths(elab: &mut ElaboratedModule) {
-    let is_mos = |e: &Expression| {
-        matches!(&e.kind, ExprKind::SystemCall(sc)
-            if matches!(sc.name.as_str(), "$__mos" | "$__rmos") && sc.args.len() >= 2)
-    };
-    // An inlined instance's MOS switch and the drivers of its data net may
-    // still be pending; materialize exactly those entries.
-    if elab.pending_cont_assign.iter().any(|p| is_mos(&p.rhs_source)) {
-        let pending = std::mem::take(&mut elab.pending_cont_assign);
-        let mut rest = Vec::new();
-        for p in pending {
-            if is_mos(&p.rhs_source) {
-                let ca = p.materialize(&elab.parameters);
-                elab.continuous_assigns.push(ca);
-            } else {
-                rest.push(p);
-            }
-        }
-        let data_nets: HashSet<String> = elab
-            .continuous_assigns
-            .iter()
-            .filter_map(|ca| ca.as_full())
-            .filter(|f| is_mos(&f.rhs))
-            .filter_map(|f| match &f.rhs.kind {
-                ExprKind::SystemCall(sc) => ident_flat_name(&sc.args[1]),
-                _ => None,
-            })
-            .collect();
-        for p in rest {
-            let drives_data = ident_flat_name(&p.materialize_lhs())
-                .is_some_and(|n| data_nets.contains(&n));
-            if drives_data {
-                let ca = p.materialize(&elab.parameters);
-                elab.continuous_assigns.push(ca);
-            } else {
-                elab.pending_cont_assign.push(p);
-            }
-        }
-    }
-    if !elab
+    let tagged = elab
         .continuous_assigns
         .iter()
-        .any(|ca| ca.as_full().is_some_and(|f| is_mos(&f.rhs)))
-    {
+        .any(|ca| ca.as_full().is_some_and(|f| mos_tag(&f.rhs).is_some()))
+        || elab.pending_cont_assign.iter().any(|p| mos_tag(&p.rhs_source).is_some());
+    if !tagged {
         return;
     }
-    // The strength each net's drivers carry, where they agree on one.
-    let mut codes: HashMap<String, Option<u8>> = HashMap::default();
-    for ca in &elab.continuous_assigns {
-        let Some(name) = ca.lhs_ident_name().map(|n| n.into_owned()) else {
-            continue;
-        };
-        let code = match ca.as_full() {
-            Some(f) if is_mos(&f.rhs) => continue,
-            Some(f) => driver_strength_code(&f.rhs),
-            None => 6 * 8 + 6,
-        };
-        codes
-            .entry(name)
-            .and_modify(|c| {
-                if *c != Some(code) {
-                    *c = None;
-                }
-            })
-            .or_insert(Some(code));
+    type NetSpan = (String, u32, u32);
+    /// How a strength reaches a net from another one.
+    #[derive(Clone, Copy)]
+    enum Via {
+        Switch { resistive: bool },
+        Port,
     }
-    for ca in &mut elab.continuous_assigns {
-        if ca.as_full().is_none() { continue; }
-        let f = ca.make_full_mut();
-        let ExprKind::SystemCall(sc) = &f.rhs.kind else {
-            continue;
-        };
-        if !matches!(sc.name.as_str(), "$__mos" | "$__rmos") || sc.args.len() < 2 {
+    impl Via {
+        fn pass(self, code: u8) -> u8 {
+            match self {
+                Via::Switch { resistive } => passed_strength_code(code, 1, resistive),
+                Via::Port => code,
+            }
+        }
+    }
+    // An inlined instance's MOS switch may still be pending.
+    let mut pending: Vec<Option<PendingContAssign>> = Vec::new();
+    for p in std::mem::take(&mut elab.pending_cont_assign) {
+        if mos_tag(&p.rhs_source).is_some() {
+            let ca = p.materialize(&elab.parameters);
+            elab.continuous_assigns.push(ca);
+        } else {
+            pending.push(Some(p));
+        }
+    }
+    let mut assigns_of: HashMap<String, Vec<usize>> = HashMap::default();
+    for (i, ca) in elab.continuous_assigns.iter().enumerate() {
+        if let Some((net, _, _)) = cont_assign_driver_span(&ca.lhs_expr(), elab) {
+            assigns_of.entry(net).or_default().push(i);
+        }
+    }
+    let mut pending_of: HashMap<String, Vec<usize>> = HashMap::default();
+    for (i, p) in pending.iter().enumerate() {
+        if let Some((net, _, _)) = p
+            .as_ref()
+            .and_then(|p| cont_assign_driver_span(&p.materialize_lhs(), elab))
+        {
+            pending_of.entry(net).or_default().push(i);
+        }
+    }
+    let root = format!("{}.", elab.name);
+    let terminal = |e: &Expression, elab: &ElaboratedModule| -> Option<NetSpan> {
+        cont_assign_driver_span(e, elab).or_else(|| {
+            let name = ident_flat_name(e)?;
+            let local = name.strip_prefix(root.as_str())?;
+            cont_assign_driver_span(&make_ident_expr(local), elab)
+        })
+    };
+    let mut switches_of: HashMap<String, Vec<(NetSpan, NetSpan, bool)>> = HashMap::default();
+    for sw in &elab.tran_switches {
+        if let (Some(a), Some(b)) = (terminal(&sw.a, elab), terminal(&sw.b, elab)) {
+            switches_of
+                .entry(a.0.clone())
+                .or_default()
+                .push((a.clone(), b.clone(), sw.resistive));
+            switches_of.entry(b.0.clone()).or_default().push((b, a, sw.resistive));
+        }
+    }
+
+    // Walk back from the data terminals: `known` collects the strengths that
+    // drivers have of their own, `passed_on` what one net gets from another.
+    let mut known: Vec<(NetSpan, u8)> = Vec::new();
+    let mut passed_on: HashMap<String, Vec<(NetSpan, NetSpan, Via)>> = HashMap::default();
+    let mut visited: HashSet<String> = HashSet::default();
+    let mut work: Vec<String> = elab
+        .continuous_assigns
+        .iter()
+        .filter_map(|ca| cont_assign_driver_span(mos_tag(&ca.as_full()?.rhs)?.1, elab))
+        .map(|(net, _, _)| net)
+        .collect();
+    while let Some(net) = work.pop() {
+        if !visited.insert(net.clone()) {
             continue;
         }
-        let resistive = sc.name == "$__rmos";
-        let value = sc.args[0].clone();
-        let data = sc.args[1].clone();
-        let span = f.rhs.span;
-        let data_code = ident_flat_name(&data).and_then(|name| {
-            let implicit = match elab.resolved_net_kinds.get(&name) {
-                Some(ResolvedNetKind::Supply0 | ResolvedNetKind::Supply1) => Some(63),
-                Some(ResolvedNetKind::Tri0 | ResolvedNetKind::Tri1) => Some(5 * 8 + 5),
-                Some(&ResolvedNetKind::ChargeStorage(charge)) => Some(charge * 8 + charge),
-                _ => None,
-            };
-            match (codes.get(&name).copied().flatten(), implicit) {
-                (Some(code), Some(implicit)) if code != implicit => {
-                    // The implicit driver is the weaker of the two only
-                    // where it loses; a stronger explicit driver settles
-                    // the net, a weaker one does not.
-                    (code > implicit).then_some(code)
-                }
-                (Some(code), _) => Some(code),
-                (None, implicit) => implicit,
+        for i in pending_of.remove(&net).unwrap_or_default() {
+            if let Some(p) = pending[i].take() {
+                assigns_of
+                    .entry(net.clone())
+                    .or_default()
+                    .push(elab.continuous_assigns.len());
+                let ca = p.materialize(&elab.parameters);
+                elab.continuous_assigns.push(ca);
             }
-        });
-        let code = passed_strength_code(data_code.unwrap_or(6 * 8 + 6), 1, resistive);
-        f.rhs = drive_at_code(value, code, span);
+        }
+        let width = elab.signals.get(&net).map_or(1, |s| s.width.max(1));
+        if let Some(code) = implicit_strength_code(elab.resolved_net_kinds.get(&net)) {
+            known.push(((net.clone(), 0, width - 1), code));
+        }
+        let mut reach = |from: NetSpan, to: NetSpan, via: Via, work: &mut Vec<String>| {
+            work.push(from.0.clone());
+            passed_on.entry(from.0.clone()).or_default().push((from, to, via));
+        };
+        for &i in assigns_of.get(&net).map(Vec::as_slice).unwrap_or(&[]) {
+            let ca = &elab.continuous_assigns[i];
+            let Some(to) = cont_assign_driver_span(&ca.lhs_expr(), elab) else {
+                continue;
+            };
+            let rhs = ca.rhs_expr();
+            let source = match mos_tag(&rhs) {
+                Some((_, data, resistive)) => cont_assign_driver_span(data, elab)
+                    .map(|from| (from, Via::Switch { resistive })),
+                // §23.3.3.2: a port connection between nets joins them.
+                None if ca.rhs_parent_scoped() && ca.origin().is_none() => {
+                    cont_assign_driver_span(&rhs, elab).map(|from| (from, Via::Port))
+                }
+                None => None,
+            };
+            match source {
+                Some((from, via)) => reach(from, to, via, &mut work),
+                None => {
+                    // A MOS switch whose data terminal is a variable or an
+                    // expression passes a strong value.
+                    let code = match mos_tag(&rhs) {
+                        Some((_, _, resistive)) => passed_strength_code(6 * 8 + 6, 1, resistive),
+                        None => driver_strength_code(&rhs),
+                    };
+                    known.push((to, code));
+                }
+            }
+        }
+        for (to, from, resistive) in switches_of.remove(&net).unwrap_or_default() {
+            reach(from, to, Via::Switch { resistive }, &mut work);
+        }
+    }
+    elab.pending_cont_assign = pending.into_iter().flatten().collect();
+
+    // Pass the known strengths forward. A net's level only ever rises, so
+    // this settles, also around a ring of switches.
+    let overlap = |a: &NetSpan, b: &NetSpan| a.0 == b.0 && a.1 <= b.2 && b.1 <= a.2;
+    let mut carried: HashMap<String, Vec<(NetSpan, u8)>> = HashMap::default();
+    while let Some((span, code)) = known.pop() {
+        let entries = carried.entry(span.0.clone()).or_default();
+        match entries.iter_mut().find(|(s, _)| *s == span) {
+            Some((_, old)) => {
+                let raised = stronger_code(*old, code);
+                if raised == *old {
+                    continue;
+                }
+                *old = raised;
+            }
+            None => entries.push((span.clone(), code)),
+        }
+        for (from, to, via) in passed_on.get(&span.0).map(Vec::as_slice).unwrap_or(&[]) {
+            if overlap(from, &span) {
+                known.push((to.clone(), via.pass(code)));
+            }
+        }
+    }
+
+    let mut resolved: Vec<(usize, Expression)> = Vec::new();
+    for (i, ca) in elab.continuous_assigns.iter().enumerate() {
+        let Some(f) = ca.as_full() else { continue };
+        let Some((value, data, resistive)) = mos_tag(&f.rhs) else {
+            continue;
+        };
+        // Data that nothing drives is z, whatever its strength.
+        let code = cont_assign_driver_span(data, elab)
+            .and_then(|span| {
+                carried
+                    .get(&span.0)?
+                    .iter()
+                    .filter(|(s, _)| overlap(s, &span))
+                    .map(|&(_, code)| code)
+                    .reduce(stronger_code)
+            })
+            .unwrap_or(6 * 8 + 6);
+        let code = passed_strength_code(code, 1, resistive);
+        let rhs = if code != 6 * 8 + 6 {
+            drive_at_code(value.clone(), code, f.rhs.span)
+        } else if ident_flat_name(data).is_none_or(|n| {
+            // These nets are never z.
+            !matches!(
+                elab.resolved_net_kinds.get(&n),
+                Some(
+                    ResolvedNetKind::Supply0
+                        | ResolvedNetKind::Supply1
+                        | ResolvedNetKind::Tri0
+                        | ResolvedNetKind::Tri1
+                )
+            )
+        }) && ca.lhs_ident_name().is_none_or(|n| {
+            // The resolution of several drivers tells z data by itself.
+            assigns_of.get(n.as_ref()).is_none_or(|a| a.len() < 2) && !pending_of.contains_key(n.as_ref())
+        }) {
+            mos_tristate(value, data)
+        } else {
+            value.clone()
+        };
+        resolved.push((i, rhs));
+    }
+    for (i, rhs) in resolved {
+        elab.continuous_assigns[i].make_full_mut().rhs = rhs;
     }
 }
 
@@ -3283,10 +3430,26 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         if let Some(lhs) = ca.lhs_ident_name() {
             let key = norm(lhs.into_owned());
             if all_terminals.contains(&key) {
-                drivers_by_lhs
-                    .entry(key)
-                    .or_default()
-                    .push(ca.rhs_expr().into_owned());
+                let mut driver = ca.rhs_expr().into_owned();
+                // The drivers move to assignments without an origin. Keep a
+                // written `en ? d : 'z` apart from a tristate primitive: with
+                // `en` unknown it drives x, not the primitive's `L` or `H`.
+                if ca.origin().is_some() {
+                    let value = match &mut driver.kind {
+                        ExprKind::SystemCall(sc) if super::nettypes::is_strength_marker(&sc.name) => {
+                            sc.args.first_mut()
+                        }
+                        _ => Some(&mut driver),
+                    };
+                    if let Some(value) = value
+                        && matches!(value.kind, ExprKind::Conditional { .. })
+                    {
+                        let span = value.span;
+                        let kind = std::mem::replace(&mut value.kind, ExprKind::Empty);
+                        value.kind = ExprKind::Paren(Box::new(Expression::new(kind, span)));
+                    }
+                }
+                drivers_by_lhs.entry(key).or_default().push(driver);
                 return false;
             }
         }
@@ -3296,56 +3459,66 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
     // §28.15: a supply, tri0/tri1 or trireg terminal drives its switch
     // from the net type itself, not from a continuous assignment, so the
     // extraction above never saw that driver and the far terminal read
-    // high-impedance. Give each such terminal its implicit driver, at the
-    // strength the net type declares. A trireg's charge is its own held
-    // value; one nothing else drives is high-impedance and passes nothing.
+    // high-impedance. Record each such terminal's implicit driver, at the
+    // strength the net type declares, for the terminals it reaches. The net
+    // itself gets it from its type: a trireg's own charge must not count as
+    // one of its drivers, which override it (§6.6.4). A trireg's charge is
+    // its held value; one nothing else drives is high-impedance and passes
+    // nothing.
+    let mut implicit_drivers: HashMap<String, Expression> = HashMap::default();
     for name in &all_terminals {
+        let kind = elab.resolved_net_kinds.get(name);
+        let Some(code) = implicit_strength_code(kind) else {
+            continue;
+        };
         let span = parsed
             .iter()
             .find(|sw| &sw.na == name || &sw.nb == name)
             .map_or(Span::dummy(), |sw| sw.span);
-        let implicit = match elab.resolved_net_kinds.get(name) {
-            Some(ResolvedNetKind::Supply0) => {
-                Some(drive_at_code(make_fill_expr(false, span), 63, span))
+        let value = match kind {
+            Some(ResolvedNetKind::ChargeStorage(_)) => {
+                if drivers_by_lhs.get(name).is_none_or(|d| d.is_empty()) {
+                    continue;
+                }
+                make_ident_expr(name)
             }
-            Some(ResolvedNetKind::Supply1) => {
-                Some(drive_at_code(make_fill_expr(true, span), 63, span))
-            }
-            Some(ResolvedNetKind::Tri0) => {
-                Some(drive_at_code(make_fill_expr(false, span), 5 * 8 + 5, span))
-            }
-            Some(ResolvedNetKind::Tri1) => {
-                Some(drive_at_code(make_fill_expr(true, span), 5 * 8 + 5, span))
-            }
-            Some(&ResolvedNetKind::ChargeStorage(charge))
-                if drivers_by_lhs.get(name).is_some_and(|d| !d.is_empty()) =>
-            {
-                Some(drive_at_code(
-                    make_ident_expr(name),
-                    charge * 8 + charge,
-                    span,
-                ))
-            }
-            _ => None,
+            Some(ResolvedNetKind::Supply1 | ResolvedNetKind::Tri1) => make_fill_expr(true, span),
+            _ => make_fill_expr(false, span),
         };
-        if let Some(driver) = implicit {
-            drivers_by_lhs.entry(name.clone()).or_default().push(driver);
-        }
+        implicit_drivers.insert(name.clone(), drive_at_code(value, code, span));
     }
+    let charge_level = |name: &str| match elab.resolved_net_kinds.get(name) {
+        Some(ResolvedNetKind::ChargeStorage(level)) => Some(*level),
+        _ => None,
+    };
+    let drives_at_strength = |drivers: &HashMap<String, Vec<Expression>>, name: &str| {
+        (implicit_drivers.contains_key(name) && charge_level(name).is_none())
+            || drivers
+                .get(name)
+                .is_some_and(|ds| ds.iter().any(|d| driver_strength_code(d) != 6 * 8 + 6))
+    };
+    let carries_strength = |drivers: &HashMap<String, Vec<Expression>>, name: &str| {
+        implicit_drivers.contains_key(name) || drives_at_strength(drivers, name)
+    };
+    // What `terminal` gets from the declaration of `origin`. §6.6.4.1: a
+    // smaller charge leaves a larger one as it is.
+    let implicit_for = |origin: &str, terminal: &str| {
+        implicit_drivers
+            .get(origin)
+            .filter(|_| charge_level(origin).is_none() || charge_level(terminal) <= charge_level(origin))
+    };
 
-    // A terminal carrying a strength keeps its component on the per-switch
-    // path below: collapsing an unconditional component into one net would
-    // drop the §28.13 reduction and the strength itself.
-    for (name, drivers) in &drivers_by_lhs {
-        if drivers.iter().any(|d| driver_strength_code(d) != 6 * 8 + 6) {
-            cond_terminals.insert(name.clone());
-        }
-    }
-
-    // §28.8: propagate original drivers through each static resistive
-    // network before resolving any terminal. For one driver, a longer path
-    // adds no strength that its least-resistive path did not already deliver.
-    if parsed.iter().any(|sw| sw.resistive && sw.ctl.is_none()) {
+    // §28.8: propagate original drivers through each static network that is
+    // resistive or carries a strength before resolving any terminal. For one
+    // driver, a longer path adds no strength that its least-resistive path
+    // did not already deliver. A nonresistive path only reduces supply to
+    // strong (§28.13).
+    if parsed.iter().any(|sw| {
+        sw.ctl.is_none()
+            && (sw.resistive
+                || carries_strength(&drivers_by_lhs, &sw.na)
+                || carries_strength(&drivers_by_lhs, &sw.nb))
+    }) {
         use std::collections::VecDeque;
         let mut graph: HashMap<&str, Vec<(&str, usize)>> = HashMap::default();
         let mut dynamic = HashSet::default();
@@ -3361,7 +3534,7 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         }
         let mut visited = HashSet::default();
         let mut resolved = HashSet::default();
-        for switch in parsed.iter().filter(|sw| sw.resistive && sw.ctl.is_none()) {
+        for switch in parsed.iter().filter(|sw| sw.ctl.is_none()) {
             let root = switch.na.as_str();
             if !visited.insert(root) {
                 continue;
@@ -3379,11 +3552,19 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
             if members.iter().any(|name| dynamic.contains(name)) {
                 continue;
             }
+            // Plain strong networks collapse into one net below.
+            let resistive = members.iter().any(|name| graph[name].iter().any(|&(_, cost)| cost != 0));
+            if !resistive && !members.iter().any(|name| carries_strength(&drivers_by_lhs, name)) {
+                continue;
+            }
             members.sort_unstable();
             let originals: Vec<_> = members.iter()
-                .filter_map(|&name| drivers_by_lhs.remove(name).map(|ds| (name, ds)))
+                .map(|&name| (name, drivers_by_lhs.remove(name).unwrap_or_default()))
                 .collect();
             for (origin, drivers) in originals {
+                if drivers.is_empty() && !implicit_drivers.contains_key(origin) {
+                    continue;
+                }
                 let mut distance = HashMap::default();
                 let mut work = VecDeque::from([(origin, 0)]);
                 distance.insert(origin, 0);
@@ -3407,11 +3588,11 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
                 for &terminal in &members {
                     let hops = distance[terminal];
                     let slot = drivers_by_lhs.entry(terminal.to_owned()).or_default();
-                    if hops == 0 {
+                    if terminal == origin {
                         slot.extend(drivers.iter().cloned());
                     } else {
-                        slot.extend(drivers.iter().map(|driver| {
-                            attenuate_switch_driver(driver, hops, true, switch.span, |value| value)
+                        slot.extend(drivers.iter().chain(implicit_for(origin, terminal)).map(|driver| {
+                            attenuate_switch_driver(driver, hops, hops > 0, switch.span, |value| value)
                         }));
                     }
                 }
@@ -3582,10 +3763,14 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         // let it fight a stronger driver on the far terminal, so a switch
         // either of whose terminals carries a strength takes the same
         // per-driver path as a resistive switch.
+        // The charges of two triregs are shared by `$__tranif_charge` below.
+        let two_charges = charge_level(&sw.na).is_some() && charge_level(&sw.nb).is_some();
         let marked = [&sw.na, &sw.nb].iter().any(|name| {
-            drivers_by_lhs.get(*name).is_some_and(|drivers| {
-                drivers.iter().any(|d| driver_strength_code(d) != 6 * 8 + 6)
-            })
+            if two_charges {
+                drives_at_strength(&drivers_by_lhs, name)
+            } else {
+                carries_strength(&drivers_by_lhs, name)
+            }
         });
         if sw.resistive || marked {
             // §28.8, §28.14 (Table 28-8): each terminal keeps its own raw
@@ -3613,13 +3798,14 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
             let passed = |driver: &Expression| {
                 attenuate_switch_driver(driver, 1, sw.resistive, span, gated)
             };
-            for (me, own_me, other) in [(&sw.na, &raw_a, &raw_b), (&sw.nb, &raw_b, &raw_a)] {
+            let sides = [(&sw.na, &raw_a, &sw.nb, &raw_b), (&sw.nb, &raw_b, &sw.na, &raw_a)];
+            for (me, own_me, far, other) in sides {
                 if emitted_seen.insert(me.clone()) {
                     emitted_order.push(me.clone());
                 }
                 let slot = drivers_by_lhs.entry(me.clone()).or_default();
                 slot.extend(own_me.iter().cloned());
-                slot.extend(other.iter().map(passed));
+                slot.extend(other.iter().chain(implicit_for(far, me)).map(passed));
             }
             continue;
         }
@@ -3652,10 +3838,6 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         // by strength: a driven side counts at its drive strength, a
         // capacitive side at its declared charge level (0 for a plain
         // net, whose undriven value is z).
-        let charge_level = |name: &str| match elab.resolved_net_kinds.get(name) {
-            Some(ResolvedNetKind::ChargeStorage(level)) => Some(*level),
-            _ => None,
-        };
         let (level_a, level_b) = (charge_level(&sw.na), charge_level(&sw.nb));
         let (rhs_a, rhs_b) = if level_a.is_some() || level_b.is_some() {
             let filled = |own: &Expression, name: &str, level: Option<u8>| match level {
