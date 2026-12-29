@@ -35,7 +35,7 @@ mod net_drivers;
 use net_drivers::{cont_assign_delays_are_zero, cont_assign_net_span, fixed_net_cell};
 pub use net_drivers::{
     apply_alias_overlays, apply_net_delays, continuous_assign_delay_select, resolve_bidirectional_switches,
-    resolve_multi_driver_nets, stage_delayed_sdf_inputs, unify_alias_nets,
+    resolve_mos_strengths, resolve_multi_driver_nets, stage_delayed_sdf_inputs, unify_alias_nets,
 };
 mod param_prefix_index;
 mod param_scope;
