@@ -17,6 +17,7 @@ mod class_typedef_assoc_key;
 mod const_fn_package_body_calls;
 mod const_fn_same_name_modules;
 mod const_function_block_local_shadow;
+mod constraint_unresolved_base;
 mod defparam_generate_blocks;
 mod defparam_implicit_block_names;
 mod defparam_named_generate_region;

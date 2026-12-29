@@ -190,15 +190,18 @@ fn validate_constraint_item_names(
     Ok(())
 }
 
+/// Add the member names of `c` and of its base classes to `allowed`. Returns
+/// whether every base was found. A base that is a type parameter (§8.25) or a
+/// typedef name (§6.18) is not, so members of it may be missing.
 fn collect_class_member_names(
     c: &ClassDeclaration,
     all_defs: Option<&HashMap<String, Definition>>,
     body_classes: &[&ClassDeclaration],
     allowed: &mut HashSet<String>,
     seen: &mut HashSet<String>,
-) {
+) -> bool {
     if !seen.insert(c.name.name.clone()) {
-        return;
+        return true;
     }
     // §6.19.2/§8.25: header parameters and body `localparam`s bound
     // the name ranges of the class's anonymous enums.
@@ -266,9 +269,18 @@ fn collect_class_member_names(
             }
         }
     }
-    if let Some(ext) = &c.extends
-        && let Some(defs) = all_defs
-    {
+    let Some(ext) = &c.extends else {
+        return true;
+    };
+    // §8.25/§23.9: a type parameter hides any class of the same name.
+    let is_type_param = c.params.iter().any(|p| {
+        matches!(&p.kind, ParameterKind::Type { assignments }
+            if assignments.iter().any(|a| a.name.name == ext.name.name))
+    });
+    if is_type_param {
+        return false;
+    }
+    if let Some(defs) = all_defs {
         // §8.16/§26.3: the base of a class declared in a MODULE body (or
         // another package) may live INSIDE an imported package
         // (`mypacket extends packet` where `packet` is `packet_pkg`'s
@@ -289,9 +301,10 @@ fn collect_class_member_names(
                 _ => None,
             });
         if let Some(parent) = parent {
-            collect_class_member_names(parent, all_defs, body_classes, allowed, seen);
+            return collect_class_member_names(parent, all_defs, body_classes, allowed, seen);
         }
     }
+    false
 }
 
 /// Search every package in `defs` for a class named `name`, used to resolve
@@ -697,7 +710,11 @@ pub(super) fn validate_class_constraints_in_body(
     }
     let mut allowed = HashSet::default();
     let mut seen = HashSet::default();
-    collect_class_member_names(c, all_defs, body_classes, &mut allowed, &mut seen);
+    // §8.13/§8.25: a name can be a member of a base that is not known here, so
+    // it cannot be reported as undeclared.
+    if !collect_class_member_names(c, all_defs, body_classes, &mut allowed, &mut seen) {
+        return Ok(());
+    }
     allowed.extend(body_classes.iter().map(|c| c.name.name.clone()));
     allowed.extend(enclosing_names.iter().cloned());
     if let Some(defs) = all_defs {
