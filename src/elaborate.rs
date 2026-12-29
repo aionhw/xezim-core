@@ -3376,6 +3376,12 @@ pub struct ElaboratedModule {
     /// body is.
     #[serde(default)]
     pub property_param_defaults: HashMap<String, Vec<Option<crate::ast::expr::Expression>>>,
+    /// §16.8.1, §16.12.19: the declared type of each formal, keyed like
+    /// `property_decls` and parallel to `property_params`; absent when
+    /// no formal of the declaration is typed. A non-lvalue actual is
+    /// cast to its formal's type before substitution.
+    #[serde(default)]
+    pub property_param_types: HashMap<String, Vec<Option<crate::ast::types::DataType>>>,
     /// LRM §8.4: for an array-of-class-handles (`T arr[N]`,
     /// `T arr[];`), record the element's class name so runtime
     /// `arr[i] = new(...)` can construct an instance of that class.
@@ -4035,6 +4041,7 @@ impl ElaboratedModule {
             property_decls: Default::default(),
             property_params: Default::default(),
             property_param_defaults: HashMap::default(),
+            property_param_types: HashMap::default(),
             array_elem_class: HashMap::default(),
             assoc_key_type_names: HashMap::default(),
             coll_shapes: HashMap::default(),

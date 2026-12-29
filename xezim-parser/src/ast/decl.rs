@@ -1267,6 +1267,12 @@ pub struct PropertyDeclaration {
     /// to `ports`; `None` for a formal without one.
     #[cfg_attr(feature = "serde", serde(default))]
     pub port_defaults: Vec<Option<super::expr::Expression>>,
+    /// §16.8.1, §16.12.19: the declared type of each formal, parallel
+    /// to `ports`; `None` for an untyped, `sequence` or `event` formal.
+    /// A formal after a typed one inherits its type unless declared
+    /// `untyped`, which the parser has already resolved.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub port_types: Vec<Option<super::types::DataType>>,
     pub items: Vec<super::stmt::Statement>, // Approximate property body as statements for parsing
     /// LRM §16.6 property body, captured when it matches the common
     /// `@(clk_event) <expr>` shape. Used by `assert property (p_name)`
@@ -1295,6 +1301,11 @@ pub struct SequenceDeclaration {
     /// `ports`; `None` for a formal without one.
     #[cfg_attr(feature = "serde", serde(default))]
     pub port_defaults: Vec<Option<super::expr::Expression>>,
+    /// §16.8.1: the declared type of each formal, parallel to `ports`;
+    /// `None` for an untyped, `sequence` or `event` formal (inheritance
+    /// from a preceding typed formal already resolved by the parser).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub port_types: Vec<Option<super::types::DataType>>,
     pub items: Vec<super::stmt::Statement>, // Approximate sequence body as statements
     /// LRM §16.5 — sequence body when it matches the common
     /// `@(clk) <expr>` shape (an `SvaClocked` wrapper). Used for

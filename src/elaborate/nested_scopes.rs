@@ -121,11 +121,18 @@ pub(super) fn register_sva_port_defaults(
     elab: &mut ElaboratedModule,
     key: &str,
     defaults: &[Option<Expression>],
+    types: &[Option<crate::ast::types::DataType>],
 ) {
     if defaults.iter().any(|d| d.is_some()) {
         elab.property_param_defaults
             .insert(key.to_string(), defaults.to_vec());
     } else {
         elab.property_param_defaults.remove(key);
+    }
+    if types.iter().any(|t| t.is_some()) {
+        elab.property_param_types
+            .insert(key.to_string(), types.to_vec());
+    } else {
+        elab.property_param_types.remove(key);
     }
 }

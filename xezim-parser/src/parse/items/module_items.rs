@@ -1097,11 +1097,12 @@ impl<'a> Parser<'a> {
                 let start = self.current_span().start;
                 self.bump();
                 let name = self.parse_identifier();
-                let (ports, local_ports, port_defaults) = if self.at(TokenKind::LParen) {
-                    self.parse_sva_port_names()
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new())
-                };
+                let (ports, local_ports, port_defaults, port_types) =
+                    if self.at(TokenKind::LParen) {
+                        self.parse_sva_port_names()
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                    };
                 self.expect(TokenKind::Semicolon);
                 // §16.10: assertion-local variable declarations.
                 let mut decls = self.parse_sva_local_declarations();
@@ -1195,6 +1196,7 @@ impl<'a> Parser<'a> {
                     name,
                     ports,
                     port_defaults,
+                    port_types,
                     items,
                     body: body_expr,
                     endlabel,
@@ -1206,11 +1208,12 @@ impl<'a> Parser<'a> {
                 let start = self.current_span().start;
                 self.bump();
                 let name = self.parse_identifier();
-                let (ports, local_ports, port_defaults) = if self.at(TokenKind::LParen) {
-                    self.parse_sva_port_names()
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new())
-                };
+                let (ports, local_ports, port_defaults, port_types) =
+                    if self.at(TokenKind::LParen) {
+                        self.parse_sva_port_names()
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                    };
                 self.expect(TokenKind::Semicolon);
                 // §16.10: assertion-local variable declarations.
                 let mut decls = self.parse_sva_local_declarations();
@@ -1272,6 +1275,7 @@ impl<'a> Parser<'a> {
                     name,
                     ports,
                     port_defaults,
+                    port_types,
                     items,
                     body: body_expr,
                     endlabel,

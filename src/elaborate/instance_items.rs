@@ -7966,15 +7966,23 @@ pub(super) fn inline_instantiation_items(
                     // into this instance's scope (formals shadow ports and
                     // locals and stay bare for the call-site substitution).
                     let named_sva = match sub_item {
-                        ModuleItem::PropertyDeclaration(pd) => {
-                            Some((&pd.name.name, &pd.ports, &pd.body, &pd.port_defaults))
-                        }
-                        ModuleItem::SequenceDeclaration(sd) => {
-                            Some((&sd.name.name, &sd.ports, &sd.body, &sd.port_defaults))
-                        }
+                        ModuleItem::PropertyDeclaration(pd) => Some((
+                            &pd.name.name,
+                            &pd.ports,
+                            &pd.body,
+                            &pd.port_defaults,
+                            &pd.port_types,
+                        )),
+                        ModuleItem::SequenceDeclaration(sd) => Some((
+                            &sd.name.name,
+                            &sd.ports,
+                            &sd.body,
+                            &sd.port_defaults,
+                            &sd.port_types,
+                        )),
                         _ => None,
                     };
-                    if let Some((name, ports, body, defaults)) = named_sva {
+                    if let Some((name, ports, body, defaults, types)) = named_sva {
                         let key = cat2(&inst_prefix, &name);
                         if let Some(body) = body {
                             let formals: Vec<&str> =
@@ -8010,6 +8018,10 @@ pub(super) fn inline_instantiation_items(
                                     }
                                 },
                             );
+                            if types.iter().any(|t| t.is_some()) {
+                                elab.property_param_types
+                                    .insert(key.clone(), types.clone());
+                            }
                             if !ports.is_empty() {
                                 let names: Vec<String> =
                                     ports.iter().map(|p| p.name.clone()).collect();

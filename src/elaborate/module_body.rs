@@ -5263,7 +5263,7 @@ pub fn elaborate_module_with_defs(
                         let names: Vec<String> = sd.ports.iter().map(|p| p.name.clone()).collect();
                         elab.property_params.insert(sd.name.name.clone(), names);
                     }
-                    register_sva_port_defaults(&mut elab, &sd.name.name, &sd.port_defaults);
+                    register_sva_port_defaults(&mut elab, &sd.name.name, &sd.port_defaults, &sd.port_types);
                 } else {
                     elab.sequences.insert(sd.name.name.clone());
                 }
@@ -5276,7 +5276,7 @@ pub fn elaborate_module_with_defs(
                         let names: Vec<String> = pd.ports.iter().map(|p| p.name.clone()).collect();
                         elab.property_params.insert(pd.name.name.clone(), names);
                     }
-                    register_sva_port_defaults(&mut elab, &pd.name.name, &pd.port_defaults);
+                    register_sva_port_defaults(&mut elab, &pd.name.name, &pd.port_defaults, &pd.port_types);
                 } else {
                     elab.sequences.insert(pd.name.name.clone());
                 }

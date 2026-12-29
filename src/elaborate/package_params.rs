@@ -467,13 +467,21 @@ pub(super) fn hoist_package_params(
     // `pkg_scope` gives a reference when two packages declare the name.
     for p in &pkgs {
         for item in &p.items {
-            let (name, body, ports, defaults) = match item {
-                crate::ast::decl::PackageItem::Property(pd) => {
-                    (&pd.name.name, &pd.body, &pd.ports, &pd.port_defaults)
-                }
-                crate::ast::decl::PackageItem::Sequence(sd) => {
-                    (&sd.name.name, &sd.body, &sd.ports, &sd.port_defaults)
-                }
+            let (name, body, ports, defaults, types) = match item {
+                crate::ast::decl::PackageItem::Property(pd) => (
+                    &pd.name.name,
+                    &pd.body,
+                    &pd.ports,
+                    &pd.port_defaults,
+                    &pd.port_types,
+                ),
+                crate::ast::decl::PackageItem::Sequence(sd) => (
+                    &sd.name.name,
+                    &sd.body,
+                    &sd.ports,
+                    &sd.port_defaults,
+                    &sd.port_types,
+                ),
                 _ => continue,
             };
             let qualified = format!("{}::{}", p.name.name, name);
@@ -494,7 +502,13 @@ pub(super) fn hoist_package_params(
                         .entry(name.clone())
                         .or_insert_with(|| defaults.clone());
                     elab.property_param_defaults
-                        .insert(qualified, defaults.clone());
+                        .insert(qualified.clone(), defaults.clone());
+                }
+                if types.iter().any(|t| t.is_some()) {
+                    elab.property_param_types
+                        .entry(name.clone())
+                        .or_insert_with(|| types.clone());
+                    elab.property_param_types.insert(qualified, types.clone());
                 }
             } else {
                 elab.sequences.insert(name.clone());
