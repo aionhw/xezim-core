@@ -2377,6 +2377,19 @@ pub fn is_delay_stage_net(name: &str) -> bool {
         || numbered("structdelay")
 }
 
+/// §28.8 bidirectional pass switches
+pub(super) fn is_tran_switch(gate: &GateType) -> bool {
+    matches!(
+        gate,
+        GateType::Tran
+            | GateType::Rtran
+            | GateType::Tranif0
+            | GateType::Rtranif0
+            | GateType::Tranif1
+            | GateType::Rtranif1
+    )
+}
+
 /// Record a `tran`/`tranif0`/`tranif1` instantiation. `map` brings each terminal
 /// into the enclosing scope (identity at the top level, `rewrite_expr` when the
 /// gate lives in an inlined sub-module). Returns true if `gi` was a switch.
@@ -2389,15 +2402,7 @@ pub(super) fn record_tran_switches<F>(
 where
     F: Fn(&Expression) -> Expression,
 {
-    if !matches!(
-        gi.gate_type,
-        GateType::Tran
-            | GateType::Rtran
-            | GateType::Tranif0
-            | GateType::Rtranif0
-            | GateType::Tranif1
-            | GateType::Rtranif1
-    ) {
+    if !is_tran_switch(&gi.gate_type) {
         return false;
     }
     let conditional = !matches!(gi.gate_type, GateType::Tran | GateType::Rtran);
