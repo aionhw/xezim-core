@@ -294,20 +294,20 @@ fn instance_arrays_split_an_indexed_part_select_of_an_output() {
         // §20.7: that of a name declared in another scope is asked for.
         (
             "output logic q",
-            "n u();",
-            "u.x[2 +: 4]",
+            "n v();",
+            "v.x[2 +: 4]",
             [
-                "u.x[(($increment(u.x) == 1) ? 2 : 5)]",
-                "u.x[(($increment(u.x) == 1) ? 5 : 2)]",
+                "v.x[(($increment(v.x) == 1) ? 2 : 5)]",
+                "v.x[(($increment(v.x) == 1) ? 5 : 2)]",
             ],
         ),
         (
             "output logic [1:0] q",
-            "n u();",
-            "u.x[2 +: 8]",
+            "n v();",
+            "v.x[2 +: 8]",
             [
-                "u.x[(($increment(u.x) == 1) ? 2 : 8) +: 2]",
-                "u.x[(($increment(u.x) == 1) ? 8 : 2) +: 2]",
+                "v.x[(($increment(v.x) == 1) ? 2 : 8) +: 2]",
+                "v.x[(($increment(v.x) == 1) ? 8 : 2) +: 2]",
             ],
         ),
         // §11.5.1: a base with a run-time value keeps its own width.

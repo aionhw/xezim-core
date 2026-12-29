@@ -657,7 +657,7 @@ impl<'a> Parser<'a> {
         self.pop_let_scope();
         self.expect(TokenKind::KwEndfunction);
         let endlabel = self.parse_end_label_checked(&name.name.name);
-        self.check_tf_body_redeclarations(&ports[ansi_ports..], &mut items);
+        self.check_tf_body_redeclarations(&ports, ansi_ports, &mut items);
         Self::merge_nonansi_port_types(&mut ports, &mut items);
         // §8.7: a class constructor takes its arguments in a port list only;
         // its body has no tf_item_declaration.
@@ -819,7 +819,7 @@ impl<'a> Parser<'a> {
         self.pop_let_scope();
         self.expect(TokenKind::KwEndtask);
         let endlabel = self.parse_end_label();
-        self.check_tf_body_redeclarations(&ports[ansi_ports..], &mut items);
+        self.check_tf_body_redeclarations(&ports, ansi_ports, &mut items);
         Self::merge_nonansi_port_types(&mut ports, &mut items);
         let items = compact_syntax_list(items);
         TaskDeclaration {
@@ -842,14 +842,16 @@ impl<'a> Parser<'a> {
     /// be completed by ONE later variable declaration of the same name. A
     /// second variable declaration, or a port declaration that follows a
     /// variable declaration of the name, declares it again. (Two port
-    /// declarations of one name are reported by the strict-check pass.)
+    /// declarations of one name are reported by the strict-check pass.) The
+    /// first `ansi_ports` ports are declared in the header with their types.
     fn check_tf_body_redeclarations(
         &mut self,
-        body_ports: &[FunctionPort],
+        ports: &[FunctionPort],
+        ansi_ports: usize,
         items: &mut Vec<super::super::ast::stmt::Statement>,
     ) {
         if crate::strict_checks() || crate::RELAX_DUPLICATE_DECLS.get() {
-            self.redeclarations(body_ports, items, "subroutine");
+            self.redeclarations(ports, ansi_ports, items, "subroutine");
         }
     }
 
@@ -861,7 +863,7 @@ impl<'a> Parser<'a> {
         items: &mut Vec<super::super::ast::stmt::Statement>,
     ) {
         if crate::strict_checks() || crate::RELAX_DUPLICATE_DECLS.get() {
-            self.redeclarations(&[], items, "block");
+            self.redeclarations(&[], 0, items, "block");
         }
     }
 
@@ -872,12 +874,14 @@ impl<'a> Parser<'a> {
     /// port declared after the variable is kept).
     fn redeclarations(
         &mut self,
-        body_ports: &[FunctionPort],
+        ports: &[FunctionPort],
+        ansi_ports: usize,
         items: &mut Vec<super::super::ast::stmt::Statement>,
         scope: &str,
     ) {
         use super::super::ast::stmt::StatementKind;
         let relax = crate::RELAX_DUPLICATE_DECLS.get();
+        let (ansi_ports, body_ports) = ports.split_at(ansi_ports);
         // (name, span start, statement and declarator index of a variable)
         let mut decls: Vec<(&Identifier, Option<(usize, usize)>)> =
             body_ports.iter().map(|p| (&p.name, None)).collect();
@@ -895,7 +899,8 @@ impl<'a> Parser<'a> {
         }
         decls.sort_by_key(|(id, _)| id.span.start);
         // name -> variable declarations seen so far
-        let mut vars: std::collections::HashMap<&str, u32> = Default::default();
+        let mut vars: std::collections::HashMap<&str, u32> =
+            ansi_ports.iter().map(|p| (p.name.name.as_str(), 1)).collect();
         let mut diags = Vec::new();
         let mut dropped: Vec<(usize, usize)> = Vec::new();
         for (id, var) in decls {

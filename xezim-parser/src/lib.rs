@@ -370,11 +370,13 @@ impl RelaxFlag {
     }
 }
 
-/// §3.13: a second declaration of a name in a subroutine or block is ignored.
+/// §3.13: a second declaration of a name in a subroutine or block is ignored,
+/// and one in any other scope is not reported.
 pub static RELAX_DUPLICATE_DECLS: RelaxFlag = RelaxFlag::new(
     "duplicate-decls",
     "XEZIM_RELAX_DUPLICATE_DECLS",
-    "ignore a second declaration of a name in a task, function or block (§3.13)",
+    "ignore a second declaration of a name in a task, function or block, and do not check \
+     other scopes for one (§3.13)",
 );
 /// §6.19: `enum [N:0] {...}` reads as `enum bit [N:0] {...}`.
 pub static RELAX_ENUM_NO_BASE: RelaxFlag = RelaxFlag::new(
