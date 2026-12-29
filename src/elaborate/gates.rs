@@ -602,9 +602,11 @@ fn expand_gate_array(gi: &GateInstantiation, elab: &ElaboratedModule) -> GateIns
         .map(|(name, &(lo, hi, _))| (name.clone(), vec![(lo, hi)]))
         .collect();
     let mut packed: HashMap<String, (Vec<(i64, i64)>, u32)> = HashMap::default();
+    // §6.18, §7.4.1: the range of a vector may be in its typedef
+    let types = ai_tls_typedef_types();
     for (name, signal) in &elab.signals {
         if let Some(shape) = decl_shape_of(name)
-            && let Some(dims) = packed_full_dims_of(&shape.data_type, &elab.parameters)
+            && let Some(dims) = ai_packed_full_dims(&shape.data_type, &elab.parameters, &types)
             && !dims.is_empty()
         {
             packed.insert(name.clone(), (dims, signal.width));
