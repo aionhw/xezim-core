@@ -22,6 +22,8 @@ use crate::ast::stmt::{Statement, StatementKind};
 use crate::diagnostics::Diagnostic;
 use std::collections::{HashMap, HashSet};
 
+mod duplicate_names;
+
 /// Run all enabled strict checks over one file's parsed descriptions. Returns
 /// human-readable violation messages (empty = clean). No-op when disabled.
 pub fn strict_violations(descriptions: &[Description]) -> Vec<String> {
@@ -63,6 +65,9 @@ pub fn strict_diagnostics(descriptions: &[Description]) -> Vec<Diagnostic> {
                 check_local_defparams(&m.items, own, &mut out);
             }
         }
+    }
+    if !crate::RELAX_DUPLICATE_DECLS.get() {
+        duplicate_names::check(descriptions, &mut out);
     }
     out
 }

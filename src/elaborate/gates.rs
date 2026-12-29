@@ -132,7 +132,21 @@ pub(super) fn gate_inst_to_assign_pairs(gi: &GateInstantiation) -> Vec<(Expressi
                         sp,
                     )
                 };
-                pairs.push((out, make_tristate(cond, in1, sp)));
+                // §28.13/§28.14: the output carries the data terminal's
+                // strength (supply reduced to strong, or Table 28-8 for a
+                // resistive switch). That strength is only known once every
+                // driver of the data net is in hand, so tag the pair for
+                // `resolve_mos_strengths` with the data terminal itself.
+                let marker = if matches!(gi.gate_type, GateType::Rnmos | GateType::Rpmos) {
+                    "$__rmos"
+                } else {
+                    "$__mos"
+                };
+                let data = in1.clone();
+                pairs.push((
+                    out,
+                    make_syscall(marker, vec![make_tristate(cond, in1, sp), data], sp),
+                ));
             }
             // §28 CMOS: `cmos(out,data,nctl,pctl)` — conducts when nctl|!pctl.
             GateType::Cmos | GateType::Rcmos if inst.terminals.len() >= 4 => {
@@ -153,7 +167,16 @@ pub(super) fn gate_inst_to_assign_pairs(gi: &GateInstantiation) -> Vec<(Expressi
                     },
                     sp,
                 );
-                pairs.push((out, make_tristate(cond, in1, sp)));
+                let marker = if matches!(gi.gate_type, GateType::Rcmos) {
+                    "$__rmos"
+                } else {
+                    "$__mos"
+                };
+                let data = in1.clone();
+                pairs.push((
+                    out,
+                    make_syscall(marker, vec![make_tristate(cond, in1, sp), data], sp),
+                ));
             }
             // §28.8 bidirectional switches are not one-directional assigns.
             // They are recorded and resolved against each terminal's own
@@ -287,17 +310,6 @@ pub(super) fn gate_inst_to_assign_pairs(gi: &GateInstantiation) -> Vec<(Expressi
                 }
             }
             _ => {}
-        }
-    }
-    // §28.14, Table 28-8: a resistive MOS switch (`rnmos`, `rpmos`, `rcmos`) reduces the
-    // strength of the value it passes; a strong data value leaves it as a
-    // pull. Data strength is not carried through a MOS switch here, so every
-    // conducting value is the strong case.
-    if matches!(gi.gate_type, GateType::Rnmos | GateType::Rpmos | GateType::Rcmos) {
-        for (_, rhs) in &mut pairs {
-            let span = rhs.span;
-            let value = std::mem::replace(rhs, make_z_expr(span));
-            *rhs = make_syscall("$__pull", vec![value, strength_code_literal(5 * 8 + 5, span)], span);
         }
     }
     if let Some(strength) = gi.strength
@@ -590,9 +602,11 @@ fn expand_gate_array(gi: &GateInstantiation, elab: &ElaboratedModule) -> GateIns
         .map(|(name, &(lo, hi, _))| (name.clone(), vec![(lo, hi)]))
         .collect();
     let mut packed: HashMap<String, (Vec<(i64, i64)>, u32)> = HashMap::default();
+    // §6.18, §7.4.1: the range of a vector may be in its typedef
+    let types = ai_tls_typedef_types();
     for (name, signal) in &elab.signals {
         if let Some(shape) = decl_shape_of(name)
-            && let Some(dims) = packed_full_dims_of(&shape.data_type, &elab.parameters)
+            && let Some(dims) = ai_packed_full_dims(&shape.data_type, &elab.parameters, &types)
             && !dims.is_empty()
         {
             packed.insert(name.clone(), (dims, signal.width));
@@ -610,7 +624,7 @@ fn expand_gate_array(gi: &GateInstantiation, elab: &ElaboratedModule) -> GateIns
         input: false,
     };
     let mut expanded = gi.clone();
-    expanded.instances = ai_expand_gate_instances(&gi.instances, cx);
+    expanded.instances = ai_expand_gate_array(gi, cx);
     expanded
 }
 

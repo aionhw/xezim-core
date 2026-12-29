@@ -819,8 +819,11 @@ fn rename_item_refs(item: &ModuleItem) -> ModuleItem {
             for d in [&mut g.delay, &mut g.delay_fall, &mut g.delay_off].into_iter().flatten() {
                 **d = gen_expr(d);
             }
-            for t in g.instances.iter_mut().flat_map(|i| i.terminals.iter_mut()) {
-                *t = gen_expr(t);
+            for i in &mut g.instances {
+                i.dimensions = gen_dims(&i.dimensions);
+                for t in &mut i.terminals {
+                    *t = gen_expr(t);
+                }
             }
         }
         ModuleItem::PropertyDeclaration(p) => {

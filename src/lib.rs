@@ -83,6 +83,7 @@ mod body_const_params;
 mod config_bind;
 mod body_type_params;
 mod duplicate_definitions;
+mod type_uses;
 mod param_override_lists;
 pub mod scope_tree;
 pub mod shared_names;
@@ -1811,6 +1812,7 @@ fn parse_and_elaborate_multi_traced(
         crate::hasher::HashMap::default();
     let mut pp = new_design_preprocessor(include_dirs, defines);
     let mut duplicate_definitions = duplicate_definitions::DuplicateDefinitions::default();
+    let mut type_uses = type_uses::TypeUses::default();
     let mut externs = sv_parser::parse::ExternDesignHeaders::default();
 
     for i in 0..file_count {
@@ -1967,7 +1969,12 @@ fn parse_and_elaborate_multi_traced(
         // Second, AST-level strict pass (runs alongside the permissive parser;
         // gated by --strict, on by default). Rejects LRM violations the main
         // parser accepts. See sv_parser::strict_check.
-        let strict_viol = sv_parser::strict_check::strict_diagnostics(&source_ast.descriptions);
+        let mut strict_viol = sv_parser::strict_check::strict_diagnostics(&source_ast.descriptions);
+        let mut types = type_uses.check_file(&source_ast.descriptions);
+        if sv_parser::strict_checks() {
+            types.retain(|t| !strict_viol.iter().any(|v| v.span.start == t.span.start));
+            strict_viol.extend(types);
+        }
         if !strict_viol.is_empty() {
             progress_clear();
             let errs = render_parse_diagnostics(
@@ -4926,6 +4933,9 @@ fn parse_and_elaborate(
     elaborate::resolve_exported_tasks(&mut elab)?;
     // §28.8: bidirectional switches need every terminal's drivers in hand.
     elaborate::validate_uwire_drivers(&elab)?;
+    // §28.13/§28.14: a MOS output's strength follows its data net, also
+    // through the bidirectional switches, which are still in hand here.
+    elaborate::resolve_mos_strengths(&mut elab);
     elaborate::resolve_bidirectional_switches(&mut elab);
     // §6.6.7: fold user-defined nettype drivers — after inlining, so drivers
     // arriving from several instances through ports resolve together with any
@@ -4968,6 +4978,7 @@ fn parse_and_elaborate(
     // Link `function ClassName::m(); ...` out-of-class bodies into their
     // classes — must run after inline_instantiations repopulates classes.
     elaborate::link_extern_methods(&mut elab, &def_refs, unit_fns, unit_tasks)?;
+    elaborate::validate_out_of_block_visibility(&elab)?;
     // Multi-top hoist: a synthetic `__xezim_multi_top` wrapper flattens each
     // top-level module as a child instance (so its signals/initials are
     // namespaced and run), but the child-inline path drops module-LOCAL static

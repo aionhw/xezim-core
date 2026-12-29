@@ -158,3 +158,58 @@ endprogram
     assert!(errors.is_empty(), "{errors:?}");
     assert!(!t.contains("$global_clock"), "{t}");
 }
+
+/// §14.14: global clocking may be declared in a checker, and the
+/// checker's body resolves `$global_clock` to it — not to a declaration
+/// of the module the checker is declared in.
+#[test]
+fn a_checker_has_its_own_global_clocking() {
+    let (t, errors, warnings) = run(r#"
+module m(input logic clk);
+  global clocking gck @(posedge clk); endclocking
+  checker chk;
+    logic cclk;
+    global clocking cc @(negedge cclk); endclocking
+    int n = 0;
+    cover property (@($global_clock) 1'b1) n++;
+  endchecker
+endmodule
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!t.contains("$global_clock"), "{t}");
+    assert!(
+        warnings.iter().all(|w| !w.contains("global_clock")),
+        "{warnings:?}"
+    );
+    assert!(t.contains("Negedge"), "the checker's edge: {t}");
+}
+
+/// §14.14: a checker's global clocking does not leak into the enclosing
+/// element, and a second declaration in one checker is an error.
+#[test]
+fn a_checkers_global_clocking_does_not_leak_and_is_unique() {
+    let (t, _, warnings) = run(r#"
+module m(input logic clk);
+  checker chk;
+    global clocking cc @(posedge clk); endclocking
+  endchecker
+  int n = 0;
+  always @($global_clock) n++;
+endmodule
+"#);
+    assert!(t.contains("$global_clock"), "the module use stays unresolved");
+    assert!(
+        warnings.iter().any(|w| w.contains("no `global clocking`")),
+        "{warnings:?}"
+    );
+    let (_, errors, _) = run(r#"
+checker chk(input logic clk);
+  global clocking a @(posedge clk); endclocking
+  global clocking b @(negedge clk); endclocking
+endchecker
+"#);
+    assert!(
+        errors.iter().any(|e| e.contains("at most one global clocking")),
+        "{errors:?}"
+    );
+}

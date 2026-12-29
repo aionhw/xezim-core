@@ -3731,47 +3731,30 @@ fn parse_upf_file(
                     }
                 }
                 if group.len() >= 2 {
-                    // Merge the corresponding functions onto the first explicit
-                    // supply set so every rail reference sees the same net.
-                    let canonical = group
-                        .iter()
-                        .find(|key| model.supply_sets.contains_key(*key))
-                        .cloned();
-                    if let Some(canonical) = canonical {
-                        let functions: Vec<(String, String)> = {
-                            let set = &model.supply_sets[&canonical];
-                            let mut f = Vec::new();
-                            if let Some(net) = &set.power {
-                                f.push(("power".to_string(), net.clone()));
+                    // IEEE 1801 §6.10: a function missing from one set comes from
+                    // another; sets on two nets keep them, since joining nets is not modelled
+                    let mut nets: Vec<(String, String)> = Vec::new();
+                    for set in group.iter().filter_map(|key| model.supply_sets.get(key)) {
+                        let rails = [("power", &set.power), ("ground", &set.ground)];
+                        let rails = rails.into_iter().filter_map(|(role, net)| Some((role, net.as_ref()?)));
+                        for (role, net) in rails.chain(set.bias.iter().map(|(role, net)| (role.as_str(), net))) {
+                            match nets.iter().find(|(name, _)| name.eq_ignore_ascii_case(role)) {
+                                Some((_, first)) if first != net => model.warnings.push(format!(
+                                    "associate_supply_set: {role} is '{first}' in one set and '{net}' in another; the nets are not joined (IEEE 1801 §6.10)"
+                                )),
+                                Some(_) => {}
+                                None => nets.push((role.to_string(), net.clone())),
                             }
-                            if let Some(net) = &set.ground {
-                                f.push(("ground".to_string(), net.clone()));
-                            }
-                            f.extend(set.bias.iter().map(|(role, net)| (role.clone(), net.clone())));
-                            f
-                        };
-                        for (role, net) in functions {
-                            for key in &group {
-                                if key == &canonical || !model.supply_sets.contains_key(key) {
-                                    continue;
-                                }
-                                if let Some(set) = model.supply_sets.get_mut(key) {
-                                    match role.as_str() {
-                                        "power" => set.power = Some(net.clone()),
-                                        "ground" => set.ground = Some(net.clone()),
-                                        other => {
-                                            if let Some((_, existing)) = set
-                                                .bias
-                                                .iter_mut()
-                                                .find(|(name, _)| name.eq_ignore_ascii_case(other))
-                                            {
-                                                *existing = net.clone();
-                                            } else {
-                                                set.bias.push((other.to_string(), net.clone()));
-                                            }
-                                        }
-                                    }
-                                }
+                        }
+                    }
+                    for key in &group {
+                        let Some(set) = model.supply_sets.get_mut(key) else { continue };
+                        for (role, net) in &nets {
+                            match role.as_str() {
+                                "power" => _ = set.power.get_or_insert_with(|| net.clone()),
+                                "ground" => _ = set.ground.get_or_insert_with(|| net.clone()),
+                                _ if set.bias.iter().any(|(name, _)| name.eq_ignore_ascii_case(role)) => {}
+                                _ => set.bias.push((role.clone(), net.clone())),
                             }
                         }
                     }
@@ -3784,7 +3767,8 @@ fn parse_upf_file(
                     if let Some((dom_name, slot)) = handle.rsplit_once('.') {
                         if let Some(first) = members.first() {
                             let ss_key = first.clone();
-                            let dom_key = model.scoped(dom_name);
+                            // IEEE 1801 §6.10: `handle` is scoped already
+                            let dom_key = dom_name.to_string();
                             if let Some(existing) = model
                                 .associations
                                 .iter_mut()
@@ -4492,6 +4476,14 @@ fn parse_upf_file(
                 {
                     model.warnings.push(format!(
                         "set_retention '{}': -async_set_reset_effect expects ignored, retained_value or output_value (IEEE 1801 §6.53)",
+                        strategy.name
+                    ));
+                }
+                // IEEE 1801 §6.53: the element's own reset is not known here, and
+                // the generic UPF_GENERIC_ASYNC_SET_RESET is a signal that no design declares
+                if let Some(effect @ ("retained_value" | "output_value")) = strategy.async_set_reset_effect.as_deref() {
+                    model.warnings.push(format!(
+                        "set_retention '{}': -async_set_reset_effect {effect} has no effect in this subset",
                         strategy.name
                     ));
                 }
@@ -5379,7 +5371,6 @@ fn retention_snapshot(
     restore: RetentionEventGlue<'_>,
     continuous_level_restore: bool,
     retention_condition: Option<&str>,
-    async_set_reset_effect: Option<&str>,
 ) -> (String, String) {
     let data_type = match target.value {
         CorruptValue::Scalar("0.0") => "real".to_owned(),
@@ -5449,27 +5440,6 @@ fn retention_snapshot(
         "  {data_type} {id}{dimension};\n  {data_type} {id}_down{dimension};\n  bit {id}_valid = 0;\n  realtime {id}_off_at = -1.0;\n{}{loss}{condition_loss}",
         forced_flag.unwrap_or_default()
     ));
-    // IEEE 1801 §6.53 / §9.7: -async_set_reset_effect defines how
-    // UPF_GENERIC_ASYNC_SET_RESET affects the retained value and the output
-    // during the restore period.
-    let async_effect = match async_set_reset_effect {
-        // The reset/set signals have no effect on the retained element: the
-        // default retention glue already holds the saved value.
-        Some("ignored") => String::new(),
-        Some("retained_value") if guard.is_none() => format!(
-            "  always @(UPF_GENERIC_ASYNC_SET_RESET) begin\n    if (UPF_GENERIC_ASYNC_SET_RESET === 1'b0 || UPF_GENERIC_ASYNC_SET_RESET === 1'b1) {id}_valid = 1'b0;\n  end\n"
-        ),
-        Some("output_value") if guard.is_none() => {
-            let force0 = target.statement(&format!("force {path} = 1'b0"), None);
-            let force1 = target.statement(&format!("force {path} = 1'b1"), None);
-            let release = target.statement(&format!("release {path}"), None);
-            format!(
-                "  always @(UPF_GENERIC_ASYNC_SET_RESET) begin\n    if (UPF_GENERIC_ASYNC_SET_RESET === 1'b0) begin\n{force0}    end else if (UPF_GENERIC_ASYNC_SET_RESET === 1'b1) begin\n{force1}    end else begin\n{release}    end\n  end\n"
-            )
-        }
-        _ => String::new(),
-    };
-    out.push_str(&async_effect);
     // IEEE 1801 §9.7: an event outside the powered window or with the
     // retention supply off cannot capture or restore state; report it instead
     // of silently dropping it. For a level-sensitive save the save event is
@@ -9031,7 +9001,6 @@ fn generate(
                         },
                         model.std_version.is_some_and(|v| v >= V4_0),
                         retention_condition.as_deref(),
-                        rule.async_set_reset_effect.as_deref(),
                     );
                     items.push_str(&snapshot);
                     holds.push_str(&capture);
@@ -15712,6 +15681,45 @@ upf_query_object_properties PD UPF_POWER_STATES
         assert!(report.contains("property is available through the HDL information model"));
     }
 
+    const TWO_SETS: &str = "set_design_top top
+create_supply_net VDD1
+create_supply_net VDD2
+create_supply_net VSS
+create_supply_set A -function {power VDD1} -function {ground VSS}
+create_supply_set B -function {power VDD2} -function {ground VSS}
+create_supply_set C -function {ground VSS}
+";
+
+    /// IEEE 1801 §6.10: associated sets share a function that one of
+    /// them lacks, whatever their order; sets on two nets keep them.
+    #[test]
+    fn associated_supply_sets_keep_their_own_nets() {
+        for (group, c, clashes) in [("A C", "VDD1", 0), ("C B", "VDD2", 0), ("A B C", "VDD1", 1)] {
+            let upf = format!(
+                "{TWO_SETS}associate_supply_set {{{group}}}\n\
+                 create_power_domain PB -elements {{.}} -exclude_elements {{u_b}} -supply {{primary B}}\n\
+                 create_power_domain PC -elements {{u_b}} -supply {{primary C}}\n"
+            );
+            let report = glue_for(DESIGN, "top", &upf, None).report;
+            let domain = |name: &str| report.iter().find(|r| r.starts_with(&format!("power domain {name}:"))).unwrap();
+            assert!(domain("PB").contains("VDD2"), "{group}: {report:#?}");
+            assert!(domain("PC").contains(c), "{group}: {report:#?}");
+            assert_eq!(report.iter().filter(|r| r.contains("not joined")).count(), clashes, "{report:#?}");
+        }
+    }
+
+    /// IEEE 1801 §6.10, §6.51: a `-handle` in a scope names a domain
+    /// of that scope.
+    #[test]
+    fn a_scoped_supply_handle_names_the_domain_of_its_scope() {
+        let upf = format!(
+            "{TWO_SETS}set_scope u_b\ncreate_power_domain PD -elements {{.}}\n\
+             associate_supply_set /A -handle PD.primary\n"
+        );
+        let report = glue_for(DESIGN, "top", &upf, None).report;
+        assert!(report.iter().any(|r| r.starts_with("power domain u_b/PD:") && r.contains("VDD1")), "{report:#?}");
+    }
+
     /// IEEE 1801 §9.1 b): an unresolved supply subnet shall have exactly one
     /// source; previously the last `connect_supply_net` silently overwrote it.
     #[test]
@@ -17036,6 +17044,21 @@ set_retention RET -domain PD -save_signal {clk posedge} -restore_signal {clk neg
             "IEEE 1801 §6.53: -async_set_reset_effect must affect restore semantics:\n{:?}",
             glue.report
         );
+    }
+
+    /// IEEE 1801 §6.53: an effect of an asynchronous reset is reported
+    /// and not simulated; its glue read a signal that the design does not have.
+    #[test]
+    fn retention_reset_effects_are_reported() {
+        for effect in ["retained_value", "output_value"] {
+            let upf = format!(
+                "{ROOT_UPF}set_retention RET -domain PD_TOP -save_signal {{clk posedge}} \
+                 -restore_signal {{clk negedge}} -async_set_reset_effect {effect}\n"
+            );
+            let glue = glue_for(DESIGN, "top", &upf, None);
+            assert!(!glue.items.contains("UPF_GENERIC_ASYNC_SET_RESET"), "{}", glue.items);
+            assert!(glue.report.iter().any(|r| r.contains(effect) && r.contains("no effect")), "{:#?}", glue.report);
+        }
     }
 
     /// IEEE 1801-2024 §6.48 / §6.49: `-exclude_elements` and `-location` are

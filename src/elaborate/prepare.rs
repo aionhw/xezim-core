@@ -521,7 +521,7 @@ pub(super) fn ai_expand_instance_arrays(
     for item in items.iter_mut() {
         if let ModuleItem::GateInstantiation(gi) = item {
             if gi.instances.iter().any(|g| !g.dimensions.is_empty()) {
-                gi.instances = ai_expand_gate_instances(&gi.instances, cx);
+                gi.instances = ai_expand_gate_array(gi, cx);
             }
             continue;
         }

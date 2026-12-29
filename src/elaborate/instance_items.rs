@@ -8357,7 +8357,7 @@ pub(super) fn inline_instantiation_items(
                                     &pend_ctx.local_names,
                                     &pend_ctx.interface_map,
                                 );
-                                if let Some(n) = ident_flat_name(&lhs) {
+                                for n in cont_assign_lhs_names(&lhs) {
                                     elab.gate_driven_nets.insert(n);
                                 }
                                 elab.pending_cont_assign.push(PendingContAssign::new(

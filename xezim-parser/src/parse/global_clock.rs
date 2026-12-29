@@ -1,8 +1,8 @@
 //! IEEE 1800-2023 §14.14: `global clocking` and `$global_clock`.
 //!
 //! `$global_clock` stands for the event expression of the global clocking
-//! declared in the design element (module, interface or program) being
-//! parsed. A use can come before the declaration, so the element is scanned
+//! declared in the design element (module, interface, checker or
+//! program) being parsed. A use can come before the declaration, so the element is scanned
 //! ahead for it when its header has been read, and every event expression
 //! that names `$global_clock` is then resolved while it is parsed, to the
 //! declaration's event: its edge and signal, or, for any other form
@@ -59,6 +59,8 @@ impl<'a> Parser<'a> {
                     nested_ends.push(TokenKind::KwEndmodule);
                 }
                 TokenKind::KwProgram => nested_ends.push(TokenKind::KwEndprogram),
+                // §14.14: a checker is its own global-clocking scope.
+                TokenKind::KwChecker => nested_ends.push(TokenKind::KwEndchecker),
                 // §14.14: only a nested interface definition starts its own
                 // clock scope. Port types, virtual interfaces and interface
                 // classes have no matching endinterface.
