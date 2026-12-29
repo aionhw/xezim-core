@@ -83,6 +83,7 @@ mod body_const_params;
 mod config_bind;
 mod body_type_params;
 mod duplicate_definitions;
+mod type_uses;
 mod param_override_lists;
 pub mod scope_tree;
 pub mod shared_names;
@@ -1811,6 +1812,7 @@ fn parse_and_elaborate_multi_traced(
         crate::hasher::HashMap::default();
     let mut pp = new_design_preprocessor(include_dirs, defines);
     let mut duplicate_definitions = duplicate_definitions::DuplicateDefinitions::default();
+    let mut type_uses = type_uses::TypeUses::default();
     let mut externs = sv_parser::parse::ExternDesignHeaders::default();
 
     for i in 0..file_count {
@@ -1967,7 +1969,12 @@ fn parse_and_elaborate_multi_traced(
         // Second, AST-level strict pass (runs alongside the permissive parser;
         // gated by --strict, on by default). Rejects LRM violations the main
         // parser accepts. See sv_parser::strict_check.
-        let strict_viol = sv_parser::strict_check::strict_diagnostics(&source_ast.descriptions);
+        let mut strict_viol = sv_parser::strict_check::strict_diagnostics(&source_ast.descriptions);
+        let mut types = type_uses.check_file(&source_ast.descriptions);
+        if sv_parser::strict_checks() {
+            types.retain(|t| !strict_viol.iter().any(|v| v.span.start == t.span.start));
+            strict_viol.extend(types);
+        }
         if !strict_viol.is_empty() {
             progress_clear();
             let errs = render_parse_diagnostics(

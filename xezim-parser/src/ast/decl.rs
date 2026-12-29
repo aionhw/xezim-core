@@ -1350,6 +1350,10 @@ pub struct TypedefDeclaration {
     /// interface-based typedef (`typedef p[0].data_t my_t;`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub iface_selects: Vec<super::expr::Expression>,
+    /// §8.18: `local` or `protected` on a typedef of a class. Only the checks
+    /// of the source read it.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub visibility: Option<ClassQualifier>,
     /// The declaration's id in its definition's tree, from the binder (§23.9).
     #[cfg_attr(feature = "serde", serde(skip))]
     pub decl: super::binding::Bound,

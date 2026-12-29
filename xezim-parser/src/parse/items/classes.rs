@@ -472,7 +472,14 @@ impl<'a> Parser<'a> {
                     span: self.span_from(start),
                 }))
             }
-            TokenKind::KwTypedef => ClassItem::Typedef(Box::new(self.parse_typedef_declaration())),
+            TokenKind::KwTypedef => {
+                let mut typedef = self.parse_typedef_declaration();
+                typedef.visibility = qualifiers
+                    .iter()
+                    .copied()
+                    .find(|q| matches!(q, ClassQualifier::Local | ClassQualifier::Protected));
+                ClassItem::Typedef(Box::new(typedef))
+            }
             TokenKind::KwNettype => {
                 ClassItem::Nettype(Box::new(self.parse_nettype_declaration()))
             }

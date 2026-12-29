@@ -137,6 +137,7 @@ impl<'a> Parser<'a> {
                                             forward_kind:
                                                 crate::ast::decl::ForwardTypedefKind::None,
                                             iface_selects: Vec::new(),
+                                            visibility: None,
                                             decl: crate::ast::binding::Bound::UNSET,
                                         },
                                     )),
