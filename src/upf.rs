@@ -3731,47 +3731,30 @@ fn parse_upf_file(
                     }
                 }
                 if group.len() >= 2 {
-                    // Merge the corresponding functions onto the first explicit
-                    // supply set so every rail reference sees the same net.
-                    let canonical = group
-                        .iter()
-                        .find(|key| model.supply_sets.contains_key(*key))
-                        .cloned();
-                    if let Some(canonical) = canonical {
-                        let functions: Vec<(String, String)> = {
-                            let set = &model.supply_sets[&canonical];
-                            let mut f = Vec::new();
-                            if let Some(net) = &set.power {
-                                f.push(("power".to_string(), net.clone()));
+                    // IEEE 1801 §6.10: a function missing from one set comes from
+                    // another; sets on two nets keep them, since joining nets is not modelled
+                    let mut nets: Vec<(String, String)> = Vec::new();
+                    for set in group.iter().filter_map(|key| model.supply_sets.get(key)) {
+                        let rails = [("power", &set.power), ("ground", &set.ground)];
+                        let rails = rails.into_iter().filter_map(|(role, net)| Some((role, net.as_ref()?)));
+                        for (role, net) in rails.chain(set.bias.iter().map(|(role, net)| (role.as_str(), net))) {
+                            match nets.iter().find(|(name, _)| name.eq_ignore_ascii_case(role)) {
+                                Some((_, first)) if first != net => model.warnings.push(format!(
+                                    "associate_supply_set: {role} is '{first}' in one set and '{net}' in another; the nets are not joined (IEEE 1801 §6.10)"
+                                )),
+                                Some(_) => {}
+                                None => nets.push((role.to_string(), net.clone())),
                             }
-                            if let Some(net) = &set.ground {
-                                f.push(("ground".to_string(), net.clone()));
-                            }
-                            f.extend(set.bias.iter().map(|(role, net)| (role.clone(), net.clone())));
-                            f
-                        };
-                        for (role, net) in functions {
-                            for key in &group {
-                                if key == &canonical || !model.supply_sets.contains_key(key) {
-                                    continue;
-                                }
-                                if let Some(set) = model.supply_sets.get_mut(key) {
-                                    match role.as_str() {
-                                        "power" => set.power = Some(net.clone()),
-                                        "ground" => set.ground = Some(net.clone()),
-                                        other => {
-                                            if let Some((_, existing)) = set
-                                                .bias
-                                                .iter_mut()
-                                                .find(|(name, _)| name.eq_ignore_ascii_case(other))
-                                            {
-                                                *existing = net.clone();
-                                            } else {
-                                                set.bias.push((other.to_string(), net.clone()));
-                                            }
-                                        }
-                                    }
-                                }
+                        }
+                    }
+                    for key in &group {
+                        let Some(set) = model.supply_sets.get_mut(key) else { continue };
+                        for (role, net) in &nets {
+                            match role.as_str() {
+                                "power" => _ = set.power.get_or_insert_with(|| net.clone()),
+                                "ground" => _ = set.ground.get_or_insert_with(|| net.clone()),
+                                _ if set.bias.iter().any(|(name, _)| name.eq_ignore_ascii_case(role)) => {}
+                                _ => set.bias.push((role.clone(), net.clone())),
                             }
                         }
                     }
@@ -3784,7 +3767,8 @@ fn parse_upf_file(
                     if let Some((dom_name, slot)) = handle.rsplit_once('.') {
                         if let Some(first) = members.first() {
                             let ss_key = first.clone();
-                            let dom_key = model.scoped(dom_name);
+                            // IEEE 1801 §6.10: `handle` is scoped already
+                            let dom_key = dom_name.to_string();
                             if let Some(existing) = model
                                 .associations
                                 .iter_mut()
@@ -15710,6 +15694,45 @@ upf_query_object_properties PD UPF_POWER_STATES
         assert!(report.contains("upf_query_object_type 'PD': result upfPowerDomain"));
         assert!(report.contains("upf_query_object_pathname 'PD': result /top/PD"));
         assert!(report.contains("property is available through the HDL information model"));
+    }
+
+    const TWO_SETS: &str = "set_design_top top
+create_supply_net VDD1
+create_supply_net VDD2
+create_supply_net VSS
+create_supply_set A -function {power VDD1} -function {ground VSS}
+create_supply_set B -function {power VDD2} -function {ground VSS}
+create_supply_set C -function {ground VSS}
+";
+
+    /// IEEE 1801 §6.10: associated sets share a function that one of
+    /// them lacks, whatever their order; sets on two nets keep them.
+    #[test]
+    fn associated_supply_sets_keep_their_own_nets() {
+        for (group, c, clashes) in [("A C", "VDD1", 0), ("C B", "VDD2", 0), ("A B C", "VDD1", 1)] {
+            let upf = format!(
+                "{TWO_SETS}associate_supply_set {{{group}}}\n\
+                 create_power_domain PB -elements {{.}} -exclude_elements {{u_b}} -supply {{primary B}}\n\
+                 create_power_domain PC -elements {{u_b}} -supply {{primary C}}\n"
+            );
+            let report = glue_for(DESIGN, "top", &upf, None).report;
+            let domain = |name: &str| report.iter().find(|r| r.starts_with(&format!("power domain {name}:"))).unwrap();
+            assert!(domain("PB").contains("VDD2"), "{group}: {report:#?}");
+            assert!(domain("PC").contains(c), "{group}: {report:#?}");
+            assert_eq!(report.iter().filter(|r| r.contains("not joined")).count(), clashes, "{report:#?}");
+        }
+    }
+
+    /// IEEE 1801 §6.10, §6.51: a `-handle` in a scope names a domain
+    /// of that scope.
+    #[test]
+    fn a_scoped_supply_handle_names_the_domain_of_its_scope() {
+        let upf = format!(
+            "{TWO_SETS}set_scope u_b\ncreate_power_domain PD -elements {{.}}\n\
+             associate_supply_set /A -handle PD.primary\n"
+        );
+        let report = glue_for(DESIGN, "top", &upf, None).report;
+        assert!(report.iter().any(|r| r.starts_with("power domain u_b/PD:") && r.contains("VDD1")), "{report:#?}");
     }
 
     /// IEEE 1801 §9.1 b): an unresolved supply subnet shall have exactly one
