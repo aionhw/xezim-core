@@ -4479,6 +4479,14 @@ fn parse_upf_file(
                         strategy.name
                     ));
                 }
+                // IEEE 1801 §6.53: the element's own reset is not known here, and
+                // the generic UPF_GENERIC_ASYNC_SET_RESET is a signal that no design declares
+                if let Some(effect @ ("retained_value" | "output_value")) = strategy.async_set_reset_effect.as_deref() {
+                    model.warnings.push(format!(
+                        "set_retention '{}': -async_set_reset_effect {effect} has no effect in this subset",
+                        strategy.name
+                    ));
+                }
                 let control = cmd == "set_retention_control";
                 if (control || a.flags.iter().any(|f| f == "update"))
                     && let Some(existing) = model.retentions.iter_mut().find(|r| {
@@ -5363,7 +5371,6 @@ fn retention_snapshot(
     restore: RetentionEventGlue<'_>,
     continuous_level_restore: bool,
     retention_condition: Option<&str>,
-    async_set_reset_effect: Option<&str>,
 ) -> (String, String) {
     let data_type = match target.value {
         CorruptValue::Scalar("0.0") => "real".to_owned(),
@@ -5433,27 +5440,6 @@ fn retention_snapshot(
         "  {data_type} {id}{dimension};\n  {data_type} {id}_down{dimension};\n  bit {id}_valid = 0;\n  realtime {id}_off_at = -1.0;\n{}{loss}{condition_loss}",
         forced_flag.unwrap_or_default()
     ));
-    // IEEE 1801 §6.53 / §9.7: -async_set_reset_effect defines how
-    // UPF_GENERIC_ASYNC_SET_RESET affects the retained value and the output
-    // during the restore period.
-    let async_effect = match async_set_reset_effect {
-        // The reset/set signals have no effect on the retained element: the
-        // default retention glue already holds the saved value.
-        Some("ignored") => String::new(),
-        Some("retained_value") if guard.is_none() => format!(
-            "  always @(UPF_GENERIC_ASYNC_SET_RESET) begin\n    if (UPF_GENERIC_ASYNC_SET_RESET === 1'b0 || UPF_GENERIC_ASYNC_SET_RESET === 1'b1) {id}_valid = 1'b0;\n  end\n"
-        ),
-        Some("output_value") if guard.is_none() => {
-            let force0 = target.statement(&format!("force {path} = 1'b0"), None);
-            let force1 = target.statement(&format!("force {path} = 1'b1"), None);
-            let release = target.statement(&format!("release {path}"), None);
-            format!(
-                "  always @(UPF_GENERIC_ASYNC_SET_RESET) begin\n    if (UPF_GENERIC_ASYNC_SET_RESET === 1'b0) begin\n{force0}    end else if (UPF_GENERIC_ASYNC_SET_RESET === 1'b1) begin\n{force1}    end else begin\n{release}    end\n  end\n"
-            )
-        }
-        _ => String::new(),
-    };
-    out.push_str(&async_effect);
     // IEEE 1801 §9.7: an event outside the powered window or with the
     // retention supply off cannot capture or restore state; report it instead
     // of silently dropping it. For a level-sensitive save the save event is
@@ -9015,7 +9001,6 @@ fn generate(
                         },
                         model.std_version.is_some_and(|v| v >= V4_0),
                         retention_condition.as_deref(),
-                        rule.async_set_reset_effect.as_deref(),
                     );
                     items.push_str(&snapshot);
                     holds.push_str(&capture);
@@ -17059,6 +17044,21 @@ set_retention RET -domain PD -save_signal {clk posedge} -restore_signal {clk neg
             "IEEE 1801 §6.53: -async_set_reset_effect must affect restore semantics:\n{:?}",
             glue.report
         );
+    }
+
+    /// IEEE 1801 §6.53: an effect of an asynchronous reset is reported
+    /// and not simulated; its glue read a signal that the design does not have.
+    #[test]
+    fn retention_reset_effects_are_reported() {
+        for effect in ["retained_value", "output_value"] {
+            let upf = format!(
+                "{ROOT_UPF}set_retention RET -domain PD_TOP -save_signal {{clk posedge}} \
+                 -restore_signal {{clk negedge}} -async_set_reset_effect {effect}\n"
+            );
+            let glue = glue_for(DESIGN, "top", &upf, None);
+            assert!(!glue.items.contains("UPF_GENERIC_ASYNC_SET_RESET"), "{}", glue.items);
+            assert!(glue.report.iter().any(|r| r.contains(effect) && r.contains("no effect")), "{:#?}", glue.report);
+        }
     }
 
     /// IEEE 1801-2024 §6.48 / §6.49: `-exclude_elements` and `-location` are
