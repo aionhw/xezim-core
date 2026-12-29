@@ -622,7 +622,7 @@ fn expand_gate_array(gi: &GateInstantiation, elab: &ElaboratedModule) -> GateIns
         input: false,
     };
     let mut expanded = gi.clone();
-    expanded.instances = ai_expand_gate_instances(&gi.instances, cx);
+    expanded.instances = ai_expand_gate_array(gi, cx);
     expanded
 }
 

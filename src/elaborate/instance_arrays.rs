@@ -1378,6 +1378,27 @@ pub(super) fn ai_expand_instances(
     out
 }
 
+/// §28.3.5, §28.8: the switch pass joins whole nets and drops bit
+/// selects, so an array of `tran` switches between vectors stays one switch.
+pub(super) fn ai_expand_gate_array(
+    gi: &GateInstantiation,
+    cx: AiCtx<'_>,
+) -> Vec<crate::ast::decl::GateInstance> {
+    if !is_tran_switch(&gi.gate_type) {
+        return ai_expand_gate_instances(&gi.instances, cx);
+    }
+    gi.instances
+        .iter()
+        .flat_map(|inst| {
+            let switches = ai_expand_gate_instances(std::slice::from_ref(inst), cx);
+            let nets = |g: &crate::ast::decl::GateInstance| {
+                g.terminals.iter().take(2).all(|t| ident_flat_name(t).is_some())
+            };
+            if switches.iter().all(nets) { switches } else { vec![inst.clone()] }
+        })
+        .collect()
+}
+
 /// §28.3.5/§28.3.6: expand an array of gate instances (`nand g[3:0] (o, i, j);`)
 /// into one instance per element. A primitive terminal is one bit, so a
 /// terminal expression whose bit length equals the single-instance terminal
@@ -1386,7 +1407,7 @@ pub(super) fn ai_expand_instances(
 /// each instance its part-select, the least significant bit going to the
 /// instance at the right-hand index of the range. That is exactly the
 /// `p = 1` case of the §23.3.3.5 slicing above, so reuse it.
-pub(super) fn ai_expand_gate_instances(
+fn ai_expand_gate_instances(
     instances: &[crate::ast::decl::GateInstance],
     cx: AiCtx<'_>,
 ) -> Vec<crate::ast::decl::GateInstance> {
