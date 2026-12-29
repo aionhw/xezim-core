@@ -2456,19 +2456,39 @@ impl<'a> Parser<'a> {
     /// §16.17 `expect (@(clk) b0 ##d1 b1 ...) pass else fail;` BLOCKS the
     /// process: one attempt starts at the next clocking event and the
     /// statement completes when that attempt passes or fails. A property that
-    /// is a fixed-delay chain of boolean expressions is lowered here to the
-    /// equivalent procedural wait-and-check sequence. Any other shape (no
-    /// explicit clock, `disable iff`, ranges, repetition, sampled-value
-    /// functions, implication) returns `None` and keeps the assertion form.
+    /// is a chain of boolean expressions separated by constant cycle delays
+    /// is lowered here to the equivalent procedural wait-and-check sequence.
+    /// A delay RANGE (`##[lo:hi]`, `##[lo:$]`, `##[*]`, `##[+]`) is lowered
+    /// only on the LAST boolean: the check retries each cycle until it holds
+    /// or the range is exhausted. A range earlier in the chain would need
+    /// backtracking (a later boolean failing can be rescued by a later match
+    /// of the ranged one), so that shape returns `None`. Any other shape (no
+    /// explicit clock, `disable iff`, repetition, sampled-value functions,
+    /// implication) also returns `None` and keeps the assertion form.
     fn lower_expect(a: &AssertionStatement, span: crate::ast::Span) -> Option<Statement> {
         let ExprKind::SvaClocked(bx_sva_clocked) = &a.expr.kind else {
             return None;
         };
         let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body);
-        let mut steps: Vec<(u64, Expression)> = Vec::new();
-        let mut pending = 0u64;
-        if !Self::expect_steps(body, &mut steps, &mut pending) || pending != 0 || steps.is_empty() {
+        // (earliest cycles before, latest cycles before or None for `$`, bool)
+        let mut steps: Vec<(u64, Option<u64>, Expression)> = Vec::new();
+        let mut pending = (0u64, Some(0u64));
+        if !Self::expect_steps(body, &mut steps, &mut pending)
+            || pending != (0, Some(0))
+            || steps.is_empty()
+        {
             return None;
+        }
+        // Only the last step may carry a true range, and a bounded range is
+        // unrolled, so cap its width.
+        let last = steps.len() - 1;
+        for (i, (lo, hi, _)) in steps.iter().enumerate() {
+            match hi {
+                Some(hi) if hi < lo => return None,
+                Some(hi) if hi > lo && (i != last || hi - lo > 4096) => return None,
+                None if i != last => return None,
+                _ => {}
+            }
         }
         let stmt = |kind: StatementKind| Statement::new(kind, span);
         let wait = stmt(StatementKind::TimingControl {
@@ -2493,32 +2513,70 @@ impl<'a> Parser<'a> {
                 span,
             )))
         });
+        let repeat_wait = |n: u64| {
+            let count = Expression::new(
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
+                    size: None,
+                    signed: false,
+                    base: NumberBase::Decimal,
+                    value: n.to_string(),
+                    cached_val: crate::ast::cache::LiteralCache::new(None),
+                })),
+                span,
+            );
+            stmt(StatementKind::Repeat {
+                count,
+                body: Box::new(wait.clone()),
+            })
+        };
         let mut inner = pass;
-        for (delay, cond) in steps.into_iter().rev() {
-            inner = stmt(StatementKind::If {
-                unique_priority: None,
-                condition: cond,
-                then_stmt: Box::new(inner),
-                else_stmt: Some(Box::new(fail.clone())),
-            });
-            if delay > 0 {
-                let count = Expression::new(
-                    ExprKind::Number(Box::new(NumberLiteral::Integer {
-                        size: None,
-                        signed: false,
-                        base: NumberBase::Decimal,
-                        value: delay.to_string(),
-                        cached_val: crate::ast::cache::LiteralCache::new(None),
+        for (lo, hi, cond) in steps.into_iter().rev() {
+            inner = match hi {
+                // Fixed delay: check once.
+                Some(hi) if hi == lo => stmt(StatementKind::If {
+                    unique_priority: None,
+                    condition: cond,
+                    then_stmt: Box::new(inner),
+                    else_stmt: Some(Box::new(fail.clone())),
+                }),
+                // Bounded range on the last boolean: retry each cycle.
+                Some(hi) => {
+                    let mut chain = stmt(StatementKind::If {
+                        unique_priority: None,
+                        condition: cond.clone(),
+                        then_stmt: Box::new(inner.clone()),
+                        else_stmt: Some(Box::new(fail.clone())),
+                    });
+                    for _ in lo..hi {
+                        chain = stmt(StatementKind::If {
+                            unique_priority: None,
+                            condition: cond.clone(),
+                            then_stmt: Box::new(inner.clone()),
+                            else_stmt: Some(Box::new(stmt(StatementKind::SeqBlock {
+                                name: None,
+                                stmts: vec![wait.clone(), chain].into(),
+                            }))),
+                        });
+                    }
+                    chain
+                }
+                // Unbounded range on the last boolean: retry until it holds.
+                None => stmt(StatementKind::Forever {
+                    body: Box::new(stmt(StatementKind::If {
+                        unique_priority: None,
+                        condition: cond,
+                        then_stmt: Box::new(stmt(StatementKind::SeqBlock {
+                            name: None,
+                            stmts: vec![inner, stmt(StatementKind::Break)].into(),
+                        })),
+                        else_stmt: Some(Box::new(wait.clone())),
                     })),
-                    span,
-                );
-                let cycles = stmt(StatementKind::Repeat {
-                    count,
-                    body: Box::new(wait.clone()),
-                });
+                }),
+            };
+            if lo > 0 {
                 inner = stmt(StatementKind::SeqBlock {
                     name: None,
-                    stmts: vec![cycles, inner].into(),
+                    stmts: vec![repeat_wait(lo), inner].into(),
                 });
             }
         }
@@ -2528,10 +2586,25 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Flatten `b0 ##d1 b1 ##d2 b2` (as parsed: `SeqAnd` over `HashHash`
-    /// nodes) into `(cycles-before, boolean)` steps. False for anything that
-    /// is not a constant-delay chain of plain boolean expressions.
-    fn expect_steps(e: &Expression, out: &mut Vec<(u64, Expression)>, pending: &mut u64) -> bool {
+    /// Flatten `b0 ##d1 b1 ##[lo:hi] b2` (as parsed: `SeqAnd` over
+    /// `HashHash` nodes) into `(earliest, latest, boolean)` steps, where a
+    /// fixed delay `##d` is `(d, Some(d))` and `##[lo:$]` is `(lo, None)`.
+    /// False for anything that is not a constant-delay chain of plain
+    /// boolean expressions.
+    fn expect_steps(
+        e: &Expression,
+        out: &mut Vec<(u64, Option<u64>, Expression)>,
+        pending: &mut (u64, Option<u64>),
+    ) -> bool {
+        fn const_u64(e: &Expression) -> Option<u64> {
+            let ExprKind::Number(bx_number) = &e.kind else {
+                return None;
+            };
+            let crate::ast::expr::NumberLiteral::Integer { value, .. } = &**bx_number else {
+                return None;
+            };
+            value.replace('_', "").parse::<u64>().ok()
+        }
         match &e.kind {
             ExprKind::Binary {
                 op: BinaryOp::SeqAnd,
@@ -2543,23 +2616,38 @@ impl<'a> Parser<'a> {
                 left,
                 right,
             } => {
-                let ExprKind::Number(bx_number4) = &left.kind else {
-                    return false;
+                let (lo, hi) = match &left.kind {
+                    ExprKind::Range(range_lo, range_hi) => {
+                        let Some(lo) = const_u64(range_lo) else {
+                            return false;
+                        };
+                        let hi = match &range_hi.kind {
+                            ExprKind::Dollar => None,
+                            _ => match const_u64(range_hi) {
+                                Some(hi) => Some(hi),
+                                None => return false,
+                            },
+                        };
+                        (lo, hi)
+                    }
+                    _ => match const_u64(left) {
+                        Some(n) => (n, Some(n)),
+                        None => return false,
+                    },
                 };
-                let crate::ast::expr::NumberLiteral::Integer { value, .. } = &**bx_number4 else {
-                    return false;
+                pending.0 += lo;
+                pending.1 = match (pending.1, hi) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    _ => None,
                 };
-                let Ok(n) = value.replace('_', "").parse::<u64>() else {
-                    return false;
-                };
-                *pending += n;
                 Self::expect_steps(right, out, pending)
             }
             ExprKind::Paren(inner) if !Self::expect_bool(inner) => {
                 Self::expect_steps(inner, out, pending)
             }
             _ if Self::expect_bool(e) => {
-                out.push((std::mem::take(pending), e.clone()));
+                let (lo, hi) = std::mem::replace(pending, (0, Some(0)));
+                out.push((lo, hi, e.clone()));
                 true
             }
             _ => false,
