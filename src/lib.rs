@@ -4916,6 +4916,9 @@ fn parse_and_elaborate(
     elaborate::resolve_exported_tasks(&mut elab)?;
     // §28.8: bidirectional switches need every terminal's drivers in hand.
     elaborate::validate_uwire_drivers(&elab)?;
+    // §28.13/§28.14: a MOS output's strength follows its data net, also
+    // through the bidirectional switches, which are still in hand here.
+    elaborate::resolve_mos_strengths(&mut elab);
     elaborate::resolve_bidirectional_switches(&mut elab);
     // §6.6.7: fold user-defined nettype drivers — after inlining, so drivers
     // arriving from several instances through ports resolve together with any
