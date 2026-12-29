@@ -71,10 +71,41 @@ pub(super) fn register_pkg_param_elem(
     if !pkg.is_empty() {
         keys.push(format!("{pkg}.{name}"));
     }
+    // #2852: the resolver and the runtime spell a qualified reference
+    // `pkg::name`, and the declared-packed read path looks its geometry,
+    // declared type, and element field layout up under exactly that key.
+    // Registered only bare/dotted, an indexed read of a qualified packed
+    // parameter (`p::P[i]`, `p::P[i].f`) missed the registration and fell
+    // back to the bare name in the using scope. The hoist paths pass the
+    // scoped spelling with an empty package; derive the qualifier from it.
+    let qualified = if !pkg.is_empty() {
+        format!("{pkg}::{name}")
+    } else if let Some((p, leaf)) = name.split_once('.') {
+        format!("{p}::{leaf}")
+    } else {
+        String::new()
+    };
+    if !qualified.is_empty() && !keys.contains(&qualified) {
+        keys.push(qualified);
+    }
     let outer = packed_outer_elem(data_type, &elab.parameters, &elab.typedef_types);
     let msb0 = outer.is_some_and(|(_, msb0, _)| msb0);
     for key in keys {
         register_packed_param_index(elab, &key, data_type, None);
+        // #2852: `declared_packed_access` needs the declared type on file
+        // under the same key (without it it synthesizes a dims-less vector
+        // from `packed_full_dims`), and an array of packed structs needs the
+        // field layout of ONE element so `p::P[i].f` slices the element and
+        // then the field (template: the struct-param hoist, §7.2.1).
+        elab.var_decl_types
+            .entry(key.clone())
+            .or_insert_with(|| data_type.clone());
+        if let Some(fields) = pkg_param_element_fields(data_type, elab) {
+            tls_register_struct_layout(&key, &fields);
+            elab.packed_struct_fields
+                .entry(key.clone())
+                .or_insert_with(|| fields.clone());
+        }
         if let Some(&ew) = elab.packed_signal_elem_widths.get(&key) {
             tls_register_elem_w(&key, ew);
             tls_register_elem_low(&key, outer.map_or(0, |(_, _, low)| low));
@@ -92,6 +123,28 @@ pub(super) fn register_pkg_param_elem(
         }
     }
 }
+
+/// #2852: the field layout of ONE element of a packed parameter — the struct
+/// body of the dimension-stripped type (`t_t [0:2]` → the fields of `t_t`);
+/// `None` for a plain vector. Mirrors the element-layout registration of the
+/// struct-param hoist so a qualified member select slices element-then-field.
+fn pkg_param_element_fields(
+    data_type: &DataType,
+    elab: &ElaboratedModule,
+) -> Option<Vec<(String, u32, u32)>> {
+    let mut elem_ty = data_type.clone();
+    if let DataType::TypeReference { dimensions, .. } = &mut elem_ty {
+        dimensions.clear();
+    }
+    let fields = flatten_struct_fields(
+        &elem_ty,
+        &elab.parameters,
+        &elab.typedefs,
+        &elab.typedef_types,
+    )?;
+    (!fields.is_empty()).then_some(fields)
+}
+
 
 /// §26.2.2 / §26.3: an imported array retains its element environment and
 /// shape under both the visible declaration name and the qualified name.
