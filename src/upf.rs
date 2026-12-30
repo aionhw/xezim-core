@@ -8039,6 +8039,9 @@ fn generate(
     struct IsoPort {
         strategy: String,
         port_path: String,
+        /// Port path relative to the current UPF scope (`u_b/q`), as written
+        /// in `-elements` and in `set_port_attributes`.
+        port_key: String,
         targets: Vec<(CorruptSignal, Option<String>)>,
         rules: Vec<IsoRule>,
         async_ctrl: Option<(String, &'static str, String)>,
@@ -8081,17 +8084,39 @@ fn generate(
             }
         }
     };
-    let resolve_clamp = |specified: Option<&Clamp>, target: &CorruptSignal| -> Clamp {
+    let resolve_clamp = |specified: Option<&Clamp>,
+                         target: &CorruptSignal,
+                         port_key: &str,
+                         port_path: &str|
+     -> Clamp {
         if let Some(clamp) = specified {
             return clamp.clone();
         }
         let path = &target.path;
         let base = path.rsplit_once('.').map(|(_, b)| b).unwrap_or(path);
+        // `set_port_attributes` attributes are keyed by the UPF port that
+        // received them (for example `u_b/q`), while the isolation target is
+        // the connected parent net (`out_sig`). Match both the port key and
+        // the connected net path, normalising slash/dot hierarchy spellings.
+        let normalize = |value: &str| value.trim_matches('/').replace('.', "/");
+        let port_norm = normalize(port_key);
+        let absolute_port_norm = normalize(port_path);
         for (key, (clamp_attr, _)) in &model.port_clamp_attributes {
+            let key_norm = normalize(key);
+            let key_matches_port = !key_norm.is_empty()
+                && (key_norm == port_norm
+                    || key_norm == absolute_port_norm
+                    || port_norm
+                        .strip_prefix(&key_norm)
+                        .is_some_and(|tail| tail.starts_with('/'))
+                    || absolute_port_norm
+                        .strip_prefix(&key_norm)
+                        .is_some_and(|tail| tail.starts_with('/')));
             if (key == path
                 || key == base
                 || path.starts_with(&format!("{key}/"))
-                || path.starts_with(&format!("{key}.")))
+                || path.starts_with(&format!("{key}."))
+                || key_matches_port)
                 && let Some(raw) = clamp_attr
                 && let Some(clamp) = parse_clamp(raw)
             {
@@ -8466,6 +8491,7 @@ fn generate(
             iso_ports.push(IsoPort {
                 strategy: iso.name.clone(),
                 port_path: slash_path(&key),
+                port_key: key.clone(),
                 targets,
                 rules,
                 async_ctrl: async_ctrl.clone(),
@@ -8522,13 +8548,15 @@ fn generate(
                 let display_clamp = p
                     .targets
                     .first()
-                    .map(|(target, _)| match resolve_clamp(specified, target) {
-                        Clamp::Const(value) => value.trim_start_matches('\'').to_string(),
-                        Clamp::Latch => "latch".to_string(),
+                    .map(|(target, _)| {
+                        match resolve_clamp(specified, target, &p.port_key, &p.port_path) {
+                            Clamp::Const(value) => value.trim_start_matches('\'').to_string(),
+                            Clamp::Latch => "latch".to_string(),
+                        }
                     })
                     .unwrap_or_else(|| "0".to_string());
                 for (target, guard) in &p.targets {
-                    match resolve_clamp(specified, target) {
+                    match resolve_clamp(specified, target, &p.port_key, &p.port_path) {
                         Clamp::Const(value) => body.push_str(
                             &target.isolation_statement(Some(&value), guard.as_deref()),
                         ),
@@ -16995,6 +17023,54 @@ set_isolation ISO -domain PD -elements {u_b/q} -isolation_signal clk -clamp_valu
             "IEEE 1801 §9.8: latch + async_set_reset must model the async clamp:\n{:?}",
             good_glue.report
         );
+    }
+
+    /// IEEE 1801 §6.48 / §6.51: the UPF_clamp_value attribute is attached to
+    /// the isolated port itself (`u_b/q`), even when isolation is inserted on
+    /// the parent net connected to that port. `-elements` and `-ports` both
+    /// name the child port here.
+    #[test]
+    fn isolation_clamp_uses_child_port_attribute() {
+        let design = "
+module blk(output logic q);
+  assign q = 1'b1;
+endmodule
+module top;
+  logic out_sig;
+  blk u_b(.q(out_sig));
+endmodule
+";
+        for (option, selector) in [
+            ("-elements", "u_b/q"),
+            ("-ports", "u_b/q"),
+            ("-elements", "u_b"),
+        ] {
+            let upf = format!("
+set_design_top top
+upf_version 4.0
+create_power_domain PB -elements {{u_b}}
+create_supply_net VDD
+create_supply_net VSS
+set_domain_supply_net PB -primary_power_net VDD -primary_ground_net VSS
+set_port_attributes {option} {{{selector}}} -clamp_value 1
+set_isolation I -domain PB -applies_to outputs -isolation_power_net VDD -isolation_ground_net VSS -isolation_signal iso -isolation_sense high -location parent
+");
+            let glue = glue_for(design, "top", &upf, None);
+            let relevant = glue
+                .items
+                .lines()
+                .filter(|line| line.contains("Isolation") || line.contains("out_sig"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                glue.items.contains("force out_sig = '1"),
+                "IEEE 1801 §6.48: the child port's UPF_clamp_value must clamp its parent net to 1 ({option} {{{selector}}}):\n{relevant}"
+            );
+            assert!(
+                glue.items.contains("clamp 1"),
+                "IEEE 1801 §6.48: the clamp display must report 1 ({option} {{{selector}}}):\n{relevant}"
+            );
+        }
     }
 
     /// IEEE 1801-2024 §6.48 / §6.51: when `set_isolation` omits `-clamp_value`,
