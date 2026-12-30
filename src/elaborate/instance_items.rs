@@ -548,7 +548,7 @@ pub(super) fn inline_instantiation_items(
                             // ports are connected as nets. Leaving the arm ANSI-only
                             // dropped clk/rst/wr_en on `sfifo_fill`-style instances
                             // and the unconnected inputs read Z.
-                            let wildcard_ports: Vec<(String, bool)> = match sub_mod.ports() {
+                            let wildcard_ports: Vec<(String, bool, bool)> = match sub_mod.ports() {
                                 PortList::Ansi(ports) => ports
                                     .iter()
                                     .map(|port| {
@@ -557,7 +557,9 @@ pub(super) fn inline_instantiation_items(
                                             .as_ref()
                                             .map(|dt| is_interface_type(dt, definitions))
                                             .unwrap_or(false);
-                                        (port.name.name.clone(), is_if_port)
+                                        let input_default = port.default.is_some()
+                                            && matches!(port.direction, Some(PortDirection::Input) | None);
+                                        (port.name.name.clone(), is_if_port, input_default)
                                     })
                                     .collect(),
                                 // §23.3.2.4: `.*` connects ports that have a
@@ -570,11 +572,11 @@ pub(super) fn inline_instantiation_items(
                                 PortList::NonAnsi(names) => names
                                     .iter()
                                     .filter(|n| !is_unnamed_port_placeholder(&n.name))
-                                    .map(|n| (n.name.clone(), false))
+                                    .map(|n| (n.name.clone(), false, false))
                                     .collect(),
                                 PortList::Empty => Vec::new(),
                             };
-                            for (name, is_if_port) in wildcard_ports {
+                            for (name, is_if_port, input_default) in wildcard_ports {
                                 if explicit.contains(&name)
                                     || port_map.contains_key(&name)
                                     || sub_interface_map.contains_key(&name)
@@ -593,6 +595,17 @@ pub(super) fn inline_instantiation_items(
                                 // of it read z. `rewrite_expr`'s fallback IS
                                 // `prefix + name`, so the unmapped case is unchanged.
                                 let parent_name = cat2(prefix, &name);
+                                // §23.3.2.4: a missing wildcard match leaves the
+                                // input for the default pass after parameter binding.
+                                // Rewriting it now would invent a parent signal.
+                                if input_default
+                                    && !parent_port_map.contains_key(&name)
+                                    && !parent_local_names.contains(&name)
+                                    && !local_params.contains_key(&name)
+                                    && !elab.signals.contains_key(&parent_name)
+                                {
+                                    continue;
+                                }
                                 let actual = rewrite_expr(
                                     &make_ident_expr(&name),
                                     prefix,
