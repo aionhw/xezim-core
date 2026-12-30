@@ -532,6 +532,22 @@ pub(super) fn class(
         if base.scopes.is_empty() {
             if let Some(to) = target(&base.name.name, prefix, bindings) {
                 base.name.name = to.to_string();
+            } else if let Some(ExprKind::TypeLiteral(dt)) =
+                bindings.get(&type_arg_key(&base.name.name)).map(|e| &e.kind)
+            {
+                if let DataType::TypeReference { name, type_args, .. } = dt.as_ref() {
+                    base.scopes = name.scopes.iter().map(|s| s.name.clone()).collect();
+                    base.name = name.name.clone();
+                    if base.args.is_empty() && !type_args.is_empty() {
+                        base.args = type_args
+                            .iter()
+                            .map(|a| match &a.kind {
+                                ExprKind::TypeLiteral(inner) => ParamValue::Type((**inner).clone()),
+                                _ => ParamValue::Expr(a.clone()),
+                            })
+                            .collect();
+                    }
+                }
             }
         } else if let Some(scope) = base.scopes.first_mut() {
             if let Some(to) = target(&scope.name, prefix, bindings) {
