@@ -1804,6 +1804,34 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
         &[],
     ),
     (
+        "set_port_attributes",
+        "6.47",
+        &[
+            "model",
+            "elements",
+            "exclude_elements",
+            "ports",
+            "exclude_ports",
+            "applies_to",
+            "attribute",
+            "clamp_value",
+            "async_clamp_value",
+            "driver_supply",
+            "receiver_supply",
+            "literal_supply",
+            "pg_type",
+            "related_power_port",
+            "related_ground_port",
+            "related_bias_ports",
+            "feedthrough",
+            "unconnected",
+            "is_analog",
+            "is_isolated",
+            "sink_off_clamp",
+            "source_off_clamp",
+        ],
+    ),
+    (
         "set_scope",
         "6.51",
         &[],
@@ -2065,10 +2093,12 @@ fn option_warnings(
         && args.flags.iter().any(|flag| flag == "update")
     {
         let allowed: Option<&[&str]> = match command {
+            // IEEE 1801-2024 §4.9.1: `set_isolation -update` is limited to
+            // -elements, -location, -isolation_supply, -instance and
+            // -force_isolation (plus the mandatory -domain selector).
             "set_isolation" => Some(&[
                 "domain",
                 "elements",
-                "exclude_elements",
                 "location",
                 "isolation_supply",
                 "instance",
@@ -3941,24 +3971,38 @@ fn parse_upf_file(
                         .chain(lst("ports"))
                         .map(|e| model.scoped(&e))
                         .collect();
-                    let clamp = a.opts.get("clamp_value").cloned().or_else(|| {
-                        a.opts.get("attribute").and_then(|raw| {
-                            list(raw).windows(2).find_map(|pair| {
-                                (pair[0].eq_ignore_ascii_case("UPF_clamp_value")
-                                    || pair[0].eq_ignore_ascii_case("UPF_CLAMP_VALUE"))
-                                .then(|| pair[1].clone())
-                            })
+                    // IEEE 1801 §6.51: `[-attribute {name value}]*` is
+                    // repeatable. `parse_args` keeps only the last value per
+                    // option key, so rescan the raw words for every
+                    // `-attribute` group instead of dropping earlier pairs.
+                    let mut attribute_words: Vec<String> = Vec::new();
+                    let mut i = 1;
+                    while i < words.len() {
+                        if words[i] == "-attribute" {
+                            i += 1;
+                            while i < words.len() && !is_option_word(&words[i]) {
+                                attribute_words.extend(list(&words[i]));
+                                i += 1;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let attribute_pair = |name: &str| -> Option<String> {
+                        attribute_words.windows(2).find_map(|pair| {
+                            pair[0].eq_ignore_ascii_case(name).then(|| pair[1].clone())
                         })
-                    });
-                    let async_clamp = a.opts.get("async_clamp_value").cloned().or_else(|| {
-                        a.opts.get("attribute").and_then(|raw| {
-                            list(raw).windows(2).find_map(|pair| {
-                                pair[0]
-                                    .eq_ignore_ascii_case("UPF_async_clamp_value")
-                                    .then(|| pair[1].clone())
-                            })
-                        })
-                    });
+                    };
+                    let clamp = a
+                        .opts
+                        .get("clamp_value")
+                        .cloned()
+                        .or_else(|| attribute_pair("UPF_clamp_value"));
+                    let async_clamp = a
+                        .opts
+                        .get("async_clamp_value")
+                        .cloned()
+                        .or_else(|| attribute_pair("UPF_async_clamp_value"));
                     for element in elements {
                         if let Some(existing) = model
                             .port_clamp_attributes
@@ -4362,7 +4406,10 @@ fn parse_upf_file(
                                 s.requirements.push(IsoRequirement {
                                     signal: sig.clone(),
                                     sense: sense.unwrap_or("high").to_string(),
-                                    clamp: "0".to_string(),
+                                    // IEEE 1801 §6.41/§6.48: an omitted
+                                    // -clamp_value leaves the clamp to the
+                                    // port's UPF_clamp_value attribute.
+                                    clamp: String::new(),
                                     supply_set: None,
                                     supply_empty: false,
                                 });
@@ -8084,14 +8131,19 @@ fn generate(
             }
         }
     };
+    let clamp_equal = |left: &Clamp, right: &Clamp| match (left, right) {
+        (Clamp::Latch, Clamp::Latch) => true,
+        (Clamp::Const(a), Clamp::Const(b)) => {
+            let normalize = |s: &str| s.trim().trim_start_matches('\'').to_ascii_lowercase();
+            normalize(a) == normalize(b)
+        }
+        _ => false,
+    };
     let resolve_clamp = |specified: Option<&Clamp>,
                          target: &CorruptSignal,
                          port_key: &str,
                          port_path: &str|
-     -> Clamp {
-        if let Some(clamp) = specified {
-            return clamp.clone();
-        }
+     -> (Clamp, Option<String>) {
         let path = &target.path;
         let base = path.rsplit_once('.').map(|(_, b)| b).unwrap_or(path);
         // `set_port_attributes` attributes are keyed by the UPF port that
@@ -8120,10 +8172,22 @@ fn generate(
                 && let Some(raw) = clamp_attr
                 && let Some(clamp) = parse_clamp(raw)
             {
-                return clamp;
+                // IEEE 1801-2024 §6.48: an explicit -clamp_value shall be an
+                // error if it conflicts with the UPF_clamp_value attribute.
+                let conflict = if model.std_version.is_some_and(|v| v >= V4_0)
+                    && let Some(specified) = specified
+                    && !clamp_equal(&clamp, specified)
+                {
+                    Some(format!(
+                        "error: isolation on '{port_path}': -clamp_value conflicts with the UPF_clamp_value attribute '{raw}' (IEEE 1801-2024 §6.48)"
+                    ))
+                } else {
+                    None
+                };
+                return (specified.cloned().unwrap_or(clamp), conflict);
             }
         }
-        Clamp::Const("'0".into())
+        (specified.cloned().unwrap_or(Clamp::Const("'0".into())), None)
     };
     let mut iso_sorted: Vec<&Isolation> = model.isolations.iter().collect();
     // IEEE 1801 §5.7.4: granularity-based precedence first, then option-based
@@ -8208,13 +8272,26 @@ fn generate(
                 ));
             }
             let async_value = iso.async_clamp_value.clone().or_else(|| {
+                // IEEE 1801 §6.48/§6.51: UPF_async_clamp_value is attached to
+                // a port by `set_port_attributes`, which may name the port
+                // relative to its instance (for example `q` for `u_b/q`).
+                let normalize = |value: &str| value.trim_matches('/').replace('.', "/");
                 iso.elements.iter().find_map(|element| {
                     let key = model.scoped(element);
-                    model
-                        .port_clamp_attributes
-                        .iter()
-                        .find(|(k, _)| *k == key)
-                        .and_then(|(_, (_, v))| v.clone())
+                    let elem_norm = normalize(&key);
+                    let elem_base = key.rsplit(['/', '.']).next().unwrap_or(&key);
+                    model.port_clamp_attributes.iter().find_map(|(k, (_, v))| {
+                        let k_norm = normalize(k);
+                        let k_base = k.rsplit(['/', '.']).next().unwrap_or(k);
+                        let matches = *k == key
+                            || k == elem_base
+                            || k_base == elem_base
+                            || (!k_norm.is_empty()
+                                && elem_norm
+                                    .strip_prefix(&k_norm)
+                                    .is_some_and(|tail| tail.starts_with('/')));
+                        matches.then(|| v.clone()).flatten()
+                    })
                 })
             });
             match async_value.as_deref() {
@@ -8550,17 +8627,31 @@ fn generate(
                     .first()
                     .map(|(target, _)| {
                         match resolve_clamp(specified, target, &p.port_key, &p.port_path) {
-                            Clamp::Const(value) => value.trim_start_matches('\'').to_string(),
-                            Clamp::Latch => "latch".to_string(),
+                            (Clamp::Const(value), conflict) => {
+                                if let Some(msg) = conflict
+                                    && !warnings.contains(&msg)
+                                {
+                                    warnings.push(msg);
+                                }
+                                value.trim_start_matches('\'').to_string()
+                            }
+                            (Clamp::Latch, conflict) => {
+                                if let Some(msg) = conflict
+                                    && !warnings.contains(&msg)
+                                {
+                                    warnings.push(msg);
+                                }
+                                "latch".to_string()
+                            }
                         }
                     })
                     .unwrap_or_else(|| "0".to_string());
                 for (target, guard) in &p.targets {
                     match resolve_clamp(specified, target, &p.port_key, &p.port_path) {
-                        Clamp::Const(value) => body.push_str(
+                        (Clamp::Const(value), _) => body.push_str(
                             &target.isolation_statement(Some(&value), guard.as_deref()),
                         ),
-                        Clamp::Latch => {
+                        (Clamp::Latch, _) => {
                             // Capture before forcing: the first entry samples the
                             // live driver value, later entries re-read the keeper.
                             let async_arg = async_ctrl
@@ -17201,6 +17292,184 @@ set_isolation ISO -domain PD -elements {u_b/q} -isolation_signal clk -clamp_valu
             glue.items.contains("SAFE"),
             "IEEE 1801 §9.8: the isolated output must clamp to the user value:\n{}",
             glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.44/§6.48/§6.49: `-update` is a published option of
+    /// `set_isolation` in every revision and of `set_repeater` since 2018.
+    /// A legal refinement must not be diagnosed as an unknown option.
+    #[test]
+    fn refinement_update_options_are_accepted() {
+        let iso = format!(
+            "{ROOT_UPF}
+upf_version 3.0
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value 0
+set_isolation ISO -domain PD_TOP -update -elements {{u_b/d}}
+"
+        );
+        let glue = glue_for(DESIGN, "top", &iso, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("-update is not an option")
+                && !report.contains("-update is parsed but has no effect"),
+            "IEEE 1801 §6.44: set_isolation -update must refine the strategy:\n{report}"
+        );
+
+        let rep = format!(
+            "{ROOT_UPF}
+upf_version 3.1
+set_repeater REP -domain PD_TOP -repeater_supply PD_TOP.primary
+set_repeater REP -domain PD_TOP -update -elements {{u_b/q}}
+"
+        );
+        let glue = glue_for(DESIGN, "top", &rep, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("-update is not an option")
+                && !report.contains("option -update is not part of"),
+            "IEEE 1801-2018 §6.49: set_repeater -update must be accepted:\n{report}"
+        );
+
+        for version in ["2.1", "3.0"] {
+            let rep_earlier = format!(
+                "{ROOT_UPF}
+upf_version {version}
+set_repeater REP -domain PD_TOP -repeater_supply_set PD_TOP.primary
+set_repeater REP -domain PD_TOP -update -elements {{u_b/q}}
+"
+            );
+            let glue = glue_for(DESIGN, "top", &rep_earlier, None);
+            assert!(
+                !glue
+                    .report
+                    .join("\n")
+                    .contains("-update is not an option"),
+                "IEEE 1801 §6.48: set_repeater -update is published in UPF {version}:\n{:?}",
+                glue.report
+            );
+        }
+    }
+
+    /// IEEE 1801 §6.51: `[-attribute {name value}]*` is repeatable; every
+    /// `-attribute` option must be recorded, not only the last one.
+    #[test]
+    fn set_port_attributes_collects_repeated_attribute_options() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_port_attributes -ports {{q}} -attribute {{UPF_clamp_value latch}} -attribute {{UPF_async_clamp_value 0}}
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value latch -async_set_reset {{rst high}}
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        let report = glue.report.join("\n");
+        assert!(
+            !report.contains("-async_set_reset requires"),
+            "IEEE 1801 §6.48: UPF_async_clamp_value from the second -attribute must be kept:\n{report}"
+        );
+        assert!(
+            glue.items.contains("upf_iso__"),
+            "IEEE 1801 §6.48: UPF_clamp_value latch from the first -attribute must be kept:\n{}",
+            glue.items
+        );
+    }
+
+    /// IEEE 1801 §6.41/§6.48: when `set_isolation_control` supplies the
+    /// control signal for a strategy without `-clamp_value`, the port's
+    /// UPF_clamp_value attribute still determines the clamp value.
+    #[test]
+    fn isolation_control_keeps_the_port_clamp_attribute() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_port_attributes -ports {{q}} -clamp_value 1
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}}
+set_isolation_control ISO -domain PD_TOP -isolation_signal clk -isolation_sense high
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.items.contains("clamp 1") && !glue.items.contains("clamp 0"),
+            "IEEE 1801 §6.48: set_isolation_control must not override UPF_clamp_value:\n{}",
+            glue.items
+                .lines()
+                .filter(|l| l.contains("clamp") || l.contains("force"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    /// IEEE 1801-2024 §4.9.1: in implementation UPF, `set_isolation -update`
+    /// permits only -elements, -location, -isolation_supply, -instance and
+    /// -force_isolation; -exclude_elements was allowed in earlier revisions.
+    #[test]
+    fn upf_4_isolation_update_rejects_exclude_elements() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value 0
+set_isolation ISO -domain PD_TOP -update -exclude_elements {{u_b/d}}
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.report.join("\n").contains(
+                "option -exclude_elements cannot be combined with -update in IEEE 1801-2024"
+            ),
+            "IEEE 1801-2024 §4.9.1: -exclude_elements is not in the -update allow-list:\n{:?}",
+            glue.report
+        );
+        let earlier = upf.replace("upf_version 4.0", "upf_version 3.1");
+        let glue = glue_for(DESIGN, "top", &earlier, None);
+        assert!(
+            !glue
+                .report
+                .join("\n")
+                .contains("cannot be combined with -update"),
+            "IEEE 1801-2018 §6.45: -exclude_elements may refine an isolation strategy:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// IEEE 1801 §6.51: `set_port_attributes` is a modelled command; a
+    /// misspelled option must not be silently ignored, since its clamp
+    /// attribute would then be missing from isolation simulation.
+    #[test]
+    fn set_port_attributes_reports_unknown_option() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_port_attributes -ports {{q}} -clamp_valu 1
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.report
+                .join("\n")
+                .contains("-clamp_valu is not an option"),
+            "IEEE 1801 §6.51: a misspelled set_port_attributes option must be reported:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// IEEE 1801-2024 §6.48: if `-clamp_value` is specified it shall be an
+    /// error when it conflicts with the port's UPF_clamp_value attribute.
+    #[test]
+    fn upf_4_reports_clamp_value_conflicting_with_port_attribute() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_port_attributes -ports {{q}} -clamp_value 1
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value 0
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.report
+                .join("\n")
+                .contains("conflicts with the UPF_clamp_value attribute"),
+            "IEEE 1801-2024 §6.48: a conflicting -clamp_value must be reported:\n{:?}",
+            glue.report
         );
     }
 
