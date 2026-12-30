@@ -75,7 +75,6 @@ pub(crate) fn elab_phase(label: &str, since: &mut std::time::Instant) {
 mod ast_intern;
 pub mod alloc_trace;
 pub mod oom_trace;
-pub mod packed_value;
 pub mod bits2;
 pub mod decl_types;
 pub mod elaborate;
