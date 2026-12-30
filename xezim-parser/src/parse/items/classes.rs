@@ -117,6 +117,19 @@ impl<'a> Parser<'a> {
                     // additional implemented interfaces so every one is
                     // reachable for cast, constant and method inheritance.
                     ext_extra.push(other.clone());
+                } else {
+                    // §8.13: a non-interface class may extend only ONE
+                    // class. Rejecting `class Bad extends A, B;` instead of
+                    // silently consuming the extra base.
+                    self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                        format!(
+                            "class '{}' extends {} base classes; only interface classes may \
+                             extend multiple (IEEE 1800-2023 §8.13)",
+                            name.name,
+                            bases.len() + 1
+                        ),
+                        other.span,
+                    ));
                 }
                 let at = self.pos;
                 if self.at(TokenKind::Hash) || self.at(TokenKind::LParen) {
@@ -489,6 +502,12 @@ impl<'a> Parser<'a> {
                 ClassItem::Parameter(pd)
             }
             TokenKind::KwClass => ClassItem::Class(Box::new(self.parse_class_declaration())),
+            // §8.26: a nested `interface class Name; … endclass` inside a
+            // class body. `parse_class_declaration` itself consumes the
+            // leading `interface` keyword and sets `is_interface`.
+            TokenKind::KwInterface if self.peek_kind() == TokenKind::KwClass => {
+                ClassItem::Class(Box::new(self.parse_class_declaration()))
+            }
             TokenKind::KwCovergroup => {
                 ClassItem::Covergroup(Box::new(self.parse_covergroup_declaration()))
             }

@@ -116,7 +116,59 @@ impl<'a> Parser<'a> {
             }
             // §6.23 Keep the operand until declaration binding, using the
             // same representation as a type operator on a typed pattern.
+            // IEEE 1800-2023 §6.20.2.1: `type(expr)` in type position.
             TokenKind::KwType if self.peek_kind() == TokenKind::LParen => {
+                // §8.23 / §6.20.2.1: a literal `type(this)` resolves to the
+                // enclosing class name (captured at parse time). Must be
+                // checked BEFORE the generic `type(expr)` operand path, and
+                // is illegal outside a class declaration.
+                let is_this = crate::is_sv2023()
+                    && self.peek_kind() == TokenKind::LParen
+                    && {
+                        // After `type`, the next token is `(`; the operand
+                        // sits at offset 2 and must be exactly `this`.
+                        let k = self.peek_kind_n(2);
+                        // `this` scans as KwThis (bare keyword) or, in echo
+                        // contexts, an Identifier whose text is "this".
+                        k == TokenKind::KwThis
+                            || (k == TokenKind::Identifier
+                                && self.tokens.get(self.pos + 2).is_some_and(|t| {
+                                    self.token_text(t) == "this"
+                                }))
+                    }
+                    && self.peek_kind_n(3) == TokenKind::RParen;
+                if is_this {
+                    let span = self.span_from(start);
+                    self.bump(); // 'type'
+                    self.bump(); // '('
+                    self.bump(); // 'this'
+                    self.expect(TokenKind::RParen);
+                    if let Some(cls) = crate::current_class_name() {
+                        return DataType::TypeReference {
+                            name: Box::new(TypeName {
+                                scopes: Vec::new(),
+                                name: crate::ast::Identifier { name: cls, span },
+                                span,
+                                bound: Default::default(),
+                            }),
+                            dimensions: Vec::new(),
+                            type_args: Vec::new(),
+                            span,
+                        };
+                    }
+                    // §8.23: `type(this)` outside a class declaration is
+                    // illegal (there is no enclosing class to name).
+                    self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                        "'type(this)' is only legal inside a class declaration \
+                         (IEEE 1800-2023 §8.23)".to_string(),
+                        span,
+                    ));
+                    return DataType::Implicit {
+                        signing: None,
+                        dimensions: Vec::new(),
+                        span,
+                    };
+                }
                 use crate::ast::expr::ExprKind;
                 let expr = self.parse_expression();
                 let span = self.span_from(start);
@@ -238,56 +290,6 @@ impl<'a> Parser<'a> {
             TokenKind::KwVoid => {
                 self.bump();
                 DataType::Void(self.span_from(start))
-            }
-            // IEEE 1800-2023 §6.20.2.1: `type(expr)` typeof operator in
-            // type position. We special-case `type(this)` to resolve to
-            // the enclosing class name captured at parse time. Other
-            // forms fall back to an Implicit type.
-            TokenKind::KwType if crate::is_sv2023() && self.peek_kind() == TokenKind::LParen => {
-                self.bump(); // 'type'
-                self.bump(); // '('
-                let is_this = matches!(
-                    self.current_kind(),
-                    TokenKind::KwThis | TokenKind::Identifier
-                ) && self.current_text() == "this";
-                if is_this {
-                    self.bump();
-                    self.expect(TokenKind::RParen);
-                    if let Some(cls) = crate::current_class_name() {
-                        let span = self.span_from(start);
-                        let name = TypeName {
-                            scopes: Vec::new(),
-                            name: crate::ast::Identifier { name: cls, span },
-                            span,
-                            bound: Default::default(),
-                        };
-                        return DataType::TypeReference {
-                            name: Box::new(name),
-                            dimensions: Vec::new(),
-                            type_args: Vec::new(),
-                            span,
-                        };
-                    }
-                }
-                // §6.23: keep the operand in `$__xz_type_op` so elaboration
-                // and declaration binding can resolve the expression's type.
-                let arg = self.parse_expression();
-                self.expect(TokenKind::RParen);
-                let span = self.span_from(start);
-                DataType::TypeReference {
-                    name: Box::new(TypeName {
-                        scopes: Vec::new(),
-                        name: crate::ast::Identifier {
-                            name: "$__xz_type_op".to_string(),
-                            span,
-                        },
-                        span,
-                        bound: Default::default(),
-                    }),
-                    dimensions: Vec::new(),
-                    type_args: vec![arg],
-                    span,
-                }
             }
             TokenKind::KwEnum => self.parse_enum_type(),
             TokenKind::KwStruct | TokenKind::KwUnion => self.parse_struct_type(),

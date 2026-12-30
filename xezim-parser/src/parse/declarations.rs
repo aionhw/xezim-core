@@ -1098,6 +1098,10 @@ impl<'a> Parser<'a> {
         if self.is_data_type_keyword()
             || self.at(TokenKind::KwVoid)
             || self.at(TokenKind::KwVirtual)
+            // §8.23 / §6.20.2.1: `function type(this) foo();` — a `type(...)`
+            // return type resolves to the enclosing class name inside
+            // `parse_data_type`.
+            || (self.at(TokenKind::KwType) && self.peek_kind() == TokenKind::LParen)
             || (self.at(TokenKind::Identifier)
                 && (self.peek_kind() == TokenKind::Identifier
                     || (self.peek_kind() == TokenKind::DoubleColon
