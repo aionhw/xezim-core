@@ -5,6 +5,47 @@ thread_local! {
     static DEFAULTS: std::cell::RefCell<HashMap<String, Value>> = std::cell::RefCell::new(HashMap::default());
 }
 
+/// Check the declared shape of an unpacked parameter array before allocating
+/// any element indices (IEEE 1800 §6.20.2, §7.4, §10.9.1). Diagnostics go
+/// through `elab_diag` so warm-cache hits replay them and `XEZIM_DIAG_LIMIT`
+/// applies; the whole shape is reported once, before any recursive descent.
+fn check_param_array_shape(name: &str, shape: &[(i64, i64)]) -> Option<()> {
+    let shape_text: String = shape
+        .iter()
+        .map(|(left, right)| format!("[{left}:{right}]"))
+        .collect();
+    let mut total: u64 = 1;
+    let mut max_dim: (u64, usize) = (0, 0);
+    for (idx, &(left, right)) in shape.iter().enumerate() {
+        let count = left.abs_diff(right).saturating_add(1);
+        if count > max_dim.0 {
+            max_dim = (count, idx);
+        }
+        total = total.saturating_mul(count);
+    }
+    if max_dim.0 > super::MAX_PARAM_ARRAY_ELEMS as u64 {
+        crate::elab_diag(format!(
+            "[xezim][warning] unpacked parameter array '{name}' {shape_text} has {} elements in \
+             dimension {}, exceeding the per-dimension materialization limit of {} (IEEE 1800 \
+             §6.20.2, §7.4, §10.9.1); its elements are not loaded",
+            max_dim.0,
+            max_dim.1,
+            super::MAX_PARAM_ARRAY_ELEMS
+        ));
+        return None;
+    }
+    if total > super::MAX_PARAM_ARRAY_TOTAL_ELEMS {
+        crate::elab_diag(format!(
+            "[xezim][warning] unpacked parameter array '{name}' {shape_text} has {total} elements \
+             in total, exceeding the materialization limit of {} (IEEE 1800 §6.20.2, §7.4, \
+             §10.9.1); its elements are not loaded",
+            super::MAX_PARAM_ARRAY_TOTAL_ELEMS
+        ));
+        return None;
+    }
+    Some(())
+}
+
 pub(crate) struct Scope(HashMap<String, Value>);
 impl Drop for Scope {
     fn drop(&mut self) {
@@ -136,12 +177,10 @@ fn elements_with_outer(
     remember_default(name, data_type, params, elab);
     let dims = normalize_unpacked_dims_env(dims, params, &elab.typedef_types);
     let shape = declared_unpacked_dims_env(&dims, params)?;
+    // Keep a parameter-materialization limit before allocating any indices,
+    // including bounds whose signed difference would overflow.
+    check_param_array_shape(name, &shape)?;
     let &(left, right) = shape.first()?;
-    // Keep the existing parameter-materialization limit before allocating
-    // indices, including bounds whose signed difference would overflow.
-    if left.abs_diff(right) >= 4096 {
-        return None;
-    }
     let mut outer: Vec<_> = (left.min(right)..=left.max(right)).collect();
     if left > right {
         outer.reverse();
