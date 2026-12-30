@@ -671,8 +671,27 @@ impl<'a> Interp<'a> {
         // target's, or those of the choices.
         let mut named: Vec<(i64, i64, Value)> = Vec::new();
         let mut others = None;
+        // Positional elements before an `others` choice take the indices from
+        // the left bound of the target (§9.3.3.3).
+        let mut position = 0;
         for (choices, e) in items {
             let v = self.expr(e)?;
+            if choices.is_empty() {
+                let (l, dir, _) = target?;
+                let elems = match v {
+                    Value::Array(av) if d.agg_array_value(t, e) => av.elems,
+                    v => vec![v],
+                };
+                for x in elems {
+                    let k = match dir {
+                        Dir::To => l + position,
+                        Dir::Downto => l - position,
+                    };
+                    named.push((k, k, x));
+                    position += 1;
+                }
+                continue;
+            }
             if d.agg_array_value(t, e) {
                 // Its elements fill the range choice from its left index.
                 let Value::Array(av) = &v else {
