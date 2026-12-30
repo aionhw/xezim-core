@@ -1876,7 +1876,7 @@ pub(super) fn validate_final_method_overrides(elab: &ElaboratedModule) -> Result
 /// therefore illegal and must be diagnosed, not silently dropped by
 /// `resolve_bidirectional_switches`. A whole vector net and a concatenation
 /// of scalar nets/bit-selects stay accepted, as they are today.
-pub(super) fn validate_tran_switch_terminals(elab: &ElaboratedModule) -> Result<(), String> {
+pub(super) fn validate_tran_switch_terminals(elab: &ElaboratedModule, gi: &GateInstantiation) -> Result<(), String> {
     use crate::ast::expr::{ExprKind, Expression};
 
     fn check_terminal(elab: &ElaboratedModule, e: &Expression) -> Result<(), String> {
@@ -1899,9 +1899,16 @@ pub(super) fn validate_tran_switch_terminals(elab: &ElaboratedModule) -> Result<
         }
     }
 
-    for sw in &elab.tran_switches {
-        check_terminal(elab, &sw.a)?;
-        check_terminal(elab, &sw.b)?;
+    // Check the written terminal before port substitution or gate expansion.
+    // §28.3.6 distributes a vector connection across an array of primitives.
+    if is_tran_switch(&gi.gate_type) {
+        for inst in &gi.instances {
+            if inst.dimensions.is_empty() {
+                for term in inst.terminals.iter().take(2) {
+                    check_terminal(elab, term)?;
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -8357,6 +8357,7 @@ pub(super) fn inline_instantiation_items(
                     if let ModuleItem::GateInstantiation(gi) = sub_item {
                         // §28.8 switches produce no assign pairs; record them
                         // with terminals rewritten into this instance's scope.
+                        validate_tran_switch_terminals(elab, gi)?;
                         record_tran_switches(gi, elab, sub_mod.default_net_type(), |e| {
                             rewrite_expr(
                                 e,
