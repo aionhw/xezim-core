@@ -26,7 +26,9 @@ fn method_is_virtual(m: &crate::ast::decl::ClassMethod) -> bool {
 /// `validate_final_method_overrides` above).
 ///
 /// - `:extends foo` — `foo` MUST be defined as a virtual method in some ancestor.
-/// - `:initial foo` — `foo` must NOT be defined in any ancestor.
+/// - `:initial foo` — `foo` must not already be a VIRTUAL method in an ancestor.
+///   The §8.20 NOTE makes `:initial` legal on a method that overrides a
+///   NON-virtual ancestor method; `:initial` never makes a method virtual.
 ///
 /// These markers exist precisely to catch refactor-induced silent shadowing
 /// or accidental redeclaration; without enforcement they are visual noise.
@@ -76,9 +78,10 @@ pub(super) fn validate_method_override_markers(elab: &ElaboratedModule) -> Resul
                         cname, mname
                     ));
                 }
-            } else if spec.is_initial() && found_in_ancestor {
+            } else if spec.is_initial() && found_virtual_in_ancestor {
                 return Err(format!(
-                    "Class '{}' method '{}' is marked `:initial` but an ancestor already declares it (IEEE 1800-2023 §8.20.5)",
+                    "Class '{}' method '{}' is marked `:initial` but overrides a virtual \
+                     ancestor method (IEEE 1800-2023 §8.20)",
                     cname, mname
                 ));
             }
