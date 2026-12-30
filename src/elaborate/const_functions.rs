@@ -207,23 +207,29 @@ pub(super) fn const_function_actual<P: ParamLookup>(
         return value;
     }
     if let Some(port) = port.filter(|p| p.dimensions.is_empty()) {
-        let empty = HashMap::default();
-        let snapshot = params.map(ParamLookup::to_hashmap);
-        let base = snapshot.as_deref().unwrap_or(&empty);
-        if let Some(target) = param_integral_target(
-            &port.data_type,
-            &HashMap::default(),
-            base,
-            &elab.typedefs,
-            &elab.typedef_types,
-        ) {
-            return match params {
-                Some(p) => convert_param_value(&value, Some(expr), p, target),
-                None => convert_param_value(&value, Some(expr), &empty, target),
-            };
-        }
+        let converted = match params {
+            Some(p) => value_as_type(&port.data_type, &value, expr, p, elab),
+            None => value_as_type(&port.data_type, &value, expr, &HashMap::default(), elab),
+        };
+        return converted.unwrap_or(value);
     }
     value
+}
+
+/// `value`, which `expr` has in `scope`, converted to the type `dt` (§10.7).
+/// None when that is no integral type (`param_integral_target`). The scope is
+/// read where it is: this runs for each actual of a call, and the scope can
+/// hold every parameter of a design.
+fn value_as_type<P: ParamLookup>(
+    dt: &DataType,
+    value: &Value,
+    expr: &Expression,
+    scope: &P,
+    elab: &ElaboratedModule,
+) -> Option<Value> {
+    let (typedefs, types) = (&elab.typedefs, &elab.typedef_types);
+    let target = param_integral_target(dt, &HashMap::default(), scope, typedefs, types)?;
+    Some(convert_param_value(value, Some(expr), scope, target))
 }
 
 /// §6.18, §7.2.1: `dt` with each unqualified reference to a type the

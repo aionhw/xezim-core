@@ -1368,10 +1368,10 @@ pub(super) fn bind_local_type<'a>(
 /// own type: no type and no range (`parameter P`, `parameter signed P`),
 /// `real`, `string`, an unpacked struct, or a type name that does not resolve
 /// (a width guessed for it would truncate the value).
-pub(super) fn param_integral_target(
+pub(super) fn param_integral_target<P: ParamLookup>(
     dt: &DataType,
     local: &HashMap<String, DataType>,
-    params: &HashMap<String, Value>,
+    params: &P,
     typedefs: &HashMap<String, u32>,
     typedef_types: &HashMap<String, DataType>,
 ) -> Option<(u32, bool, bool)> {
@@ -1386,7 +1386,7 @@ pub(super) fn param_integral_target(
     if !integral {
         return None;
     }
-    let w = resolve_type_width(dt, Some(params), Some(typedefs));
+    let w = resolve_type_width_env(dt, Some(params), Some(typedefs));
     (w > 0).then(|| {
         (
             w,
