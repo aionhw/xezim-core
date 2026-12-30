@@ -3578,6 +3578,7 @@ impl<'a> Lw<'a> {
                 _ => {}
             }
         }
+        let delta_only = nx.is_empty();
         // Compact zero-delay drivers and force/release requests all take effect
         // in the next update. None can cancel the need for that cycle.
         let _ = writeln!(nx, "    if (vh_delta_pending && (vh_n < 0 || vh_now < vh_n)) vh_n = vh_now;");
@@ -3943,7 +3944,7 @@ impl<'a> Lw<'a> {
                 k.push_str(&text);
             }
             let _ = writeln!(k, "    return -1;\n  endfunction");
-            k.push_str(&self.eager_sv());
+            k.push_str(&self.eager_sv(delta_only));
         }
 
         // ---- the cycle blocks: the update phase, the resumption scan from
