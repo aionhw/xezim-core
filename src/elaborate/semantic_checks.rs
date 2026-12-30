@@ -1122,12 +1122,54 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
     // A variable can hide a module parameter as well as a block parameter.
     // Copy the visible environment only when the block changes a binding.
     fn const_value(e: &Expression, locals: &HashMap<String, Value>, elab: &ElaboratedModule) -> Option<i64> {
-        if expr_mentions_bits(e) {
-            let bound = prebind_bits_of_signals(e, &elab.signals, locals, "", &elab.typedefs,
-                &elab.typedef_types, &elab.packed_struct_fields, &elab.arrays);
-            return const_eval_i64_with_params(&bound, Some(locals));
+        const_eval_i64_with_params(&with_sizes(e, locals, elab), Some(locals))
+    }
+    /// `e` with its `$bits` of signals replaced by their sizes (§20.6.2).
+    fn with_sizes<'a>(
+        e: &'a Expression,
+        locals: &HashMap<String, Value>,
+        elab: &ElaboratedModule,
+    ) -> std::borrow::Cow<'a, Expression> {
+        if !expr_mentions_bits(e) {
+            return std::borrow::Cow::Borrowed(e);
         }
-        const_eval_i64_with_params(e, Some(locals))
+        std::borrow::Cow::Owned(prebind_bits_of_signals(e, &elab.signals, locals, "", &elab.typedefs,
+            &elab.typedef_types, &elab.packed_struct_fields, &elab.arrays))
+    }
+    /// §11.2.1: is `e` constant although `const_value` has no integer for it,
+    /// as for a real or a string? Each name in it must be a constant, a
+    /// function or a type, and each system function a conversion or a real
+    /// math function (§20.5, §20.8.2).
+    fn is_constant(e: &Expression, locals: &HashMap<String, Value>, elab: &ElaboratedModule) -> bool {
+        let mut constant = true;
+        for_each_sub_expr(&with_sizes(e, locals, elab), &mut |x| {
+            constant &= match &x.kind {
+                ExprKind::Ident(h) => {
+                    let name = &h.path[0].name.name;
+                    locals.contains_key(name)
+                        || elab.functions.contains_key(name)
+                        || elab.typedefs.contains_key(name)
+                }
+                ExprKind::SystemCall(call) => {
+                    call.name.starts_with("$__xz_")
+                        || const_real_math_arity(&call.name).is_some()
+                        || matches!(
+                            call.name.as_str(),
+                            "$clog2"
+                                | "$signed"
+                                | "$unsigned"
+                                | "$rtoi"
+                                | "$itor"
+                                | "$realtobits"
+                                | "$bitstoreal"
+                                | "$shortrealtobits"
+                                | "$bitstoshortreal"
+                        )
+                }
+                _ => true,
+            };
+        });
+        constant
     }
     /// The rule applies to a PACKED vector only. A queue, dynamic, unpacked
     /// or associative array, and a string, take variable slice bounds
@@ -1290,7 +1332,12 @@ pub(super) fn validate_constant_part_select_bounds(elab: &ElaboratedModule) -> R
                         for d in declarators {
                             // An unresolved initializer cannot prove that a
                             // select is constant, even when an outer name is.
-                            let v = d.init.as_ref().and_then(|e| const_value(e, &inner, elab));
+                            // For a constant without an integer value any
+                            // value will do: only constancy is checked here.
+                            let v = d.init.as_ref().and_then(|e| {
+                                const_value(e, &inner, elab)
+                                    .or_else(|| is_constant(e, &inner, elab).then_some(0))
+                            });
                             if let Some(v) = v {
                                 let mut value = Value::from_u64(v as u64, 64);
                                 value.is_signed = true;
