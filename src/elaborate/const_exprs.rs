@@ -217,10 +217,14 @@ pub(super) fn is_const_expr<P: ParamLookup>(expr: &Expression, params: &P) -> bo
                     | "$dimensions"
                     | "$unpacked_dimensions"
                     | "$increment"
-            ) && bx_system_call2.args
-                .first()
-                .is_some_and(|a| array_query_operand_is_type(a) || is_decl_shape_operand(a)) =>
-        {let (_name, args) = (&bx_system_call2.name, &bx_system_call2.args);
+            ) && bx_system_call2.args.first().is_some_and(|a| {
+                array_query_operand_is_type(a)
+                    || is_decl_shape_operand(a)
+                    || (bx_system_call2.name == "$bits"
+                        && decl_member_bits(a, Some(params)).is_some())
+            }) =>
+        {
+            let (_name, args) = (&bx_system_call2.name, &bx_system_call2.args);
             args[1..].iter().all(|a| is_const_expr(a, params))
         }
         // §6.23: `type(expr_or_type)` is always a constant expression.

@@ -1,11 +1,13 @@
 //! Integration tests linked together to share one test executable.
 
 mod array_parameter_patterns;
+mod bits_of_member_in_constant_contexts;
 mod block_local_param_dims;
 mod body_struct_localparam;
 mod coll_shapes_typedef_rows;
 mod conditional_array_assign;
 mod const_fn_call_member_select;
+mod const_fn_struct_array_writes;
 mod const_fn_struct_cast;
 mod const_function_locals_737;
 mod const_packed_param_part_select;
@@ -26,6 +28,7 @@ mod literal_pattern_index;
 mod type_actual_dimensions;
 mod negative_literal_text;
 mod nested_member_select;
+mod package_function_names;
 mod packed_body_localparam_geometry;
 mod packed_memory_limit;
 mod packed_struct_array_const_select_248;

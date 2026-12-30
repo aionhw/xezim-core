@@ -409,7 +409,10 @@ fn peel_packed_dim_const(
 }
 
 /// The number of elements `dims` span, when every bound is constant.
-fn packed_dims_product_const(dims: &[PackedDimension], params: &dyn ParamLookup) -> Option<u32> {
+pub(super) fn packed_dims_product_const(
+    dims: &[PackedDimension],
+    params: &dyn ParamLookup,
+) -> Option<u32> {
     let mut total: u32 = 1;
     for d in dims {
         let PackedDimension::Range { left, right, .. } = d else {
