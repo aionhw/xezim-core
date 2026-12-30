@@ -867,10 +867,24 @@ pub(super) fn collect_stmt_declared_types(
     stmt: &Statement,
     out: &mut HashMap<String, crate::ast::types::DataType>,
 ) {
+    for_each_declaration(stmt, &mut |name, dt| {
+        if let Some(dt) = dt {
+            insert_declared_type(out, name, dt);
+        }
+    });
+}
+
+/// Call `each` with the name and the type of each variable declared in a
+/// statement subtree, in source order; the type of an index of a `foreach`
+/// loop, an `int` (§12.7.3), is `None`.
+pub(super) fn for_each_declaration(
+    stmt: &Statement,
+    each: &mut dyn FnMut(&str, Option<crate::ast::types::DataType>),
+) {
     match &stmt.kind {
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
             for s in stmts {
-                collect_stmt_declared_types(s, out);
+                for_each_declaration(s, each);
             }
         }
         StatementKind::VarDecl {
@@ -898,7 +912,7 @@ pub(super) fn collect_stmt_declared_types(
                         span: crate::ast::Span::dummy(),
                     }
                 };
-                insert_declared_type(out, &d.name.name, entry);
+                each(&d.name.name, Some(entry));
             }
         }
         StatementKind::If {
@@ -906,14 +920,14 @@ pub(super) fn collect_stmt_declared_types(
             else_stmt,
             ..
         } => {
-            collect_stmt_declared_types(then_stmt, out);
+            for_each_declaration(then_stmt, each);
             if let Some(e) = else_stmt {
-                collect_stmt_declared_types(e, out);
+                for_each_declaration(e, each);
             }
         }
         StatementKind::Case { items, .. } => {
             for it in items {
-                collect_stmt_declared_types(&it.stmt, out);
+                for_each_declaration(&it.stmt, each);
             }
         }
         StatementKind::For { init, body, .. } => {
@@ -925,32 +939,37 @@ pub(super) fn collect_stmt_declared_types(
                     data_type, name, ..
                 } = i
                 {
-                    insert_declared_type(out, &name.name, data_type.clone());
+                    each(&name.name, Some(data_type.clone()));
                 }
             }
-            collect_stmt_declared_types(body, out);
+            for_each_declaration(body, each);
         }
-        StatementKind::Foreach { body, .. } => collect_stmt_declared_types(body, out),
+        StatementKind::Foreach { vars, body, .. } => {
+            for v in vars.iter().flatten() {
+                each(&v.name, None);
+            }
+            for_each_declaration(body, each)
+        }
         StatementKind::While { body, .. }
         | StatementKind::DoWhile { body, .. }
         | StatementKind::Repeat { body, .. }
         | StatementKind::Forever { body }
         | StatementKind::ForeverTail { body }
-        | StatementKind::RsAction { body } => collect_stmt_declared_types(body, out),
+        | StatementKind::RsAction { body } => for_each_declaration(body, each),
         StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
-            collect_stmt_declared_types(stmt, out)
+            for_each_declaration(stmt, each)
         }
         StatementKind::RandCase { items } => {
             for (_, s) in items {
-                collect_stmt_declared_types(s, out);
+                for_each_declaration(s, each);
             }
         }
         StatementKind::WaitOrder { pass, fail, .. } => {
             if let Some(p) = pass {
-                collect_stmt_declared_types(p, out);
+                for_each_declaration(p, each);
             }
             if let Some(f) = fail {
-                collect_stmt_declared_types(f, out);
+                for_each_declaration(f, each);
             }
         }
         // §16.3: an immediate assertion's pass and fail statements may
@@ -959,10 +978,10 @@ pub(super) fn collect_stmt_declared_types(
         // §8.18 visibility check.
         StatementKind::Assertion(a) => {
             if let Some(s) = &a.action {
-                collect_stmt_declared_types(s, out);
+                for_each_declaration(s, each);
             }
             if let Some(s) = &a.else_action {
-                collect_stmt_declared_types(s, out);
+                for_each_declaration(s, each);
             }
         }
         _ => {}

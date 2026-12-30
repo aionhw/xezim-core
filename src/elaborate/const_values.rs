@@ -499,7 +499,8 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                         })
                     }) {
                         if w > 0 && off + w <= base_val.width {
-                            return base_val.range_select((off + w - 1) as usize, off as usize);
+                            let value = base_val.range_select((off + w - 1) as usize, off as usize);
+                            return two_state_value(base, &field_path, value);
                         }
                     }
                 }
@@ -697,7 +698,12 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     _ => break,
                 }
             }
+            // §20.6.2, §7.2: a member of a declared variable by its declared
+            // type first, see `$bits` in `const_eval_i64_with_params`.
+            let declared =
+                decl_member_bits(inner, Some(params)).and_then(|b| u32::try_from(b).ok());
             let w: u32 = match &inner.kind {
+                _ if declared.is_some() => declared.unwrap_or(0),
                 // §6.16: a character of a `string` parameter is a `byte`.
                 ExprKind::Index { expr: base, .. } if names_string_param(base, params) => 8,
                 // §7.4.5/§20.6.2: an element or slice of a declared variable
@@ -1469,7 +1475,8 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 }) {
                     let (off, w) = found;
                     if w > 0 && off + w <= base_val.width {
-                        return base_val.range_select((off + w - 1) as usize, off as usize);
+                        let value = base_val.range_select((off + w - 1) as usize, off as usize);
+                        return two_state_value(nm, &member.name, value);
                     }
                 }
             }
@@ -1478,10 +1485,19 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             // `OUTERS`), and the offset is relative to that base value.
             if let Some((off, w)) = const_struct_field_in_base(base, &member.name) {
                 if w > 0 && off + w <= base_val.width {
-                    return base_val.range_select((off + w - 1) as usize, off as usize);
+                    let value = base_val.range_select((off + w - 1) as usize, off as usize);
+                    return match const_struct_select_root(base) {
+                        Some((root, path)) if path.is_empty() => {
+                            two_state_value(&root, &member.name, value)
+                        }
+                        Some((root, path)) => {
+                            two_state_value(&root, &format!("{path}.{}", member.name), value)
+                        }
+                        None => value,
+                    };
                 }
             }
-            Value::zero(32)
+            unread_value()
         }
         // Packed-array element select in const context: `a[i]`. For an
         // array-of-structs parameter with a registered element width, slice
@@ -1638,7 +1654,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         }
         ExprKind::Call(_bx_call2) => {
             const_eval_user_call(expr, Some(&params.to_hashmap()))
-                .unwrap_or_else(|| Value::zero(32))
+                .unwrap_or_else(unread_value)
         }
         // §10.9: a typed pattern has its type's value, packed against the
         // typedef snapshot.

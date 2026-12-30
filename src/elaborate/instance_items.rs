@@ -1463,6 +1463,14 @@ pub(super) fn inline_instantiation_items(
                         (name, shape, dims, width)
                     })
                     .collect();
+                for (_, shape, ..) in &actuals {
+                    register_actual_member_shapes(
+                        shape,
+                        elab,
+                        scoped_eval_params,
+                        &mut saved_type_shapes,
+                    );
+                }
                 // §3.12.1, §23.2: the instance's body resolves a bare type
                 // name in its own definition's scope, so the instantiating
                 // module's typedefs and type parameters give way to the outer

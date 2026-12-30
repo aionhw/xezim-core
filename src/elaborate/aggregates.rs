@@ -1508,7 +1508,7 @@ pub(super) fn pack_struct_const_value_with_outer(
             }
             None => Value::zero(*mw),
         };
-        parts.push(val);
+        parts.push(two_state_item(mdt, val, typedef_types));
     }
     Some(Value::concat(&parts))
 }

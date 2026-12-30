@@ -193,13 +193,16 @@ pub(super) fn const_self_width<P: ParamLookup>(e: &Expression, params: &P) -> Op
         } => Some(const_self_width(then_expr, params)?.max(const_self_width(else_expr, params)?)),
         // §13.4.1: a function call has the width of its declared return type.
         ExprKind::Call(bx_call) => {let func = &bx_call.func;
-            let ExprKind::Ident(h) = &func.kind else {
-                return None;
-            };
-            let name = h.path.last()?.name.name.as_str();
+            // `p::f` is the function of the package. The one that holds the
+            // bare name is not that of `C::f` or `obj.f`.
+            let (name, scoped) = const_fn_call_name(func)?;
+            let named = matches!(func.kind, ExprKind::Ident(_));
             let rt = FUNCS_TLS.with(|f| {
                 let f = f.borrow();
-                f.as_ref()?.get(name).map(|fd| fd.return_type.clone())
+                let f = f.as_ref()?;
+                let own = scoped.and_then(|name| f.get(&name));
+                let bare = || f.get(&name).filter(|_| named);
+                own.or_else(bare).map(|fd| fd.return_type.clone())
             })?;
             typedefs_snapshot(|td| Some(resolve_type_width_env(&rt, Some(params), td))).filter(|&w| w > 0)
         }

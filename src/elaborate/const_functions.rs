@@ -120,34 +120,54 @@ fn const_fn_array_pattern_actual<P: ParamLookup>(
 /// its actual expression, before the function body sees its converted value.
 /// A pattern actual (`pick('{b: 7, a: 5})`) of a packed-struct formal,
 /// packed by the formal's type (the instance's own types first). `None` for
-/// any other actual or formal.
+/// any other actual or formal. `owner` is the package of `fd`, and `foreign`
+/// tells that `fd` is a `$unit` function.
 pub(super) fn const_fn_struct_pattern_actual<P: ParamLookup>(
-    port: Option<&crate::ast::decl::FunctionPort>,
+    fd: &FunctionDeclaration,
+    index: usize,
     expr: &Expression,
     params: Option<&P>,
     elab: &ElaboratedModule,
+    owner: &Option<String>,
+    foreign: bool,
 ) -> Option<Value> {
     if !matches!(expr.kind, ExprKind::AssignmentPattern(_)) {
         return None;
     }
-    let port = port?;
-    if let Some(value) = const_fn_array_pattern_actual(port, expr, params, elab) {
-        return Some(value);
-    }
-    if !port.dimensions.is_empty() {
-        return None;
-    }
+    let port = fd.ports.get(index)?;
     let inlined = inline_instance_typedefs(&port.data_type);
     let empty = HashMap::default();
     let snapshot = params.map(ParamLookup::to_hashmap);
     let base = snapshot.as_deref().unwrap_or(&empty);
-    pack_struct_const_value(
-        inlined.as_ref().unwrap_or(&port.data_type),
-        expr,
-        base,
-        &elab.typedefs,
-        &elab.typedef_types,
-    )
+    let (typedefs, types) = (&elab.typedefs, &elab.typedef_types);
+    let geom = ParamEnv::Overlay {
+        base: &elab.parameters,
+        top: base,
+    };
+    // §10.9.1: every element of an array of structures, for a function that
+    // is evaluated with such arrays. That and the bounds are read in the
+    // function's scope (§26.3), as its call is, and the pattern in this one.
+    let prev_owner = CONST_FN_PACKAGE.replace(owner.clone());
+    let prev_in_unit = CONST_FN_IN_UNIT.replace(foreign);
+    let arrays = struct_arrays_apply(fd, geom, elab);
+    let whole = (arrays && is_struct_array_type(&port.data_type, elab)).then(|| {
+        let mut whole = whole_type(&port.data_type, elab);
+        literal_bounds(&mut whole, geom);
+        whole
+    });
+    CONST_FN_IN_UNIT.set(prev_in_unit);
+    CONST_FN_PACKAGE.set(prev_owner);
+    let prev = CONST_FN_PATTERN_ACTUAL.replace(arrays);
+    let value = const_fn_array_pattern_actual(port, expr, params, elab).or_else(|| match &whole {
+        _ if !port.dimensions.is_empty() => None,
+        Some(whole) => pack_packed_array_const_value(whole, expr, base, typedefs, types),
+        None => {
+            let dt = inlined.as_ref().unwrap_or(&port.data_type);
+            pack_struct_const_value(dt, expr, base, typedefs, types)
+        }
+    });
+    CONST_FN_PATTERN_ACTUAL.set(prev);
+    value
 }
 
 pub(super) fn const_function_actual<P: ParamLookup>(
@@ -367,16 +387,17 @@ impl ConstFnPackedElems {
         let dt = inlined.as_ref().unwrap_or(dt);
         let qualified = qualify_const_fn_typedef(dt, elab);
         let dt = qualified.as_ref().unwrap_or(dt);
-        let Some((ew, msb0, low)) = packed_outer_elem(dt, params, &elab.typedef_types) else {
-            return;
-        };
+        // A variable without elements hides one of the caller of that name.
+        let element = packed_outer_elem(dt, params, &elab.typedef_types);
+        let (msb0, low) = element.map_or((false, 0), |(_, msb0, low)| (msb0, low));
         self.saved_low
             .push((name.to_string(), tls_register_elem_low(name, low)));
         let prev_w = PACKED_ELEM_W_TLS.with(|c| {
             let mut map = c.borrow_mut();
-            let prev = map.get(name).copied();
-            map.insert(name.to_string(), ew);
-            prev
+            match element {
+                Some((ew, _, _)) => map.insert(name.to_string(), ew),
+                None => map.remove(name),
+            }
         });
         self.saved_w.push((name.to_string(), prev_w));
         let had_msb = PACKED_ELEM_MSB0_TLS.with(|c| c.borrow().contains(name));
@@ -448,6 +469,437 @@ fn const_fn_packed_slot(name: &str, width: u32, idx: u64) -> Option<(u32, u32)> 
     let low = PACKED_ELEM_LOW_TLS.with(|c| c.borrow().get(name).copied().unwrap_or(0));
     let lo = packed_elem_slot_lo(width, ew, msb0, low, idx as i64)?;
     Some((lo, ew))
+}
+
+thread_local! {
+    /// Whether the constant function being evaluated reads and writes packed
+    /// arrays of structures (`uses_struct_arrays`). None outside a function.
+    static CONST_FN_STRUCT_ARRAYS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// The two-state variables of that function, when it does, and the
+    /// two-state members (`k.b`) of its structures.
+    static CONST_FN_TWO_STATE: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::default());
+    /// Whether the outermost call has reached a function with such arrays.
+    static CONST_FN_WITH_ARRAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether it has to be evaluated without them, as it was
+    /// (`call_or_as_before`).
+    static CONST_FN_AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a pattern outside of a function is read for a formal of one
+    /// that is evaluated with such arrays (`two_state_item`).
+    static CONST_FN_PATTERN_ACTUAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `CONST_FN_STRUCT_ARRAYS` and `CONST_FN_TWO_STATE` for one call, and the
+/// caller's values after it.
+struct StructArraysCall {
+    prev: Option<bool>,
+    prev_two_state: HashSet<String>,
+}
+
+impl StructArraysCall {
+    /// Called by a function without such arrays, a function with them gives
+    /// what it gave before: mostly None, so that the constant is 0. With a
+    /// value, the caller would be evaluated further, up to what this evaluator
+    /// reads wrongly (`uses_struct_arrays`).
+    fn enter(fd: &FunctionDeclaration, geom: ParamEnv, elab: &ElaboratedModule) -> Self {
+        let arrays = struct_arrays_apply(fd, geom, elab);
+        let mut two_state = HashSet::default();
+        if arrays {
+            CONST_FN_WITH_ARRAYS.set(true);
+            for (name, dt) in declared_types(fd) {
+                add_two_state(name, &dt, elab, &mut two_state);
+            }
+        }
+        Self {
+            prev: CONST_FN_STRUCT_ARRAYS.replace(Some(arrays)),
+            prev_two_state: CONST_FN_TWO_STATE.replace(two_state),
+        }
+    }
+}
+
+impl Drop for StructArraysCall {
+    fn drop(&mut self) {
+        CONST_FN_STRUCT_ARRAYS.set(self.prev);
+        CONST_FN_TWO_STATE.set(std::mem::take(&mut self.prev_two_state));
+    }
+}
+
+/// §7.4.1, §13.4.3: whether `fd` has a packed array of structures that a
+/// typedef names (`r_t [2:0]`, or a typedef of it) and only plain variables
+/// (`plain_type`), of one type for each name (`one_type_per_name`).
+/// `resolve_typedef_chain` ends at the structure, so such an array had the
+/// storage of one element. A function with any other variable keeps that
+/// storage and the value it gave: with the whole array it would be evaluated
+/// further, up to what this evaluator reads wrongly.
+fn uses_struct_arrays(fd: &FunctionDeclaration, geom: ParamEnv, elab: &ElaboratedModule) -> bool {
+    let declared = declared_types(fd);
+    let array = |dt: &DataType| {
+        matches!(dt, DataType::TypeReference { .. }) && is_struct_array_type(dt, elab)
+    };
+    declared.iter().any(|(_, dt)| array(dt))
+        && fd.ports.iter().all(|port| port.dimensions.is_empty())
+        && declared
+            .iter()
+            .all(|(_, dt)| plain_type(dt, false, geom, elab))
+        && one_type_per_name(&declared, geom, elab)
+}
+
+/// The name and the type of each declaration of `fd`: the formals, the
+/// variables of every block and loop, and the result.
+fn declared_types(fd: &FunctionDeclaration) -> Vec<(String, DataType)> {
+    let formals = fd.ports.iter();
+    let mut declared: Vec<_> = formals
+        .map(|port| (port.name.name.clone(), port.data_type.clone()))
+        .collect();
+    for item in &fd.items {
+        for_each_declaration(item, &mut |name, dt| {
+            let index = DataType::IntegerAtom {
+                kind: crate::ast::types::IntegerAtomType::Int,
+                signing: None,
+                span: crate::ast::Span::dummy(),
+            };
+            declared.push((name.to_string(), dt.unwrap_or(index)));
+        });
+    }
+    declared.push((fd.name.name.name.clone(), fd.return_type.clone()));
+    declared
+}
+
+/// Whether every declaration of a name has the same type (`type_shape`), as
+/// `int i` of several loops has. This evaluator keeps one value, one layout
+/// and one state for a name, so it cannot tell two such variables apart.
+fn one_type_per_name(
+    declared: &[(String, DataType)],
+    geom: ParamEnv,
+    elab: &ElaboratedModule,
+) -> bool {
+    let mut types: HashMap<&str, &DataType> = HashMap::default();
+    declared
+        .iter()
+        .all(|(name, dt)| match types.insert(name, dt) {
+            Some(other) => {
+                let shape = type_shape(dt, geom, elab);
+                shape.is_some() && shape == type_shape(other, geom, elab)
+            }
+            None => true,
+        })
+}
+
+/// The kind, bounds, sign and state of a type of `plain_type`, with those of
+/// its members, to compare it with another. `None` for any other type and
+/// when a bound has no value here.
+fn type_shape(dt: &DataType, geom: ParamEnv, elab: &ElaboratedModule) -> Option<String> {
+    let whole = whole_type(dt, elab);
+    let value = |e: &Expression| const_eval_i64_with_params_env(e, Some(&geom));
+    let (kind, dimensions) = match &whole {
+        DataType::IntegerVector { dimensions, .. } => ("vector".to_string(), &dimensions[..]),
+        DataType::IntegerAtom { kind, .. } => (format!("{kind:?}"), &[][..]),
+        DataType::Enum(e) => {
+            let mut kind = "enum".to_string();
+            if let Some(base) = &e.base_type {
+                kind += &type_shape(base, geom, elab)?;
+            }
+            for m in &e.members {
+                kind += &format!(" {} {:?}", m.name.name, m.init.as_ref().map(value));
+            }
+            (kind, &e.dimensions[..])
+        }
+        DataType::Struct(su) => {
+            let mut kind = "struct".to_string();
+            for m in &su.members {
+                let names = m.declarators.iter().map(|d| d.name.name.as_str());
+                let names = names.collect::<Vec<_>>();
+                kind += &format!(" {names:?} {}", type_shape(&m.data_type, geom, elab)?);
+            }
+            (kind, &su.dimensions[..])
+        }
+        _ => return None,
+    };
+    let bounds = dimensions.iter().map(|dimension| match dimension {
+        PackedDimension::Range { left, right, .. } => Some((value(left)?, value(right)?)),
+        _ => None,
+    });
+    let bounds = bounds.collect::<Option<Vec<_>>>()?;
+    let signed = is_type_signed_resolved(&whole, &elab.typedef_types);
+    let two_state = is_type_two_state_resolved(&whole, &elab.typedef_types);
+    Some(format!("({kind} {bounds:?} {signed} {two_state})"))
+}
+
+/// Add the variable `name` of type `dt` to `names` when it is two-state, and
+/// the members of a structure that are (`CONST_FN_TWO_STATE`).
+fn add_two_state(
+    name: String,
+    dt: &DataType,
+    elab: &ElaboratedModule,
+    names: &mut HashSet<String>,
+) {
+    let whole = whole_type(dt, elab);
+    if let DataType::Struct(su) = &whole {
+        for member in &su.members {
+            for d in &member.declarators {
+                let path = format!("{name}.{}", d.name.name);
+                add_two_state(path, &member.data_type, elab, names);
+            }
+        }
+    }
+    if is_type_two_state_resolved(&whole, &elab.typedef_types) {
+        names.insert(name);
+    }
+}
+
+/// `value`, stored in the variable `name` or an element of it, or written to
+/// or read from its member `path`. An x or z becomes 0 when that is two-state
+/// (§6.11.2). A structure that also has four-state members is four-state as a
+/// whole and converts only when a two-state member is written or read (§7.2.1).
+pub(super) fn two_state_value(name: &str, path: &str, value: Value) -> Value {
+    let two_state = |names: &HashSet<String>| match path {
+        "" => names.contains(name),
+        _ => names.contains(&format!("{name}.{path}")),
+    };
+    if value.has_xz() && CONST_FN_TWO_STATE.with_borrow(two_state) {
+        value.to_two_state()
+    } else {
+        value
+    }
+}
+
+/// `two_state_value` for an item of a pattern, for a member of type `dt`: in
+/// a function with arrays of structures, or in an actual of a call of one.
+pub(super) fn two_state_item(
+    dt: &DataType,
+    value: Value,
+    types: &HashMap<String, DataType>,
+) -> Value {
+    let applies = || {
+        let arrays = CONST_FN_STRUCT_ARRAYS.get();
+        arrays.unwrap_or_else(|| CONST_FN_PATTERN_ACTUAL.get())
+    };
+    if value.has_xz() && applies() && is_type_two_state_resolved(dt, types) {
+        value.to_two_state()
+    } else {
+        value
+    }
+}
+
+/// Whether `value`, of type `dt`, has an x or z in a two-state member, or is
+/// two-state itself. Only a function with arrays of structures converts such a
+/// member when it is read (`two_state_value`), so one that returns the value or
+/// passes it to a function without them is evaluated as it was
+/// (`CONST_FN_AS_BEFORE`).
+fn holds_two_state_x(
+    dt: &DataType,
+    value: &Value,
+    geom: &dyn ParamLookup,
+    elab: &ElaboratedModule,
+) -> bool {
+    if !value.has_xz() {
+        return false;
+    }
+    let whole = whole_type(dt, elab);
+    let mut held = is_type_two_state_resolved(&whole, &elab.typedef_types);
+    if let DataType::Struct(su) = &whole {
+        // From the least significant bit: the last member of the last element
+        // (§7.2.1, §7.4.1).
+        let members = su.members.iter().rev().flat_map(|m| {
+            let width = resolve_type_width_env(&m.data_type, Some(&geom), Some(&elab.typedefs));
+            m.declarators.iter().map(move |_| (&m.data_type, width))
+        });
+        let mut low = 0;
+        for (dt, width) in members.cycle() {
+            if held || width == 0 || low + width > value.width {
+                break;
+            }
+            let bits = value.range_select((low + width - 1) as usize, low as usize);
+            held = holds_two_state_x(dt, &bits, geom, elab);
+            low += width;
+        }
+    }
+    if held {
+        CONST_FN_AS_BEFORE.set(true);
+    }
+    held
+}
+
+/// The value of a call, or of a member of one, that cannot be evaluated: 0. A
+/// function with arrays of structures would give a wrong result with it and is
+/// evaluated as it was (`CONST_FN_AS_BEFORE`).
+pub(super) fn unread_value() -> Value {
+    if in_struct_arrays_call() {
+        CONST_FN_AS_BEFORE.set(true);
+    }
+    Value::zero(32)
+}
+
+/// The number of an index of a write or of an unpacked array. One with an x or
+/// z selects nothing (§11.5.1), but its unknown bits are taken as 0, so that a
+/// function with arrays of structures is evaluated as it was
+/// (`CONST_FN_AS_BEFORE`).
+fn index_value(index: Value) -> Option<i64> {
+    if index.has_xz() && in_struct_arrays_call() {
+        CONST_FN_AS_BEFORE.set(true);
+    }
+    index.to_i64()
+}
+
+/// The value of a call that `eval` evaluates with its actuals. When a function
+/// with arrays of structures gives none, or cannot be sure of it
+/// (`CONST_FN_AS_BEFORE`), the call is evaluated as it was, without them.
+pub(super) fn call_or_as_before<T>(eval: impl Fn() -> Option<T>) -> Option<T> {
+    if CONST_FN_STRUCT_ARRAYS.get().is_some() {
+        return eval();
+    }
+    CONST_FN_WITH_ARRAYS.set(false);
+    CONST_FN_AS_BEFORE.set(false);
+    let value = eval();
+    let with_arrays = CONST_FN_WITH_ARRAYS.replace(false);
+    if !CONST_FN_AS_BEFORE.replace(false) && !(with_arrays && value.is_none()) {
+        return value;
+    }
+    CONST_FN_STRUCT_ARRAYS.set(Some(false));
+    let value = eval();
+    CONST_FN_STRUCT_ARRAYS.set(None);
+    value
+}
+
+/// Whether a call of `fd` from here is evaluated with arrays of structures
+/// (`StructArraysCall::enter`).
+fn struct_arrays_apply(fd: &FunctionDeclaration, geom: ParamEnv, elab: &ElaboratedModule) -> bool {
+    CONST_FN_STRUCT_ARRAYS.get() != Some(false) && uses_struct_arrays(fd, geom, elab)
+}
+
+/// Whether the function being evaluated is one of `uses_struct_arrays`.
+fn in_struct_arrays_call() -> bool {
+    CONST_FN_STRUCT_ARRAYS.get() == Some(true)
+}
+
+fn is_struct_array_type(dt: &DataType, elab: &ElaboratedModule) -> bool {
+    matches!(whole_type(dt, elab), DataType::Struct(su) if !su.dimensions.is_empty())
+}
+
+/// The declaration that a type's name stands for, with the packed dimensions
+/// that the names on the way add.
+fn whole_type(dt: &DataType, elab: &ElaboratedModule) -> DataType {
+    let inlined = inline_instance_typedefs(dt);
+    resolve_typedef_chain_packed(inlined.as_ref().unwrap_or(dt), &elab.typedef_types)
+}
+
+/// Make each bound of `dt`, and of the members of a structure, the number that
+/// it has in the scope being evaluated. One without a value there stays.
+fn literal_bounds(dt: &mut DataType, geom: ParamEnv) {
+    let dimensions = match dt {
+        DataType::Struct(su) => {
+            for member in su.members.iter_mut() {
+                literal_bounds(&mut member.data_type, geom);
+            }
+            &mut su.dimensions
+        }
+        DataType::Enum(e) => {
+            if let Some(base) = e.base_type.as_mut() {
+                literal_bounds(base, geom);
+            }
+            &mut e.dimensions
+        }
+        DataType::IntegerVector { dimensions, .. } | DataType::TypeReference { dimensions, .. } => {
+            dimensions
+        }
+        _ => return,
+    };
+    for dimension in dimensions.iter_mut() {
+        if let PackedDimension::Range { left, right, .. } = dimension {
+            for end in [left, right] {
+                if let Some(value) = const_eval_i64_with_params_env(end, Some(&geom)) {
+                    end.kind = lsdd_literal(value);
+                }
+            }
+        }
+    }
+}
+
+/// Whether this evaluator reads a variable of type `dt`, or such a `member`
+/// of a structure, as its declaration says. It does not when a member is
+/// signed or an array, when a vector has more than one dimension or does not
+/// end at 0, when a bound of an array has no value here (`$clog2(p::N)` in a
+/// generate condition of an instance that does not name `p::N`), and when the
+/// table of widths has another one than the declaration (a class's parameter
+/// sizes the type).
+fn plain_type(dt: &DataType, member: bool, geom: ParamEnv, elab: &ElaboratedModule) -> bool {
+    use crate::ast::types::{Signing, StructUnionKind};
+    let inlined = inline_instance_typedefs(dt);
+    let dt = inlined.as_ref().unwrap_or(dt);
+    let whole = resolve_typedef_chain_packed(dt, &elab.typedef_types);
+    let value = |bound: &Expression| const_eval_i64_with_params_env(bound, Some(&geom));
+    let ends_at_0 = |dimensions: &[PackedDimension]| match dimensions {
+        [] => true,
+        [PackedDimension::Range { right, .. }] => value(right) == Some(0),
+        _ => false,
+    };
+    let has_bounds = |dimension: &PackedDimension| match dimension {
+        PackedDimension::Range { left, right, .. } => {
+            value(left).is_some() && value(right).is_some()
+        }
+        _ => false,
+    };
+    let plain = match &whole {
+        DataType::IntegerAtom { signing, .. } => !member || *signing == Some(Signing::Unsigned),
+        DataType::IntegerVector {
+            signing,
+            dimensions,
+            ..
+        } => !(member && *signing == Some(Signing::Signed)) && ends_at_0(dimensions),
+        DataType::Enum(e) => {
+            let base = e.base_type.as_deref();
+            e.dimensions.is_empty()
+                && base.map_or(!member, |base| plain_type(base, member, geom, elab))
+        }
+        DataType::Struct(su) => {
+            matches!(su.kind, StructUnionKind::Struct)
+                && su.packed
+                && su.signing != Some(Signing::Signed)
+                && su.dimensions.len() <= usize::from(!member)
+                && su.dimensions.iter().all(has_bounds)
+                && su.members.iter().all(|m| {
+                    m.declarators.iter().all(|d| d.dimensions.is_empty())
+                        && plain_type(&m.data_type, true, geom, elab)
+                })
+        }
+        _ => false,
+    };
+    let width = |dt: &DataType| resolve_type_width_env(dt, Some(&geom), Some(&elab.typedefs));
+    plain && width(dt) == width(&whole)
+}
+
+/// Whether the variable `name` is a packed array of structures with storage
+/// for all its elements.
+fn is_struct_array(name: &str, locals: &HashMap<String, Value>) -> bool {
+    in_struct_arrays_call()
+        && STRUCT_FIELDS_TLS.with(|c| c.borrow().contains_key(name))
+        && PACKED_ELEM_W_TLS.with(|c| {
+            let element = c.borrow().get(name).copied();
+            element.is_some_and(|w| locals.get(name).is_some_and(|v| v.width >= w))
+        })
+}
+
+/// The array and the index of a target `m[i]` with `m` a packed array of
+/// structures (`is_struct_array`).
+fn struct_element_target<'a>(
+    target: &'a Expression,
+    locals: &HashMap<String, Value>,
+) -> Option<(&'a str, &'a Expression)> {
+    let (array, index) = match &target.kind {
+        ExprKind::Index { expr, index } => match &expr.kind {
+            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                (h, &**index)
+            }
+            _ => return None,
+        },
+        ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.len() == 1 => {
+            (h, &h.path[0].selects[0])
+        }
+        _ => return None,
+    };
+    let name = array.path[0].name.name.as_str();
+    is_struct_array(name, locals).then_some((name, index))
 }
 
 /// `s.a.b` as an assignment target — `MemberAccess` chains, or the dotted
@@ -622,6 +1074,11 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         base: &elab.parameters,
         top: &geom_locals,
     };
+    let struct_arrays = StructArraysCall::enter(fd, geom, elab);
+    // Whether this call takes values from a function with arrays of structures
+    // to one without, and whether its result leaves such functions.
+    let enters_other = struct_arrays.prev == Some(true) && !in_struct_arrays_call();
+    let leaves = struct_arrays.prev.is_none() && in_struct_arrays_call();
     let mut strings: HashSet<String> = HashSet::default();
     if is_string_type(&fd.return_type, elab) {
         strings.insert(fname.clone());
@@ -633,7 +1090,10 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         // arithmetic throughout (`x /= 2` gave 2, not 2.5).
         if port.dimensions.is_empty() {
             let storage = declared_storage(&port.data_type, geom, elab)?;
-            v = store_value(v, &storage);
+            v = two_state_value(&port.name.name, "", store_value(v, &storage));
+            if enters_other && holds_two_state_x(&port.data_type, &v, &geom, elab) {
+                return None;
+            }
             if is_string_type(&port.data_type, elab) {
                 strings.insert(port.name.name.clone());
             }
@@ -685,7 +1145,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
     }
     bind_decls(&fd.items, &mut layouts, &mut packed_elems, geom, elab);
     // The implicit return variable (typed per the declared return type).
-    let return_inlined = inline_instance_typedefs(&fd.return_type);
+    let return_inlined = declared_whole(&fd.return_type, elab);
     let return_type = return_inlined
         .as_ref()
         .unwrap_or_else(|| resolve_typedef_chain(&fd.return_type, &elab.typedef_types));
@@ -727,11 +1187,20 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         Returned,
     }
 
+    /// The type that sizes a variable, when it is not the one that
+    /// `resolve_typedef_chain` finds.
+    fn declared_whole(dt: &DataType, elab: &ElaboratedModule) -> Option<DataType> {
+        if in_struct_arrays_call() {
+            return Some(whole_type(dt, elab));
+        }
+        inline_instance_typedefs(dt)
+    }
+
     // §6.12.2 / §13.4.1: locals, formals and the return variable keep
     // their declared representation across every assignment. A real target
     // converts the completed RHS; it does not turn integer division real.
     fn declared_storage(dt: &DataType, geom: ParamEnv, elab: &ElaboratedModule) -> Option<Value> {
-        let inlined = inline_instance_typedefs(dt);
+        let inlined = declared_whole(dt, elab);
         let dt = inlined
             .as_ref()
             .unwrap_or_else(|| resolve_typedef_chain(dt, &elab.typedef_types));
@@ -812,6 +1281,8 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 base: &elab.parameters,
                 top: locals,
             };
+            // For a call in an item, which reads the published ones.
+            let _typedefs = in_struct_arrays_call().then(|| publish_typedefs(elab));
             let packed = pack_typed_pattern(
                 inlined.as_ref().unwrap_or(dt),
                 rhs,
@@ -844,8 +1315,50 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             }
             return eval_for_storage(rhs, storage, locals, elab, depth);
         }
+        if let ExprKind::AssignmentPattern(items) = &rhs.kind
+            && let Some((name, _)) = struct_element_target(target, locals)
+        {
+            return eval_struct_pattern(items, name, locals, elab, depth);
+        }
         let storage = eval_fn_expr(target, locals, elab, depth)?;
         eval_for_storage(rhs, &storage, locals, elab, depth)
+    }
+
+    /// §10.9.2: the bits that a pattern gives an element of the array of
+    /// structures `name`, each item evaluated as an assignment to its member.
+    /// None for a `default:`, a type key and a pattern for a member, and when
+    /// the items are not one for each member.
+    fn eval_struct_pattern(
+        items: &[AssignmentPatternItem],
+        name: &str,
+        locals: &HashMap<String, Value>,
+        elab: &ElaboratedModule,
+        depth: u32,
+    ) -> Option<Value> {
+        let mut members = STRUCT_FIELDS_TLS.with(|c| c.borrow().get(name).cloned())?;
+        members.retain(|(path, _, _)| !path.contains('.'));
+        // §7.2.1: the first member is the most significant.
+        members.sort_by_key(|(_, offset, _)| std::cmp::Reverse(*offset));
+        if members.len() != items.len() {
+            return None;
+        }
+        let mut values = Vec::with_capacity(members.len());
+        for ((member, _, width), item) in members.iter().zip(items) {
+            let value = match item {
+                AssignmentPatternItem::Ordered(value) => value,
+                _ => items.iter().find_map(|item| match item {
+                    AssignmentPatternItem::Named(key, value) if key.name == *member => Some(value),
+                    _ => None,
+                })?,
+            };
+            if matches!(value.kind, ExprKind::AssignmentPattern(_)) {
+                return None;
+            }
+            let storage = Value::zero(*width);
+            let value = eval_for_storage(value, &storage, locals, elab, depth)?;
+            values.push(two_state_value(name, member, value));
+        }
+        Some(Value::concat_refs(values.iter()))
     }
 
     /// Fill unpacked-array element slots from an assignment pattern (ordered
@@ -926,13 +1439,31 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         }
     }
 
+    /// The variable that an assignment to `target` writes, or an element or
+    /// bits of it, and the path of the member, if it writes one.
+    fn written_object(target: &Expression) -> Option<(String, String)> {
+        match &target.kind {
+            ExprKind::Paren(expr) | ExprKind::Index { expr, .. } => written_object(expr),
+            ExprKind::RangeSelect(select) => written_object(&select.expr),
+            ExprKind::Ident(h) if h.path.len() == 1 => {
+                Some((h.path[0].name.name.clone(), String::new()))
+            }
+            _ => const_fn_member_target(target),
+        }
+    }
+
     fn assign_local(
         target: &Expression,
-        rhs: Value,
+        mut rhs: Value,
         locals: &mut HashMap<String, Value>,
         elab: &ElaboratedModule,
         depth: u32,
     ) -> Option<()> {
+        if rhs.has_xz()
+            && let Some((name, path)) = written_object(target)
+        {
+            rhs = two_state_value(&name, &path, rhs);
+        }
         // §7.4.2 / §11.5.1: `a[i0]…[in]` over an unpacked-array local, the
         // return variable or an array formal — the element local for the
         // first `dims` indices, bit selects of that element for any further
@@ -954,6 +1485,22 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             locals.insert(key, v);
             return Some(());
         }
+        if let Some((name, index)) = struct_element_target(target, locals) {
+            let index = eval_fn_expr(index, locals, elab, depth)?;
+            let value = locals.get_mut(name)?;
+            let slot = index
+                .to_index()
+                .and_then(|i| const_fn_packed_slot(name, value.width, i as u64));
+            // §11.5.1: a write where the index is x or out of range has no
+            // effect.
+            if let Some((low, width)) = slot {
+                let rhs = rhs.resize(width);
+                for bit in 0..width {
+                    value.set_bit((low + bit) as usize, rhs.get_bit(bit as usize));
+                }
+            }
+            return Some(());
+        }
         match &target.kind {
             ExprKind::Ident(bx_ident4) if (&**bx_ident4).path.len() == 1 && (&**bx_ident4).path[0].selects.is_empty() => { let h = &**bx_ident4;
                 let name = h.path[0].name.name.clone();
@@ -971,7 +1518,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             // an identifier with one index select lands on the element local.
             ExprKind::Ident(bx_ident5) if (&**bx_ident5).path.len() == 1 && (&**bx_ident5).path[0].selects.len() == 1 => { let h = &**bx_ident5;
                 let name = h.path[0].name.name.clone();
-                let idx = eval_fn_expr(&h.path[0].selects[0], locals, elab, depth)?.to_i64()?;
+                let idx = index_value(eval_fn_expr(&h.path[0].selects[0], locals, elab, depth)?)?;
                 let key = format!("{name}[{idx}]");
                 if let Some(old) = locals.get(&key) {
                     let value = store_value(rhs, old);
@@ -1044,7 +1591,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     }
                     _ => return None,
                 };
-                let idx = eval_fn_expr(index, locals, elab, depth)?.to_i64()?;
+                let idx = index_value(eval_fn_expr(index, locals, elab, depth)?)?;
                 // §7.4.2: unpacked-array element local / return variable.
                 let key = format!("{name}[{idx}]");
                 if let Some(old) = locals.get(&key) {
@@ -1078,8 +1625,12 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                     }
                     _ => return None,
                 };
-                let left = eval_fn_expr(left, locals, elab, depth)?.to_i64()?;
-                let right = eval_fn_expr(right, locals, elab, depth)?.to_i64()?;
+                // §7.4.5: a slice of a packed array is of elements, not bits.
+                if is_struct_array(&name, locals) {
+                    return None;
+                }
+                let left = index_value(eval_fn_expr(left, locals, elab, depth)?)?;
+                let right = index_value(eval_fn_expr(right, locals, elab, depth)?)?;
                 let (hi, lo) = match kind {
                     crate::ast::expr::RangeKind::Constant => (left.max(right), left.min(right)),
                     crate::ast::expr::RangeKind::IndexedUp => (left + right - 1, left),
@@ -1185,6 +1736,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             array_fill_slots(e, &mut slots, &tuples, locals, elab, depth)?;
                         }
                         for (t, v) in tuples.iter().zip(slots) {
+                            let v = two_state_value(&d.name.name, "", v);
                             locals.insert(const_fn_array_key(&d.name.name, t), v);
                         }
                         CONST_FN_ARRAY_LOCALS.with(|c| {
@@ -1206,6 +1758,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         Some(e) => eval_for_declared_storage(e, &storage, data_type, locals, elab, depth)?,
                         None => storage.clone(),
                     };
+                    let v = two_state_value(&d.name.name, "", v);
                     locals.insert(d.name.name.clone(), v);
                 }
                 Some(Flow::Normal)
@@ -1253,6 +1806,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         if let Some(kind) = real {
                             v = conform_to_real_kind(&v, kind);
                         }
+                        let v = two_state_value(&d.name.name, "", v);
                         locals.insert(d.name.name.clone(), v);
                     }
                 }
@@ -1325,6 +1879,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         .collect();
                     array_fill_slots(rvalue, &mut slots, &tuples, locals, elab, depth)?;
                     for (t, v) in tuples.iter().zip(slots) {
+                        let v = two_state_value(&arr_name, "", v);
                         locals.insert(const_fn_array_key(&arr_name, t), v);
                     }
                     return Some(Flow::Normal);
@@ -1363,6 +1918,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         } => {
                             let storage = declared_storage(data_type, geom, elab)?;
                             let v = eval_for_declared_storage(e, &storage, data_type, locals, elab, depth)?;
+                            let v = two_state_value(&name.name, "", v);
                             locals.insert(name.name.clone(), v);
                         }
                         crate::ast::stmt::ForInit::Assign { lvalue, rvalue } => {
@@ -1631,6 +2187,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             .collect();
                         array_fill_slots(e, &mut slots, &tuples, locals, elab, depth)?;
                         for (t, v) in tuples.iter().zip(slots) {
+                            let v = two_state_value(fname, "", v);
                             locals.insert(const_fn_array_key(&fname, t), v);
                         }
                     }
@@ -1639,7 +2196,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                 if let Some(e) = e {
                     let storage = local_storage(fname, locals.get(fname)?);
                     let v = eval_for_declared_storage(e, &storage, &fd.return_type, locals, elab, depth)?;
-                    locals.insert(fname.to_string(), v);
+                    locals.insert(fname.to_string(), two_state_value(fname, "", v));
                 }
                 Some(Flow::Returned)
             }
@@ -1809,7 +2366,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         }
         let mut dims = Vec::with_capacity(nd.len());
         for (k, ie) in idxs.iter().enumerate().take(nd.len()) {
-            let v = eval_fn_expr(ie, locals, elab, depth)?.to_i64()?;
+            let v = index_value(eval_fn_expr(ie, locals, elab, depth)?)?;
             if !nd[k].contains(&v) {
                 return None;
             }
@@ -1817,7 +2374,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         }
         let mut bits = Vec::new();
         for ie in &idxs[nd.len()..] {
-            bits.push(eval_fn_expr(ie, locals, elab, depth)?.to_i64()?);
+            bits.push(index_value(eval_fn_expr(ie, locals, elab, depth)?)?);
         }
         Some((const_fn_array_key(&name, &dims), bits))
     }
@@ -1999,6 +2556,7 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             let lo = (n - 1 - p) * elem_w as usize;
             let mut e = v.range_select(lo + elem_w as usize - 1, lo);
             e.is_signed = signed;
+            let e = two_state_value(&port.name.name, "", e);
             locals.insert(const_fn_array_key(&port.name.name, t), e);
         }
         CONST_FN_ARRAY_LOCALS.with(|c| {
@@ -2028,6 +2586,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         let mut items = Vec::with_capacity(tuples.len());
         for t in &tuples {
             let v = locals.get(&const_fn_array_key(&fname, t))?;
+            if leaves && holds_two_state_x(&fd.return_type, v, &geom, elab) {
+                return None;
+            }
             items.push(const_value_literal(v, fd.name.span)?);
         }
         // §10.9.1: a pattern for a multi-dimensional array nests one pattern
@@ -2069,6 +2630,9 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         return None;
     }
     let mut v = v.resize(rw);
+    if leaves && holds_two_state_x(&fd.return_type, &v, &geom, elab) {
+        return None;
+    }
     v.is_signed = is_type_signed(return_type);
     Some(ConstFnResult::Scalar(v))
 }
@@ -2740,6 +3304,20 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
     elab: &ElaboratedModule,
     depth: u32,
 ) -> Option<Expression> {
+    let substitute = || substitute_calls_in(expr, params, elab, depth);
+    if matches!(expr.kind, ExprKind::Call(_)) {
+        call_or_as_before(substitute)
+    } else {
+        substitute()
+    }
+}
+
+fn substitute_calls_in<P: ParamLookup>(
+    expr: &Expression,
+    params: Option<&P>,
+    elab: &ElaboratedModule,
+    depth: u32,
+) -> Option<Expression> {
     if depth > 64 {
         return None;
     }
@@ -2798,6 +3376,15 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
             {
                 fd.to_mut().items = items;
             }
+            let owner = const_fn_owner_package(&fname, scoped_key.as_deref(), &fd, elab);
+            // §13.4.3/§6.24.1: a function the instance calls but does not
+            // declare (a `$unit` one) casts to the typedefs of ITS scope.
+            // Folded as the instance's own, `w_t'(x)` took the instance's
+            // `w_t` when the body declared one of that name.
+            let foreign = owner.is_none()
+                && scoped_key.is_none()
+                && CONST_FN_LOCAL_FUNCS
+                    .with(|c| c.borrow().as_ref().is_some_and(|own| !own.contains(&fname)));
             let mut argv = Vec::with_capacity(args.len());
             for a in args {
                 // §6.24.1: a typedef cast in an actual (`num_operands(opgroup_e'(i))`,
@@ -2811,9 +3398,15 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                 // §10.9.2, §13.5: a pattern actual of a packed-struct formal
                 // is packed by the formal's members, by name or position
                 // (#680); the support check below admits no pattern.
-                if let Some(v) =
-                    const_fn_struct_pattern_actual(fd.ports.get(argv.len()), &a, params, elab)
-                {
+                if let Some(v) = const_fn_struct_pattern_actual(
+                    &fd,
+                    argv.len(),
+                    &a,
+                    params,
+                    elab,
+                    &owner,
+                    foreign,
+                ) {
                     argv.push(v);
                     continue;
                 }
@@ -2831,15 +3424,6 @@ pub(super) fn substitute_const_fn_calls<P: ParamLookup>(
                     elab,
                 ));
             }
-            let owner = const_fn_owner_package(&fname, scoped_key.as_deref(), &fd, elab);
-            // §13.4.3/§6.24.1: a function the instance calls but does not
-            // declare (a `$unit` one) casts to the typedefs of ITS scope.
-            // Folded as the instance's own, `w_t'(x)` took the instance's
-            // `w_t` when the body declared one of that name.
-            let foreign = owner.is_none()
-                && scoped_key.is_none()
-                && CONST_FN_LOCAL_FUNCS
-                    .with(|c| c.borrow().as_ref().is_some_and(|own| !own.contains(&fname)));
             let prev_in_unit = CONST_FN_IN_UNIT.with(|c| c.replace(foreign));
             let prev_owner = CONST_FN_PACKAGE.with(|c| c.replace(owner));
             let v = eval_const_user_function(&fd, &argv, params, elab, depth);
@@ -2972,6 +3556,11 @@ fn const_fn_call_member<P: ParamLookup>(
     }
     let signed = struct_member_signs(ret, &fields, &elab.typedef_types)[idx];
     let folded = substitute_const_fn_calls(call, params, elab, depth)?;
+    if in_struct_arrays_call()
+        && holds_two_state_x(ret, &eval_const_expr_val_env(&folded, &env), env, elab)
+    {
+        return None;
+    }
     let sel = Expression::new(
         ExprKind::RangeSelect(Box::new(RangeSelectData {
             expr: Box::new(folded),
