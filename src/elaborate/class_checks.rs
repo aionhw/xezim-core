@@ -824,7 +824,7 @@ pub(super) fn validate_class_usage(
     }
     // §8.26.4: `implements T` where T is a class type parameter is illegal.
     for cls in elab.classes.values() {
-        for imp in &cls.implements {
+        for imp in cls.implements.iter() {
             if cls.type_param_names.iter().any(|n| n == imp) {
                 return Err(format!(
                     "Class '{}' cannot implement type parameter '{}'",
@@ -862,7 +862,7 @@ pub(super) fn validate_class_usage(
         // `param_defaults`, so they are exempted.
         let param_names: std::collections::HashSet<&str> =
             cls.param_defaults.iter().map(|(n, _)| n.as_str()).collect();
-        for pname in &cls.property_order {
+        for pname in cls.property_order.iter() {
             if param_names.contains(pname.as_str()) {
                 continue;
             }
@@ -1079,7 +1079,7 @@ pub(super) fn validate_class_usage(
     }
     // §8.19: `static const` class properties must be initialized at declaration.
     for cls in elab.classes.values() {
-        for (pname, sig) in &cls.properties {
+        for (pname, sig) in cls.properties.iter() {
             if sig.is_const
                 && cls.static_properties.contains(pname)
                 && cls.property_types.contains_key(pname)
@@ -1302,7 +1302,7 @@ pub(super) fn validate_class_usage(
         if let Some(ext) = &cls.extends {
             queue.push(ext.clone());
         }
-        for imp in &cls.implements {
+        for imp in cls.implements.iter() {
             queue.push(imp.clone());
         }
         let mut guard = 0;
@@ -1319,7 +1319,7 @@ pub(super) fn validate_class_usage(
             if let Some(ext) = &c.extends {
                 queue.push(ext.clone());
             }
-            for imp in &c.implements {
+            for imp in c.implements.iter() {
                 queue.push(imp.clone());
             }
         }
@@ -1409,7 +1409,7 @@ pub(super) fn validate_class_usage(
             defer_to_runtime: false,
             return_type: None,
         };
-        for (prop, init) in &cls.property_inits {
+        for (prop, init) in cls.property_inits.iter() {
             if let Some(explicit) = expr_explicit_new_class(init) {
                 reject_abstract_or_iface_type(&explicit, elab, prop_ctx)?;
             } else if expr_is_new(init)
@@ -1508,16 +1508,16 @@ pub(super) fn validate_class_usage(
         }
         // Gather typedef names contributed only by implemented interfaces.
         let mut iface_only_typedefs: HashSet<String> = HashSet::default();
-        for iname in &cls.implements {
+        for iname in cls.implements.iter() {
             if let Some(iface) = elab.classes.get(iname) {
-                for t in &iface.typedef_names {
+                for t in iface.typedef_names.iter() {
                     iface_only_typedefs.insert(t.clone());
                 }
             }
         }
         // Remove anything the class itself (or its extends chain) defines,
         // plus names reachable through module-level typedefs.
-        for t in &cls.typedef_names {
+        for t in cls.typedef_names.iter() {
             iface_only_typedefs.remove(t);
         }
         let mut cur = cls.extends.clone();
@@ -1528,7 +1528,7 @@ pub(super) fn validate_class_usage(
                 break;
             }
             if let Some(b) = elab.classes.get(&base) {
-                for t in &b.typedef_names {
+                for t in b.typedef_names.iter() {
                     iface_only_typedefs.remove(t);
                 }
                 cur = b.extends.clone();
@@ -1589,7 +1589,7 @@ pub(super) fn validate_class_usage(
     // §18.5.1: `extern constraint c;` must be accompanied by an out-of-class
     // definition `constraint ClassName::c { ... }`.
     for cls in elab.classes.values() {
-        for (cname, con) in &cls.constraints {
+        for (cname, con) in cls.constraints.iter() {
             if con.is_extern && !con.has_body {
                 let defined = elab
                     .out_of_class_constraints

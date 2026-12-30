@@ -25,7 +25,7 @@ pub(super) fn install_ooc_constraint_body(
         .get_mut(class_name)
         .map(std::sync::Arc::make_mut)
     {
-        if let Some(existing) = cd.constraints.get_mut(constraint_name) {
+        if let Some(existing) = std::sync::Arc::make_mut(&mut cd.constraints).get_mut(constraint_name) {
             let existing = std::sync::Arc::make_mut(existing);
             existing.items = items.to_vec();
             existing.has_body = true;
@@ -2478,109 +2478,116 @@ fn elaborate_class_in_scope(
         enclosing: None,
         declaring_module: None,
         extends: c.extends.as_ref().map(|e| e.name.name.clone()),
-        extends_args: base_args
-            .iter()
-            .filter_map(|a| match a {
-                ParamValue::Expr(ex) => Some(ex.clone()),
-                ParamValue::Type(_) => None,
-            })
-            .collect(),
-        extends_type_args: base_args.iter().map(param_value_to_arg_string).collect(),
-        extends_param_values: base_args,
-        properties,
-        property_types,
-        param_types,
-        property_order,
-        string_properties,
+        extends_args: std::sync::Arc::new(
+            base_args
+                .iter()
+                .filter_map(|a| match a {
+                    ParamValue::Expr(ex) => Some(ex.clone()),
+                    ParamValue::Type(_) => None,
+                })
+                .collect(),
+        ),
+        extends_type_args: std::sync::Arc::new(
+            base_args.iter().map(param_value_to_arg_string).collect(),
+        ),
+        extends_param_values: std::sync::Arc::new(base_args),
+        properties: std::sync::Arc::new(properties),
+        property_types: std::sync::Arc::new(property_types),
+        param_types: std::sync::Arc::new(param_types),
+        property_order: std::sync::Arc::new(property_order),
+        string_properties: std::sync::Arc::new(string_properties),
         methods: std::sync::Arc::new(methods),
-        random_properties,
-        protected_properties,
-        local_properties,
-        virtual_iface_properties,
-        randc_properties,
-        constraints,
-        param_defaults,
+        random_properties: std::sync::Arc::new(random_properties),
+        protected_properties: std::sync::Arc::new(protected_properties),
+        local_properties: std::sync::Arc::new(local_properties),
+        virtual_iface_properties: std::sync::Arc::new(virtual_iface_properties),
+        randc_properties: std::sync::Arc::new(randc_properties),
+        constraints: std::sync::Arc::new(constraints),
+        param_defaults: std::sync::Arc::new(param_defaults),
         is_interface: c.is_interface,
         is_virtual: c.virtual_kw,
         is_final: c.is_final,
         has_pure_virtual,
-        implements: c.implements.iter().map(|i| i.name.clone()).collect(),
-        type_param_names,
-        type_param_defaults,
-        type_param_default_types,
-        param_order,
-        property_type_args,
-        typedef_names: c
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
-                    Some(td.name.name.clone())
-                }
-                _ => None,
-            })
-            .collect(),
-        typedef_targets: c
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                // §8.23: a struct member sized by a constant (`m[Q]`).
-                ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
-                    let dt = size_struct_member_dims(
-                        &td.data_type,
-                        const_scope,
-                        &HashMap::default(),
-                        !class_has_value_params(c),
-                    )
-                    .unwrap_or_else(|| td.data_type.clone());
-                    let dt = fold_packed_dims_with(
-                        &dt,
-                        const_scope,
-                        &|l, r| !range_refs_class_header_param(c, l, r),
-                    )
-                    .unwrap_or(dt);
-                    Some((td.name.name.clone(), dt))
-                }
-                _ => None,
-            })
-            .collect(),
-        typedef_unpacked_dims: c
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                ClassItem::Typedef(td) if !td.dimensions.is_empty() => {
-                    Some((td.name.name.clone(), td.dimensions.clone()))
-                }
-                _ => None,
-            })
-            .collect(),
-        static_properties,
-        static_methods,
-        assoc_properties,
-        assoc_key_types,
-        assoc_index_props,
-        assoc_key_decl_types,
-        queue_properties,
-        queue_property_names,
-        queue_property_bounds,
-        property_inits,
-        static_collections,
-        static_assoc_key_types,
-        static_assoc_index_props,
-        wildcard_assoc_props,
-        static_wildcard_assoc_props,
-        assoc_key_struct_props,
-        static_assoc_key_struct_props,
-        static_fixed_arrays,
-        static_nd_arrays,
-        array_properties,
-        param_sized_props,
-        array_nd_properties,
-        array_of_coll_properties,
-        dynamic_assoc_properties,
-        dynamic_tail_properties,
-        prop_coll_shapes,
-        array_prop_decl_dims,
+        implements: std::sync::Arc::new(c.implements.iter().map(|i| i.name.clone()).collect()),
+        type_param_names: std::sync::Arc::new(type_param_names),
+        type_param_defaults: std::sync::Arc::new(type_param_defaults),
+        type_param_default_types: std::sync::Arc::new(type_param_default_types),
+        param_order: std::sync::Arc::new(param_order),
+        property_type_args: std::sync::Arc::new(property_type_args),
+        typedef_names: std::sync::Arc::new(
+            c.items
+                .iter()
+                .filter_map(|it| match it {
+                    ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
+                        Some(td.name.name.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        typedef_targets: std::sync::Arc::new(
+            c.items
+                .iter()
+                .filter_map(|it| match it {
+                    // §8.23: a struct member sized by a constant (`m[Q]`).
+                    ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
+                        let dt = size_struct_member_dims(
+                            &td.data_type,
+                            const_scope,
+                            &HashMap::default(),
+                            !class_has_value_params(c),
+                        )
+                        .unwrap_or_else(|| td.data_type.clone());
+                        let dt = fold_packed_dims_with(
+                            &dt,
+                            const_scope,
+                            &|l, r| !range_refs_class_header_param(c, l, r),
+                        )
+                        .unwrap_or(dt);
+                        Some((td.name.name.clone(), dt))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        typedef_unpacked_dims: std::sync::Arc::new(
+            c.items
+                .iter()
+                .filter_map(|it| match it {
+                    ClassItem::Typedef(td) if !td.dimensions.is_empty() => {
+                        Some((td.name.name.clone(), td.dimensions.clone()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        static_properties: std::sync::Arc::new(static_properties),
+        static_methods: std::sync::Arc::new(static_methods),
+        assoc_properties: std::sync::Arc::new(assoc_properties),
+        assoc_key_types: std::sync::Arc::new(assoc_key_types),
+        assoc_index_props: std::sync::Arc::new(assoc_index_props),
+        assoc_key_decl_types: std::sync::Arc::new(assoc_key_decl_types),
+        queue_properties: std::sync::Arc::new(queue_properties),
+        queue_property_names: std::sync::Arc::new(queue_property_names),
+        queue_property_bounds: std::sync::Arc::new(queue_property_bounds),
+        property_inits: std::sync::Arc::new(property_inits),
+        static_collections: std::sync::Arc::new(static_collections),
+        static_assoc_key_types: std::sync::Arc::new(static_assoc_key_types),
+        static_assoc_index_props: std::sync::Arc::new(static_assoc_index_props),
+        wildcard_assoc_props: std::sync::Arc::new(wildcard_assoc_props),
+        static_wildcard_assoc_props: std::sync::Arc::new(static_wildcard_assoc_props),
+        assoc_key_struct_props: std::sync::Arc::new(assoc_key_struct_props),
+        static_assoc_key_struct_props: std::sync::Arc::new(static_assoc_key_struct_props),
+        static_fixed_arrays: std::sync::Arc::new(static_fixed_arrays),
+        static_nd_arrays: std::sync::Arc::new(static_nd_arrays),
+        array_properties: std::sync::Arc::new(array_properties),
+        param_sized_props: std::sync::Arc::new(param_sized_props),
+        array_nd_properties: std::sync::Arc::new(array_nd_properties),
+        array_of_coll_properties: std::sync::Arc::new(array_of_coll_properties),
+        dynamic_assoc_properties: std::sync::Arc::new(dynamic_assoc_properties),
+        dynamic_tail_properties: std::sync::Arc::new(dynamic_tail_properties),
+        prop_coll_shapes: std::sync::Arc::new(prop_coll_shapes),
+        array_prop_decl_dims: std::sync::Arc::new(array_prop_decl_dims),
     }
 }
 
@@ -2629,7 +2636,7 @@ fn resize_specialized_scope_properties(
     }
     let own: HashSet<String> = cls.param_defaults.iter().map(|(p, _)| p.clone()).collect();
     let mut out: Option<ElaboratedClass> = None;
-    for pname in &cls.property_order {
+    for pname in cls.property_order.iter() {
         let Some(DataType::TypeReference {
             name,
             dimensions,
@@ -2691,8 +2698,8 @@ fn resize_specialized_scope_properties(
             // Declared like an anonymous struct property: no type name
             // leads back to the default specialization's table entry.
             let c = out.get_or_insert_with(|| cls.clone());
-            c.property_types.insert(pname.clone(), st);
-            if let Some(s) = c.properties.get_mut(pname) {
+            std::sync::Arc::make_mut(&mut c.property_types).insert(pname.clone(), st);
+            if let Some(s) = std::sync::Arc::make_mut(&mut c.properties).get_mut(pname) {
                 s.type_name = None;
             }
         }
@@ -2708,14 +2715,14 @@ fn resize_specialized_scope_properties(
         }
         let c = out.get_or_insert_with(|| cls.clone());
         if let Some((lo, hi, _)) = array {
-            c.array_properties.insert(pname.clone(), (lo, hi, w));
+            std::sync::Arc::make_mut(&mut c.array_properties).insert(pname.clone(), (lo, hi, w));
         }
         if let Some((_, cap)) = queue {
-            c.queue_properties.insert(pname.clone(), (w, cap));
+            std::sync::Arc::make_mut(&mut c.queue_properties).insert(pname.clone(), (w, cap));
         }
         // The scalar's own storage (an array's or queue's carrier keeps the
         // element width it was given, as at registration).
-        if let Some(s) = c.properties.get_mut(pname)
+        if let Some(s) = std::sync::Arc::make_mut(&mut c.properties).get_mut(pname)
             && (elem.is_none() || s.width == elem.unwrap_or(0))
         {
             let mut v = if s.value.has_xz() {

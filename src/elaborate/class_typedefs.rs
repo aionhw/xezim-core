@@ -971,7 +971,7 @@ fn fill_class_type_param_defaults(
     val_params: &HashMap<String, Value>,
     elab: &ElaboratedModule,
 ) {
-    for (tpn, default_dt) in &cls.type_param_default_types {
+    for (tpn, default_dt) in cls.type_param_default_types.iter() {
         if !type_binds.contains_key(tpn) {
             let mut substituted = match default_dt {
                 DataType::TypeReference {
@@ -1301,7 +1301,7 @@ fn class_val_params_with_extends(
             && !cls.type_param_names.iter().any(|t| t == pn)
     };
     let mut params: HashMap<String, Value> = bound.clone();
-    for (pn, init) in &cls.param_defaults {
+    for (pn, init) in cls.param_defaults.iter() {
         if !is_header_val(pn) || params.contains_key(pn) {
             continue;
         }
@@ -1345,7 +1345,7 @@ fn class_val_params_with_extends(
             params.entry(k).or_insert(v);
         }
     }
-    for (pn, init) in &cls.param_defaults {
+    for (pn, init) in cls.param_defaults.iter() {
         if is_header_val(pn) || bound.contains_key(pn) {
             continue;
         }
@@ -1992,7 +1992,7 @@ fn class_default_values(
     base_params: &HashMap<String, Value>,
 ) -> HashMap<String, Value> {
     let mut params: HashMap<String, Value> = bound.clone();
-    for (pn, init) in &cls.param_defaults {
+    for (pn, init) in cls.param_defaults.iter() {
         if bound.contains_key(pn) {
             continue;
         }

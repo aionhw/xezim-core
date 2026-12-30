@@ -2495,31 +2495,31 @@ impl PendingContAssign {
 pub struct ElaboratedClass {
     pub name: String,
     pub extends: Option<String>,
-    pub properties: HashMap<String, Signal>,
+    pub properties: std::sync::Arc<HashMap<String, Signal>>,
     /// Property names in DECLARATION order. `properties` is a HashMap and so
     /// loses source order; `%p` (LRM §21.2.1.7) must print a class object as
     /// `'{prop:value, ...}` in declaration order.
     #[serde(default)]
-    pub property_order: Vec<String>,
+    pub property_order: std::sync::Arc<Vec<String>>,
     /// Shared: a class entry copied per specialization (the simulator's
     /// §8.25 type-parameter-base entries) shares the method bodies.
     pub methods: std::sync::Arc<HashMap<String, ClassMethod>>,
     /// Properties marked as 'rand' or 'randc'.
-    pub random_properties: HashSet<String>,
+    pub random_properties: std::sync::Arc<HashSet<String>>,
     /// Properties declared with the `protected` qualifier (IEEE 1800 §8.2):
     /// visible to the declaring class and its subclasses only. Captured so a
     /// compile-time member-visibility pass can reject illegal out-of-class
     /// accesses (e.g. `t.events` where `events` is `const local`).
     #[serde(default)]
-    pub protected_properties: HashSet<String>,
+    pub protected_properties: std::sync::Arc<HashSet<String>>,
     /// Properties declared with the `local` qualifier (IEEE 1800 §8.2): visible
     /// to the declaring class only. See `protected_properties`.
     #[serde(default)]
-    pub local_properties: HashSet<String>,
+    pub local_properties: std::sync::Arc<HashSet<String>>,
     /// Properties declared with type `string`, so `%p` renders them as text
     /// rather than the packed byte value (LRM §21.2.1.7).
     #[serde(default)]
-    pub string_properties: HashSet<String>,
+    pub string_properties: std::sync::Arc<HashSet<String>>,
     /// LRM §25.8 — properties declared as `virtual <iface_t>` or
     /// `virtual <iface_t>.<modport>`. For each such property the
     /// simulator captures a binding (an interface instance name) at the
@@ -2529,19 +2529,19 @@ pub struct ElaboratedClass {
     /// the runtime can also emit a warning on member writes that the
     /// modport tagged as `input`.
     #[serde(default)]
-    pub virtual_iface_properties: HashMap<String, (String, Option<String>)>,
+    pub virtual_iface_properties: std::sync::Arc<HashMap<String, (String, Option<String>)>>,
     /// Properties marked specifically as 'randc' (cyclic random).
     #[serde(default)]
-    pub randc_properties: HashSet<String>,
+    pub randc_properties: std::sync::Arc<HashSet<String>>,
     /// Constraints: name -> constraint declaration. Shared with the class
     /// declaration and with every other elaborated copy of the class that
     /// did not rewrite the block (aionhw/xezim#721): a reader that changes
     /// one, or that keys state by where its items are stored, takes its own
     /// copy first.
-    pub constraints: HashMap<String, std::sync::Arc<ClassConstraint>>,
+    pub constraints: std::sync::Arc<HashMap<String, std::sync::Arc<ClassConstraint>>>,
     /// Class parameters with default values, in declaration order.
     /// `(name, default_value_expr)`.
-    pub param_defaults: Vec<(String, Option<crate::ast::expr::Expression>)>,
+    pub param_defaults: std::sync::Arc<Vec<(String, Option<crate::ast::expr::Expression>)>>,
     /// `interface class` declaration — cannot be instantiated.
     #[serde(default)]
     pub is_interface: bool,
@@ -2568,10 +2568,10 @@ pub struct ElaboratedClass {
     pub declaring_module: Option<String>,
     /// Names listed in the `implements` clause.
     #[serde(default)]
-    pub implements: Vec<String>,
+    pub implements: std::sync::Arc<Vec<String>>,
     /// Names of type parameters declared on the class.
     #[serde(default)]
-    pub type_param_names: Vec<String>,
+    pub type_param_names: std::sync::Arc<Vec<String>>,
     /// IEEE 1800-2020 §6.20.2: default type/class for each type parameter that
     /// declares one (`type T = some_class`). Stored as `(name, fragment)`
     /// where `fragment` is the default rendered to its class/identifier text
@@ -2585,19 +2585,19 @@ pub struct ElaboratedClass {
     /// `register_super_type` read a different (empty) cell and
     /// `m_derived_types` stayed empty.
     #[serde(default)]
-    pub type_param_defaults: Vec<(String, String)>,
+    pub type_param_defaults: std::sync::Arc<Vec<(String, String)>>,
     /// §6.20.2: the DEFAULT type of each type parameter, kept as AST so a
     /// width that references a VALUE parameter (`parameter type T = logic
     /// [W-1:0]`) can be resolved against the active specialization at
     /// runtime. `type_param_defaults` only keeps a textual fragment, which
     /// cannot be re-sized per specialization.
     #[serde(default)]
-    pub type_param_default_types: Vec<(String, crate::ast::types::DataType)>,
+    pub type_param_default_types: std::sync::Arc<Vec<(String, crate::ast::types::DataType)>>,
     /// IEEE 1800-2017 §8.7: value arguments in the `extends Base(args)` clause,
     /// passed to the implicit `super.new(args)` when the derived constructor
     /// does not call `super.new` explicitly.
     #[serde(default)]
-    pub extends_args: Vec<Expression>,
+    pub extends_args: std::sync::Arc<Vec<Expression>>,
     /// Declared `DataType` of each property, keyed by property name.
     ///
     /// `properties[p].width` is the width under the class's DEFAULT parameter
@@ -2608,7 +2608,7 @@ pub struct ElaboratedClass {
     /// against the parameter bindings the instance carries — see
     /// `Simulator::respec_packed_width`.
     #[serde(default)]
-    pub property_types: HashMap<String, DataType>,
+    pub property_types: std::sync::Arc<HashMap<String, DataType>>,
     /// Declared type of each value parameter / body `parameter` /
     /// `localparam`, keyed by name. `property_types` carries header
     /// parameters but not body ones, so the members of an anonymous enum
@@ -2616,7 +2616,7 @@ pub struct ElaboratedClass {
     /// — class-scope constants (§6.19, §8.23) — had no type left for the
     /// runtime to resolve them from.
     #[serde(default)]
-    pub param_types: HashMap<String, DataType>,
+    pub param_types: std::sync::Arc<HashMap<String, DataType>>,
     /// ALL arguments in the `extends Base#(arg1, arg2, ...)` clause as textual
     /// fragments, preserving order (both type and value params). Used to
     /// resolve ancestor type/value parameters: when a method of
@@ -2624,18 +2624,18 @@ pub struct ElaboratedClass {
     /// ancestor's `param_order` to find the extends arg at the same position
     /// (e.g. `this_type`), then resolve it to the concrete specialization.
     #[serde(default)]
-    pub extends_type_args: Vec<String>,
+    pub extends_type_args: std::sync::Arc<Vec<String>>,
     /// Raw AST `ParamValue` arguments from `extends Base#(...)` in source order
     /// (preserving type arguments, constant expressions like `N+2`, and named args).
     #[serde(default)]
-    pub extends_param_values: Vec<crate::ast::decl::ParamValue>,
+    pub extends_param_values: std::sync::Arc<Vec<crate::ast::decl::ParamValue>>,
     /// ALL parameter names (type and value), in declaration order. Needed to
     /// map positional `#(...)` type-args to the correct param when type and
     /// value params are interleaved (e.g. `uvm_component_registry#(type T,
     /// string Tname)` has the type param FIRST). `type_param_names`/
     /// `param_defaults` alone lose the combined order.
     #[serde(default)]
-    pub param_order: Vec<String>,
+    pub param_order: std::sync::Arc<Vec<String>>,
     /// Declared `#(...)` specialization args for each CLASS PROPERTY typed
     /// with a parameterized type (e.g. `special_comp#(1) a1;` records
     /// `a1 -> [<1>]`). Locals get `var_type_args`; module-level decls get
@@ -2645,68 +2645,68 @@ pub struct ElaboratedClass {
     /// to `#(0)` (a UVM callbacks specialization case). Looked up by the runtime at
     /// construction time via the `this` instance's class definition.
     #[serde(default)]
-    pub property_type_args: HashMap<String, Vec<Expression>>,
+    pub property_type_args: std::sync::Arc<HashMap<String, Vec<Expression>>>,
     /// Typedef names declared in the class body.
     #[serde(default)]
-    pub typedef_names: Vec<String>,
+    pub typedef_names: std::sync::Arc<Vec<String>>,
     /// Typedef name -> its target DataType, captured so a later step can
     /// resolve e.g. `MyClass::type_id` to its target type.
     #[serde(default)]
-    pub typedef_targets: HashMap<String, crate::ast::types::DataType>,
+    pub typedef_targets: std::sync::Arc<HashMap<String, crate::ast::types::DataType>>,
     /// Class-local typedef name -> its UNPACKED dimensions (`typedef bit
     /// edges_t[Node];`). Previously computed only transiently for property
     /// width resolution, so the simulator could not tell that a `ref edges_t`
     /// subroutine formal is an associative array (§13.5.2 writeback).
     #[serde(default)]
-    pub typedef_unpacked_dims: HashMap<String, Vec<UnpackedDimension>>,
+    pub typedef_unpacked_dims: std::sync::Arc<HashMap<String, Vec<UnpackedDimension>>>,
     /// Properties declared with the `static` qualifier — shared across all
     /// instances of the class (one storage cell per class).
     #[serde(default)]
-    pub static_properties: HashSet<String>,
+    pub static_properties: std::sync::Arc<HashSet<String>>,
     /// Methods declared with the `static` qualifier — callable as
     /// `ClassName::method(...)` without an instance handle.
     #[serde(default)]
-    pub static_methods: HashSet<String>,
+    pub static_methods: std::sync::Arc<HashSet<String>>,
     /// Properties declared as associative arrays (`T m[KEY];`) — name
     /// mapped to whether the key type is `string`. Stored per-instance.
     #[serde(default)]
-    pub assoc_properties: HashMap<String, bool>,
+    pub assoc_properties: std::sync::Arc<HashMap<String, bool>>,
     /// §6.19.6: the NAMED key type of an assoc property (`int cnt[sev_e];`)
     /// — property name → type name. Consulted by the simulator's `foreach`
     /// so the index variable carries the enum type when the collection is a
     /// CLASS PROPERTY (the module-scope map cannot see it).
     #[serde(default)]
-    pub assoc_key_types: HashMap<String, String>,
+    pub assoc_key_types: std::sync::Arc<HashMap<String, String>>,
     /// Associative-array property INDEX (key) width + signedness: `shortint
     /// aa[shortint]` -> (16, true). Used to narrow a wider index expression
     /// before keying at runtime. String-keyed arrays are excluded (the
     /// `assoc_properties` bool distinguishes them).
     #[serde(default)]
-    pub assoc_index_props: HashMap<String, (u32, bool)>,
+    pub assoc_index_props: std::sync::Arc<HashMap<String, (u32, bool)>>,
     /// Properties declared as queues / dynamic arrays (`T m[$];`, `T m[];`) —
     /// name mapped to (element width, optional bounded-queue max+1). Stored
     /// per-instance like associative arrays, so each object's queue is
     /// independent.
     #[serde(default)]
-    pub queue_properties: HashMap<String, (u32, Option<u32>)>,
+    pub queue_properties: std::sync::Arc<HashMap<String, (u32, Option<u32>)>>,
     /// §7.10: queue declarations among queue/dynamic-array properties.
-    pub queue_property_names: HashSet<String>,
+    pub queue_property_names: std::sync::Arc<HashSet<String>>,
     /// §7.10 and §8.25: the declared upper index of each bounded queue,
     /// evaluated in the declaring class with its actual value parameters.
     #[serde(default)]
-    pub queue_property_bounds: HashMap<String, Expression>,
+    pub queue_property_bounds: std::sync::Arc<HashMap<String, Expression>>,
     /// Initializer expressions for scalar properties (`int x = EXPR;`). Held so
     /// they can be re-evaluated at instantiation against the live parameter
     /// table — `elaborate_class` runs before package params are bound, so a
     /// default like `= NUM_HARTS` would otherwise resolve to 0.
     #[serde(default)]
-    pub property_inits: HashMap<String, crate::ast::expr::Expression>,
+    pub property_inits: std::sync::Arc<HashMap<String, crate::ast::expr::Expression>>,
     /// Static member collections (`static T m[$]`, `static T m[]`, `static T
     /// m[KEY]`): name -> (is_associative, element width). They share a single
     /// global store (one copy per class, not per-instance) and are registered
     /// under their bare name at simulator startup.
     #[serde(default)]
-    pub static_collections: Vec<(String, bool, u32)>,
+    pub static_collections: std::sync::Arc<Vec<(String, bool, u32)>>,
     /// §7.8.2: the KEY type of a STATIC assoc member (`static T map[string];`)
     /// — static member name -> key-type name (a plain `string` is stored as
     /// the literal `"string"`). `static_collections` carries no key type, and
@@ -2716,7 +2716,7 @@ pub struct ElaboratedClass {
     /// branch of `assoc_key_str` and stored its string keys as hashed integers
     /// (consistent for set/get, but foreach()/first()/next() decoded garbage).
     #[serde(default)]
-    pub static_assoc_key_types: HashMap<String, String>,
+    pub static_assoc_key_types: std::sync::Arc<HashMap<String, String>>,
     /// §7.8.2: the INDEX (key) width + signedness of a STATIC assoc member
     /// (`static int m[int];` -> (32, true)). `assoc_index_props` is per-
     /// INSTANCE (and recording statics there confuses `is_associative_array`'s
@@ -2725,17 +2725,17 @@ pub struct ElaboratedClass {
     /// `foreach` binds a SIGNED index with its true width.
     /// static members (`static_assoc_key_types`), kept out of per-instance maps.
     #[serde(default)]
-    pub static_assoc_index_props: HashMap<String, (u32, bool)>,
+    pub static_assoc_index_props: std::sync::Arc<HashMap<String, (u32, bool)>>,
     /// Wildcard `[*]` associative properties (`m[*]`), per-instance and static.
     #[serde(default)]
-    pub wildcard_assoc_props: HashSet<String>,
+    pub wildcard_assoc_props: std::sync::Arc<HashSet<String>>,
     #[serde(default)]
-    pub static_wildcard_assoc_props: HashSet<String>,
+    pub static_wildcard_assoc_props: std::sync::Arc<HashSet<String>>,
     /// Unpacked-struct key types for associative properties (§7.8.5).
     #[serde(default)]
-    pub assoc_key_struct_props: HashMap<String, DataType>,
+    pub assoc_key_struct_props: std::sync::Arc<HashMap<String, DataType>>,
     #[serde(default)]
-    pub static_assoc_key_struct_props: HashMap<String, DataType>,
+    pub static_assoc_key_struct_props: std::sync::Arc<HashMap<String, DataType>>,
     /// §20.6.1: integral atom keys of static and instance associative properties.
     /// Also §8.25: the key type of an instance assoc member whose packed range
     /// depends on a class parameter (`logic [7:0] m[a_t]` with
@@ -2743,7 +2743,7 @@ pub struct ElaboratedClass {
     /// the DEFAULT parameters; construction re-sizes the key from this type
     /// for the specialization the object actually has.
     #[serde(default)]
-    pub assoc_key_decl_types: HashMap<String, DataType>,
+    pub assoc_key_decl_types: std::sync::Arc<HashMap<String, DataType>>,
     /// Fixed-size `static` array members (`static int S[3]`, `static bit
     /// m[2:0]`): (name, lo, hi, element width). §8.9 gives every instance of
     /// the class ONE shared copy, so — exactly like `static_collections` —
@@ -2752,7 +2752,7 @@ pub struct ElaboratedClass {
     /// need their own list because `static_collections` carries no bounds:
     /// a queue/assoc store is unsized, a fixed array is not.
     #[serde(default)]
-    pub static_fixed_arrays: Vec<(String, i64, i64, u32)>,
+    pub static_fixed_arrays: std::sync::Arc<Vec<(String, i64, i64, u32)>>,
     /// §7.4.5, §8.9: a MULTI-dimensional fixed-size `static` array member
     /// whose every dimension has constant bounds (`static int S[2][2]`):
     /// name -> (per-dimension (lo, hi) shape, element width). Its entry in
@@ -2761,7 +2761,7 @@ pub struct ElaboratedClass {
     /// is registered as a 2-D or N-D array of elements, as an instance
     /// member's `array_nd_properties` is per object.
     #[serde(default)]
-    pub static_nd_arrays: HashMap<String, (Vec<(i64, i64)>, u32)>,
+    pub static_nd_arrays: std::sync::Arc<HashMap<String, (Vec<(i64, i64)>, u32)>>,
     /// Fixed-size unpacked-array members with a compile-time-constant size
     /// (`rand reg_t gpr[4]`, `int m[2:0]`): name -> (lo, hi, element width).
     /// Stored per-instance as `<handle>#<member>` registered in `module.arrays`
@@ -2769,14 +2769,14 @@ pub struct ElaboratedClass {
     /// can be randomized). Non-constant sizes (`m[NUM_HARTS]`) stay in
     /// `queue_properties` since the size isn't known at class-elaboration time.
     #[serde(default)]
-    pub array_properties: HashMap<String, (i64, i64, u32)>,
+    pub array_properties: std::sync::Arc<HashMap<String, (i64, i64, u32)>>,
     /// §8.25: fixed-size unpacked-array members sized by a class VALUE
     /// parameter (`int items[N]`, `int md[N][2]`): name -> the declared
     /// unpacked dimensions. `array_properties` / `array_nd_properties` hold
     /// their shape at the DEFAULT parameter values; the runtime re-sizes each
     /// object's storage from the parameters it was built with.
     #[serde(default)]
-    pub param_sized_props: HashMap<String, Vec<UnpackedDimension>>,
+    pub param_sized_props: std::sync::Arc<HashMap<String, Vec<UnpackedDimension>>>,
     /// MULTI-dimensional fixed-size unpacked-array members whose every
     /// dimension has compile-time-constant bounds (`test_t foo[0:3][0:7]`):
     /// name -> (per-dimension (lo, hi) shape, element width). Registered
@@ -2785,7 +2785,7 @@ pub struct ElaboratedClass {
     /// `array_properties` only ever carried the FIRST dimension, so
     /// `foo[i][j]` writes were dropped and `foreach (foo[i,j])` left `j` at X.
     #[serde(default)]
-    pub array_nd_properties: HashMap<String, (Vec<(i64, i64)>, u32)>,
+    pub array_nd_properties: std::sync::Arc<HashMap<String, (Vec<(i64, i64)>, u32)>>,
     /// §7.4.5: a fixed-size unpacked array whose ELEMENT is a COLLECTION
     /// (`int q[3][$]`, `int d[3][]`, `int a[2][2][int]`). name -> (outer
     /// fixed shape, element width, element collection kind).
@@ -2799,33 +2799,33 @@ pub struct ElaboratedClass {
     /// every element's queue had no storage at all — `q[i].push_back(x)`
     /// resolved to nothing and `q[i].size()` stayed 0 forever.
     #[serde(default)]
-    pub array_of_coll_properties: HashMap<String, (Vec<(i64, i64)>, u32, CollDimKind)>,
+    pub array_of_coll_properties: std::sync::Arc<HashMap<String, (Vec<(i64, i64)>, u32, CollDimKind)>>,
     /// §7.4.5/§7.5/§7.8: a dynamic outer dimension whose elements are
     /// associative arrays. The tail dimensions retain each declared key type;
     /// each object's rows are registered when new[n] allocates them.
     #[serde(default)]
-    pub dynamic_assoc_properties: HashMap<String, Vec<UnpackedDimension>>,
+    pub dynamic_assoc_properties: std::sync::Arc<HashMap<String, Vec<UnpackedDimension>>>,
     /// §7.4.5/§7.5: a dynamic or queue outer dimension whose elements are
     /// themselves unpacked arrays (`T a[][N]`, `T a[][]`, `T a[$][N]`): the
     /// tail dimensions after the outer one. The member's leaf width is in
     /// `queue_properties`; the runtime shapes each object's storage from the
     /// tail the way a module-scope declaration of the same shape is shaped.
     #[serde(default)]
-    pub dynamic_tail_properties: HashMap<String, Vec<UnpackedDimension>>,
+    pub dynamic_tail_properties: std::sync::Arc<HashMap<String, Vec<UnpackedDimension>>>,
     /// §7.4.5: the declared [`CollShape`] of each collection property; the
     /// class counterpart of `ElaboratedModule::coll_shapes`. Keyed by the
     /// bare property name (statics too). §8.25: a key typed by a class
     /// parameter is resolved at the default specialization (or kept
     /// `Typed`), so a specialized object re-resolves it.
     #[serde(default)]
-    pub prop_coll_shapes: HashMap<String, CollShape>,
+    pub prop_coll_shapes: std::sync::Arc<HashMap<String, CollShape>>,
     /// §7.4.2 / §20.7: the DECLARED `(left, right)` bounds of every unpacked
     /// dimension of a fixed-size array member with at least one descending
     /// dimension (`int ds[3:1]`). `array_properties` / `array_nd_properties`
     /// normalize to `(lo, hi)`, which loses the direction an assignment
     /// pattern, `%p`, `foreach` and `$left`/`$right` follow.
     #[serde(default)]
-    pub array_prop_decl_dims: HashMap<String, Vec<(i64, i64)>>,
+    pub array_prop_decl_dims: std::sync::Arc<HashMap<String, Vec<(i64, i64)>>>,
 }
 
 /// The kind of COLLECTION that sits at the innermost dimension of an
