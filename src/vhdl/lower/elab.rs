@@ -1404,6 +1404,9 @@ impl<'a> Lw<'a> {
             self.imp_refs.push(r.sig);
         }
         let base = match self.read_drv {
+            // A leaf of its own driver alone: the driving value is the
+            // signal's (§16.2.4).
+            Some((s, _)) if s == r.sig && self.shared_slots.contains_key(&s) => format!("vh_s{}", s),
             Some((s, p)) if s == r.sig => format!("vh_dv{}_{}", s, p),
             _ if self.read_last => format!("vh_s{}_last", r.sig),
             _ => format!("vh_s{}", r.sig),
@@ -2621,6 +2624,7 @@ impl<'a> Lw<'a> {
             let single = self.single_scalar_leaf(s, &self.drivers.get(&(s, p))?.cov)?;
             Some(((s, p), single))
         }).collect();
+        self.shared_slots = self.select_shared_slots();
         for (gp, (inst, ai, pi)) in self.procs.clone().into_iter().enumerate() {
             let p = d.archs[ai].processes[pi].clone();
             self.inst = inst;
@@ -3185,6 +3189,9 @@ impl<'a> Lw<'a> {
                     }
                 }
             }
+            if self.shared_slots.contains_key(s) {
+                continue;
+            }
             match dr.init {
                 Some((o, inst)) => {
                     let info = self.d.objects[o].clone();
@@ -3248,7 +3255,7 @@ impl<'a> Lw<'a> {
             && self.drivers.get(&(s, p)).is_some_and(|d| !d.slots)
     }
 
-    fn sig_drivers(&self, s: usize) -> Vec<(usize, Driver)> {
+    pub(super) fn sig_drivers(&self, s: usize) -> Vec<(usize, Driver)> {
         self.drivers
             // Drivers are ordered by (signal, process). Visit only this
             // signal's range, retaining process order and pseudo drivers.
@@ -3342,7 +3349,7 @@ impl<'a> Lw<'a> {
         let mut list = Vec::new();
         for s in 0..self.sigs.len() {
             let ds = self.sig_drivers(s);
-            if ds.is_empty() || self.simple_sig(s, &ds) {
+            if ds.is_empty() || self.shared_slots.contains_key(&s) || self.simple_sig(s, &ds) {
                 continue;
             }
             let sig = self.sigs[s].clone();
@@ -3501,6 +3508,14 @@ impl<'a> Lw<'a> {
         }
         let _ = writeln!(ub, "    vh_delta_pending = 0;");
         ub.push_str(&self.boundary_sample("    "));
+        for &s in self.shared_slots.keys() {
+            // The first change of a cycle: the event, and the value before it.
+            let _ = write!(
+                k,
+                "  function automatic void vh_chg{s}();\n    vh_s{s}_last = vh_s{s}; vh_s{s}_ev = 1;{event_time}\n  endfunction\n",
+                event_time = self.write_event_time(s, "vh_now"),
+            );
+        }
         for ((s, p), dr) in drivers.iter().filter(|((_, p), _)| *p < PSEUDO) {
             let part_act = self.part_activity_mark(*s, None);
             if self.pending_drivers.contains(&(*s, *p)) {
@@ -3619,7 +3634,8 @@ impl<'a> Lw<'a> {
             } else {
                 String::new()
             };
-            if ds.is_empty() {
+            // The due phase already updated a signal with shared slots.
+            if ds.is_empty() || self.shared_slots.contains_key(&s) {
                 continue;
             }
             if upd_sigs.contains(&s) {
