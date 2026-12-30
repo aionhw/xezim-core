@@ -56,7 +56,92 @@ pub(super) fn alias_pkg_param(elab: &mut ElaboratedModule, pkg: &str, name: &str
     }
 }
 
-/// IEEE 1800-2017 §7.4.5: a package parameter of a packed multi-dimensional
+/// #2852: rebuild a dimension-less type reference as the type it names WITH
+/// the range the typedef itself adds. `typedef t_t arr_t [1:0]; parameter
+/// arr_t TP` stores `arr_t` as a bare `t_t` reference and keeps `[1:0]` in
+/// `typedef_unpacked_dims`, so the declarator is dimension-less and every
+/// geometry query declines — `p::TP[i]` then degrades to a bit select of the
+/// flat vector, and the value hoist sizes the initializer at the ELEMENT
+/// width. Walking the alias chain and re-attaching each alias's own range
+/// yields the same shape the inline spelling (`t_t [1:0]`) carries, which
+/// every width/geometry/layout query already answers correctly. `None` when
+/// nothing was added (the caller keeps its own geometry).
+pub(super) fn typedef_step_with_dims(
+    dt: &DataType,
+    typedef_types: &HashMap<String, DataType>,
+    typedef_unpacked_dims: &HashMap<String, Vec<UnpackedDimension>>,
+) -> Option<DataType> {
+    let DataType::TypeReference {
+        name, dimensions, ..
+    } = dt
+    else {
+        return None;
+    };
+    if !dimensions.is_empty() {
+        return None;
+    }
+    let mut acc: Vec<PackedDimension> = Vec::new();
+    let mut cur = (**name).clone();
+    for _ in 0..8 {
+        let target = lookup_scoped_type(&cur, typedef_types)?;
+        for d in lookup_scoped_type(&cur, typedef_unpacked_dims)
+            .cloned()
+            .unwrap_or_default()
+        {
+            match d {
+                UnpackedDimension::Range { left, right, span } => {
+                    acc.push(PackedDimension::Range { left, right, span });
+                }
+                // A dynamic, associative, or queue dimension is not a packed
+                // array — leave the shape alone.
+                _ => return None,
+            }
+        }
+        match target {
+            DataType::TypeReference {
+                name: next,
+                dimensions,
+                ..
+            } if dimensions.is_empty() => cur = (**next).clone(),
+            DataType::TypeReference {
+                name: next,
+                dimensions,
+                type_args,
+                span,
+            } => {
+                // The alias target already carries packed dimensions of its
+                // own; the ranges collected on the walk are the OUTER levels
+                // (`typedef t_t [5:0] wide_t; typedef wide_t arr_t [1:0]` is
+                // `t_t [1:0][5:0]`).
+                if acc.is_empty() {
+                    return None;
+                }
+                let mut dims = acc;
+                dims.extend(dimensions.iter().cloned());
+                return Some(DataType::TypeReference {
+                    name: next.clone(),
+                    dimensions: dims,
+                    type_args: type_args.clone(),
+                    span: span.clone(),
+                });
+            }
+            _ => {
+                if acc.is_empty() {
+                    return None;
+                }
+                let span = cur.span.clone();
+                return Some(DataType::TypeReference {
+                    name: Box::new(cur),
+                    dimensions: acc,
+                    type_args: Vec::new(),
+                    span,
+                });
+            }
+        }
+    }
+    None
+}
+
 /// type (`parameter logic [15:0][3:0] P`) gets the element registration a
 /// module parameter gets, so `P[i]` and `pkg::P[i]` select an element instead
 /// of one bit of the flat vector.
@@ -71,10 +156,57 @@ pub(super) fn register_pkg_param_elem(
     if !pkg.is_empty() {
         keys.push(format!("{pkg}.{name}"));
     }
+    // #2852: the resolver and the runtime spell a qualified reference
+    // `pkg::name`, and the declared-packed read path looks its geometry,
+    // declared type, and element field layout up under exactly that key.
+    // Registered only bare/dotted, an indexed read of a qualified packed
+    // parameter (`p::P[i]`, `p::P[i].f`) missed the registration and fell
+    // back to the bare name in the using scope. The hoist paths pass the
+    // scoped spelling with an empty package; derive the qualifier from it.
+    let qualified = if !pkg.is_empty() {
+        format!("{pkg}::{name}")
+    } else if let Some((p, leaf)) = name.split_once('.') {
+        format!("{p}::{leaf}")
+    } else {
+        String::new()
+    };
+    if !qualified.is_empty() && !keys.contains(&qualified) {
+        keys.push(qualified);
+    }
+    // #2852: a declarator spelled through a typedef that carries the range
+    // (`typedef t_t arr_t [1:0]; parameter arr_t TP`) is dimension-less, so
+    // every query below would answer for the ELEMENT alone and `p::TP[i]`
+    // would degrade to a bit select of the flat vector. Re-attach the
+    // typedef's range — the registrations then see the same shape the inline
+    // spelling (`t_t [1:0] P`) carries. The first hoist passes run before
+    // the typedef tables exist and keep the raw declarator; a later pass
+    // upgrades the entries, so a stepped type REPLACES what an earlier pass
+    // recorded.
+    let stepped =
+        typedef_step_with_dims(data_type, &elab.typedef_types, &elab.typedef_unpacked_dims);
+    let data_type = stepped.as_ref().unwrap_or(data_type);
     let outer = packed_outer_elem(data_type, &elab.parameters, &elab.typedef_types);
     let msb0 = outer.is_some_and(|(_, msb0, _)| msb0);
     for key in keys {
         register_packed_param_index(elab, &key, data_type, None);
+        // #2852: `declared_packed_access` needs the declared type on file
+        // under the same key (without it it synthesizes a dims-less vector
+        // from `packed_full_dims`), and an array of packed structs needs the
+        // field layout of ONE element so `p::P[i].f` slices the element and
+        // then the field (template: the struct-param hoist, §7.2.1).
+        if stepped.is_some() {
+            elab.var_decl_types.insert(key.clone(), data_type.clone());
+        } else {
+            elab.var_decl_types
+                .entry(key.clone())
+                .or_insert_with(|| data_type.clone());
+        }
+        if let Some(fields) = pkg_param_element_fields(data_type, elab) {
+            tls_register_struct_layout(&key, &fields);
+            elab.packed_struct_fields
+                .entry(key.clone())
+                .or_insert_with(|| fields.clone());
+        }
         if let Some(&ew) = elab.packed_signal_elem_widths.get(&key) {
             tls_register_elem_w(&key, ew);
             tls_register_elem_low(&key, outer.map_or(0, |(_, _, low)| low));
@@ -92,6 +224,121 @@ pub(super) fn register_pkg_param_elem(
         }
     }
 }
+
+/// #2852: the field layout of ONE element of a packed parameter — the struct
+/// body of the dimension-stripped type (`t_t [0:2]` → the fields of `t_t`);
+/// `None` for a plain vector. Mirrors the element-layout registration of the
+/// struct-param hoist so a qualified member select slices element-then-field.
+pub(super) fn pkg_param_element_fields(
+    data_type: &DataType,
+    elab: &ElaboratedModule,
+) -> Option<Vec<(String, u32, u32)>> {
+    // #2852: a packed array of packed structs spelled through a typedef
+    // (`typedef t_t arr_t [1:0]; parameter arr_t TP`) carries its array
+    // dimensions ON THE TYPEDEF, so clearing the declarator's leaves the
+    // ARRAY type, which is not a struct and flattens to nothing. Ask the
+    // struct-array query for the element struct directly (§7.4.2) before
+    // falling back to the dimension-stripped declaration.
+    // #2852: the flattened layout is registered as a PACKED field layout, so
+    // the struct being flattened must be packed — `flatten_struct_fields`
+    // alone also walks UNPACKED structs and yields a phantom packed layout.
+    // A package variable of an unpacked-struct type (`struct { int seqs[$]; }
+    // h_t; h_t lib;`) then got `pkg::lib` into `packed_struct_fields`, and
+    // the member path `pkg::lib.seqs` looked like a packed member select,
+    // so the queue element write never reached the dynamic array. The
+    // struct-param hoist (§7.2.1) guards the same way via
+    // `packed_struct_field_layout`; mirror it here.
+    if let Some((_, elem)) =
+        packed_struct_array_info(data_type, &elab.parameters, &elab.typedef_types)
+    {
+        if let Some(fields) = packed_struct_field_layout_env(
+            &elem,
+            &elab.parameters,
+            &elab.typedefs,
+            &elab.typedef_types,
+        ) {
+            if !fields.is_empty() {
+                return Some(fields);
+            }
+        }
+    }
+    let mut elem_ty = data_type.clone();
+    if let DataType::TypeReference { dimensions, .. } = &mut elem_ty {
+        dimensions.clear();
+    }
+    let fields = packed_struct_field_layout_env(
+        &elem_ty,
+        &elab.parameters,
+        &elab.typedefs,
+        &elab.typedef_types,
+    )?;
+    (!fields.is_empty()).then_some(fields)
+}
+
+/// #2852: register a package-scope or class-scope object of a PACKED type
+/// under its QUALIFIED key `owner::name` — the element geometry, the declared
+/// type, and the field layout of one element — so an indexed or member read
+/// through the scope (`p::WX[1]`, `C::CP[1].f`) slices the declaring object
+/// instead of degrading to a bit-select or binding to a same-named local.
+/// The whole-vector read already found the qualified storage; only the
+/// geometry was missing. Idempotent (`or_insert`): an existing registration,
+/// e.g. the import machinery's, wins — except that a typedef-carried range
+/// (#2852) upgrades the recorded geometry and declared type to the inline
+/// spelling's shape.
+pub fn register_scope_packed_elem(
+    elab: &mut ElaboratedModule,
+    owner: &str,
+    name: &str,
+    data_type: &DataType,
+) {
+    if owner.is_empty() || name.is_empty() {
+        return;
+    }
+    let key = format!("{owner}::{name}");
+    // #2852: as in `register_pkg_param_elem` — a range carried by a TYPEDEF
+    // (`typedef t_t arr_t [1:0]`) leaves the declarator dimension-less, so
+    // the geometry queries below would answer for the element alone. Step
+    // onto the typedef so the registrations see the inline spelling's shape;
+    // a stepped type REPLACES what an earlier, typedef-less pass recorded.
+    let stepped =
+        typedef_step_with_dims(data_type, &elab.typedef_types, &elab.typedef_unpacked_dims);
+    let data_type = stepped.as_ref().unwrap_or(data_type);
+    register_packed_param_index(elab, &key, data_type, None);
+    if stepped.is_some() {
+        elab.var_decl_types.insert(key.clone(), data_type.clone());
+    } else {
+        elab.var_decl_types
+            .entry(key.clone())
+            .or_insert_with(|| data_type.clone());
+    }
+    if let Some(fields) = pkg_param_element_fields(data_type, elab) {
+        tls_register_struct_layout(&key, &fields);
+        elab.packed_struct_fields
+            .entry(key.clone())
+            .or_insert_with(|| fields.clone());
+    }
+    if let Some(&ew) = elab.packed_signal_elem_widths.get(&key) {
+        // Const-eval folds `owner::name[i]` from the TLS element maps, the
+        // runtime slices from `packed_signal_elem_widths` — register both,
+        // with the element's low bound, its inner levels, and the MSB-ness of
+        // the left index (§7.4.5: an ascending range puts the most significant
+        // element at the left bound).
+        let outer = packed_outer_elem(data_type, &elab.parameters, &elab.typedef_types);
+        tls_register_elem_w(&key, ew);
+        tls_register_elem_low(&key, outer.map_or(0, |(_, _, low)| low));
+        tls_register_elem_inner(&key, data_type, &elab.parameters, &elab.typedef_types);
+        let msb0 = outer.is_some_and(|(_, msb0, _)| msb0);
+        PACKED_ELEM_MSB0_TLS.with(|c| {
+            let mut set = c.borrow_mut();
+            if msb0 {
+                set.insert(key.clone());
+            } else {
+                set.remove(&key);
+            }
+        });
+    }
+}
+
 
 /// §26.2.2 / §26.3: an imported array retains its element environment and
 /// shape under both the visible declaration name and the qualified name.

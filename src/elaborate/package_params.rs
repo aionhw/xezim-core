@@ -256,6 +256,26 @@ pub(super) fn hoist_package_struct_params(
                 else {
                     continue;
                 };
+                // #2852: `typedef t_t arr_t [1:0]; parameter arr_t TP` — the
+                // range lives on the typedef, so the struct check below binds
+                // the ELEMENT type and this hoist would pack the whole-array
+                // initializer as ONE struct, clobbering the full-width value
+                // with its low element. Re-attach the alias's range first;
+                // the array branch below then handles it exactly like the
+                // inline `t_t [1:0] P` spelling. Before the typedef tables
+                // exist the step declines and the raw declarator flows on.
+                let stepped;
+                let data_type = match typedef_step_with_dims(
+                    data_type,
+                    &elab.typedef_types,
+                    &elab.typedef_unpacked_dims,
+                ) {
+                    Some(resolved) => {
+                        stepped = resolved;
+                        &stepped
+                    }
+                    None => data_type,
+                };
                 // A package-local type name binds THIS package's typedef,
                 // ahead of a same-named one elsewhere.
                 let local_dt = match data_type {
@@ -568,8 +588,30 @@ pub(super) fn hoist_package_params(
                 else {
                     continue;
                 };
-                let base_width =
-                    resolve_type_width(data_type, Some(&elab.parameters), Some(&elab.typedefs));
+                // #2852: `typedef t_t arr_t [1:0]; parameter arr_t TP = {…}` —
+                // the range lives on the typedef, so the bare reference
+                // resolves to the ELEMENT width and the packed-aggregate
+                // initializer was truncated to one element. Size the value
+                // from the inline spelling (`t_t [1:0]`); the first hoist
+                // passes run before the typedef tables exist and keep the
+                // element width, which this later pass heals.
+                let stepped = typedef_step_with_dims(
+                    data_type,
+                    &elab.typedef_types,
+                    &elab.typedef_unpacked_dims,
+                );
+                let base_width = match &stepped {
+                    Some(resolved) => resolve_type_width_with_typedef_dims(
+                        resolved,
+                        Some(&elab.parameters),
+                        Some(&elab.typedefs),
+                        &elab.typedef_types,
+                        &elab.typedef_unpacked_dims,
+                    ),
+                    None => {
+                        resolve_type_width(data_type, Some(&elab.parameters), Some(&elab.typedefs))
+                    }
+                };
                 for assign in assignments {
                     let Some(init) = &assign.init else { continue };
                     // §6.20.2/§26.3: an UNPACKED-ARRAY package parameter

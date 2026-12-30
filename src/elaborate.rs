@@ -177,6 +177,10 @@ pub use nettypes::*;
 use package_params::*;
 pub use packed_widths::*;
 pub(crate) use param_values::*;
+/// #2852: the runtime registers the element geometry of a contested package
+/// variable under its qualified key where it creates that variable's own
+/// storage; the helper lives with the elaboration-time registrations.
+pub use param_values::register_scope_packed_elem;
 pub use patterns::*;
 pub use port_elision::*;
 use port_unconnected::*;
