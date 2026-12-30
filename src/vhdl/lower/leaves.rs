@@ -613,18 +613,101 @@ impl<'a> Lw<'a> {
         name
     }
 
+    /// The signals whose drivers can share one pending list and write the
+    /// signal directly (`shared_slots`). Each scalar has at most one source,
+    /// whose value it takes (§14.7.3.2), and no force, port link or language
+    /// boundary contributes. Otherwise every process driving one element of
+    /// an array needs a value and pending masks for the whole array.
+    pub(super) fn select_shared_slots(&self) -> std::collections::BTreeMap<usize, usize> {
+        let mut out = std::collections::BTreeMap::new();
+        let sigs: BTreeSet<usize> = self.pending_slot_drivers.iter().map(|x| x.0).collect();
+        for s in sigs {
+            let ds = self.sig_drivers(s);
+            let Some(classes) = self.leaf_classes(self.sigs[s].ty) else { continue };
+            let count = classes.last().map_or(0, |c| c.base + c.count);
+            let ok = ds.len() > 1
+                && ds.iter().all(|(p, d)| self.pending_slot_drivers.contains(&(s, *p)) && d.init.is_none())
+                && self.inout_driver(s).is_none()
+                && !self.links.iter().any(|l| l.target.sig == s)
+                && classes.iter().any(|c| c.steps.iter().any(|x| matches!(x, Step::Dim(_))))
+                && classes.iter().all(|c| {
+                    let scalar = matches!(
+                        self.d.types[self.base(c.scalar)].kind,
+                        TypeKind::Enum(_) | TypeKind::Integer | TypeKind::Physical(_)
+                    );
+                    (scalar || self.pk_of(c.scalar).is_some())
+                        && match self.resolution(c.scalar) {
+                            None => true,
+                            Some((f, _)) => self.d.subprograms[f]
+                                .path
+                                .eq_ignore_ascii_case("ieee.std_logic_1164.resolved"),
+                        }
+                })
+                && self.disjoint(&ds, count);
+            if ok {
+                let owner = ds
+                    .iter()
+                    .map(|x| x.0)
+                    .find(|p| !self.singleton_slot_drivers.contains_key(&(s, *p)));
+                out.insert(s, owner.unwrap_or(ds[0].0));
+            }
+        }
+        out
+    }
+
+    /// Whether no leaf is in the coverage of two drivers, in one pass over
+    /// the coverage (a register file has one driver per register).
+    fn disjoint(&self, ds: &[(usize, Driver)], count: i64) -> bool {
+        let mut seen = BTreeSet::new();
+        ds.iter().all(|(_, d)| match &d.cov {
+            Cov::All => ds.len() == 1 || count == 0,
+            Cov::Set(set) => set.iter().all(|x| seen.insert(*x)),
+        })
+    }
+
+    /// The process naming the pending state driver (s, p) writes to.
+    fn slot_owner(&self, s: usize, p: usize) -> usize {
+        match self.shared_slots.get(&s) {
+            Some(&o) if !self.singleton_slot_drivers.contains_key(&(s, p)) => o,
+            _ => p,
+        }
+    }
+
+    /// The due phase stores `val` in part `sel` of signal `s`: into the
+    /// driver's value, or with shared slots into the signal itself.
+    fn due_store(&self, s: usize, p: usize, sel: &str, val: &str) -> String {
+        if self.shared_slots.contains_key(&s) {
+            format!("if (vh_s{s}{sel} != {val}) begin if (!vh_s{s}_ev) vh_chg{s}(); vh_s{s}{sel} = {val}; end")
+        } else {
+            format!("vh_dv{s}_{p}{sel} = {val};")
+        }
+    }
+
     /// The leaf classes driver (s, p) covers (only those get queues).
     fn driver_classes(&self, s: usize, p: usize) -> Vec<usize> {
         let Some(classes) = self.leaf_classes(self.sigs[s].ty) else {
             return Vec::new();
         };
-        let cov = self.drivers.get(&(s, p)).map(|d| d.cov.clone());
+        // A shared list holds the leaves of every driver using it.
+        let shared = self.shared_slots.get(&s) == Some(&p) && !self.singleton_slot_drivers.contains_key(&(s, p));
+        let covs: Vec<Cov> = if shared {
+            self.sig_drivers(s)
+                .into_iter()
+                .filter(|(q, _)| !self.singleton_slot_drivers.contains_key(&(s, *q)))
+                .map(|(_, d)| d.cov)
+                .collect()
+        } else {
+            self.drivers.get(&(s, p)).map(|d| d.cov.clone()).into_iter().collect()
+        };
         classes
             .iter()
             .enumerate()
-            .filter(|(_, c)| match &cov {
-                Some(Cov::Set(set)) => set.range(c.base..c.base + c.count).next().is_some(),
-                _ => true,
+            .filter(|(_, c)| {
+                covs.is_empty()
+                    || covs.iter().any(|cov| match cov {
+                        Cov::Set(set) => set.range(c.base..c.base + c.count).next().is_some(),
+                        Cov::All => true,
+                    })
             })
             .map(|(i, _)| i)
             .collect()
@@ -646,7 +729,11 @@ impl<'a> Lw<'a> {
         let ty = self.sigs[s].ty;
         let classes = self.leaf_classes(ty)?;
         let mut out = String::new();
-        let _ = writeln!(out, "  {} vh_dv{}_{};", t, s, p);
+        if !self.shared_slots.contains_key(&s) {
+            let _ = writeln!(out, "  {} vh_dv{}_{};", t, s, p);
+        } else if self.slot_owner(s, p) != p {
+            return Some(out);
+        }
         if let Some(single) = self.singleton_slot_drivers.get(&(s, p)).copied() {
             let et = self.repr(classes[single.class].scalar, loc).sv();
             let _ = writeln!(out, "  {et} vh_spv{s}_{p};\n  bit vh_spend{s}_{p};");
@@ -1080,6 +1167,10 @@ impl<'a> Lw<'a> {
     /// Kernel: apply the due transactions of driver (s, p) by parts.
     pub(super) fn slot_driver_due(&self, s: usize, p: usize, ind: &str) -> String {
         let mut out = String::new();
+        if self.slot_owner(s, p) != p {
+            return out;
+        }
+        let shared = self.shared_slots.contains_key(&s);
         let driver_activity = if self.record_update_drivers.contains(&(s, p)) {
             format!(" vh_changed{s}_{p} = 1;")
         } else {
@@ -1093,18 +1184,42 @@ impl<'a> Lw<'a> {
             let leaf = Self::leaf_sv(&classes[single.class], &single.local.to_string());
             let key = single.global.to_string();
             let activity = self.part_activity_mark(s, Some((&key, &key)));
-            let _ = writeln!(out, "{ind}if (vh_spend{s}_{p}) begin vh_dv{s}_{p}{leaf} = vh_spv{s}_{p}; vh_spend{s}_{p} = 0; vh_s{s}_act = 1;{driver_activity}{activity} end");
+            let _ = writeln!(out, "{ind}if (vh_spend{s}_{p}) begin {store} vh_spend{s}_{p} = 0; vh_s{s}_act = 1;{driver_activity}{activity} end", store = self.due_store(s, p, &leaf, &format!("vh_spv{s}_{p}")));
             return out;
         }
         for c in self.driver_classes(s, p) {
             let leaf = Self::leaf_sv(&classes[c], "vh_lk");
             let base = classes[c].base;
             let leaf_activity = self.part_activity_mark(s, Some((&format!("{base} + vh_lk"), &format!("{base} + vh_lk"))));
+            // The signal is compared as it is written: a scalar pending on
+            // top of its word goes into the word first, or a scalar that
+            // restores the old value would leave an event behind.
+            if shared {
+                let merge = if let Some((_, w, n)) = Self::word_pending(&classes[c]) {
+                    Some((
+                        format!("vh_pwwn{s}_{p}_c{c} > 0"),
+                        format!("vh_pwwm{s}_{p}_c{c}[vh_lk / {n}]"),
+                        format!("vh_pww{s}_{p}_c{c}[vh_lk / {n}][{w} * ({} - (vh_lk % {n})) +: {w}]", n - 1),
+                    ))
+                } else {
+                    Self::whole_class(&classes[c]).map(|(_, w, n)| {
+                        let flag = format!("vh_pwf{s}_{p}_c{c}");
+                        (flag.clone(), flag, format!("vh_pw{s}_{p}_c{c}[{w} * ({} - vh_lk) +: {w}]", n - 1))
+                    })
+                };
+                if let Some((any, has, bits)) = merge {
+                    let _ = writeln!(
+                        out,
+                        "{ind}if (vh_pn{s}_{p}_c{c} > 0 && {any}) begin for (vh_pi = 0; vh_pi < vh_pn{s}_{p}_c{c}; vh_pi = vh_pi + 1) begin vh_lk = vh_pl{s}_{p}_c{c}[vh_pi]; if (vh_pm{s}_{p}_c{c}[vh_lk] && {has}) begin {bits} = vh_pf{s}_{p}_c{c}[vh_lk]; vh_pm{s}_{p}_c{c}[vh_lk] = 0; end end end"
+                    );
+                }
+            }
             if let Some((pre, ..)) = Self::whole_class(&classes[c]) {
                 let activity = self.part_activity_mark(s, Some((&base.to_string(), &(base + classes[c].count - 1).to_string())));
                 let _ = writeln!(
                     out,
-                    "{ind}if (vh_pwf{s}_{p}_c{c}) begin vh_dv{s}_{p}{pre} = vh_pw{s}_{p}_c{c}; vh_pwf{s}_{p}_c{c} = 0; vh_s{s}_act = 1;{driver_activity}{activity} end"
+                    "{ind}if (vh_pwf{s}_{p}_c{c}) begin {store} vh_pwf{s}_{p}_c{c} = 0; vh_s{s}_act = 1;{driver_activity}{activity} end",
+                    store = self.due_store(s, p, &pre, &format!("vh_pw{s}_{p}_c{c}"))
                 );
             }
             if let Some((_, _, n)) = Self::word_pending(&classes[c])
@@ -1113,17 +1228,18 @@ impl<'a> Lw<'a> {
                 let activity = self.part_activity_mark(s, Some((&format!("{base} + vh_lk * {n}"), &format!("{base} + (vh_lk + 1) * {n} - 1"))));
                 let _ = writeln!(
                     out,
-                    "{ind}if (vh_pwwn{s}_{p}_c{c} > 0) begin for (vh_pi = 0; vh_pi < vh_pwwn{s}_{p}_c{c}; vh_pi = vh_pi + 1) begin vh_lk = vh_pwwi{s}_{p}_c{c}[vh_pi]; if (vh_pwwm{s}_{p}_c{c}[vh_lk]) begin vh_dv{s}_{p}{pre} = vh_pww{s}_{p}_c{c}[vh_lk]; vh_pwwm{s}_{p}_c{c}[vh_lk] = 0;{activity} end end vh_pwwn{s}_{p}_c{c} = 0; vh_s{s}_act = 1;{driver_activity} end"
+                    "{ind}if (vh_pwwn{s}_{p}_c{c} > 0) begin for (vh_pi = 0; vh_pi < vh_pwwn{s}_{p}_c{c}; vh_pi = vh_pi + 1) begin vh_lk = vh_pwwi{s}_{p}_c{c}[vh_pi]; if (vh_pwwm{s}_{p}_c{c}[vh_lk]) begin {store} vh_pwwm{s}_{p}_c{c}[vh_lk] = 0;{activity} end end vh_pwwn{s}_{p}_c{c} = 0; vh_s{s}_act = 1;{driver_activity} end",
+                    store = self.due_store(s, p, &pre, &format!("vh_pww{s}_{p}_c{c}[vh_lk]"))
                 );
             }
             let _ = writeln!(
                 out,
-                "{ind}if (vh_pn{s}_{p}_c{c} > 0) begin for (vh_pi = 0; vh_pi < vh_pn{s}_{p}_c{c}; vh_pi = vh_pi + 1) begin vh_lk = vh_pl{s}_{p}_c{c}[vh_pi]; if (vh_pm{s}_{p}_c{c}[vh_lk]) begin vh_dv{s}_{p}{leaf} = vh_pf{s}_{p}_c{c}[vh_lk]; vh_pm{s}_{p}_c{c}[vh_lk] = 0;{leaf_activity} end end vh_pn{s}_{p}_c{c} = 0; vh_s{s}_act = 1;{driver_activity} end",
+                "{ind}if (vh_pn{s}_{p}_c{c} > 0) begin for (vh_pi = 0; vh_pi < vh_pn{s}_{p}_c{c}; vh_pi = vh_pi + 1) begin vh_lk = vh_pl{s}_{p}_c{c}[vh_pi]; if (vh_pm{s}_{p}_c{c}[vh_lk]) begin {store} vh_pm{s}_{p}_c{c}[vh_lk] = 0;{leaf_activity} end end vh_pn{s}_{p}_c{c} = 0; vh_s{s}_act = 1;{driver_activity} end",
                 ind = ind,
                 s = s,
                 p = p,
                 c = c,
-                leaf = leaf
+                store = self.due_store(s, p, &leaf, &format!("vh_pf{s}_{p}_c{c}[vh_lk]"))
             );
             if !pending_only {
                 let _ = writeln!(out, "{ind}if (vh_sqn{s}_{p}_c{c} > 0) vh_drd_{s}_{p}_c{c}();", ind = ind, s = s, p = p, c = c);
@@ -1721,6 +1837,7 @@ impl<'a> Lw<'a> {
         if let Some(body) = self.packed_record_drive(s, p, path, val, timing, ind) {
             return body;
         }
+        let p = self.slot_owner(s, p);
         let mut prefix: Vec<(Option<usize>, String)> = Vec::new();
         let mut slice_start = None;
         let mut slice_len = None;

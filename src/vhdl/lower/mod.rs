@@ -160,6 +160,10 @@ struct Lw<'a> {
     non_singleton_slots: BTreeSet<(usize, usize)>,
     /// Frozen subset of pending slots: every write selects the same scalar.
     singleton_slot_drivers: BTreeMap<(usize, usize), leaves::PendingLeaf>,
+    /// Signals driven only by pending-only part drivers of disjoint leaves,
+    /// and the process that names their one pending list. Due values are
+    /// written to the signal itself, so no driver keeps a copy of it.
+    shared_slots: BTreeMap<usize, usize>,
     /// Port associations through conversions or partial formals.
     links: Vec<elab::Link>,
     /// Per process: its wait sites.
@@ -362,6 +366,7 @@ impl<'a> Lw<'a> {
             record_update_drivers: BTreeSet::new(),
             non_singleton_slots: BTreeSet::new(),
             singleton_slot_drivers: BTreeMap::new(),
+            shared_slots: BTreeMap::new(),
             links: Vec::new(),
             sites: Vec::new(),
             pkg_objs: BTreeSet::new(),
