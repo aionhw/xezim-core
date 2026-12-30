@@ -9172,6 +9172,85 @@ mod ch6_wide_storage_tests {
     }
 
     #[test]
+    fn inverse_slices_is_true_inverse_and_reduces_without_remainder() {
+        // inverse_slices is the true permutation-inverse of reverse_slices:
+        //   rhs.reverse_slices(s).inverse_slices(s) == rhs
+        //   rhs.inverse_slices(s).reverse_slices(s) == rhs
+        // and, when s divides the width exactly (no short final chunk), the two
+        // permutations coincide (inverse_slices reduces to reverse_slices).
+        //
+        // NOTE on the streaming operators: the LRM `{<<S{target}} = rhs` unpack
+        // distributes the SAME permutation as the pack (`reverse_slices`),
+        // not this inverse — the reference simulators do NOT round-trip
+        // (re-packing the unpacked value does not recover rhs). So xezim uses
+        // `reverse_slices` for `<<` unpack; this test pins only the function's
+        // algebraic contract as a reusable library utility.
+        for &w in &[0usize, 1, 7, 12, 16, 61, 64, 65, 97, 128, 200] {
+            let mut known = Value::zero(w as u32);
+            let mut with_xz = Value::zero(w as u32);
+            for i in 0..w {
+                if (i * 7 + 3) % 3 == 0 {
+                    known.set_bit(i, LogicBit::One);
+                }
+                let bit = match (i * 5 + 1) % 4 {
+                    0 => LogicBit::Zero,
+                    1 => LogicBit::One,
+                    2 => LogicBit::X,
+                    _ => LogicBit::Z,
+                };
+                with_xz.set_bit(i, bit);
+            }
+            for &slice in &[1usize, 3, 4, 7, 8, 15, 17, 40, 64] {
+                if slice == 0 || slice >= w {
+                    continue;
+                }
+                let rem = w % slice;
+                for val in [&known, &with_xz] {
+                    let packed = val.reverse_slices(slice);
+                    let unpacked = val.inverse_slices(slice);
+                    // inverse_slices is a genuine inverse of reverse_slices.
+                    assert_eq!(
+                        unpacked.reverse_slices(slice),
+                        *val,
+                        "unpack->pack not identity: w={w} slice={slice}"
+                    );
+                    assert_eq!(
+                        packed.inverse_slices(slice),
+                        *val,
+                        "pack->inverse not identity: w={w} slice={slice}"
+                    );
+                    // With no short final remainder the two coincide.
+                    if rem == 0 {
+                        assert_eq!(
+                            unpacked,
+                            packed,
+                            "no-remainder not reduction: w={w} slice={slice}"
+                        );
+                    }
+                }
+                // With a short remainder AND at least two full slices the two
+                // permutations genuinely differ; confirm it with a singlet bit
+                // rather than a content-derived equal/false-equivalent pattern.
+                if rem > 0 && w / slice >= 2 {
+                    let mut differs = false;
+                    for hi in 0..w {
+                        let mut one = Value::zero(w as u32);
+                        one.set_bit(hi, LogicBit::One);
+                        if one.inverse_slices(slice) != one.reverse_slices(slice) {
+                            differs = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        differs,
+                        "forward and inverse never differ: w={w} slice={slice}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wide_ops_to_f64_cmp_not_ashr_and_case_eq() {
         // wide_to_f64 exact tie-to-even + sticky + signed negative + X/Z masking
         let p100 = Value::from_u64(1, 128).shift_left(&Value::from_u64(100, 32));
