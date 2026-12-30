@@ -451,7 +451,7 @@ fn scope_time_expr(e: &mut Expression, u: i32, p: i32) {
 /// §20.6.1, §20.6.2: a system function that looks only at the type of its
 /// operand does not evaluate it, so a `$time` there stays `$time` (its type
 /// is `time`, not that of the rewritten read).
-fn unevaluated_operand_call(name: &str) -> bool {
+pub(super) fn unevaluated_operand_call(name: &str) -> bool {
     matches!(
         name,
         "$typename"
