@@ -25,6 +25,50 @@ use super::{Lw, Repr, sv_ident, sv_string};
 use crate::vhdl::ast::{Dir, Mode, ObjClass, SignalKind};
 use crate::vhdl::sema::hir::*;
 
+/// Coalesce adjacent statements with the same activity guard, without
+/// reordering process execution or splitting a guard between cycle blocks.
+#[derive(Default)]
+struct DeltaRuns {
+    runs: Vec<(String, usize)>,
+    group: Option<usize>,
+    guarded: bool,
+}
+
+impl DeltaRuns {
+    fn push(&mut self, group: Option<usize>, text: &str, cost: usize) {
+        if let Some(g) = group
+            && self.group == group
+            && let Some((body, size)) = self.runs.last_mut()
+            && *size + cost <= 256
+        {
+            if !self.guarded {
+                self.guarded = true;
+                body.insert_str(0, &format!("    if (vh_live{g}) begin\n"));
+                *size += 2;
+            }
+            body.push_str(text);
+            *size += cost;
+            return;
+        }
+        self.close();
+        self.group = group;
+        self.runs.push((text.to_owned(), cost));
+    }
+
+    fn close(&mut self) {
+        if self.guarded && let Some((body, _)) = self.runs.last_mut()
+        {
+            self.guarded = false;
+            body.push_str("    end\n");
+        }
+    }
+
+    fn finish(mut self) -> Vec<(String, usize)> {
+        self.close();
+        self.runs
+    }
+}
+
 /// A signal of the flattened design.
 #[derive(Clone, Debug)]
 pub(super) struct Sig {
@@ -2223,9 +2267,11 @@ impl<'a> Lw<'a> {
             };
             match &path {
                 None if self.pending_drivers.contains(&(sig, p)) => {
+                    let mark = self.delta_groups.get(&sig)
+                        .map(|g| format!(" vh_dirty{g} = 1;")).unwrap_or_default();
                     let _ = writeln!(
                         out,
-                        "{pad}vh_pv{s}_{p} = {v}; vh_pend{s}_{p} = 1; vh_delta_pending = 1;",
+                        "{pad}vh_pv{s}_{p} = {v}; vh_pend{s}_{p} = 1; vh_delta_pending = 1;{mark}",
                         pad = pad,
                         s = sig,
                         p = p,
@@ -2625,6 +2671,18 @@ impl<'a> Lw<'a> {
             Some(((s, p), single))
         }).collect();
         self.shared_slots = self.select_shared_slots();
+        // Each write to one of these drivers marks exactly one group. Neither
+        // a port link nor a second driver can activate the signal behind its
+        // back. Group numbers follow signal order, including across instances.
+        const GROUP: usize = 16;
+        let linked: BTreeSet<_> = self.links.iter().map(|l| l.target.sig).collect();
+        let eligible = self.pending_drivers.iter().map(|&(s, _)| s).filter(|&s| {
+            !linked.contains(&s) && !self.inouts.contains_key(&s)
+                && self.simple_sig(s, &self.sig_drivers(s))
+        }).collect::<Vec<_>>();
+        if eligible.len() >= 2 * GROUP {
+            self.delta_groups = eligible.into_iter().enumerate().map(|(i, s)| (s, i / GROUP)).collect();
+        }
         for (gp, (inst, ai, pi)) in self.procs.clone().into_iter().enumerate() {
             let p = d.archs[ai].processes[pi].clone();
             self.inst = inst;
@@ -2808,6 +2866,9 @@ impl<'a> Lw<'a> {
         // The kernel's state, declared before every function that reads it
         // (IEEE 1800 §6.5: a variable is declared before its use).
         let _ = writeln!(m, "  bit vh_tick, vh_tock;\n  int vh_from, vh_r;\n  longint vh_nxt;\n  // The current time, published by the kernel thread: `$time` in the\n  // cycle block would be an expression the simulator interprets.\n  longint vh_now;");
+        for g in 0..self.delta_groups.values().next_back().map_or(0, |g| g + 1) {
+            let _ = writeln!(m, "  bit vh_dirty{g}, vh_live{g};");
+        }
         m.push_str(super::runtime::COMMON);
         // The STRING heap (TEXTIO lines).
         if self.textio {
@@ -3499,12 +3560,23 @@ impl<'a> Lw<'a> {
         );
 
         // ---- the update phase (§14.7.3, §14.7.5.3 b, c), as text.
+        // The eager and ordinary kernels consume the same ordered runs.
+        // Keep every guarded run intact across cycle-block splits.
+        let mut guards = BTreeMap::new();
         let mut ub = String::new();
         for s in 0..self.sigs.len() {
+            if let Some(&g) = self.delta_groups.get(&s) {
+                guards.insert(ub.len(), g);
+            }
             let _ = writeln!(ub, "    vh_s{s}_ev = 0; vh_s{s}_act = 0;", s = s);
         }
         for n in 0..self.part_activity.len() {
             let _ = writeln!(ub, "    vh_pa{n} = 0;");
+        }
+        // Clear the PREVIOUS delta's flags before publishing the new
+        // groups. Writes during resume belong to the following delta.
+        for g in 0..self.delta_groups.values().next_back().map_or(0, |g| g + 1) {
+            let _ = writeln!(ub, "    vh_live{g} = vh_dirty{g}; vh_dirty{g} = 0;");
         }
         let _ = writeln!(ub, "    vh_delta_pending = 0;");
         ub.push_str(&self.boundary_sample("    "));
@@ -3517,6 +3589,11 @@ impl<'a> Lw<'a> {
             );
         }
         for ((s, p), dr) in drivers.iter().filter(|((_, p), _)| *p < PSEUDO) {
+            if self.delta_groups.contains_key(s) {
+                // Apply the sole pending transaction at the signal's
+                // position in the dependency-ordered update phase below.
+                continue;
+            }
             let part_act = self.part_activity_mark(*s, None);
             if self.pending_drivers.contains(&(*s, *p)) {
                 let _ = writeln!(
@@ -3678,6 +3755,18 @@ impl<'a> Lw<'a> {
                 );
                 format!("vh_set{}();", s)
             };
+            if let Some(&g) = self.delta_groups.get(&s) {
+                // No resolution or competing driver. A write always marks
+                // activity, but only a value change may mark an event.
+                let p = ds[0].0;
+                let part_act = self.part_activity_mark(s, None);
+                guards.insert(ub.len(), g);
+                let _ = writeln!(
+                    ub,
+                    "    if (vh_pend{s}_{p}) begin vh_dv{s}_{p} = vh_pv{s}_{p}; vh_pend{s}_{p} = 0; vh_s{s}_act = 1;{part_act} {set} end"
+                );
+                continue;
+            }
             let _ = writeln!(
                 ub,
                 "    if (vh_s{s}_act{u}) {set}",
@@ -3697,15 +3786,39 @@ impl<'a> Lw<'a> {
             let _ = writeln!(ub, "    if (vh_s{s}_act) vh_s{s}_lact = vh_now;", s = s);
         }
         ub.push_str(&self.boundary_write(false, "    "));
+        let mut updates = DeltaRuns::default();
+        let mut offset = 0;
+        for line in ub.split_inclusive('\n') {
+            updates.push(guards.get(&offset).copied(), line, 1);
+            offset += line.len();
+        }
+        let updates = updates.finish();
         if boundary {
             let _ = write!(
                 k,
                 "  // The update phase of a simulation cycle (§14.7.3, §14.7.5.3 b, c).\n  function automatic void vh_update();\n{}  endfunction\n",
-                ub
+                updates.iter().map(|(text, _)| text.as_str()).collect::<String>()
             );
         }
 
         // ---- the resumption of processes (§14.7.5.3 e): the conditions.
+        // Only gate a body when every wake condition is a whole-signal
+        // event in the same group. Waits can also wake on a timeout.
+        let wake_group = |pi: usize| -> Option<usize> {
+            if !fp.contains(&pi) || self.delta_groups.is_empty() {
+                return None;
+            }
+            let mut group = None;
+            for c in self.sites[pi].iter().flat_map(|site| &site.conds) {
+                let s = c.strip_prefix("vh_s")?.strip_suffix("_ev")?.parse::<usize>().ok()?;
+                let g = *self.delta_groups.get(&s)?;
+                if group.is_some_and(|old| old != g) {
+                    return None;
+                }
+                group = Some(g);
+            }
+            group
+        };
         let mut conds: Vec<Option<String>> = Vec::new();
         for pi in 0..nprocs {
             let mut c = Vec::new();
@@ -3740,25 +3853,31 @@ impl<'a> Lw<'a> {
                 k,
                 "  function automatic int vh_resume(int from);"
             );
+            let mut resume = DeltaRuns::default();
             for (pi, c) in conds.iter().enumerate() {
                 let Some(c) = c else { continue };
+                let mut t = String::new();
                 if post.contains(&pi) {
                     let _ = writeln!(
-                        k,
+                        t,
                         "    if (from <= {p} && !vh_go[{p}] && !vh_pres[{p}] && ({c})) begin vh_tmoh[{p}] = (vh_tmo[{p}] >= 0 && vh_tmo[{p}] <= vh_now); vh_tmo[{p}] = -64'sd1; vh_pres[{p}] = 1; end",
                         p = pi,
                         c = c
                     );
                 } else if fp.contains(&pi) {
-                    let _ = writeln!(k, "    if (from <= {p} && ({c})) vh_run{p}();", p = pi, c = c);
+                    let _ = writeln!(t, "    if (from <= {p} && ({c})) vh_run{p}();", p = pi, c = c);
                 } else {
                     let _ = writeln!(
-                        k,
+                        t,
                         "    if (from <= {p} && !vh_go[{p}] && ({c})) begin vh_tmoh[{p}] = (vh_tmo[{p}] >= 0 && vh_tmo[{p}] <= vh_now); vh_tmo[{p}] = -64'sd1; return {p}; end",
                         p = pi,
                         c = c
                     );
                 }
+                resume.push(wake_group(pi), &t, 1);
+            }
+            for (text, _) in resume.finish() {
+                k.push_str(&text);
             }
             let _ = writeln!(k, "    return -1;\n  endfunction");
             k.push_str(&self.eager_sv());
@@ -3777,9 +3896,10 @@ impl<'a> Lw<'a> {
             Next,
         }
         let mut segs: Vec<(Seg, String, usize)> = Vec::new();
-        for line in ub.lines() {
-            segs.push((Seg::Update, format!("  {}\n", line), 1));
+        for (text, cost) in updates {
+            segs.push((Seg::Update, text, cost));
         }
+        let mut scan = DeltaRuns::default();
         let bodies: std::collections::BTreeMap<usize, (usize, String)> = self
             .fproc_bodies
             .iter()
@@ -3823,7 +3943,10 @@ impl<'a> Lw<'a> {
             } else {
                 t.lines().count()
             };
-            segs.push((Seg::Scan, t, cost));
+            scan.push(wake_group(pi), &t, cost);
+        }
+        for (text, cost) in scan.finish() {
+            segs.push((Seg::Scan, text, cost));
         }
         segs.push((Seg::Next, "      vh_cyc_n = -64'sd1;\n".into(), 1));
         for line in nx.lines() {
