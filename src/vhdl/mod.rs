@@ -247,7 +247,7 @@ pub fn cache_digest() -> Option<u64> {
     "pending-slot-delta-v1".hash(&mut h);
     "disjoint-record-copy-events-v1".hash(&mut h);
     // Grouped delta updates, shared array drivers and bounded loop arithmetic.
-    "sparse-delta-groups-v1".hash(&mut h);
+    "sparse-delta-groups-v2".hash(&mut h);
     for f in &cfg.files {
         f.hash(&mut h);
         std::fs::read(&f.path).ok().hash(&mut h);

@@ -30,20 +30,20 @@ use crate::vhdl::sema::hir::*;
 #[derive(Default)]
 struct DeltaRuns {
     runs: Vec<(String, usize)>,
-    group: Option<usize>,
+    group: Option<String>,
     guarded: bool,
 }
 
 impl DeltaRuns {
-    fn push(&mut self, group: Option<usize>, text: &str, cost: usize) {
-        if let Some(g) = group
+    fn push(&mut self, group: Option<String>, text: &str, cost: usize) {
+        if let Some(g) = &group
             && self.group == group
             && let Some((body, size)) = self.runs.last_mut()
             && *size + cost <= 256
         {
             if !self.guarded {
                 self.guarded = true;
-                body.insert_str(0, &format!("    if (vh_live{g}) begin\n"));
+                body.insert_str(0, &format!("    if ({g}) begin\n"));
                 *size += 2;
             }
             body.push_str(text);
@@ -203,6 +203,8 @@ pub(super) struct InstInfo {
 /// sensitive to.
 pub(super) struct Site {
     pub conds: Vec<String>,
+    // A whole signal whose event is necessary for this sensitivity list.
+    source: Option<usize>,
 }
 
 /// The target of a signal assignment.
@@ -2015,7 +2017,7 @@ impl<'a> Lw<'a> {
         };
         let conds = self.sensitivity(on);
         let site = self.sites[p].len();
-        self.sites[p].push(Site { conds });
+        self.sites[p].push(Site { conds, source: None });
         let deadline = match timeout {
             Some(t) => {
                 let tv = self.ex(t);
@@ -2175,6 +2177,12 @@ impl<'a> Lw<'a> {
             && self.single_scalar_leaf(s, &self.path_cov(self.sigs[s].ty, path)).is_some()
     }
 
+    fn group_count(&self) -> usize {
+        self.slot_groups.values().next_back()
+            .or_else(|| self.delta_groups.values().next_back())
+            .map_or(0, |g| g + 1)
+    }
+
     /// projected waveform of this process's driver of s.
     pub(super) fn signal_assign(
         &mut self,
@@ -2234,6 +2242,11 @@ impl<'a> Lw<'a> {
             dr.init.get_or_insert((*o, self.inst));
         }
         let mut out = String::new();
+        // Shared leaf lists are drained only at their owner's position.
+        // A null slice may set the flag without adding any transactions.
+        if let Some(g) = self.slot_groups.get(&(sig, self.slot_owner(sig, p))) {
+            let _ = writeln!(out, "{pad}vh_dirty{g} = 1;");
+        }
         let transport = matches!(delay, Some(HDelay::Transport));
         let reject = match delay {
             Some(HDelay::Inertial(Some(r))) => Some(self.ex(r)),
@@ -2683,6 +2696,17 @@ impl<'a> Lw<'a> {
         if eligible.len() >= 2 * GROUP {
             self.delta_groups = eligible.into_iter().enumerate().map(|(i, s)| (s, i / GROUP)).collect();
         }
+        // Unconditional polling of large composite signals is expensive.
+        // Only pending-only drives can rely on a mark from signal_assign.
+        let owners: Vec<_> = self.pending_slot_drivers.iter().copied()
+            .filter(|&(s, p)| self.slot_owner(s, p) == p)
+            .collect();
+        if owners.len() >= GROUP {
+            let first = self.delta_groups.len().div_ceil(GROUP);
+            self.slot_groups = owners.into_iter().enumerate()
+                .map(|(i, key)| (key, first + i / GROUP))
+                .collect();
+        }
         for (gp, (inst, ai, pi)) in self.procs.clone().into_iter().enumerate() {
             let p = d.archs[ai].processes[pi].clone();
             self.inst = inst;
@@ -2700,7 +2724,11 @@ impl<'a> Lw<'a> {
                     conds = vec![format!("({}) && ({enable})", conds.join(" || "))];
                 }
                 let site = self.sites[gp].len();
-                self.sites[gp].push(Site { conds });
+                let source = match sens.as_slice() {
+                    [x] if func && !p.postponed => self.sig_of(x),
+                    _ => None,
+                };
+                self.sites[gp].push(Site { conds, source });
                 let _ = writeln!(
                     implicit,
                     "      vh_site[{p}] = {site}; vh_tmo[{p}] = -64'sd1; vh_go[{p}] = 0; wait (vh_go[{p}]);",
@@ -2866,7 +2894,7 @@ impl<'a> Lw<'a> {
         // The kernel's state, declared before every function that reads it
         // (IEEE 1800 §6.5: a variable is declared before its use).
         let _ = writeln!(m, "  bit vh_tick, vh_tock;\n  int vh_from, vh_r;\n  longint vh_nxt;\n  // The current time, published by the kernel thread: `$time` in the\n  // cycle block would be an expression the simulator interprets.\n  longint vh_now;");
-        for g in 0..self.delta_groups.values().next_back().map_or(0, |g| g + 1) {
+        for g in 0..self.group_count() {
             let _ = writeln!(m, "  bit vh_dirty{g}, vh_live{g};");
         }
         m.push_str(super::runtime::COMMON);
@@ -3575,7 +3603,7 @@ impl<'a> Lw<'a> {
         }
         // Clear the PREVIOUS delta's flags before publishing the new
         // groups. Writes during resume belong to the following delta.
-        for g in 0..self.delta_groups.values().next_back().map_or(0, |g| g + 1) {
+        for g in 0..self.group_count() {
             let _ = writeln!(ub, "    vh_live{g} = vh_dirty{g}; vh_dirty{g} = 0;");
         }
         let _ = writeln!(ub, "    vh_delta_pending = 0;");
@@ -3603,7 +3631,16 @@ impl<'a> Lw<'a> {
                     p = p
                 );
             } else if dr.slots {
-                ub.push_str(&self.slot_driver_due(*s, *p, "    "));
+                let due = self.slot_driver_due(*s, *p, "    ");
+                if let Some(&g) = self.slot_groups.get(&(*s, *p)) {
+                    // Each pending-list check occupies one complete line.
+                    for line in due.split_inclusive('\n') {
+                        guards.insert(ub.len(), g);
+                        ub.push_str(line);
+                    }
+                } else {
+                    ub.push_str(&due);
+                }
             } else if self.fast_driver(*s, *p) {
                 let _ = writeln!(
                     ub,
@@ -3789,7 +3826,7 @@ impl<'a> Lw<'a> {
         let mut updates = DeltaRuns::default();
         let mut offset = 0;
         for line in ub.split_inclusive('\n') {
-            updates.push(guards.get(&offset).copied(), line, 1);
+            updates.push(guards.get(&offset).map(|g| format!("vh_live{g}")), line, 1);
             offset += line.len();
         }
         let updates = updates.finish();
@@ -3819,6 +3856,32 @@ impl<'a> Lw<'a> {
             }
             group
         };
+        // Adjacent processes often watch slices of the same bus, or a
+        // repeating set of fields. Test their parent events once, retaining
+        // all individual conditions and the original order inside the guard.
+        let mut wake: Vec<_> = (0..nprocs)
+            .map(|pi| wake_group(pi).map(|g| format!("vh_live{g}")))
+            .collect();
+        let mut start = 0;
+        while start < nprocs {
+            let mut signals = BTreeSet::new();
+            let mut end = start;
+            while end < nprocs && end - start < 32 {
+                let [site] = self.sites[end].as_slice() else { break };
+                let Some(s) = site.source else { break };
+                if signals.len() == 4 && !signals.contains(&s) {
+                    break;
+                }
+                signals.insert(s);
+                end += 1;
+            }
+            if end - start > 2 * signals.len() {
+                let guard = signals.iter().map(|s| format!("vh_s{s}_ev"))
+                    .collect::<Vec<_>>().join(" || ");
+                wake[start..end].fill(Some(guard));
+            }
+            start = end.max(start + 1);
+        }
         let mut conds: Vec<Option<String>> = Vec::new();
         for pi in 0..nprocs {
             let mut c = Vec::new();
@@ -3874,7 +3937,7 @@ impl<'a> Lw<'a> {
                         c = c
                     );
                 }
-                resume.push(wake_group(pi), &t, 1);
+                resume.push(wake[pi].clone(), &t, 1);
             }
             for (text, _) in resume.finish() {
                 k.push_str(&text);
@@ -3943,7 +4006,7 @@ impl<'a> Lw<'a> {
             } else {
                 t.lines().count()
             };
-            scan.push(wake_group(pi), &t, cost);
+            scan.push(wake[pi].clone(), &t, cost);
         }
         for (text, cost) in scan.finish() {
             segs.push((Seg::Scan, text, cost));

@@ -40,3 +40,25 @@ fn uncertain_integer_bounds_retain_overflow_checks() {
     assert!(!body.lines().any(|l| l.contains("vh_ovf(") && l.contains("sd256")));
     assert!(body.lines().any(|l| l.contains("vh_ovf(") && l.contains("sd2147483640")));
 }
+
+/// IEEE 1076-2008 §14.7.5.3. Each element still has its own event test
+/// within the whole-vector guard. A timed driver cannot use a dirty flag.
+#[test]
+fn element_listeners_and_pending_slots_skip_idle_groups() {
+    let sv = lower(
+        "entity t is end; architecture a of t is
+           signal src : bit_vector(0 to 33);
+           signal q : bit_vector(0 to 34);
+         begin
+           lanes : for i in 0 to 33 generate
+             process(src(i)) begin q(i) <= src(i); end process;
+           end generate;
+           q(34) <= '1' after 3 ns;
+         end;",
+    );
+    assert!(sv.contains("if (vh_s0_ev) begin"));
+    assert!(sv.contains("vh_s0_ev && !"));
+    assert!(sv.contains("if (vh_live0) begin"));
+    assert!(sv.contains("vh_dirty2 = 1;"));
+    assert!(sv.contains("vh_sqn1_34_"));
+}

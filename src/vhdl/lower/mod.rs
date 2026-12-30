@@ -156,6 +156,8 @@ struct Lw<'a> {
     /// The same zero-delay proof for per-leaf drivers: keep their pending
     /// masks, lists and words, but no future transaction queues.
     pending_slot_drivers: BTreeSet<(usize, usize)>,
+    /// Activity groups indexed by the owner of each pending leaf list.
+    slot_groups: BTreeMap<(usize, usize), usize>,
     /// Pending drivers whose independent record fields are copied only on activity.
     record_update_drivers: BTreeSet<(usize, usize)>,
     /// Part drivers with any target not proved to be one valid static scalar.
@@ -368,6 +370,7 @@ impl<'a> Lw<'a> {
             pending_drivers: BTreeSet::new(),
             delta_groups: BTreeMap::new(),
             pending_slot_drivers: BTreeSet::new(),
+            slot_groups: BTreeMap::new(),
             record_update_drivers: BTreeSet::new(),
             non_singleton_slots: BTreeSet::new(),
             singleton_slot_drivers: BTreeMap::new(),

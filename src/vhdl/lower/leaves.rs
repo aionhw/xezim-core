@@ -666,7 +666,7 @@ impl<'a> Lw<'a> {
     }
 
     /// The process naming the pending state driver (s, p) writes to.
-    fn slot_owner(&self, s: usize, p: usize) -> usize {
+    pub(super) fn slot_owner(&self, s: usize, p: usize) -> usize {
         match self.shared_slots.get(&s) {
             Some(&o) if !self.singleton_slot_drivers.contains_key(&(s, p)) => o,
             _ => p,
