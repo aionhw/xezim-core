@@ -3,6 +3,7 @@
 mod case_optional_storage;
 mod chapter6_strength_syntax;
 mod checker_free_variable;
+mod class_variable_type_arguments;
 mod constructor_call_arguments_1643;
 mod dist_default;
 mod formal_type_inheritance;
