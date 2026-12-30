@@ -1660,9 +1660,11 @@ impl<'a> Lw<'a> {
                 if start.is_some() {
                     path.pop();
                 }
+                let moving = self.moving_slice(t);
                 let bounds = self.shape(b);
                 let (left, right, dn) = self.range_parts(rg);
                 let mut off = match bounds {
+                    Some(_) if moving.is_some() => self.moving_offset(t)?,
                     Some(bnd) => self.pk_off(&left, bnd, &t.loc),
                     None => {
                         let bv = self.ex(b);
@@ -1675,7 +1677,10 @@ impl<'a> Lw<'a> {
                         )
                     }
                 };
-                let n = format!("vh_len({}, {}, {})", left, right, dn);
+                let n = match moving {
+                    Some((_, n)) => n.to_string(),
+                    None => format!("vh_len({}, {}, {})", left, right, dn),
+                };
                 let mut v = match (self.range_bounds(rg), bounds) {
                     (Some(sr), Some((lb, dir, _))) => {
                         let o = match dir {
@@ -1845,9 +1850,10 @@ impl<'a> Lw<'a> {
             match sel {
                 DSel::Field(i) => prefix.push((Some(*i), String::new())),
                 DSel::Elem(o, _) => prefix.push((None, o.clone())),
-                DSel::Slice(o, _, v) => {
+                DSel::Slice(o, n, v) => {
                     slice_start = Some(o.clone());
-                    slice_len = v.map(|x| x.1);
+                    // Static, or of a moving slice.
+                    slice_len = v.map(|x| x.1).or_else(|| n.parse().ok());
                 }
             }
         }

@@ -760,6 +760,11 @@ impl<'a> Lw<'a> {
 
     /// The expression as representation `to`.
     pub(super) fn ex_as(&mut self, h: &HExpr, to: &Repr) -> String {
+        if let Repr::Pk(w, n) = to
+            && let Some(v) = self.moving_ex(h, *w, *n)
+        {
+            return v;
+        }
         let v = self.ex(h);
         let from = self.erepr(h);
         if from == *to {

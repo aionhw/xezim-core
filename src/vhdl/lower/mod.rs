@@ -17,6 +17,7 @@ mod files;
 mod intrinsics;
 mod leaves;
 mod mixed;
+mod moving;
 mod nested;
 mod packed;
 mod reflect;
@@ -3488,6 +3489,16 @@ impl<'a> Lw<'a> {
                 self.assign_to(&target, v, ind)
             }
             HStmtKind::VarAssign { target, value } => {
+                if let HExprKind::Slice(b, _) = &target.kind
+                    && self.moving_slice(target).is_some()
+                {
+                    if self.struct_root(b) {
+                        self.proc_slow = true;
+                    }
+                    if let Some(code) = self.assign_moving(target, value, ind) {
+                        return code;
+                    }
+                }
                 if self.struct_root(target) {
                     self.proc_slow = true;
                 }
