@@ -22,6 +22,10 @@ mod const_context;
 mod const_function_scope;
 #[cfg(test)]
 mod callable_sharing_tests;
+#[cfg(test)]
+mod class_const_scope_tests;
+#[cfg(test)]
+mod const_call_scope_tests;
 pub(crate) mod constructor_forwarding;
 mod context_maps;
 #[cfg(test)]

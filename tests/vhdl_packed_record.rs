@@ -55,8 +55,7 @@ fn static_record_array_field_is_a_part_select() {
 
 #[test]
 fn loop_index_is_arithmetic() {
-    let sv = lowered(
-        r#"
+    let src = r#"
 library ieee;
 use ieee.std_logic_1164.all;
 entity t is end;
@@ -79,13 +78,16 @@ begin
     end if;
   end process;
 end architecture;
-"#,
-    );
+"#;
+    let sv = lowered(src);
     let p = process0(&sv);
     assert!(p.contains("132 * (7 - ("), "the element offset is not arithmetic");
+    assert!(!p.contains("vh_ix"), "the loop stays within the array");
+
+    let wider = lowered(&src.replace("in 0 to 7 loop", "in 0 to 8 loop"));
     assert!(
-        p.contains("vh_ix"),
-        "a variable index dropped the bounds check"
+        process0(&wider).contains("vh_ix"),
+        "a loop reaching past the array dropped the bounds check"
     );
 }
 

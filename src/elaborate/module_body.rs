@@ -5067,6 +5067,7 @@ pub fn elaborate_module_with_defs(
                 // (and/or/xor/nand/nor/xnor/buf/not). The top items loop
                 // dropped these on the floor previously, which left every
                 // gate output stuck at its X default.
+                validate_tran_switch_terminals(&elab, gi)?;
                 gate_inst_to_assigns(gi, &mut elab);
             }
             ModuleItem::AlwaysConstruct(ac) => {

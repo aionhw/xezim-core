@@ -497,7 +497,7 @@ pub(super) fn tls_register_struct_layout(name: &str, fields: &[(String, u32, u32
 
 /// Root parameter and dotted field path of a const select base.
 /// An index is the element (`OUTERS[0].rsp` keeps layout `OUTERS`, path `rsp`).
-fn const_struct_select_root(expr: &Expression) -> Option<(String, String)> {
+pub(super) fn const_struct_select_root(expr: &Expression) -> Option<(String, String)> {
     // Package and instance prefixes are part of the array's registered key.
     // Resolve that key before interpreting a suffix as a struct member.
     let mut keys = Vec::new();
@@ -1449,6 +1449,7 @@ fn bits_from_declared_types(
     if let Some((parts, count)) = operands {
         let one = parts.iter().try_fold(0u32, |total, part| {
             let width = decl_select_bits(part, Some(params))
+                .or_else(|| decl_member_bits(part, Some(params)))
                 .and_then(|bits| u32::try_from(bits).ok())
                 .filter(|w| *w > 0)
                 .or_else(|| {
@@ -1518,20 +1519,23 @@ enum DeclSelect {
 /// confirm it names a declaration.
 fn decl_select_chain(
     e: &Expression,
-    params: &HashMap<String, Value>,
+    params: &dyn ParamLookup,
 ) -> Option<(String, Vec<DeclSelect>)> {
     let (inner, step) = match &e.kind {
+        // §26.3: `p::t` is what the package `p` declares, not a member of a
+        // variable `p`.
+        ExprKind::MemberAccess(m) if m.scoped => return None,
         ExprKind::MemberAccess(bx_member_access1) => { let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member); (expr, DeclSelect::Member(member.name.clone())) },
         ExprKind::Index { expr, .. } => (expr, DeclSelect::Element),
         ExprKind::RangeSelect(bx_range_select) => {let (expr, kind, left, right) = (&bx_range_select.expr, &bx_range_select.kind, &bx_range_select.left, &bx_range_select.right);
             let n = match kind {
                 RangeKind::Constant => {
-                    let l = const_eval_i64_with_params(left, Some(params))?;
-                    let r = const_eval_i64_with_params(right, Some(params))?;
+                    let l = const_eval_i64_with_params_env(left, Some(&params))?;
+                    let r = const_eval_i64_with_params_env(right, Some(&params))?;
                     (l - r).abs() + 1
                 }
                 RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                    const_eval_i64_with_params(right, Some(params))?
+                    const_eval_i64_with_params_env(right, Some(&params))?
                 }
             };
             (expr, DeclSelect::Slice(u32::try_from(n).ok()?))
@@ -1558,6 +1562,7 @@ fn drop_packed_dimension(
             DataType::IntegerVector { dimensions, .. }
             | DataType::Implicit { dimensions, .. }
             | DataType::TypeReference { dimensions, .. }
+            | DataType::Struct(StructUnionType { dimensions, .. })
                 if !dimensions.is_empty() =>
             {
                 dimensions.remove(0);
@@ -1568,6 +1573,175 @@ fn drop_packed_dimension(
             }
             _ => return None,
         }
+    }
+    None
+}
+
+/// §20.6.2, §7.2, §7.4.5: `$bits` of a select of a declared variable, net or
+/// port that goes through a member (`rq.aw.id`, `ra[1].ar.size[1:0]`), by its
+/// declared type. None when the base is not such a declaration, when a select,
+/// a type name or a bound on the way does not resolve, and for a whole
+/// unpacked array.
+pub(super) fn decl_member_bits<P: ParamLookup>(e: &Expression, params: Option<&P>) -> Option<i64> {
+    let empty = HashMap::default();
+    let params: &dyn ParamLookup = match params {
+        Some(params) => params,
+        None => &empty,
+    };
+    let mut root = e;
+    let head = loop {
+        root = match &root.kind {
+            ExprKind::MemberAccess(m) => &m.expr,
+            ExprKind::Index { expr, .. } => expr,
+            ExprKind::RangeSelect(part) => &part.expr,
+            ExprKind::Ident(h) if h.root.is_none() && !h.path.iter().any(|s| s.scoped) => break h,
+            _ => return None,
+        };
+    };
+    // A generate condition holds `rq[0].aw.id` as one path, which
+    // `decl_select_chain` takes for a plain name.
+    let mut steps = Vec::new();
+    for (i, segment) in head.path.iter().enumerate() {
+        if i > 0 {
+            steps.push(DeclSelect::Member(segment.name.name.clone()));
+        }
+        steps.extend(segment.selects.iter().map(|_| DeclSelect::Element));
+    }
+    steps.extend(decl_select_chain(e, params)?.1);
+    let name = &head.path.first()?.name.name;
+    // A parameter, or a variable of a constant function, hides the scope's.
+    let hidden =
+        params.contains_key(name) || CONST_FN_ARRAY_LOCALS.with(|c| c.borrow().contains_key(name));
+    if hidden || !steps.iter().any(|s| matches!(s, DeclSelect::Member(_))) {
+        return None;
+    }
+    let var = decl_shape_of(name).filter(|var| !var.param)?;
+    let own = inline_instance_typedefs(&var.data_type).unwrap_or(var.data_type);
+    let (mut dt, mut owner, mut elements) = (own, None, 1);
+    // §7.4.5: the unpacked dimensions are indexed first.
+    let mut unpacked = var.unpacked.len();
+    for (i, step) in steps.iter().enumerate() {
+        if unpacked > 0 {
+            if !matches!(step, DeclSelect::Element) {
+                return None;
+            }
+            unpacked -= 1;
+            continue;
+        }
+        dt = named_declaration(dt, &mut owner)?;
+        dt = match step {
+            DeclSelect::Member(name) => {
+                let DataType::Struct(su) = &dt else {
+                    return None;
+                };
+                let (member, dimensions) = su.members.iter().find_map(|m| {
+                    let d = m.declarators.iter().find(|d| d.name.name == *name)?;
+                    Some((&m.data_type, d.dimensions.len()))
+                })?;
+                unpacked = dimensions;
+                member.clone()
+            }
+            DeclSelect::Element => packed_element(dt)?,
+            DeclSelect::Slice(n) if i + 1 == steps.len() => {
+                elements = *n;
+                packed_element(dt)?
+            }
+            // A select after a part-select indexes the slice; not modelled.
+            DeclSelect::Slice(_) => return None,
+        };
+    }
+    if unpacked > 0 {
+        return None;
+    }
+    let owned = owner
+        .as_ref()
+        .map(|owner| owner_param_overrides(owner, params));
+    let params = StackedParamEnv {
+        base: params,
+        top: owned.as_ref().unwrap_or(&empty),
+    };
+    let (dims, width) = match &dt {
+        DataType::TypeReference {
+            name, dimensions, ..
+        } => {
+            let sized =
+                typedefs_snapshot(|td| lookup_in_package(name, owner.as_deref(), td?).copied());
+            let unpacked = TYPEDEF_SHAPES_TLS
+                .with(|c| lookup_in_package(name, owner.as_deref(), &c.borrow().1).is_some());
+            (&dimensions[..], sized.filter(|_| !unpacked)?)
+        }
+        DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } => {
+            (&dimensions[..], 1)
+        }
+        dt => (
+            &[][..],
+            typedefs_snapshot(|td| resolve_type_width_env(dt, Some(&params), td)),
+        ),
+    };
+    let width = packed_dims_product_const(dims, &params)?.checked_mul(width)?;
+    width
+        .checked_mul(elements)
+        .filter(|w| *w > 0)
+        .map(i64::from)
+}
+
+/// What an index selects in a packed value of type `dt`: a bit of a structure
+/// (§7.2.1), an integer atom type (§6.11.1) or an enumeration, else an element
+/// of the outermost dimension.
+fn packed_element(dt: DataType) -> Option<DataType> {
+    let vector = match &dt {
+        DataType::Struct(su) => su.packed && su.dimensions.is_empty(),
+        DataType::Enum(of) => of.dimensions.is_empty(),
+        DataType::IntegerAtom { .. } => true,
+        _ => false,
+    };
+    if vector {
+        return Some(DataType::Implicit {
+            signing: None,
+            dimensions: Vec::new(),
+            span: Span::dummy(),
+        });
+    }
+    drop_packed_dimension(dt, &HashMap::default())
+}
+
+/// The entry of `table` for a type name written in the package or class
+/// `owner`, whose own types come first (§26.3).
+fn lookup_in_package<'a, T>(
+    name: &TypeName,
+    owner: Option<&str>,
+    table: &'a HashMap<String, T>,
+) -> Option<&'a T> {
+    owner
+        .filter(|_| !name.has_scope())
+        .and_then(|owner| table.get(&format!("{owner}::{}", name.name.name)))
+        .or_else(|| lookup_scoped_type(name, table))
+}
+
+/// The declaration that `dt` stands for when it is a type name, up to a name
+/// that adds packed dimensions. `owner` is the package or class that `dt` is
+/// written in, then the one that the result is written in. None for a name
+/// that is not known, and for one of an unpacked array.
+fn named_declaration(mut dt: DataType, owner: &mut Option<String>) -> Option<DataType> {
+    for _ in 0..64 {
+        let next = match &dt {
+            DataType::TypeReference {
+                name, dimensions, ..
+            } if dimensions.is_empty() => {
+                let next = TYPEDEF_SHAPES_TLS.with(|c| {
+                    let (types, unpacked) = &*c.borrow();
+                    let next = lookup_in_package(name, owner.as_deref(), types)?;
+                    let fixed = lookup_in_package(name, owner.as_deref(), unpacked).is_none();
+                    fixed.then(|| next.clone())
+                })?;
+                if name.has_scope() {
+                    *owner = Some(name.scope_prefix());
+                }
+                next
+            }
+            _ => return Some(dt),
+        };
+        dt = next;
     }
     None
 }
@@ -1592,6 +1766,7 @@ pub(super) fn prebind_bits_from_declared_types(
                 // width its selects leave (`pk[2]` of `logic [3:0][1:0]`);
                 // the declared-type walk below sized it as one bit.
                 .or_else(|| decl_select_bits(&args[0], Some(params)))
+                .or_else(|| decl_member_bits(&args[0], Some(params)))
                 .and_then(|b| u32::try_from(b).ok())
                 .filter(|w| *w > 0);
             if let Some(w) = from_shape.or_else(|| {
@@ -1779,9 +1954,11 @@ pub(super) fn prebind_bits_of_signals(
                             .copied()
                     })
             });
-            // §7.4.5: an element or slice of a declared variable (see
-            // `decl_select_bits`) before the signal table's element width.
+            // §7.4.5, §7.2: an element, slice or member of a declared variable
+            // (see `decl_select_bits` and `decl_member_bits`) before the
+            // signal table's element width.
             let from_shape = decl_select_bits(&args[0], Some(params))
+                .or_else(|| decl_member_bits(&args[0], Some(params)))
                 .and_then(|b| u32::try_from(b).ok())
                 .filter(|w| *w > 0);
             if let Some(w) = from_shape.or(from_type).or_else(|| {
@@ -1881,6 +2058,7 @@ fn bits_of_signal_expr(
     if let ExprKind::Concatenation(parts) = &arg.kind {
         return parts.iter().try_fold(0u32, |total, part| {
             let width = decl_select_bits(part, Some(params))
+                .or_else(|| decl_member_bits(part, Some(params)))
                 .and_then(|bits| u32::try_from(bits).ok())
                 .or_else(|| {
                     bits_of_signal_expr(

@@ -1089,10 +1089,20 @@ impl<'a> Parser<'a> {
                     // at runtime (`$__xz_type_cast` below) rather than folding
                     // `$__xz_type_op` to 0 bits (`type(6'd5)'(8'hd5)` truncated
                     // to 0 bits gave 1 instead of 8'hd5 narrowed to 6 bits).
+                    // A literal already carries its complete type. Keep the
+                    // operator around expressions so their type is inferred.
+                    let ty = match &lhs.kind {
+                        ExprKind::SystemCall(call)
+                            if matches!(call.args[0].kind, ExprKind::TypeLiteral(_)) =>
+                        {
+                            call.args[0].clone()
+                        }
+                        _ => lhs,
+                    };
                     lhs = Expression::new(
                         ExprKind::SystemCall(Box::new(SystemCallData {
                             name: "$__xz_type_cast".to_string(),
-                            args: vec![lhs, inner],
+                            args: vec![ty, inner],
                         })),
                         self.span_from(start),
                     );

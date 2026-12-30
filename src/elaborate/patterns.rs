@@ -149,6 +149,14 @@ fn assoc_dim_const_size(d: &UnpackedDimension, params: &HashMap<String, Value>) 
     params.get(n)?.to_i64()
 }
 
+/// Materialization limits for unpacked parameter arrays (§6.20.2, §7.4,
+/// §10.9.1). Guards against absurd bounds while covering realistic ROM and
+/// lookup-table parameters; shared by `array_params` and `const_dim_indices`.
+pub(super) const MAX_PARAM_ARRAY_ELEMS: usize = 65_536;
+/// Cap on the product of all dimensions of one parameter, so a multi-dimensional
+/// declaration cannot explode memory even when every individual dimension fits.
+pub(super) const MAX_PARAM_ARRAY_TOTAL_ELEMS: u64 = 1_048_576;
+
 pub(super) fn const_dim_indices(
     dims: &[UnpackedDimension],
     params: &dyn ParamLookup,
@@ -158,7 +166,9 @@ pub(super) fn const_dim_indices(
         None => Some(Vec::new()),
         Some(UnpackedDimension::Expression { expr, .. }) => {
             match const_eval_i64_with_params_env(expr, Some(&p_ref)) {
-                Some(n) if n > 0 && n <= 4096 => Some((0..n).collect()),
+                Some(n) if n > 0 && (n as u64) <= MAX_PARAM_ARRAY_ELEMS as u64 => {
+                    Some((0..n).collect())
+                }
                 _ => None,
             }
         }
@@ -169,7 +179,7 @@ pub(super) fn const_dim_indices(
             ) {
                 (Some(l), Some(r)) => {
                     let (lo, hi) = if l <= r { (l, r) } else { (r, l) };
-                    if hi - lo < 4096 {
+                    if lo.abs_diff(hi) < MAX_PARAM_ARRAY_ELEMS as u64 {
                         Some((lo..=hi).collect())
                     } else {
                         None

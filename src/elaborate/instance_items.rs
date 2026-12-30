@@ -548,7 +548,7 @@ pub(super) fn inline_instantiation_items(
                             // ports are connected as nets. Leaving the arm ANSI-only
                             // dropped clk/rst/wr_en on `sfifo_fill`-style instances
                             // and the unconnected inputs read Z.
-                            let wildcard_ports: Vec<(String, bool)> = match sub_mod.ports() {
+                            let wildcard_ports: Vec<(String, bool, bool)> = match sub_mod.ports() {
                                 PortList::Ansi(ports) => ports
                                     .iter()
                                     .map(|port| {
@@ -557,7 +557,9 @@ pub(super) fn inline_instantiation_items(
                                             .as_ref()
                                             .map(|dt| is_interface_type(dt, definitions))
                                             .unwrap_or(false);
-                                        (port.name.name.clone(), is_if_port)
+                                        let input_default = port.default.is_some()
+                                            && matches!(port.direction, Some(PortDirection::Input) | None);
+                                        (port.name.name.clone(), is_if_port, input_default)
                                     })
                                     .collect(),
                                 // §23.3.2.4: `.*` connects ports that have a
@@ -570,11 +572,11 @@ pub(super) fn inline_instantiation_items(
                                 PortList::NonAnsi(names) => names
                                     .iter()
                                     .filter(|n| !is_unnamed_port_placeholder(&n.name))
-                                    .map(|n| (n.name.clone(), false))
+                                    .map(|n| (n.name.clone(), false, false))
                                     .collect(),
                                 PortList::Empty => Vec::new(),
                             };
-                            for (name, is_if_port) in wildcard_ports {
+                            for (name, is_if_port, input_default) in wildcard_ports {
                                 if explicit.contains(&name)
                                     || port_map.contains_key(&name)
                                     || sub_interface_map.contains_key(&name)
@@ -593,6 +595,17 @@ pub(super) fn inline_instantiation_items(
                                 // of it read z. `rewrite_expr`'s fallback IS
                                 // `prefix + name`, so the unmapped case is unchanged.
                                 let parent_name = cat2(prefix, &name);
+                                // §23.3.2.4: a missing wildcard match leaves the
+                                // input for the default pass after parameter binding.
+                                // Rewriting it now would invent a parent signal.
+                                if input_default
+                                    && !parent_port_map.contains_key(&name)
+                                    && !parent_local_names.contains(&name)
+                                    && !local_params.contains_key(&name)
+                                    && !elab.signals.contains_key(&parent_name)
+                                {
+                                    continue;
+                                }
                                 let actual = rewrite_expr(
                                     &make_ident_expr(&name),
                                     prefix,
@@ -771,11 +784,24 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
 
-                // §23.2.2.4: an input port left unconnected (empty ordered
-                // slot `dut(,x)`, named `.i()`, or absent from a short
-                // connection list) that declares a default value is driven by
-                // that default. Its sub-scope constant is substituted for the
-                // port name throughout the inlined body.
+                // §23.2.2.4: an input port omitted from the connection list
+                // (absent from a short list) that declares a default value is
+                // driven by that default. Its sub-scope constant is
+                // substituted for the port name throughout the inlined body.
+                // §23.3.2.1-2: an ordered blank takes its default, while
+                // .i() explicitly disconnects the port even alongside .*.
+                let explicit_empty: std::collections::HashSet<String> = hi
+                    .connections
+                    .iter()
+                    .filter_map(|conn| match conn {
+                        PortConnection::Named {
+                            name,
+                            expr: None,
+                            implicit: false,
+                        } => Some(name.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 let mut port_defaults = Vec::new();
                 if let PortList::Ansi(ports) = sub_mod.ports() {
                     // §22.9: if this module was declared inside an active
@@ -797,9 +823,14 @@ pub(super) fn inline_instantiation_items(
                         }
                         if let Some(def) = &port.default {
                             // Resolved below, once this instance's own
-                            // parameters are known.
-                            port_defaults.push((port, def));
-                        } else if let Some(pull1) = pulled {
+                            // parameters are known. An explicit empty
+                            // connection does not apply the default, but
+                            // the default is still validated (§23.2.2.4:
+                            // it shall be a constant expression).
+                            port_defaults.push((port, def, !explicit_empty.contains(name)));
+                        }
+                        if port.default.is_none() || explicit_empty.contains(name) {
+                            if let Some(pull1) = pulled {
                             let lit = Expression::new(
                                 ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized(if pull1 {
                                     '1'
@@ -809,6 +840,7 @@ pub(super) fn inline_instantiation_items(
                                 port.name.span,
                             );
                             port_map.insert(name.clone(), lit);
+                            }
                         }
                     }
                 }
@@ -1463,6 +1495,14 @@ pub(super) fn inline_instantiation_items(
                         (name, shape, dims, width)
                     })
                     .collect();
+                for (_, shape, ..) in &actuals {
+                    register_actual_member_shapes(
+                        shape,
+                        elab,
+                        scoped_eval_params,
+                        &mut saved_type_shapes,
+                    );
+                }
                 // §3.12.1, §23.2: the instance's body resolves a bare type
                 // name in its own definition's scope, so the instantiating
                 // module's typedefs and type parameters give way to the outer
@@ -2822,7 +2862,7 @@ pub(super) fn inline_instantiation_items(
                 // parameter `F`, per instance). The port map holds PARENT-scope
                 // actuals, so a default that names anything is folded to its
                 // value here; a literal default is kept as written.
-                for (port, def) in port_defaults {
+                for (port, def, apply) in port_defaults {
                     let name = &port.name.name;
                     let dims = match port.data_type.as_ref() {
                         Some(DataType::TypeReference { name, .. }) if port.dimensions.is_empty() => {
@@ -2833,7 +2873,8 @@ pub(super) fn inline_instantiation_items(
                     };
                     // §23.2.2.4, §10.9.1: fold an unpacked port's default
                     // with the declared element type as its assignment context.
-                    if !dims.is_empty()
+                    if apply
+                        && !dims.is_empty()
                         && let Some(pattern) = unpacked_port_default(
                             def,
                             dims,
@@ -2863,7 +2904,9 @@ pub(super) fn inline_instantiation_items(
                         let v = eval_const_expr_val(def, &sub_local_params);
                         const_value_literal(&v, def.span).unwrap_or_else(|| def.as_ref().clone())
                     };
-                    port_map.insert(name.clone(), actual);
+                    if apply {
+                        port_map.insert(name.clone(), actual);
+                    }
                 }
 
                 let __tp = iprof_now();
@@ -8327,6 +8370,7 @@ pub(super) fn inline_instantiation_items(
                     if let ModuleItem::GateInstantiation(gi) = sub_item {
                         // §28.8 switches produce no assign pairs; record them
                         // with terminals rewritten into this instance's scope.
+                        validate_tran_switch_terminals(elab, gi)?;
                         record_tran_switches(gi, elab, sub_mod.default_net_type(), |e| {
                             rewrite_expr(
                                 e,

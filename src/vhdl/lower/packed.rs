@@ -1038,6 +1038,17 @@ impl<'a> Lw<'a> {
                 .to_string();
             }
         }
+        // The iteration variable is immutable. Omit the dynamic check only
+        // if every iteration selects a valid element (including direction).
+        if let Some((_, _, low, high)) = self.loop_ranges.iter().rev()
+            .find(|(_, name, _, _)| name == i)
+        {
+            match dir {
+                Dir::To if l <= *low && *high <= r => return format!("({i} - ({l}))"),
+                Dir::Downto if r <= *low && *high <= l => return format!("(({l}) - {i})"),
+                _ => {}
+            }
+        }
         let (ls, rs, dn) = self.bounds_sv(b);
         let (f, line, _) = self.file_line(loc);
         format!(
