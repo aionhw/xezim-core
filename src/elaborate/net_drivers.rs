@@ -3374,6 +3374,50 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
         let ca = p.materialize(&elab.parameters);
         elab.continuous_assigns.push(ca);
     }
+    // §28.3.6: an array of tran gates can join equally wide slices. Pass
+    // each original driver in both directions, never the resolved terminal
+    // value (which would feed back and retain a released driver).
+    let mut slices: HashMap<String, Vec<(&Expression, &Expression)>> = HashMap::default();
+    for sw in &switches {
+        if sw.ctl.is_none() && !sw.resistive
+            && (matches!(sw.a.kind, ExprKind::RangeSelect(_))
+                || matches!(sw.b.kind, ExprKind::RangeSelect(_)))
+            && let Some((a, al, ah)) = cont_assign_net_span(&sw.a, elab, None)
+            && let Some((b, bl, bh)) = cont_assign_net_span(&sw.b, elab, None)
+            && ah - al == bh - bl
+        {
+            slices.entry(a).or_default().push((&sw.a, &sw.b));
+            slices.entry(b).or_default().push((&sw.b, &sw.a));
+        }
+    }
+    if !slices.is_empty() {
+        for i in 0..elab.continuous_assigns.len() {
+            let ca = &elab.continuous_assigns[i];
+            let Some(name) = ca.lhs_ident_name() else { continue };
+            let Some(edges) = slices.get(name.as_ref()) else { continue };
+            let Some(mut signal) = driver_stage_signal(elab, &name, None) else { continue };
+            let mut stage = format!("{name}$tran{i}");
+            while elab.signals.contains_key(&stage) {
+                stage.push('$');
+            }
+            signal.name = stage.clone().into();
+            signal.direction = None;
+            elab.signals.insert(stage.clone(), signal);
+            let input = make_ident_expr(&stage);
+            let lhs = ca.lhs_expr().into_owned();
+            elab.continuous_assigns[i].make_full_mut().lhs = input.clone();
+            elab.continuous_assigns.push(ContinuousAssignment::plain(lhs, input.clone()));
+            for &(from, to) in edges {
+                let mut source = from.clone();
+                if let ExprKind::RangeSelect(select) = &mut source.kind {
+                    *select.expr = input.clone();
+                } else {
+                    source = input.clone();
+                }
+                elab.continuous_assigns.push(ContinuousAssignment::plain(to.clone(), source));
+            }
+        }
+    }
     // A cross-module terminal names the top module explicitly; signals and
     // driver lvalues are keyed without that root.
     let root = format!("{}.", elab.name);

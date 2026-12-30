@@ -499,7 +499,7 @@ fn lsdd_is_decl_query(name: &str) -> bool {
 }
 
 /// A decimal literal the i64 dimension evaluators read back as `v`.
-fn lsdd_literal(v: i64) -> ExprKind {
+pub(super) fn lsdd_literal(v: i64) -> ExprKind {
     ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
         size: None,
         signed: true,

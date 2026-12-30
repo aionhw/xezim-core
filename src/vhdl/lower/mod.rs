@@ -151,15 +151,23 @@ struct Lw<'a> {
     /// Frozen after driver discovery: whole scalar drivers whose every
     /// assignment is one implicit-zero, non-null inertial transaction.
     pending_drivers: BTreeSet<(usize, usize)>,
+    /// Whole zero-delay signals grouped by activity for the next delta.
+    delta_groups: BTreeMap<usize, usize>,
     /// The same zero-delay proof for per-leaf drivers: keep their pending
     /// masks, lists and words, but no future transaction queues.
     pending_slot_drivers: BTreeSet<(usize, usize)>,
+    /// Activity groups indexed by the owner of each pending leaf list.
+    slot_groups: BTreeMap<(usize, usize), usize>,
     /// Pending drivers whose independent record fields are copied only on activity.
     record_update_drivers: BTreeSet<(usize, usize)>,
     /// Part drivers with any target not proved to be one valid static scalar.
     non_singleton_slots: BTreeSet<(usize, usize)>,
     /// Frozen subset of pending slots: every write selects the same scalar.
     singleton_slot_drivers: BTreeMap<(usize, usize), leaves::PendingLeaf>,
+    /// Signals driven only by pending-only part drivers of disjoint leaves,
+    /// and the process that names their one pending list. Due values are
+    /// written to the signal itself, so no driver keeps a copy of it.
+    shared_slots: BTreeMap<usize, usize>,
     /// Port associations through conversions or partial formals.
     links: Vec<elab::Link>,
     /// Per process: its wait sites.
@@ -219,6 +227,8 @@ struct Lw<'a> {
     /// Enclosing loops: (label id, exit flag, next flag) for exits of outer
     /// loops.
     loops: Vec<usize>,
+    /// Static integer iteration ranges in the enclosing sequential loops.
+    loop_ranges: Vec<(ObjId, String, i64, i64)>,
     loop_flags: BTreeSet<usize>,
     /// Statements to run before the statement being lowered (aggregate
     /// temporaries): (name, type, statement).
@@ -358,10 +368,13 @@ impl<'a> Lw<'a> {
             queued_drivers: BTreeSet::new(),
             signal_procs: BTreeSet::new(),
             pending_drivers: BTreeSet::new(),
+            delta_groups: BTreeMap::new(),
             pending_slot_drivers: BTreeSet::new(),
+            slot_groups: BTreeMap::new(),
             record_update_drivers: BTreeSet::new(),
             non_singleton_slots: BTreeSet::new(),
             singleton_slot_drivers: BTreeMap::new(),
+            shared_slots: BTreeMap::new(),
             links: Vec::new(),
             sites: Vec::new(),
             pkg_objs: BTreeSet::new(),
@@ -389,6 +402,7 @@ impl<'a> Lw<'a> {
             spec_todo: Vec::new(),
             tmp: 0,
             loops: Vec::new(),
+            loop_ranges: Vec::new(),
             loop_flags: BTreeSet::new(),
             pre_stmts: Vec::new(),
             temps: Vec::new(),
@@ -1876,6 +1890,9 @@ impl<'a> Lw<'a> {
                 let (x, y) = (self.ex(&args[0]), self.ex(&args[1]));
                 let (x, y) = (&x, &y);
                 match op {
+                    "+" | "-" | "*" if !real && self.integer_interval(h).is_some() => {
+                        format!("(longint'({x}) {op} longint'({y}))")
+                    }
                     "+" | "-" if real => format!("(({}) {} ({}))", x, op, y),
                     "+" | "-" => self.arith(
                         format!("(longint'({}) {} longint'({}))", x, op, y),
@@ -1979,6 +1996,41 @@ impl<'a> Lw<'a> {
             _ => ">=",
         };
         format!("(({}) {} ({}))", x, cmp, y)
+    }
+
+    /// Bound built-in integer expressions in a wider type. Stop at an
+    /// unknown operand or at any intermediate overflow: the normal lowering
+    /// must still diagnose it even if a later operation cancels it.
+    fn integer_interval(&self, expr: &HExpr) -> Option<(i64, i64)> {
+        match &expr.kind {
+            HExprKind::Lit(Value::Int(v)) => Some((*v, *v)),
+            HExprKind::Obj(o) => self.loop_ranges.iter().rev()
+                .find(|(id, _, _, _)| id == o).map(|(_, _, l, h)| (*l, *h)),
+            HExprKind::Call(id, args) => {
+                let Some(Builtin::Op(op)) = &self.d.subprograms[*id].builtin else { return None };
+                let [x, y] = args.as_slice() else { return None };
+                let base = self.base(expr.ty);
+                if !matches!(self.d.types[base].kind, TypeKind::Integer)
+                    || !matches!(op.as_str(), "+" | "-" | "*")
+                {
+                    return None;
+                }
+                let (a, b) = self.integer_interval(x)?;
+                let (c, d) = self.integer_interval(y)?;
+                let (lo, hi) = match op.as_str() {
+                    "+" => (a.checked_add(c)?, b.checked_add(d)?),
+                    "-" => (a.checked_sub(d)?, b.checked_sub(c)?),
+                    _ => {
+                        let ends = [a.checked_mul(c)?, a.checked_mul(d)?, b.checked_mul(c)?, b.checked_mul(d)?];
+                        (*ends.iter().min()?, *ends.iter().max()?)
+                    }
+                };
+                let r = self.d.scalar_range(base)?;
+                let (l, h) = (r.left.as_i64()?, r.right.as_i64()?);
+                (lo >= l.min(h) && hi <= l.max(h)).then_some((lo, hi))
+            }
+            _ => None,
+        }
     }
 
     /// Integer arithmetic checked against the result type's base range
@@ -3659,8 +3711,17 @@ impl<'a> Lw<'a> {
         _loc: &Loc,
     ) -> String {
         let pad = " ".repeat(ind);
+        let outer_ranges = self.loop_ranges.len();
+        if let HLoop::For(o, r) = scheme
+            && let Some(range) = &r.static_val
+            && let (Value::Int(l), Value::Int(r)) = (&range.left, &range.right)
+        {
+            let name = self.obj_name(*o);
+            self.loop_ranges.push((*o, name, *l.min(r), *l.max(r)));
+        }
         self.loops.push(label);
         let inner = self.stmts(body, ind + 2);
+        self.loop_ranges.truncate(outer_ranges);
         self.loops.pop();
         let mut out = String::new();
         // Flags of exit/next statements of this loop from inner loops.
@@ -3686,26 +3747,40 @@ impl<'a> Lw<'a> {
             HLoop::For(o, r) => {
                 let (a, b, dn) = self.range_parts(r);
                 let v = self.obj_name(*o);
-                // The parameter is a temporary of the scope, not declared by
-                // the loop: a loop declaring its variable is interpreted.
-                for (n, t) in [
-                    (v.clone(), "longint"),
-                    (format!("{}_dn", v), "bit"),
-                    (format!("{}_end", v), "longint"),
-                ] {
-                    if !self.temps.iter().any(|(m, _)| *m == n) {
-                        self.temps.push((n, t.into()));
+                // Literal bounds have no evaluation side effects. Keep the
+                // general form when either bound is determined at run time.
+                if let Some(range) = &r.static_val {
+                    if !self.temps.iter().any(|(m, _)| m == &v) {
+                        self.temps.push((v.clone(), "longint".into()));
                     }
+                    let (cmp, step) = if range.dir == Dir::Downto {
+                        (">=", "-")
+                    } else {
+                        ("<=", "+")
+                    };
+                    let _ = writeln!(out, "{pad}for ({v} = {a}; {v} {cmp} {b}; {v} = {v} {step} 1) begin");
+                } else {
+                    // The parameter is a temporary of the scope, not declared by
+                    // the loop: a loop declaring its variable is interpreted.
+                    for (n, t) in [
+                        (v.clone(), "longint"),
+                        (format!("{}_dn", v), "bit"),
+                        (format!("{}_end", v), "longint"),
+                    ] {
+                        if !self.temps.iter().any(|(m, _)| *m == n) {
+                            self.temps.push((n, t.into()));
+                        }
+                    }
+                    let _ = writeln!(out, "{}{}_dn = {};", pad, v, dn);
+                    let _ = writeln!(out, "{}{}_end = {};", pad, v, b);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for ({v} = {a}; {v}_dn ? {v} >= {v}_end : {v} <= {v}_end; {v} = {v}_dn ? {v} - 1 : {v} + 1) begin",
+                        pad = pad,
+                        v = v,
+                        a = a
+                    );
                 }
-                let _ = writeln!(out, "{}{}_dn = {};", pad, v, dn);
-                let _ = writeln!(out, "{}{}_end = {};", pad, v, b);
-                let _ = writeln!(
-                    out,
-                    "{pad}for ({v} = {a}; {v}_dn ? {v} >= {v}_end : {v} <= {v}_end; {v} = {v}_dn ? {v} - 1 : {v} + 1) begin",
-                    pad = pad,
-                    v = v,
-                    a = a
-                );
             }
         }
         if flagged {

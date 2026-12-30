@@ -1182,7 +1182,7 @@ impl<'a> Lw<'a> {
     /// cycles of the current time at once, from a continuous assignment, as
     /// xezim settles SV combinational logic at the write (a cycle that
     /// resumes a process with waits is left to the kernel).
-    pub(super) fn eager_sv(&self) -> String {
+    pub(super) fn eager_sv(&self, delta_only: bool) -> String {
         let mut s = String::from(
             "  bit vh_busy, vh_started, vh_nbt;\n  int vh_hand = -1;\n  int vh_kick, vh_ksn;\n",
         );
@@ -1195,23 +1195,42 @@ impl<'a> Lw<'a> {
             .enumerate()
             .map(|(k, f)| format!("({})", f.bnd.ne(&f.sv, &format!("vh_fl{}", k))))
             .collect();
+        // Keep every boundary input visible to the continuous assignment
+        // without copying all ports into unused function arguments. Only a
+        // kernel without timed sources can reject idle calls at the call site.
+        let ch = changed.join(" || ");
+        let (param, check, due, call) = if delta_only {
+            ("", "", "vh_delta_pending",
+                format!("({ch} || vh_delta_pending) ? vh_eager() : 0"))
+        } else {
+            // Deadlines and projected waveforms can mature even when all
+            // external inputs are unchanged. Publish vh_now before vh_next.
+            ("bit changed", "    if (!changed && vh_next() != $time) return 0;\n",
+                "vh_next() == $time", format!("vh_eager({ch})"))
+        };
+        // The first iteration is known to be necessary. Recheck inputs
+        // after each update for feedback across the language boundary.
         let _ = write!(
             s,
-            "  // Writes nothing when there is nothing to do: the continuous assignment\n  // calling it is evaluated again when what it writes changes.\n  function automatic void vh_eager();\n    int r;\n    if (!vh_started || vh_busy || vh_hand >= 0 || vh_clkd || vh_stop) return;\n    vh_now = $time;\n    if (!(({ch}) || vh_next() == $time)) return;\n    vh_busy = 1;\n    while (({ch}) || vh_next() == $time) begin\n      vh_update();\n      r = vh_resume(0);\n      if (r >= 0) begin vh_hand = r; break; end\n      if (vh_stop || vh_clkd) break;\n    end\n    vh_busy = 0;\n    vh_kick++;\n  endfunction\n",
-            ch = changed.join(" || ")
-        );
-        let params: Vec<String> = self
-            .fins
-            .iter()
-            .enumerate()
-            .map(|(k, f)| format!("{} a{}", f.bnd.sv(), k))
-            .collect();
-        let args: Vec<String> = self.fins.iter().map(|f| f.sv.clone()).collect();
-        let _ = write!(
-            s,
-            "  function automatic int vh_eagerf({});\n    vh_eager();\n    return 0;\n  endfunction\n  int vh_eagr;\n  assign vh_eagr = vh_eagerf({});\n",
-            params.join(", "),
-            args.join(", ")
+            "  function automatic int vh_eager({param});
+    int r;
+    if (!vh_started || vh_busy || vh_hand >= 0 || vh_clkd || vh_stop) return 0;
+    vh_now = $time;
+{check}    vh_busy = 1;
+    while (1) begin
+      vh_update();
+      r = vh_resume(0);
+      if (r >= 0) begin vh_hand = r; break; end
+      if (vh_stop || vh_clkd) break;
+      if (!({due} || {ch})) break;
+    end
+    vh_busy = 0;
+    vh_kick++;
+    return 0;
+  endfunction
+  int vh_eagr;
+  assign vh_eagr = {call};
+"
         );
         s
     }

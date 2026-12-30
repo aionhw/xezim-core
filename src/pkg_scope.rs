@@ -103,6 +103,8 @@ struct PkgInfo {
     vars: HashSet<String>,
     /// Package-owned value parameters retain lexical binding in subroutines.
     params: HashSet<String>,
+    /// Functions declared directly in the package (a subset of `values`).
+    functions: HashSet<String>,
     /// `import Q::name;` as (Q, name).
     explicit: Vec<(String, String)>,
     /// `import Q::*;`
@@ -1083,6 +1085,9 @@ fn collect(descs: &[Description], unit: &Frame) -> Option<Info> {
                             .extend(dd.declarators.iter().map(|v| v.name.name.clone()));
                     }
                     match it {
+                        PackageItem::Function(f) if f.name.scopes.is_empty() => {
+                            pi.functions.insert(f.name.name.name.clone());
+                        }
                         PackageItem::Typedef(td) => {
                             pi.types.insert(td.name.name.clone());
                             enum_members(&td.data_type, &mut pi.members);
@@ -1877,6 +1882,14 @@ impl Rw<'_> {
                     .get(p)
                     .is_some_and(|pi| pi.values.contains(n))
                 {
+                    // §13.4.3, §26.3: a constant of the package that calls one
+                    // of its functions. The bare name holds the function that
+                    // registered first, which may be another package's. A
+                    // function's body finds its own package's by itself.
+                    let constant = depth == 0 || self.in_const > 0;
+                    if colliding && constant && self.info.pkgs[p].functions.contains(n) {
+                        return Ok(Some(p.clone()));
+                    }
                     // §26.3: parameter references in package functions and
                     // classes keep the package's value, which is bound by
                     // its bare name only while the package registers, and

@@ -399,6 +399,42 @@ pub(super) fn type_param_shape(
     (shape, unpacked)
 }
 
+/// §6.20.3, §23.10: record the types that the members of the type actual `dt`
+/// name. An instance's own types carry its path there (`u.options_t`), under
+/// which only the elaboration's table has them. Their bounds are folded in
+/// `env`, the scope that declares them. The caller removes the names that
+/// this adds to `added`; those of an enclosing instance are recorded already.
+pub(super) fn register_actual_member_shapes(
+    dt: &DataType,
+    elab: &ElaboratedModule,
+    env: &HashMap<String, Value>,
+    added: &mut Vec<(String, TypedefShapeSave)>,
+) {
+    let mut pending = vec![dt];
+    while let Some(dt) = pending.pop() {
+        match dt {
+            DataType::Struct(su) => pending.extend(su.members.iter().map(|m| &m.data_type)),
+            DataType::TypeReference { name, .. }
+                if name.scopes.is_empty() && name.name.name.contains('.') =>
+            {
+                let name = &name.name.name;
+                let recorded = TYPEDEF_SHAPES_TLS.with(|c| c.borrow().0.contains_key(name));
+                if !recorded
+                    && !elab.typedef_unpacked_dims.contains_key(name)
+                    && let Some(declared) = elab.typedef_types.get(name)
+                {
+                    let (mut shape, mut dims) = type_param_shape(dt, declared.clone(), env);
+                    fold_actual_decl_queries(&mut shape, &mut dims, env);
+                    tls_register_typedef_shape(name, &shape, &dims);
+                    added.push((name.clone(), (None, None)));
+                    pending.push(declared);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn tls_restore_typedef_shape(name: &str, saved: TypedefShapeSave) {
     TYPEDEF_SHAPES_TLS.with(|c| {
         let mut c = c.borrow_mut();

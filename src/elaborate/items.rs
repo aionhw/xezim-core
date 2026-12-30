@@ -1208,6 +1208,7 @@ pub(super) fn elaborate_items(
                 deferred_assigns.push(ca);
             }
             ModuleItem::GateInstantiation(gi) => {
+                validate_tran_switch_terminals(elab, gi)?;
                 gate_inst_to_assigns(gi, elab);
             }
             ModuleItem::AlwaysConstruct(ac) => {
