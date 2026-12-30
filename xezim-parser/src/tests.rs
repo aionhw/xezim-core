@@ -155,6 +155,29 @@ endmodule
     assert!(text.contains("v$lf"), "{text}");
 }
 
+/// §16.12.16: a `case` body in a named property ends at
+/// `endcase`, directly before `endproperty` with no `;`;
+/// the declaration keeps its body.
+#[test]
+fn case_property_body_in_named_declaration_is_kept() {
+    let source = r#"
+module m;
+  bit a;
+  logic [1:0] d;
+  property p(logic [1:0] dd);
+    case (dd)
+      2'd0: a;
+      default: 1'b0;
+    endcase
+  endproperty
+endmodule
+"#;
+    let result = parse(source);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let text = format!("{:?}", result.source.descriptions);
+    assert!(text.contains("CaseEq"), "{text}");
+}
+
 #[test]
 fn assertion_body_expressions_are_not_local_declarations() {
     let source = r#"

@@ -1141,9 +1141,13 @@ impl<'a> Parser<'a> {
                     self.in_sva_seq = false;
                     // An unclocked body is taken only when it parses cleanly
                     // (a default clocking or an inferred clock supplies the
-                    // clock); otherwise the token-skip path below runs.
+                    // clock); otherwise the token-skip path below runs. A
+                    // §16.12.16 case body ends at `endcase`, so the body may
+                    // be followed directly by `endproperty` with no `;`.
                     if !clocked
-                        && !(self.diagnostics.len() == save_diag && self.at(TokenKind::Semicolon))
+                        && !(self.diagnostics.len() == save_diag
+                            && (self.at(TokenKind::Semicolon)
+                                || self.at(TokenKind::KwEndproperty)))
                     {
                         self.diagnostics.truncate(save_diag);
                         self.pos = save_pos;
