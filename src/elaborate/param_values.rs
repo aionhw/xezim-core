@@ -239,10 +239,19 @@ pub(super) fn pkg_param_element_fields(
     // ARRAY type, which is not a struct and flattens to nothing. Ask the
     // struct-array query for the element struct directly (§7.4.2) before
     // falling back to the dimension-stripped declaration.
+    // #2852: the flattened layout is registered as a PACKED field layout, so
+    // the struct being flattened must be packed — `flatten_struct_fields`
+    // alone also walks UNPACKED structs and yields a phantom packed layout.
+    // A package variable of an unpacked-struct type (`struct { int seqs[$]; }
+    // h_t; h_t lib;`) then got `pkg::lib` into `packed_struct_fields`, and
+    // the member path `pkg::lib.seqs` looked like a packed member select,
+    // so the queue element write never reached the dynamic array. The
+    // struct-param hoist (§7.2.1) guards the same way via
+    // `packed_struct_field_layout`; mirror it here.
     if let Some((_, elem)) =
         packed_struct_array_info(data_type, &elab.parameters, &elab.typedef_types)
     {
-        if let Some(fields) = flatten_struct_fields(
+        if let Some(fields) = packed_struct_field_layout_env(
             &elem,
             &elab.parameters,
             &elab.typedefs,
@@ -257,7 +266,7 @@ pub(super) fn pkg_param_element_fields(
     if let DataType::TypeReference { dimensions, .. } = &mut elem_ty {
         dimensions.clear();
     }
-    let fields = flatten_struct_fields(
+    let fields = packed_struct_field_layout_env(
         &elem_ty,
         &elab.parameters,
         &elab.typedefs,
