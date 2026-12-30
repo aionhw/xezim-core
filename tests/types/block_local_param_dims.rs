@@ -343,6 +343,7 @@ fn block_parameters_bound_a_part_select() {
         "initial begin localparam HI = 3; $display(d[HI:0]); end",
         "always_comb begin localparam N = W / 2, HI = N - 1; if (d[HI:0] != 0) begin n = d[HI+1 -: N]; end end",
         "initial begin localparam HI = $clog2(W); begin localparam LO = HI - 2; d[HI:LO] = 0; end end",
+        "initial begin localparam int N = $bits($time); $display(N); end",
         // Constants that go through a real or a string.
         "initial begin localparam real R = 3.0; localparam int HI = int'(R); $display(d[HI:0]); end",
         "initial begin localparam real R = 1.5; localparam int M = int'(R * 2.0); begin localparam int HI = M; $display(d[HI:0]); end end",
@@ -369,6 +370,10 @@ fn block_parameters_bound_a_part_select() {
         "initial begin localparam real R = 3.0; begin real R; localparam int HI = int'(R); $display(d[HI:0]); end end",
         "initial begin localparam int M = int'(1.0 * n); localparam int HI = M; $display(d[HI:0]); end",
         "initial begin localparam int HI = int'(half(n)); $display(d[HI:0]); end",
+        // §11.2.1, §20.3. A cast does not make a time read constant.
+        "initial begin localparam int HI = int'($realtime) + 3; $display(d[HI:0]); end",
+        "initial begin localparam int HI = int'(1.0 * $stime) + 3; $display(d[HI:0]); end",
+        "initial begin localparam time T = $time; $display(T); end",
         "initial begin localparam int HI = $urandom_range(3); $display(d[HI:0]); end",
     ] {
         assert!(elaborate(body).is_err(), "{body} is accepted");
