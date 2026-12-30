@@ -771,11 +771,24 @@ pub(super) fn inline_instantiation_items(
                     }
                 }
 
-                // §23.2.2.4: an input port left unconnected (empty ordered
-                // slot `dut(,x)`, named `.i()`, or absent from a short
-                // connection list) that declares a default value is driven by
-                // that default. Its sub-scope constant is substituted for the
-                // port name throughout the inlined body.
+                // §23.2.2.4: an input port omitted from the connection list
+                // (absent from a short list) that declares a default value is
+                // driven by that default. Its sub-scope constant is
+                // substituted for the port name throughout the inlined body.
+                // §23.3.2.1-2: an ordered blank takes its default, while
+                // .i() explicitly disconnects the port even alongside .*.
+                let explicit_empty: std::collections::HashSet<String> = hi
+                    .connections
+                    .iter()
+                    .filter_map(|conn| match conn {
+                        PortConnection::Named {
+                            name,
+                            expr: None,
+                            implicit: false,
+                        } => Some(name.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 let mut port_defaults = Vec::new();
                 if let PortList::Ansi(ports) = sub_mod.ports() {
                     // §22.9: if this module was declared inside an active
@@ -797,9 +810,14 @@ pub(super) fn inline_instantiation_items(
                         }
                         if let Some(def) = &port.default {
                             // Resolved below, once this instance's own
-                            // parameters are known.
-                            port_defaults.push((port, def));
-                        } else if let Some(pull1) = pulled {
+                            // parameters are known. An explicit empty
+                            // connection does not apply the default, but
+                            // the default is still validated (§23.2.2.4:
+                            // it shall be a constant expression).
+                            port_defaults.push((port, def, !explicit_empty.contains(name)));
+                        }
+                        if port.default.is_none() || explicit_empty.contains(name) {
+                            if let Some(pull1) = pulled {
                             let lit = Expression::new(
                                 ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized(if pull1 {
                                     '1'
@@ -809,6 +827,7 @@ pub(super) fn inline_instantiation_items(
                                 port.name.span,
                             );
                             port_map.insert(name.clone(), lit);
+                            }
                         }
                     }
                 }
@@ -2830,7 +2849,7 @@ pub(super) fn inline_instantiation_items(
                 // parameter `F`, per instance). The port map holds PARENT-scope
                 // actuals, so a default that names anything is folded to its
                 // value here; a literal default is kept as written.
-                for (port, def) in port_defaults {
+                for (port, def, apply) in port_defaults {
                     let name = &port.name.name;
                     let dims = match port.data_type.as_ref() {
                         Some(DataType::TypeReference { name, .. }) if port.dimensions.is_empty() => {
@@ -2841,7 +2860,8 @@ pub(super) fn inline_instantiation_items(
                     };
                     // §23.2.2.4, §10.9.1: fold an unpacked port's default
                     // with the declared element type as its assignment context.
-                    if !dims.is_empty()
+                    if apply
+                        && !dims.is_empty()
                         && let Some(pattern) = unpacked_port_default(
                             def,
                             dims,
@@ -2871,7 +2891,9 @@ pub(super) fn inline_instantiation_items(
                         let v = eval_const_expr_val(def, &sub_local_params);
                         const_value_literal(&v, def.span).unwrap_or_else(|| def.as_ref().clone())
                     };
-                    port_map.insert(name.clone(), actual);
+                    if apply {
+                        port_map.insert(name.clone(), actual);
+                    }
                 }
 
                 let __tp = iprof_now();
