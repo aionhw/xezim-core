@@ -886,14 +886,14 @@ impl<'a> Parser<'a> {
                         } else if self.eat(TokenKind::KwEdge).is_some() {
                             clock_edge = Some(crate::ast::stmt::Edge::Edge);
                         }
-                        if self.at(TokenKind::Identifier) {
+                        if self.at(TokenKind::Identifier) || self.at(TokenKind::EscapedIdentifier) {
                             let mut id = self.parse_identifier();
                             // §14.3, §25.3: the clocking event may name a
                             // member of an interface or instance
                             // (`@(posedge tif.clk)`); keep the dotted name,
                             // not its first component alone.
                             while self.at(TokenKind::Dot)
-                                && self.peek_kind() == TokenKind::Identifier
+                                && matches!(self.peek_kind(), TokenKind::Identifier | TokenKind::EscapedIdentifier)
                             {
                                 self.bump();
                                 let seg = self.parse_identifier();

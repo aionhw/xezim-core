@@ -4061,7 +4061,15 @@ pub fn elaborate_module_with_defs(
                                     .map(|f| f.iter().map(|(_, o, w)| o + w).max().unwrap_or(0))
                                     .unwrap_or(0);
                                 if let Some(fdims) =
-                                    packed_typedef_array_dims(&dd.data_type, sw, &elab.parameters)
+                                    packed_struct_array_info(&dd.data_type, &elab.parameters, &elab.typedef_types)
+                                        .filter(|_| sw > 0 && !has_scoped_owner)
+                                        .map(|(mut dims, _)| {
+                                            // §6.18: dimensions on intermediate aliases
+                                            // remain outside the packed element.
+                                            dims.push((i64::from(sw) - 1, 0));
+                                            dims
+                                        })
+                                        .or_else(|| packed_typedef_array_dims(&dd.data_type, sw, &elab.parameters))
                                 {
                                     let total: i64 =
                                         fdims.iter().map(|(l, r)| (l - r).abs() + 1).product();

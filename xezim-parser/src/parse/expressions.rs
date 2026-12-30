@@ -2910,6 +2910,7 @@ impl<'a> Parser<'a> {
         if edge(self.kind_ahead(n)) {
             return true;
         }
+        let n_parens = n;
         let mut depth = 0usize;
         for n in 0.. {
             match self.kind_ahead(n) {
@@ -2924,7 +2925,10 @@ impl<'a> Parser<'a> {
                     return false;
                 }
                 TokenKind::Eof => return false,
-                k if depth == 0 && edge(k) => return true,
+                // §16.8.2: an edge may follow a plain term inside
+                // enclosing parentheses. Do not inspect nested calls.
+                k if depth <= n_parens && edge(k) => return true,
+                TokenKind::KwOr if depth <= n_parens && !self.in_sva_seq => return true,
                 _ => {}
             }
         }

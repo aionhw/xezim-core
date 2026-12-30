@@ -3784,6 +3784,71 @@ pub fn resolve_bidirectional_switches(elab: &mut ElaboratedModule) {
             Some(rhs) => Some(make_syscall("$__wres", rhs, span)),
         }
     };
+    // §28.8: in a tree with one driven terminal every other terminal
+    // receives the value across its unique path from that source. Emit
+    // each edge once, using the parent net rather than cloning its whole
+    // driver expression. This also keeps long chains linear in size.
+    if parsed.len() > 1 && parsed.iter().any(|s| s.ctl.is_some()) {
+        let mut graph: HashMap<&str, Vec<(&str, usize)>> = HashMap::default();
+        for (i, sw) in parsed.iter().enumerate() {
+            graph.entry(&sw.na).or_default().push((&sw.nb, i));
+            graph.entry(&sw.nb).or_default().push((&sw.na, i));
+        }
+        let mut visited = HashSet::default();
+        let mut handled = vec![false; parsed.len()];
+        for sw in &parsed {
+            for root in [sw.na.as_str(), sw.nb.as_str()] {
+                if !drivers_by_lhs.contains_key(root) || !visited.insert(root) {
+                    continue;
+                }
+                let mut queue = vec![root];
+                let mut edges = Vec::new();
+                let mut eligible = true;
+                let mut pos = 0;
+                while pos < queue.len() {
+                    let node = queue[pos];
+                    pos += 1;
+                    if (node != root && drivers_by_lhs.contains_key(node))
+                        || implicit_drivers.contains_key(node) || charge_level(node).is_some()
+                        || carries_strength(&drivers_by_lhs, node)
+                    {
+                        eligible = false;
+                    }
+                    for &(next, i) in &graph[node] {
+                        if parsed[i].resistive || parsed[i].ctl.is_none() {
+                            eligible = false;
+                        }
+                        if visited.insert(next) {
+                            edges.push((node, next, i));
+                            queue.push(next);
+                        }
+                    }
+                }
+                if !eligible || edges.len() < 2
+                    || queue.iter().map(|n| graph[n].len()).sum::<usize>() != edges.len() * 2
+                {
+                    continue;
+                }
+                emitted_order.push(root.to_string());
+                for (parent, child, i) in edges {
+                    let link = &parsed[i];
+                    let span = link.span;
+                    let rhs = make_syscall(
+                        "$__tranif",
+                        vec![make_z_expr(span), make_ident_expr(parent),
+                             link.ctl.clone().unwrap(), make_fill_expr(link.active_high, span)],
+                        span,
+                    );
+                    drivers_by_lhs.insert(child.to_string(), vec![rhs]);
+                    emitted_order.push(child.to_string());
+                    handled[i] = true;
+                }
+            }
+        }
+        drop(graph);
+        let mut keep = handled.into_iter();
+        parsed.retain(|_| !keep.next().unwrap());
+    }
     for sw in parsed {
         let is_pure_uncond = sw.ctl.is_none()
             && !sw.resistive
