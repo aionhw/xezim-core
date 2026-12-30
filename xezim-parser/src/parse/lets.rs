@@ -150,7 +150,10 @@ impl<'a> Parser<'a> {
         };
         let span = self.span_from(start);
         match ld.expand(&args, span) {
-            Ok(e) => e,
+            Ok(e) => {
+                crate::ast::decl::collect_sampled_spans(&e, &mut self.let_sampled_usage_spans);
+                e
+            }
             Err(msg) => {
                 self.diagnostics.push(crate::diagnostics::Diagnostic::error(
                     format!("{} (IEEE 1800-2023 §11.13)", msg),
@@ -198,7 +201,16 @@ impl<'a> Parser<'a> {
                     .collect(),
                 PortList::Empty => std::collections::HashSet::new(),
             };
-            mark_free_ident_scopes(&mut expr, &formal_names, 0);
+            if let Some(pkg) = self.current_pkg_name.clone() {
+                // §11.13: a free identifier of a PACKAGE let binds in the
+                // package not at a call site, so qualify it `pkg::name` here
+                // (the module/interface/program case marks `module_scoped` and
+                // routes to the declaring design scope; a package has no
+                // module scope to walk).
+                qualify_free_idents_pkg(&mut expr, &formal_names, &pkg);
+            } else {
+                mark_free_ident_scopes(&mut expr, &formal_names, 0);
+            }
         }
         let ld = LetDeclaration {
             name,
@@ -433,6 +445,195 @@ fn mark_free_ident_scopes(e: &mut Expression, formals: &std::collections::HashSe
         }
         ExprKind::ShallowCopy { source } => mark_free_ident_scopes(source, formals, 0),
         ExprKind::TypedPattern { pattern, .. } => mark_free_ident_scopes(pattern, formals, 0),
+        ExprKind::Number(_)
+        | ExprKind::StringLiteral(_)
+        | ExprKind::TypeLiteral(_)
+        | ExprKind::Dollar
+        | ExprKind::Null
+        | ExprKind::This
+        | ExprKind::Empty => {}
+    }
+}
+
+/// §11.13: like `mark_free_ident_scopes`, but for a let declared in a PACKAGE.
+/// A package has no module scope to walk (`module_scoped` routes the binder to
+/// the declaring design's module tree), so instead every FREE bare identifier
+/// in the body is rewritten to a qualified `pkg::name` scoped path, fixing it
+/// to the package it was declared in. Formals, already-qualified/rooted names,
+/// and plain single-segment subroutine callees are left untouched (the latter
+/// dispatch to a subroutine, not a package read).
+fn qualify_free_idents_pkg(
+    e: &mut Expression,
+    formals: &std::collections::HashSet<String>,
+    pkg: &str,
+) {
+    use crate::ast::expr::{AssignmentPatternItem, ExprKind, HierarchicalIdentifier, HierPathSegment};
+    match &mut e.kind {
+        ExprKind::Ident(h) => {
+            let head_is_formal = h
+                .path
+                .first()
+                .is_some_and(|s| formals.contains(&s.name.name));
+            // A bare single-segment reference (no root, not already qualified,
+            // not a member-access head we leave alone) that is not a formal:
+            // qualify it `pkg::name`. A multi-segment path's head is a scope or
+            // handle, not a package variable, so only rewrite len==1 paths.
+            if h.root.is_none() && h.path.len() == 1 && !head_is_formal {
+                let seg = h.path.remove(0);
+                let name_seg = HierPathSegment {
+                    name: seg.name,
+                    selects: seg.selects,
+                    scoped: true,
+                };
+                let pkg_seg = HierPathSegment {
+                    name: crate::ast::Identifier {
+                        name: pkg.to_string(),
+                        span: h.span,
+                    },
+                    selects: Vec::new(),
+                    scoped: false,
+                };
+                **h = HierarchicalIdentifier {
+                    root: None,
+                    path: vec![pkg_seg, name_seg],
+                    span: h.span,
+                    module_scoped: false,
+                    cached_signal_id: Default::default(),
+                    cached_resolved_name: Default::default(),
+                    bound: Default::default(),
+                };
+            } else {
+                for seg in &mut h.path {
+                    for sel in &mut seg.selects {
+                        qualify_free_idents_pkg(sel, formals, pkg);
+                    }
+                }
+            }
+        }
+        ExprKind::Unary { operand, .. } => qualify_free_idents_pkg(operand, formals, pkg),
+        ExprKind::Binary { left, right, .. } => {
+            qualify_free_idents_pkg(left, formals, pkg);
+            qualify_free_idents_pkg(right, formals, pkg);
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            qualify_free_idents_pkg(condition, formals, pkg);
+            qualify_free_idents_pkg(then_expr, formals, pkg);
+            qualify_free_idents_pkg(else_expr, formals, pkg);
+        }
+        ExprKind::Concatenation(parts) => {
+            parts.iter_mut().for_each(|p| qualify_free_idents_pkg(p, formals, pkg));
+        }
+        ExprKind::Replication(bx_replication) => {
+            let (count, exprs) = (&mut bx_replication.count, &mut bx_replication.exprs);
+            qualify_free_idents_pkg(count, formals, pkg);
+            exprs.iter_mut().for_each(|p| qualify_free_idents_pkg(p, formals, pkg));
+        }
+        ExprKind::AssignmentPattern(items) => {
+            for it in items {
+                match it {
+                    AssignmentPatternItem::Ordered(x)
+                    | AssignmentPatternItem::Named(_, x)
+                    | AssignmentPatternItem::Typed(_, x)
+                    | AssignmentPatternItem::Default(x) => {
+                        qualify_free_idents_pkg(x, formals, pkg)
+                    }
+                    AssignmentPatternItem::Keyed(k, x) => {
+                        qualify_free_idents_pkg(k, formals, pkg);
+                        qualify_free_idents_pkg(x, formals, pkg);
+                    }
+                }
+            }
+        }
+        ExprKind::Call(bx_call) => {
+            let (func, args) = (&mut bx_call.func, &mut bx_call.args);
+            // A plain single-segment callee is a subroutine, not a package read.
+            if !matches!(&func.kind, ExprKind::Ident(h) if h.path.len() == 1) {
+                qualify_free_idents_pkg(func, formals, pkg);
+            }
+            args.iter_mut().for_each(|a| qualify_free_idents_pkg(a, formals, pkg));
+        }
+        ExprKind::SystemCall(bx_system_call) => {
+            let args = &mut bx_system_call.args;
+            args.iter_mut().for_each(|a| qualify_free_idents_pkg(a, formals, pkg));
+        }
+        ExprKind::NamedArg(bx_named_arg) => {
+            let expr = &mut bx_named_arg.expr;
+            if let Some(x) = expr {
+                qualify_free_idents_pkg(x, formals, pkg);
+            }
+        }
+        ExprKind::Inside(bx_inside) => {
+            let (expr, ranges) = (&mut bx_inside.expr, &mut bx_inside.ranges);
+            qualify_free_idents_pkg(expr, formals, pkg);
+            ranges.iter_mut().for_each(|r| qualify_free_idents_pkg(r, formals, pkg));
+        }
+        ExprKind::Matches { expr, .. } => qualify_free_idents_pkg(expr, formals, pkg),
+        ExprKind::MemberAccess(bx_member_access) => {
+            qualify_free_idents_pkg(&mut bx_member_access.expr, formals, pkg)
+        }
+        ExprKind::Specialization(bx_specialization) => {
+            qualify_free_idents_pkg(&mut bx_specialization.base, formals, pkg)
+        }
+        ExprKind::Index { expr, index } => {
+            qualify_free_idents_pkg(expr, formals, pkg);
+            qualify_free_idents_pkg(index, formals, pkg);
+        }
+        ExprKind::RangeSelect(bx_range_select) => {
+            let (expr, left, right) = (
+                &mut bx_range_select.expr,
+                &mut bx_range_select.left,
+                &mut bx_range_select.right,
+            );
+            qualify_free_idents_pkg(expr, formals, pkg);
+            qualify_free_idents_pkg(left, formals, pkg);
+            qualify_free_idents_pkg(right, formals, pkg);
+        }
+        ExprKind::Range(l, r) => {
+            qualify_free_idents_pkg(l, formals, pkg);
+            qualify_free_idents_pkg(r, formals, pkg);
+        }
+        ExprKind::Paren(inner) => qualify_free_idents_pkg(inner, formals, pkg),
+        ExprKind::WithClause { expr, filter } => {
+            qualify_free_idents_pkg(expr, formals, pkg);
+            qualify_free_idents_pkg(filter, formals, pkg);
+        }
+        ExprKind::RandomizeWith(bx_randomize_with) => {
+            let call = &mut bx_randomize_with.call;
+            qualify_free_idents_pkg(call, formals, pkg)
+        }
+        ExprKind::AssignExpr { lvalue, rvalue } => {
+            qualify_free_idents_pkg(lvalue, formals, pkg);
+            qualify_free_idents_pkg(rvalue, formals, pkg);
+        }
+        ExprKind::StreamOp(bx_stream_op) => {
+            let (slice_size, exprs) = (&mut bx_stream_op.slice_size, &mut bx_stream_op.exprs);
+            if let Some(s) = slice_size {
+                qualify_free_idents_pkg(s, formals, pkg);
+            }
+            exprs.iter_mut().for_each(|x| qualify_free_idents_pkg(x, formals, pkg));
+        }
+        ExprKind::Tagged(bx_tagged) => {
+            let inner = &mut bx_tagged.inner;
+            if let Some(x) = inner {
+                qualify_free_idents_pkg(x, formals, pkg);
+            }
+        }
+        ExprKind::SvaClocked(bx_sva_clocked) => {
+            let (events, body) = (&mut bx_sva_clocked.events, &mut bx_sva_clocked.body);
+            for event in events {
+                qualify_free_idents_pkg(&mut event.expr, formals, pkg);
+                if let Some(guard) = &mut event.iff {
+                    qualify_free_idents_pkg(guard, formals, pkg);
+                }
+            }
+            qualify_free_idents_pkg(body, formals, pkg);
+        }
+        ExprKind::ShallowCopy { source } => qualify_free_idents_pkg(source, formals, pkg),
+        ExprKind::TypedPattern { pattern, .. } => qualify_free_idents_pkg(pattern, formals, pkg),
         ExprKind::Number(_)
         | ExprKind::StringLiteral(_)
         | ExprKind::TypeLiteral(_)

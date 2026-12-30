@@ -205,13 +205,14 @@ pub struct LetDeclaration {
 }
 
 impl LetDeclaration {
-    /// The formal arguments: name, declared type (None when untyped) and
+    /// The formal arguments: name, declared type (None when untyped), the
+    /// unpacked array dimensions written after the type (`int v [3]`) and
     /// default actual.
-    pub fn formals(&self) -> Vec<(&Identifier, Option<&DataType>, Option<&Expression>)> {
+    pub fn formals(&self) -> Vec<(&Identifier, Option<&DataType>, &[UnpackedDimension], Option<&Expression>)> {
         use super::module::PortList;
         match &self.ports {
             PortList::Empty => Vec::new(),
-            PortList::NonAnsi(names) => names.iter().map(|n| (n, None, None)).collect(),
+            PortList::NonAnsi(names) => names.iter().map(|n| (n, None, &[][..], None)).collect(),
             PortList::Ansi(ports) => ports
                 .iter()
                 .map(|p| {
@@ -220,7 +221,7 @@ impl LetDeclaration {
                         !matches!(dt, DataType::Implicit { signing: None, dimensions, .. }
                             if dimensions.is_empty())
                     });
-                    (&p.name, ty, p.default.as_deref())
+                    (&p.name, ty, &p.dimensions[..], p.default.as_deref())
                 })
                 .collect(),
         }
@@ -268,7 +269,7 @@ impl LetDeclaration {
         }
         let mut map: std::collections::HashMap<String, Expression> =
             std::collections::HashMap::new();
-        for (i, (name, ty, default)) in formals.iter().enumerate() {
+        for (i, (name, ty, dims, default)) in formals.iter().enumerate() {
             let Some(actual) = bound[i].take().or_else(|| default.cloned()) else {
                 return Err(format!(
                     "missing argument for formal '{}' of let '{}'",
@@ -278,16 +279,25 @@ impl LetDeclaration {
             let aspan = actual.span;
             let mut actual = Expression::new(ExprKind::Paren(Box::new(actual)), aspan);
             if let Some(dt) = ty {
-                actual = Expression::new(
-                    ExprKind::SystemCall(Box::new(SystemCallData {
-                        name: "$__xz_type_cast".to_string(),
-                        args: vec![
-                            Expression::new(ExprKind::TypeLiteral(Box::new((*dt).clone())), aspan),
-                            actual,
-                        ],
-                    })),
-                    aspan,
-                );
+                // A typed formal casts its actual to the formal's type so the
+                // body sees the actual in the formal's type. For a formal with
+                // an UNPACKED ARRAY dimension (`int v [3]`) the whole-array
+                // shape is what the body indexes (`v[1]` selects element 1, §11.13
+                // / §6.24.3), not a packed element-width cast: a `$__xz_type_cast`
+                // to the bare element type would pack the array into a scalar
+                // and wrong-select a bit. Pass such an actual through as-is.
+                if dims.is_empty() {
+                    actual = Expression::new(
+                        ExprKind::SystemCall(Box::new(SystemCallData {
+                            name: "$__xz_type_cast".to_string(),
+                            args: vec![
+                                Expression::new(ExprKind::TypeLiteral(Box::new((*dt).clone())), aspan),
+                                actual,
+                            ],
+                        })),
+                        aspan,
+                    );
+                }
             }
             map.insert(name.name.clone(), actual);
         }
@@ -295,6 +305,17 @@ impl LetDeclaration {
         if !map.is_empty() {
             let_subst(&mut body, &map);
         }
+        // §16.9.3 / §11.12: a one-line let body whose sampled-value call
+        // (`$rose/$fell/$stable/$changed/$past`) has no clocking argument
+        // infers its clock where the let is USED, not at its declaration —
+        // the simulator keys sampled-value history by the call's site span
+        // plus scope, so the same let used in procedures clocked by two
+        // different always blocks must get a distinct site per usage. Give
+        // each expanded instance the usage site's span (the outer `span`
+        // passed here) by re-pointing the sampled-value call inside. The
+        // outer Paren already carries it; without this the inner call kept
+        // the declaration's span and every usage shared one clock.
+        retarget_sampled_spans(&mut body, span);
         Ok(Expression::new(ExprKind::Paren(Box::new(body)), span))
     }
 }
@@ -470,6 +491,269 @@ fn let_subst(e: &mut Expression, map: &std::collections::HashMap<String, Express
         | ExprKind::Null
         | ExprKind::This
         | ExprKind::Empty => {}
+    }
+}
+
+/// §11.12 / §16.9.3: a let body inlined at a usage site re-points the
+/// span of every `$rose/$fell/$stable/$changed/$past` call in it to the
+/// usage site's span, so the simulator's per-site sampled-value history
+/// (keyed by span + activation scope) is distinct per usage and the clock
+/// is inferred at the OFFICE where the let is used, not the declaration.
+fn retarget_sampled_spans(e: &mut Expression, span: Span) {
+    use crate::ast::expr::{AssignmentPatternItem, ExprKind};
+    let sampled = |sc: &crate::ast::expr::SystemCallData| -> bool {
+        matches!(
+            sc.name.as_str(),
+            "$rose" | "$fell" | "$stable" | "$changed" | "$past"
+        )
+    };
+    match &mut e.kind {
+        ExprKind::SystemCall(sc) => {
+            if sampled(sc) {
+                e.span = span;
+            }
+            for a in sc.args.iter_mut() {
+                retarget_sampled_spans(a, span);
+            }
+        }
+        ExprKind::Call(bx) => {
+            retarget_sampled_spans(&mut bx.func, span);
+            for a in bx.args.iter_mut() {
+                retarget_sampled_spans(a, span);
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            retarget_sampled_spans(left, span);
+            retarget_sampled_spans(right, span);
+        }
+        ExprKind::Range(l, r) => {
+            retarget_sampled_spans(l, span);
+            retarget_sampled_spans(r, span);
+        }
+        ExprKind::Unary { operand, .. } | ExprKind::Paren(operand) => {
+            retarget_sampled_spans(operand, span)
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            retarget_sampled_spans(condition, span);
+            retarget_sampled_spans(then_expr, span);
+            retarget_sampled_spans(else_expr, span);
+        }
+        ExprKind::Concatenation(parts) => {
+            for p in parts {
+                retarget_sampled_spans(p, span);
+            }
+        }
+        ExprKind::Replication(bx) => {
+            retarget_sampled_spans(&mut bx.count, span);
+            for p in bx.exprs.iter_mut() {
+                retarget_sampled_spans(p, span);
+            }
+        }
+        ExprKind::AssignmentPattern(items) => {
+            for it in items {
+                match it {
+                    AssignmentPatternItem::Ordered(x)
+                    | AssignmentPatternItem::Named(_, x)
+                    | AssignmentPatternItem::Typed(_, x)
+                    | AssignmentPatternItem::Default(x) => retarget_sampled_spans(x, span),
+                    AssignmentPatternItem::Keyed(k, x) => {
+                        retarget_sampled_spans(k, span);
+                        retarget_sampled_spans(x, span);
+                    }
+                }
+            }
+        }
+        ExprKind::NamedArg(bx) => {
+            if let Some(x) = bx.expr.as_mut() {
+                retarget_sampled_spans(x, span);
+            }
+        }
+        ExprKind::Inside(bx) => {
+            retarget_sampled_spans(&mut bx.expr, span);
+            for r in &mut bx.ranges {
+                retarget_sampled_spans(r, span);
+            }
+        }
+        ExprKind::Matches { expr, .. } => retarget_sampled_spans(expr, span),
+        ExprKind::MemberAccess(bx) => retarget_sampled_spans(&mut bx.expr, span),
+        ExprKind::Specialization(bx) => retarget_sampled_spans(&mut bx.base, span),
+        ExprKind::Index { expr, index } => {
+            retarget_sampled_spans(expr, span);
+            retarget_sampled_spans(index, span);
+        }
+        ExprKind::RangeSelect(bx) => {
+            retarget_sampled_spans(&mut bx.expr, span);
+            retarget_sampled_spans(&mut bx.left, span);
+            retarget_sampled_spans(&mut bx.right, span);
+        }
+        ExprKind::WithClause { expr, filter } => {
+            retarget_sampled_spans(expr, span);
+            retarget_sampled_spans(filter, span);
+        }
+        ExprKind::RandomizeWith(bx) => retarget_sampled_spans(&mut bx.call, span),
+        ExprKind::AssignExpr { lvalue, rvalue } => {
+            retarget_sampled_spans(lvalue, span);
+            retarget_sampled_spans(rvalue, span);
+        }
+        ExprKind::StreamOp(bx) => {
+            if let Some(s) = &mut bx.slice_size {
+                retarget_sampled_spans(s, span);
+            }
+            for x in &mut bx.exprs {
+                retarget_sampled_spans(x, span);
+            }
+        }
+        ExprKind::Tagged(bx) => {
+            if let Some(x) = &mut bx.inner {
+                retarget_sampled_spans(x, span);
+            }
+        }
+        ExprKind::SvaClocked(bx) => {
+            for ev in &mut bx.events {
+                retarget_sampled_spans(&mut ev.expr, span);
+                if let Some(guard) = &mut ev.iff {
+                    retarget_sampled_spans(guard, span);
+                }
+            }
+            retarget_sampled_spans(&mut bx.body, span);
+        }
+        ExprKind::ShallowCopy { source } => retarget_sampled_spans(source, span),
+        ExprKind::TypedPattern { pattern, .. } => retarget_sampled_spans(pattern, span),
+        _ => {}
+    }
+}
+
+/// Collect the `(start, end)` spans of all sampled-value system calls
+/// (`$rose/$fell/$stable/$changed/$past`) inside an expanded `let` expression.
+pub(crate) fn collect_sampled_spans(e: &Expression, out: &mut Vec<(u32, u32)>) {
+    use crate::ast::expr::{AssignmentPatternItem, ExprKind};
+    let sampled = |sc: &crate::ast::expr::SystemCallData| -> bool {
+        matches!(
+            sc.name.as_str(),
+            "$rose" | "$fell" | "$stable" | "$changed" | "$past"
+        )
+    };
+    match &e.kind {
+        ExprKind::SystemCall(sc) => {
+            if sampled(sc) {
+                out.push((e.span.start, e.span.end));
+            }
+            for a in sc.args.iter() {
+                collect_sampled_spans(a, out);
+            }
+        }
+        ExprKind::Call(bx) => {
+            collect_sampled_spans(&bx.func, out);
+            for a in bx.args.iter() {
+                collect_sampled_spans(a, out);
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_sampled_spans(left, out);
+            collect_sampled_spans(right, out);
+        }
+        ExprKind::Range(l, r) => {
+            collect_sampled_spans(l, out);
+            collect_sampled_spans(r, out);
+        }
+        ExprKind::Unary { operand, .. } | ExprKind::Paren(operand) => {
+            collect_sampled_spans(operand, out)
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_sampled_spans(condition, out);
+            collect_sampled_spans(then_expr, out);
+            collect_sampled_spans(else_expr, out);
+        }
+        ExprKind::Concatenation(parts) => {
+            for p in parts {
+                collect_sampled_spans(p, out);
+            }
+        }
+        ExprKind::Replication(bx) => {
+            collect_sampled_spans(&bx.count, out);
+            for p in bx.exprs.iter() {
+                collect_sampled_spans(p, out);
+            }
+        }
+        ExprKind::AssignmentPattern(items) => {
+            for it in items {
+                match it {
+                    AssignmentPatternItem::Ordered(x)
+                    | AssignmentPatternItem::Named(_, x)
+                    | AssignmentPatternItem::Typed(_, x)
+                    | AssignmentPatternItem::Default(x) => collect_sampled_spans(x, out),
+                    AssignmentPatternItem::Keyed(k, x) => {
+                        collect_sampled_spans(k, out);
+                        collect_sampled_spans(x, out);
+                    }
+                }
+            }
+        }
+        ExprKind::NamedArg(bx) => {
+            if let Some(x) = bx.expr.as_ref() {
+                collect_sampled_spans(x, out);
+            }
+        }
+        ExprKind::Inside(bx) => {
+            collect_sampled_spans(&bx.expr, out);
+            for r in &bx.ranges {
+                collect_sampled_spans(r, out);
+            }
+        }
+        ExprKind::Matches { expr, .. } => collect_sampled_spans(expr, out),
+        ExprKind::MemberAccess(bx) => collect_sampled_spans(&bx.expr, out),
+        ExprKind::Specialization(bx) => collect_sampled_spans(&bx.base, out),
+        ExprKind::Index { expr, index } => {
+            collect_sampled_spans(expr, out);
+            collect_sampled_spans(index, out);
+        }
+        ExprKind::RangeSelect(bx) => {
+            collect_sampled_spans(&bx.expr, out);
+            collect_sampled_spans(&bx.left, out);
+            collect_sampled_spans(&bx.right, out);
+        }
+        ExprKind::WithClause { expr, filter } => {
+            collect_sampled_spans(expr, out);
+            collect_sampled_spans(filter, out);
+        }
+        ExprKind::RandomizeWith(bx) => collect_sampled_spans(&bx.call, out),
+        ExprKind::AssignExpr { lvalue, rvalue } => {
+            collect_sampled_spans(lvalue, out);
+            collect_sampled_spans(rvalue, out);
+        }
+        ExprKind::StreamOp(bx) => {
+            if let Some(s) = &bx.slice_size {
+                collect_sampled_spans(s, out);
+            }
+            for x in &bx.exprs {
+                collect_sampled_spans(x, out);
+            }
+        }
+        ExprKind::Tagged(bx) => {
+            if let Some(x) = &bx.inner {
+                collect_sampled_spans(x, out);
+            }
+        }
+        ExprKind::SvaClocked(bx) => {
+            for ev in &bx.events {
+                collect_sampled_spans(&ev.expr, out);
+                if let Some(guard) = &ev.iff {
+                    collect_sampled_spans(guard, out);
+                }
+            }
+            collect_sampled_spans(&bx.body, out);
+        }
+        ExprKind::ShallowCopy { source } => collect_sampled_spans(source, out),
+        ExprKind::TypedPattern { pattern, .. } => collect_sampled_spans(pattern, out),
+        _ => {}
     }
 }
 

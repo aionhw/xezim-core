@@ -362,6 +362,7 @@ impl<'a> Parser<'a> {
                         params: i.params,
                         ports: i.ports,
                         items: i.items,
+                        let_sampled_usage_spans: i.let_sampled_usage_spans,
                         endlabel: i.endlabel,
                         span: i.span,
                     },
@@ -1029,7 +1030,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                         // §14.3 clocking_item: an assertion_item_declaration.
-                        TokenKind::KwProperty | TokenKind::KwSequence => {
+                        TokenKind::KwProperty | TokenKind::KwSequence | TokenKind::KwLet => {
                             if let Some(item) = self.parse_module_item() {
                                 declared.push(item);
                             }
@@ -1825,6 +1826,7 @@ impl<'a> Parser<'a> {
                     sq.name.name = format!("{cb}::{}", sq.name.name);
                     clocked(&mut sq.body);
                 }
+                ModuleItem::LetDeclaration(_) => {}
                 _ => continue,
             }
             self.pending_module_items.push(item);

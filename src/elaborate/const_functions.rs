@@ -1665,7 +1665,15 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                                 } else {
                                     cur - 1
                                 };
-                                locals.insert(n, Value::from_u64(nv as u64, 32));
+                                // §11.4.2 / §6.24.1: the incremented value must
+                                // FIT the one-bit target before any later cast —
+                                // `bit x; x=1'b1; x++` wraps to 0, not 2. Resize
+                                // to the stored width (the local's declared width).
+                                locals.insert(
+                                    n,
+                                    Value::from_u64(nv as u64, cur_v.width)
+                                        .resize_for_assign(cur_v.width),
+                                );
                                 return Some(Flow::Normal);
                             }
                         }
@@ -1716,7 +1724,12 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                         } else {
                             cur - 1
                         };
-                        locals.insert(n, Value::from_u64(nv as u64, 32));
+                        // §11.4.2 / §6.24.1: wrap to the target width (one-bit).
+                        locals.insert(
+                            n,
+                            Value::from_u64(nv as u64, cur_v.width)
+                                .resize_for_assign(cur_v.width),
+                        );
                         return Some(());
                     }
                 }

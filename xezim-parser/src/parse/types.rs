@@ -269,14 +269,24 @@ impl<'a> Parser<'a> {
                         };
                     }
                 }
-                // Fallback: consume the inner expression and produce an
-                // Implicit type. Keeps subsequent declarators parseable.
-                let _ = self.parse_expression();
+                // §6.23: keep the operand in `$__xz_type_op` so elaboration
+                // and declaration binding can resolve the expression's type.
+                let arg = self.parse_expression();
                 self.expect(TokenKind::RParen);
-                DataType::Implicit {
-                    signing: None,
+                let span = self.span_from(start);
+                DataType::TypeReference {
+                    name: Box::new(TypeName {
+                        scopes: Vec::new(),
+                        name: crate::ast::Identifier {
+                            name: "$__xz_type_op".to_string(),
+                            span,
+                        },
+                        span,
+                        bound: Default::default(),
+                    }),
                     dimensions: Vec::new(),
-                    span: self.span_from(start),
+                    type_args: vec![arg],
+                    span,
                 }
             }
             TokenKind::KwEnum => self.parse_enum_type(),

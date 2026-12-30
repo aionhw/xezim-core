@@ -98,7 +98,8 @@ pub(super) fn const_method_literal<P: ParamLookup>(
     params: &P,
     elab: &ElaboratedModule,
 ) -> Option<Expression> {
-    let value = const_method_value_with(expr, params, Some(&elab.typedef_types))?;
+    let value = const_method_value_with(expr, params, Some(&elab.typedef_types))
+        .or_else(|| const_method_value_on_variable(expr, params, elab))?;
     if method_call(expr).is_some_and(|(_, m, _)| {
         matches!(m, "substr" | "toupper" | "tolower" | "name")
     }) {
@@ -108,6 +109,54 @@ pub(super) fn const_method_literal<P: ParamLookup>(
         ));
     }
     const_value_literal(&value, expr.span)
+}
+
+/// §11.2.1: a built-in method call whose result does not depend on a VARIABLE
+/// identifier's value (`ev.num()`/`ev.first()`/`ev.last()`, and the value
+/// forms of `name`/`next`/`prev`) is constant even when the identifier is a
+/// plain variable of an enumeration, usable in a generate condition / localparam.
+/// The receiver's declared type is resolved through the elaborated module's
+/// signal table (`ev` -> `color_t` -> the enum `DataType`).
+fn const_method_value_on_variable<P: ParamLookup>(
+    expr: &Expression,
+    params: &P,
+    elab: &ElaboratedModule,
+) -> Option<Value> {
+    let (receiver, method, args) = method_call(expr)?;
+    // `\.num()`/`.first()`/`.last()`/`.next()`/`.prev()`/`.name()` on a plain
+    // (non-indexed) variable identifier.
+    let ExprKind::Ident(h) = &receiver.kind else {
+        return None;
+    };
+    if h.root.is_some() || h.path.len() != 1 || !h.path[0].selects.is_empty() {
+        return None;
+    }
+    let name = &h.path[0].name.name;
+    if !matches!(method, "num" | "first" | "last" | "next" | "prev" | "name") {
+        return None;
+    }
+    let sig = elab.signals.get(name.as_str())?;
+    let type_name = sig.type_name.as_ref().map(|s| s.as_str())?;
+    let mut ty = elab.typedef_types.get(type_name)?;
+    // Follow typedef-of-typedef chains back to the enum.
+    while let DataType::TypeReference { name, .. } = ty
+        && let Some(next) = elab.typedef_types.get(name.name.name.as_str())
+    {
+        ty = next;
+    }
+    if !matches!(ty, DataType::Enum(_)) {
+        return None;
+    }
+    let step = match args {
+        [] => 1,
+        [n] => eval_const_expr_val_env(n, params).to_u64()?,
+        _ => return None,
+    };
+    // For `next`/`prev`/`name` the current value matters; read the variable's
+    // elaboration-time constant value if it has one (it is 0 for a non-const
+    // variable, matching `name()` of an uninitialised enum falling back to 0).
+    let value = eval_const_expr_val_env(&receiver, params);
+    enum_method(ty, &value, method, step, params)
 }
 
 /// Whether `expr` is a constant method call with a string result.

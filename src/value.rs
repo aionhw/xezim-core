@@ -2528,6 +2528,96 @@ impl Value {
         out
     }
 
+    /// The INVERSE of [`Self::reverse_slices`]. `reverse_slices` is its own
+    /// inverse only when the slice size divides the width exactly (no short
+    /// final partial chunk). When packing and unpacking a stream whose width
+    /// is not a multiple of the slice size, the two directions use genuinely
+    /// different permutations — §11.4.14.2/§11.4.14.3 pack with
+    /// `reverse_slices` but an unpack `{<<S{target}} = rhs` must distribute
+    /// the INVERSE permutation so that re-streaming the written target
+    /// reproduces the rhs. Equivalently `revbits∘reverse_slices∘revbits`.
+    pub fn inverse_slices(&self, slice_bits: usize) -> Value {
+        let total_w = self.width as usize;
+        if total_w == 0 || slice_bits == 0 || slice_bits >= total_w {
+            let mut out = self.clone();
+            out.is_signed = false;
+            out.is_real = false;
+            out.is_fill = false;
+            return out;
+        }
+        if let Some((val_bits, xz_bits)) = self.as_inline() {
+            let mask = Self::mask(self.width);
+            let sv = val_bits & mask;
+            let sx = xz_bits & mask;
+            let full = total_w / slice_bits;
+            let rem = total_w % slice_bits;
+            let chunk_mask = (1u64 << slice_bits) - 1;
+            let (mut ov, mut ox) = (0u64, 0u64);
+            for j in 0..full {
+                // dest chunk j (lower region) <- source chunk (full-1-j),
+                // whose top rem bits are the source's (start-of-window) tail.
+                let src_off = (full - 1 - j) * slice_bits + rem;
+                let dst_off = j * slice_bits;
+                ov |= ((sv >> src_off) & chunk_mask) << dst_off;
+                ox |= ((sx >> src_off) & chunk_mask) << dst_off;
+            }
+            if rem > 0 {
+                let rem_mask = (1u64 << rem) - 1;
+                ov |= (sv & rem_mask) << (full * slice_bits);
+                ox |= (sx & rem_mask) << (full * slice_bits);
+            }
+            return Self::raw_inline(ov, ox, self.width);
+        }
+
+        let bytes_words;
+        let (sv_words, sx_words): (&[u64], &[u64]) = if let Some(b) = self.as_bytes() {
+            bytes_words = ValueStorage::bytes_to_words(b, self.width);
+            (&bytes_words, &[])
+        } else {
+            let Some(planes) = self.wide_planes() else {
+                return Value::zero(self.width);
+            };
+            planes
+        };
+        let has_xz = self.has_xz();
+        let n = ValueStorage::wide_nwords(self.width);
+        let mut out = if has_xz {
+            Self::raw_wide4(vec![0u64; 2 * n].into_boxed_slice(), self.width, false, false)
+        } else {
+            Self::raw_wide2(vec![0u64; n].into_boxed_slice(), self.width, false, false)
+        };
+        let full = total_w / slice_bits;
+        let rem = total_w % slice_bits;
+        for j in 0..full {
+            let src_base = (full - 1 - j) * slice_bits + rem;
+            let dst_base = j * slice_bits;
+            let mut off = 0usize;
+            while off < slice_bits {
+                let take = (slice_bits - off).min(64);
+                let (v, x) = ValueStorage::wide_extract64(
+                    sv_words,
+                    sx_words,
+                    self.width,
+                    src_base + off,
+                    take,
+                );
+                out.wide_splice64(dst_base + off, v, x, take);
+                off += take;
+            }
+        }
+        if rem > 0 {
+            let mut off = 0usize;
+            while off < rem {
+                let take = (rem - off).min(64);
+                let (v, x) =
+                    ValueStorage::wide_extract64(sv_words, sx_words, self.width, off, take);
+                out.wide_splice64(full * slice_bits + off, v, x, take);
+                off += take;
+            }
+        }
+        out
+    }
+
     /// Get bit at position i.
     /// Hot-path; called per gate input from `exec_fused_gate` on
     /// gate-level netlists (>1 billion calls on picorv32 test_synth).
@@ -9077,6 +9167,85 @@ mod ch6_wide_storage_tests {
                     reference_reverse_slices(&with_xz, slice),
                     "xz mismatch w={w} slice={slice}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_slices_is_true_inverse_and_reduces_without_remainder() {
+        // inverse_slices is the true permutation-inverse of reverse_slices:
+        //   rhs.reverse_slices(s).inverse_slices(s) == rhs
+        //   rhs.inverse_slices(s).reverse_slices(s) == rhs
+        // and, when s divides the width exactly (no short final chunk), the two
+        // permutations coincide (inverse_slices reduces to reverse_slices).
+        //
+        // NOTE on the streaming operators: the LRM `{<<S{target}} = rhs` unpack
+        // distributes the SAME permutation as the pack (`reverse_slices`),
+        // not this inverse — the reference simulators do NOT round-trip
+        // (re-packing the unpacked value does not recover rhs). So xezim uses
+        // `reverse_slices` for `<<` unpack; this test pins only the function's
+        // algebraic contract as a reusable library utility.
+        for &w in &[0usize, 1, 7, 12, 16, 61, 64, 65, 97, 128, 200] {
+            let mut known = Value::zero(w as u32);
+            let mut with_xz = Value::zero(w as u32);
+            for i in 0..w {
+                if (i * 7 + 3) % 3 == 0 {
+                    known.set_bit(i, LogicBit::One);
+                }
+                let bit = match (i * 5 + 1) % 4 {
+                    0 => LogicBit::Zero,
+                    1 => LogicBit::One,
+                    2 => LogicBit::X,
+                    _ => LogicBit::Z,
+                };
+                with_xz.set_bit(i, bit);
+            }
+            for &slice in &[1usize, 3, 4, 7, 8, 15, 17, 40, 64] {
+                if slice == 0 || slice >= w {
+                    continue;
+                }
+                let rem = w % slice;
+                for val in [&known, &with_xz] {
+                    let packed = val.reverse_slices(slice);
+                    let unpacked = val.inverse_slices(slice);
+                    // inverse_slices is a genuine inverse of reverse_slices.
+                    assert_eq!(
+                        unpacked.reverse_slices(slice),
+                        *val,
+                        "unpack->pack not identity: w={w} slice={slice}"
+                    );
+                    assert_eq!(
+                        packed.inverse_slices(slice),
+                        *val,
+                        "pack->inverse not identity: w={w} slice={slice}"
+                    );
+                    // With no short final remainder the two coincide.
+                    if rem == 0 {
+                        assert_eq!(
+                            unpacked,
+                            packed,
+                            "no-remainder not reduction: w={w} slice={slice}"
+                        );
+                    }
+                }
+                // With a short remainder AND at least two full slices the two
+                // permutations genuinely differ; confirm it with a singlet bit
+                // rather than a content-derived equal/false-equivalent pattern.
+                if rem > 0 && w / slice >= 2 {
+                    let mut differs = false;
+                    for hi in 0..w {
+                        let mut one = Value::zero(w as u32);
+                        one.set_bit(hi, LogicBit::One);
+                        if one.inverse_slices(slice) != one.reverse_slices(slice) {
+                            differs = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        differs,
+                        "forward and inverse never differ: w={w} slice={slice}"
+                    );
+                }
             }
         }
     }

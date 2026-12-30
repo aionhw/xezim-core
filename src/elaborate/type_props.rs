@@ -2130,3 +2130,47 @@ pub(super) fn ceil_log2(n: u64) -> u64 {
     }
     res
 }
+
+/// §6.23 `type(expr_or_type)` canonical per-type constant. The same concrete
+/// type must map to the same key no matter how it is spelled (`type(SAMPLE)`
+/// via a `six_t` param and `type(six_t)` via the typedef both give the
+/// `bit [5:0]` key), while two-state vs four-state (`bit` vs `logic`) differ,
+/// so `type(bit[5:0]) != type(logic[5:0])` evaluates true. Bits:
+/// kind(3) | two-state(1) | signed(1) | width(42). std::intunsigned is a big
+/// enough public output for any packed width; the returned value is meant for
+/// equality comparing type-op expressions, not general arithmetic.
+pub fn type_op_key(dt: &DataType, typedef_types: &HashMap<String, DataType>) -> u64 {
+    let width = resolve_type_width(dt, None, None);
+    let kind = match dt {
+        DataType::IntegerVector { .. } | DataType::IntegerAtom { .. } => 1u64,
+        DataType::Enum(_) => 2,
+        DataType::Real { .. } => 3,
+        DataType::Struct(s) => if s.packed { 4 } else { 5 },
+        // An UNRESOLVED typedef reference (eager folding before the typedef
+        // table is fully populated): derive a stable per-name key so equal
+        // names fold equal while differing from concrete types. The low
+        // 44 bits hold a hash of the qualified name.
+        DataType::TypeReference { name, dimensions, .. } => {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut s = name.name.name.as_str().to_string();
+            for sc in &name.scopes {
+                s = format!("{}::{}", sc.name.name.as_str(), s);
+            }
+            s.push('[');
+            for d in dimensions {
+                s.push_str(&format!("{:?}", d));
+            }
+            s.push(']');
+            for b in s.bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x1000_0000_01b3);
+            }
+            return 6u64 << 44 | (h & 0x0f_ffff_ffff);
+        }
+        _ => 6,
+    };
+    (kind << 44)
+        | ((is_type_two_state_resolved(dt, typedef_types) as u64) << 43)
+        | ((is_type_signed_resolved(dt, typedef_types) as u64) << 42)
+        | ((width as u64) & 0x3_ffff_ffff)
+}

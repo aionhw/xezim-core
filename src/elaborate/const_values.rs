@@ -1,5 +1,73 @@
 use super::*;
 
+/// §6.23 `type(expr_or_type)` in a constant expression: a canonical per-type
+/// u64 key (shared with the runtime §11.4.3 type-op keys) so `type(SAMPLE) ==
+/// type(six_t)` folds to 1 and `type(SAMPLE) != type(logic [5:0])` to 1.
+/// `SAMPLE` (a typed localparam) and the `six_t` typedef both expand to the
+/// `bit [5:0]` key; `logic [5:0]` differs in its two-state bit.
+pub(super) fn const_type_op_key_arg<P: ParamLookup>(
+    arg: Option<&Expression>,
+    params: &P,
+) -> u64 {
+    let Some(arg) = arg else { return 0 };
+    let dt: Option<DataType> = match &arg.kind {
+        ExprKind::TypeLiteral(d) => Some((**d).clone()),
+        ExprKind::Ident(h)
+            if h.root.is_none()
+                && h.path.len() == 1
+                && h.path[0].selects.is_empty() =>
+        {
+            let nm = h.path[0].name.name.as_str();
+            // (a) a typedef name written directly (`type(six_t)`).
+            let typedef =
+                TYPEDEF_TYPES_TLS.with(|c| c.borrow().as_ref().and_then(|tt| tt.get(nm).cloned()));
+            // (b) a parameter's declared type (typed localparam `six_t SAMPLE`).
+            let param = const_declared_type(arg, params);
+            typedef.or(param).or_else(|| {
+                // Neither spelled as a resolvable typedef nor a typed param:
+                // fall back to a self-reference so `type(my_t)` still gets a
+                // stable, distinct name-derived key consistent with any
+                // `type(param_of_that_typedef)` spelling.
+                Some(DataType::TypeReference {
+                    name: Box::new(crate::ast::types::TypeName {
+                        scopes: h
+                            .path
+                            .iter()
+                            .take(h.path.len() - 1)
+                            .map(|s| crate::ast::types::TypeScope {
+                                name: s.name.clone(),
+                                type_args: Vec::new(),
+                            })
+                            .collect(),
+                        name: h.path[0].name.clone(),
+                        span: h.path[0].name.span,
+                        bound: Default::default(),
+                    }),
+                    dimensions: Vec::new(),
+                    type_args: Vec::new(),
+                    span: arg.span,
+                })
+            })
+        }
+        _ => None,
+    };
+    let dt = match dt {
+        None => return 0,
+        Some(dt) => dt,
+    };
+    let k = TYPEDEF_TYPES_TLS.with(|c| {
+        let b = c.borrow();
+        match b.as_ref() {
+            Some(tt) => {
+                let expanded = resolve_typedef_chain(&dt, tt);
+                type_op_key(expanded, tt)
+            }
+            None => type_op_key(&dt, &Default::default()),
+        }
+    });
+    k
+}
+
 // §11.8.2: a real destination converts the completed integral RHS;
 // its 64-bit representation is not an integral operand width.
 pub(super) fn eval_init_for_target(
@@ -194,6 +262,101 @@ fn const_fold_zero_arg_let<P: ParamLookup>(
         c.borrow_mut().pop();
     });
     Some(v)
+}
+
+/// §21.3.3: constant-evaluate `$sformatf`/`$psprintf` with constant arguments
+/// (the reachable USAGE in constant expressions, e.g. a `localparam string`).
+/// Supports the decimal (`%[0]<width>d`, `%u`), hex (`%h`/`%x`/`%0h`), binary
+/// (`%b`) and string (`%s`) directives with optional width and `%0` minimal
+/// form; any unsupported directive is emitted verbatim like the runtime does.
+fn const_sformatf<P: ParamLookup>(
+    args: &[Expression],
+    params: &P,
+    types: &mut const_context::Types,
+) -> Value {
+    let Some(fmt) = args.first() else {
+        return Value::from_string("");
+    };
+    let fmt_str = eval_const_expr_val_inner(fmt, params, types).to_string();
+    let vals: Vec<Value> = args[1..]
+        .iter()
+        .map(|a| eval_const_expr_val_inner(a, params, types))
+        .collect();
+    let mut out = String::new();
+    let mut ai = 0usize;
+    let mut chars = fmt_str.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        // Width / `%0` minimal form.
+        let mut spec = String::from("%");
+        let mut zero_min = false;
+        loop {
+            match chars.peek() {
+                Some('0') if spec == "%" => {
+                    zero_min = true;
+                    chars.next();
+                }
+                Some('0'..='9') => {
+                    spec.push(chars.next().unwrap());
+                }
+                Some('-') => {
+                    spec.push(chars.next().unwrap());
+                }
+                _ => break,
+            }
+        }
+        let Some(d) = chars.next() else {
+            out.push_str(&spec);
+            break;
+        };
+        let spec = format!("{spec}{d}");
+        let Some(v) = vals.get(ai) else {
+            out.push_str(&spec);
+            continue;
+        };
+        ai += 1;
+        let w: usize = spec
+            .trim_start_matches('%')
+            .trim_start_matches('0')
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        let field = |core: String| {
+            if w == 0 || core.chars().count() >= w {
+                core
+            } else {
+                format!("{}{}", " ".repeat(w - core.chars().count()), core)
+            }
+        };
+        let core = match d {
+            's' => v.to_string(),
+            'c' => v.to_string().chars().next().map(String::from).unwrap_or_default(),
+            'b' => field(format!("{:b}", v.to_u64().unwrap_or(0))),
+            'o' => field(format!("{:o}", v.to_u64().unwrap_or(0))),
+            'h' | 'x' => {
+                let s = format!("{:X}", v.to_u64().unwrap_or(0));
+                if zero_min { s } else { field(s) }
+            }
+            'u' => v.to_u64().unwrap_or(0).to_string(),
+            'd' => {
+                // §21.2.1.4: `%d`/`%0d` print signed with the minimal form
+                // (no padding); other widths space-pad.
+                let s = v.to_i64().unwrap_or(0).to_string();
+                if zero_min || w == 0 { s } else { field(s) }
+            }
+            'f' => format!("{:.6}", v.to_f64()),
+            'e' => format!("{:.6e}", v.to_f64()),
+            'g' => format!("{}e{}", v.to_f64(), 0),
+            _ => spec, // unknown directive: emit verbatim
+        };
+        out.push_str(&core);
+    }
+    Value::from_string(&out)
 }
 
 pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
@@ -493,6 +656,15 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
         }
         ExprKind::Dollar => Value::from_u64(u32::MAX as u64, 32),
         ExprKind::Paren(inner) => eval_const_expr_val_inner(inner, params, types),
+        // §21.3.3: `$sformatf` with constant arguments is a constant system
+        // function call usable in a `localparam string`. The runtime formatter
+        // is stateful, so we implement the subset of directives that is reachable
+        // from literal const arguments (the packed and decimal/string forms used
+        // by constant expressions). Unknown directives emit their token verbatim.
+        ExprKind::SystemCall(bx_sf)
+            if matches!(bx_sf.name.as_str(), "$sformatf" | "$psprintf") => {let (_name, args) = (&bx_sf.name, &bx_sf.args);
+            const_sformatf(args, params, types)
+        }
         ExprKind::SystemCall(bx_system_call1) if bx_system_call1.name == "$clog2" => {let (_name, args) = (&bx_system_call1.name, &bx_system_call1.args);
             if let Some(arg) = args.first() {
                 let v = eval_const_expr_val_inner(arg, params, types);
@@ -962,9 +1134,14 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             };
             Value::from_u64(result, w)
         }
-        // §6.23: `type(expr_or_type)` as a value expression evaluates cleanly
-        // to `1'b0` so constant type comparisons continue to fold.
-        ExprKind::SystemCall(bx_system_call13) if bx_system_call13.name == "$__xz_type_op" => { let _name = &bx_system_call13.name; Value::zero(1) },
+        // §6.23: `type(expr_or_type)` yields a canonical per-type constant
+        // (§11.4.3) so equality/inequality comparisons fold correctly: `bit`
+        // vs `logic`, differing widths/signedness, and every distinct enum/
+        // struct flow distinct keys regardless of spelling.
+        ExprKind::SystemCall(bx_system_call13) if bx_system_call13.name == "$__xz_type_op" => {let (_name, args) = (&bx_system_call13.name, &bx_system_call13.args);
+            let key = const_type_op_key_arg(args.first(), params);
+            Value::from_u64(key & 0x1_ffff_ffff_ffff, 53)
+        },
         // LRM §20.7 array-introspection in constant expressions: supports
         // explicit types, `$__xz_type_op(...)`, declared fixed-size variables,
         // `ARRAYS_TLS`, and typedef/keyword types. Out-of-range / 0 / 'x
@@ -1473,6 +1650,31 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 })
             })
             .unwrap_or_else(|| Value::zero(32))
+        }
+        // §20.4 / §11.2.1: the argument-free `$timeunit`/`$timeprecision`
+        // return the time unit/precision of the CURRENT SCOPE as power-of-ten
+        // exponents, and a call with constant arguments is a CONSTANT system
+        // function call evaluated during elaboration. A localparam initializer
+        // reads the timescale of the module being elaborated, advertised by
+        // `MODULE_TIMESCALE_TLS` (`with_module_timescale` in lib.rs). Gated on
+        // SystemVerilog-2023 like the runtime (calls.rs) and the instantiation
+        // fold, since the call is new in 1800-2023 §20.4.
+        ExprKind::SystemCall(bx_ts)
+            if sv_parser::is_sv2023()
+                && bx_ts.args.is_empty()
+                && matches!(
+                    bx_ts.name.as_str(),
+                    "$timeunit" | "$timeprecision"
+                ) =>
+        {let name = &bx_ts.name;
+            if let Some((u, p)) = super::module_timescale() {
+                let v = if name == "$timeunit" { u } else { p };
+                let mut out = Value::from_u64(v as i64 as u64, 32);
+                out.is_signed = true;
+                out
+            } else {
+                Value::zero(32)
+            }
         }
         _ => Value::zero(32),
     };

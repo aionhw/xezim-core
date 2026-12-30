@@ -19,6 +19,44 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// §20.4: the (unit, precision) power-of-ten exponents of the module
+    /// currently being elaborated, for const-eval of the argument-free
+    /// `$timeunit`/`$timeprecision` in a constant expression (a localparam
+    /// initializer). Both are +10^exp seconds (1ns/1ps -> (-9, -12)). Set in
+    /// `lib.rs` around `elaborate_module_with_defs` from `module_timescale_exp`,
+    /// so a `localparam int TU = $timeunit;` folds to the module's own
+    /// timescale rather than the 0 a bare `_ => Value::zero(32)` fallthrough
+    /// gave it. None at the top of a compilation (no module being elaborated).
+    pub(super) static MODULE_TIMESCALE_TLS: std::cell::RefCell<Option<(i32, i32)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Bind `MODULE_TIMESCALE_TLS` to a module's (unit, precision) exponents while
+/// the returned guard lives, restoring the previous binding (or None) on drop.
+/// Installed around every `elaborate_module_with_defs` so const-eval of
+/// `$timeunit`/`$timeprecision` inside the module reads its own timescale.
+pub(crate) struct ModuleTimescaleGuard(Option<(i32, i32)>);
+
+impl ModuleTimescaleGuard {
+    pub(crate) fn new((u, p): (i32, i32)) -> Self {
+        let prev = MODULE_TIMESCALE_TLS.with(|c| c.replace(Some((u, p))));
+        Self(prev)
+    }
+}
+
+impl Drop for ModuleTimescaleGuard {
+    fn drop(&mut self) {
+        MODULE_TIMESCALE_TLS.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
+/// The (unit, precision) exponents of the module being elaborated, defaulting
+/// to absent (a compilation-unit/global scope reads no module timescale).
+pub(super) fn module_timescale() -> Option<(i32, i32)> {
+    MODULE_TIMESCALE_TLS.with(|c| c.borrow().clone())
+}
+
 /// Make `FUNCS_TLS` hold exactly the contents of `funcs` (see
 /// `sync_typedefs_tls`).
 pub(super) fn set_funcs_tls(funcs: &FuncTable) {
@@ -705,6 +743,36 @@ pub(super) fn enum_param_type<P: ParamLookup + ?Sized>(
         .and_then(resolve)
         .or_else(|| TYPEDEF_TYPES_TLS.with(|c| c.borrow().as_ref().and_then(resolve)))
         .or_else(|| matches!(declared, DataType::Enum(_)).then(|| declared.clone()))
+}
+
+/// §6.23 `type(base)`: the declared type that the parameter `base` names,
+/// typedef-expanded via the TLS tables, by the same scope rules as
+/// `enum_param_type`. Returns the resolved concrete type (not just enums),
+/// for building the canonical per-type key.
+pub(super) fn const_declared_type<P: ParamLookup + ?Sized>(
+    base: &Expression,
+    params: &P,
+) -> Option<DataType> {
+    let declared = declared_param(
+        base,
+        params,
+        |_| None,
+        |def, name| {
+            DEF_TYPED_PARAMS_TLS.with(|c| c.borrow().get(&format!("{def}.{name}")).cloned())
+        },
+        |key| DEF_TYPED_PARAMS_TLS.with(|c| c.borrow().get(key).cloned()),
+    )?;
+    let resolve = |types: &SharedMap<DataType>| {
+        let ty = resolve_typedef_chain(&declared, types);
+        if std::ptr::eq(ty, &declared) {
+            None
+        } else {
+            Some(ty.clone())
+        }
+    };
+    TYPEDEF_TYPES_TLS
+        .with(|c| c.borrow().as_ref().and_then(resolve))
+        .or(Some(declared))
 }
 
 /// What `own(definition, name)` and `in_package("pkg::name")` record about
