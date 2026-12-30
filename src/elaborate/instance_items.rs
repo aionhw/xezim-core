@@ -50,6 +50,67 @@ fn register_struct_array_elements(
     }
 }
 
+/// §17.6/§17.7: record the elaborated signal names of a checker
+/// instance's variables. `before` is the signal-name set from before the
+/// checker body was elaborated; a new signal whose leaf name is a data
+/// declaration in the checker body is a checker variable, whose NBA
+/// updates commit in the Re-NBA region (after Reactive readers).
+pub(super) fn record_checker_vars(
+    elab: &mut ElaboratedModule,
+    items: &[ModuleItem],
+    before: &std::collections::HashSet<String>,
+) {
+    let mut leaves: Vec<&str> = Vec::new();
+    for item in items {
+        if let ModuleItem::DataDeclaration(dd) = item {
+            for decl in &dd.declarators {
+                leaves.push(decl.name.name.as_str());
+            }
+        }
+    }
+    if leaves.is_empty() {
+        return;
+    }
+    let mut found: Vec<String> = elab
+        .signals
+        .keys()
+        .map(|k| k.as_str().to_string())
+        .filter(|k| !before.contains(k))
+        .filter(|k| {
+            let leaf = k.rsplit('.').next().unwrap_or(k);
+            leaves.contains(&leaf)
+        })
+        .collect();
+    found.sort();
+    for name in found {
+        if !elab.checker_var_names.contains(&name) {
+            elab.checker_var_names.push(name);
+        }
+    }
+}
+
+/// §17.6/§17.7: as `record_checker_vars`, for a checker lowered to a
+/// module definition and inlined under `prefix` (`c.`): its variables are
+/// exactly the signals named `<prefix><declared leaf>`.
+pub(super) fn record_checker_vars_prefixed(
+    elab: &mut ElaboratedModule,
+    items: &[ModuleItem],
+    prefix: &str,
+) {
+    for item in items {
+        if let ModuleItem::DataDeclaration(dd) = item {
+            for decl in &dd.declarators {
+                let name = format!("{}{}", prefix, decl.name.name);
+                if elab.signals.contains_key(name.as_str())
+                    && !elab.checker_var_names.contains(&name)
+                {
+                    elab.checker_var_names.push(name);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inline_instantiation_items(
     elab: &mut ElaboratedModule,
@@ -223,11 +284,17 @@ pub(super) fn inline_instantiation_items(
                                     .iter()
                                     .map(|it| rewrite_module_item_subst(it, &subst))
                                     .collect();
+                                let signals_before: std::collections::HashSet<String> = elab
+                                    .signals
+                                    .keys()
+                                    .map(|k| k.as_str().to_string())
+                                    .collect();
                                 let prev_default_auto = elab.default_automatic;
                                 elab.default_automatic = false;
                                 let checker_res = elaborate_items(&rewritten, elab, Some(definitions));
                                 elab.default_automatic = prev_default_auto;
                                 checker_res?;
+                                record_checker_vars(elab, &rewritten, &signals_before);
                             }
                         }
                         continue;
@@ -8687,6 +8754,12 @@ pub(super) fn inline_instantiation_items(
                         ));
                     }
                 }
+                // §17.6/§17.7: a $unit/package checker lowered to a
+                // module definition — record its variables so Reactive
+                // readers can be given their pre-NBA values. Its signals
+                // may already exist (prepared before inlining), so match
+                // by instance prefix rather than by new-signal diff.
+                let checker_prefix = sub_mod.is_checker().then(|| inst_prefix.clone());
                 let child_meta = inline_module_items(
                     elab,
                     sub_mod,
@@ -8700,6 +8773,9 @@ pub(super) fn inline_instantiation_items(
                     param_scope,
                     bind_state.as_deref_mut(),
                 )?;
+                if let Some(prefix) = &checker_prefix {
+                    record_checker_vars_prefixed(elab, sub_mod.items(), prefix);
+                }
                 crate::oom_trace::model("instance complete", elab, Some(cache.prepared.len()));
                 iprof_since("recursion", __te);
 

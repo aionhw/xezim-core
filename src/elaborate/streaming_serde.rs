@@ -11,7 +11,7 @@ use super::*;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 
 // Each field is counted once, including fields with eager and deferred paths.
-const ELABORATED_MODULE_FIELD_COUNT: usize = 140;
+const ELABORATED_MODULE_FIELD_COUNT: usize = 141;
 
 /// Returns `false` only when `p` is guaranteed not to trigger unpacked-array
 /// expansion (`expanded_array_assign_parts`), avoiding a redundant rewrite
@@ -279,6 +279,7 @@ impl Serialize for ElaboratedModule {
             interface_param_defaults,
             interface_param_default_exprs,
             checker_decls,
+            checker_var_names,
             property_decls,
             property_params,
             property_param_defaults,
@@ -489,6 +490,7 @@ impl Serialize for ElaboratedModule {
         st.serialize_field("interface_param_defaults", interface_param_defaults)?;
         st.serialize_field("interface_param_default_exprs", interface_param_default_exprs)?;
         st.serialize_field("checker_decls", checker_decls)?;
+        st.serialize_field("checker_var_names", checker_var_names)?;
         st.serialize_field("property_decls", property_decls)?;
         st.serialize_field("property_params", property_params)?;
         st.serialize_field("property_param_defaults", property_param_defaults)?;
