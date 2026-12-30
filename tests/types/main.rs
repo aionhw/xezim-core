@@ -22,6 +22,7 @@ mod constant_method_calls;
 mod descending_struct_member;
 mod duplicate_typedef;
 mod empty_string_literal;
+mod large_unpacked_array_params_3109;
 mod literal_pattern_index;
 mod type_actual_dimensions;
 mod negative_literal_text;
