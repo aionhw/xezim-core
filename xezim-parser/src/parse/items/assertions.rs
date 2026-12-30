@@ -240,7 +240,7 @@ impl<'a> Parser<'a> {
     /// the body has no other timing control: the event expression's only
     /// edge event, or, among several (`posedge clk or negedge rst_n`), the
     /// only one whose expression the body does not read.
-    pub(super) fn infer_procedural_assertion_clocks(stmt: &mut crate::ast::stmt::Statement) {
+    pub fn infer_procedural_assertion_clocks(stmt: &mut crate::ast::stmt::Statement) {
         use crate::ast::stmt::{EventControl, StatementKind, TimingControl};
         let StatementKind::TimingControl {
             control: TimingControl::Event(EventControl::EventExpr(events)),
@@ -303,30 +303,53 @@ impl<'a> Parser<'a> {
 
     /// Give every procedural concurrent assertion in `stmt` the inferred
     /// clock `clock`.
+    /// §17.2: give every procedural concurrent assertion in `stmt` that
+    /// has no inferred clock the checker's redefined default clocking.
+    /// Called by the elaborator after checker formal substitution, when
+    /// the assertion's own procedure could not infer a clock (§16.14.6)
+    /// and the enclosing scope's default must not leak in.
+    pub fn stamp_default_assertion_clock(
+        stmt: &mut crate::ast::stmt::Statement,
+        clock: &crate::ast::stmt::EventExpr,
+    ) {
+        Self::set_inferred_clock_inner(stmt, clock, false);
+    }
+
     fn set_inferred_clock(
         stmt: &mut crate::ast::stmt::Statement,
         clock: &crate::ast::stmt::EventExpr,
     ) {
+        Self::set_inferred_clock_inner(stmt, clock, true);
+    }
+
+    fn set_inferred_clock_inner(
+        stmt: &mut crate::ast::stmt::Statement,
+        clock: &crate::ast::stmt::EventExpr,
+        overwrite: bool,
+    ) {
         use crate::ast::stmt::StatementKind as K;
         match &mut stmt.kind {
             K::Assertion(a) => {
-                if a.is_property && a.procedural {
+                if a.is_property && a.procedural && (overwrite || a.inferred_clock.is_none()) {
                     a.inferred_clock = Some(Box::new(clock.clone()));
                 }
+            }
+            K::TimingControl { stmt: inner, .. } => {
+                Self::set_inferred_clock_inner(inner, clock, overwrite)
             }
             K::If {
                 then_stmt,
                 else_stmt,
                 ..
             } => {
-                Self::set_inferred_clock(then_stmt, clock);
+                Self::set_inferred_clock_inner(then_stmt, clock, overwrite);
                 if let Some(e) = else_stmt {
-                    Self::set_inferred_clock(e, clock);
+                    Self::set_inferred_clock_inner(e, clock, overwrite);
                 }
             }
             K::Case { items, .. } => {
                 for i in items {
-                    Self::set_inferred_clock(&mut i.stmt, clock);
+                    Self::set_inferred_clock_inner(&mut i.stmt, clock, overwrite);
                 }
             }
             K::For { body, .. }
@@ -334,10 +357,10 @@ impl<'a> Parser<'a> {
             | K::While { body, .. }
             | K::DoWhile { body, .. }
             | K::Repeat { body, .. }
-            | K::Forever { body } => Self::set_inferred_clock(body, clock),
+            | K::Forever { body } => Self::set_inferred_clock_inner(body, clock, overwrite),
             K::SeqBlock { stmts, .. } | K::ParBlock { stmts, .. } => {
                 for s in stmts {
-                    Self::set_inferred_clock(s, clock);
+                    Self::set_inferred_clock_inner(s, clock, overwrite);
                 }
             }
             _ => {}

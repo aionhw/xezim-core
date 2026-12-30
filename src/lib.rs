@@ -3200,6 +3200,13 @@ fn parse_and_elaborate(
                 top_level_imports.push(id);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Checker(c)) => {
+                // §17.2: stamp the checker's own redefined default
+                // clocking onto its assertions before lowering it to a
+                // module definition; the stamped clock's formal names
+                // are rewritten to the actuals at instantiation, and a
+                // §17.5 procedure-inferred clock overwrites it there.
+                let mut items = c.items;
+                elaborate::checker_apply_clock_context(&mut items);
                 let m = ast::module::ModuleDeclaration {
                     default_net_type: Some(ast::types::NetType::Wire),
                     lexical_parent: None,
@@ -3209,7 +3216,7 @@ fn parse_and_elaborate(
                     name: c.name,
                     params: Vec::new(),
                     ports: c.ports,
-                    items: c.items,
+                    items,
                     let_sampled_usage_spans: Vec::new(),
                     endlabel: c.endlabel,
                     span: c.span,

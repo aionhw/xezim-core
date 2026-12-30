@@ -1495,7 +1495,8 @@ pub(super) fn elaborate_items(
                 collect_port_constraint_names(&cd.ports, &mut names);
                 names.extend(direct_item_constraint_names(&cd.items));
                 elab.constraint_scope_stack.push(names);
-                let body = cd.items.clone();
+                let mut body = cd.items.clone();
+                checker_apply_clock_context(&mut body);
                 let r = elaborate_items(&body, elab, all_defs);
                 elab.constraint_scope_stack.pop();
                 r?;

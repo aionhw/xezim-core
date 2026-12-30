@@ -50,6 +50,58 @@ fn register_struct_array_elements(
     }
 }
 
+/// §17.2/§17.5: clock context of a checker instance, applied to the
+/// rewritten body items before they are elaborated in the enclosing scope.
+///
+/// Two things the enclosing scope cannot supply:
+/// - §16.14.6 clock inference for a procedural assertion in an
+///   `always_ff @(e2 or e3)` procedure: at parse time the event formals
+///   carry no edge, so inference bails; only after formal substitution
+///   (`@(posedge clk1 or negedge rst)`, with `rst` read in the body
+///   disqualifying the second candidate, §17.5) can the unique clock be
+///   inferred. Re-run inference on the rewritten procedures.
+/// - A checker that redefines the inherited default clocking
+///   (`default clocking cb2 @(posedge clk2);` inside the checker, §17.2):
+///   its assertions clock on `clk2`, not on the enclosing scope's
+///   default. Stamp that event as the inferred clock of every assertion
+///   in the body that has none; an explicit clock in the property and a
+///   procedure-inferred clock both win over it.
+pub(crate) fn checker_apply_clock_context(items: &mut [ModuleItem]) {
+    for item in items.iter_mut() {
+        if let ModuleItem::AlwaysConstruct(ac) = item {
+            sv_parser::parse::Parser::infer_procedural_assertion_clocks(&mut ac.stmt);
+        }
+    }
+    let default_event = items.iter().find_map(|item| match item {
+        ModuleItem::ClockingDeclaration(cd) if cd.is_default => {
+            cd.clock_signal.as_ref().map(|sig| crate::ast::stmt::EventExpr {
+                edge: cd.clock_edge,
+                expr: make_ident_expr(&sig.name),
+                iff: None,
+                span: cd.span,
+            })
+        }
+        _ => None,
+    });
+    let Some(event) = default_event else { return };
+    for item in items.iter_mut() {
+        match item {
+            ModuleItem::AssertionItem(a) => {
+                if a.is_property && a.inferred_clock.is_none() {
+                    a.inferred_clock = Some(Box::new(event.clone()));
+                }
+            }
+            ModuleItem::AlwaysConstruct(ac) => {
+                sv_parser::parse::Parser::stamp_default_assertion_clock(&mut ac.stmt, &event);
+            }
+            ModuleItem::InitialConstruct(ic) => {
+                sv_parser::parse::Parser::stamp_default_assertion_clock(&mut ic.stmt, &event);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inline_instantiation_items(
     elab: &mut ElaboratedModule,
@@ -218,11 +270,12 @@ pub(super) fn inline_instantiation_items(
                                         }
                                     }
                                 }
-                                let rewritten: Vec<ModuleItem> = cd
+                                let mut rewritten: Vec<ModuleItem> = cd
                                     .items
                                     .iter()
                                     .map(|it| rewrite_module_item_subst(it, &subst))
                                     .collect();
+                                checker_apply_clock_context(&mut rewritten);
                                 let prev_default_auto = elab.default_automatic;
                                 elab.default_automatic = false;
                                 let checker_res = elaborate_items(&rewritten, elab, Some(definitions));
