@@ -97,10 +97,15 @@ impl<'a> Parser<'a> {
                     .to_string(),
                     *span,
                 ),
-                DataType::Simple {
-                    kind: crate::ast::types::SimpleType::String,
-                    span,
-                } => ("string".to_string(), *span),
+                DataType::Simple { kind, span } => (
+                    match kind {
+                        crate::ast::types::SimpleType::String => "string",
+                        crate::ast::types::SimpleType::Chandle => "chandle",
+                        crate::ast::types::SimpleType::Event => "event",
+                    }
+                    .to_string(),
+                    *span,
+                ),
                 // §25.9: `C #(virtual bus_if) x;` — the same identifier
                 // `parse_type_args_hash` builds for a procedural declaration.
                 // Dropped, the module-scope variable was built as the
@@ -132,6 +137,7 @@ impl<'a> Parser<'a> {
                     .to_string(),
                     *span,
                 ),
+                DataType::Void(span) => ("void".to_string(), *span),
                 _ => return None,
             },
         };
