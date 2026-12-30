@@ -2561,17 +2561,22 @@ impl<'a> Parser<'a> {
                     chain
                 }
                 // Unbounded range on the last boolean: retry until it holds.
-                None => stmt(StatementKind::Forever {
-                    body: Box::new(stmt(StatementKind::If {
-                        unique_priority: None,
-                        condition: cond,
-                        then_stmt: Box::new(stmt(StatementKind::SeqBlock {
-                            name: None,
-                            stmts: vec![inner, stmt(StatementKind::Break)].into(),
+                // The action belongs to the user's enclosing loop. Run it
+                // outside the synthetic loop so break and continue keep their target.
+                None => {
+                    let retry = stmt(StatementKind::Forever {
+                        body: Box::new(stmt(StatementKind::If {
+                            unique_priority: None,
+                            condition: cond,
+                            then_stmt: Box::new(stmt(StatementKind::Break)),
+                            else_stmt: Some(Box::new(wait.clone())),
                         })),
-                        else_stmt: Some(Box::new(wait.clone())),
-                    })),
-                }),
+                    });
+                    stmt(StatementKind::SeqBlock {
+                        name: None,
+                        stmts: vec![retry, inner].into(),
+                    })
+                }
             };
             if lo > 0 {
                 inner = stmt(StatementKind::SeqBlock {
@@ -2597,13 +2602,27 @@ impl<'a> Parser<'a> {
         pending: &mut (u64, Option<u64>),
     ) -> bool {
         fn const_u64(e: &Expression) -> Option<u64> {
+            use crate::ast::expr::{NumberBase, NumberLiteral};
             let ExprKind::Number(bx_number) = &e.kind else {
                 return None;
             };
-            let crate::ast::expr::NumberLiteral::Integer { value, .. } = &**bx_number else {
+            let NumberLiteral::Integer { value, base, size, signed, .. } = &**bx_number else {
                 return None;
             };
-            value.replace('_', "").parse::<u64>().ok()
+            let radix = match base {
+                NumberBase::Binary => 2,
+                NumberBase::Octal => 8,
+                NumberBase::Decimal => 10,
+                NumberBase::Hex => 16,
+            };
+            let mut n = u64::from_str_radix(&value.replace('_', ""), radix).ok()?;
+            if let Some(width @ 1..=64) = *size {
+                n &= u64::MAX >> (64 - width);
+                if *signed && n >> (width - 1) != 0 {
+                    return None;
+                }
+            }
+            Some(n)
         }
         match &e.kind {
             ExprKind::Binary {
@@ -2635,9 +2654,13 @@ impl<'a> Parser<'a> {
                         None => return false,
                     },
                 };
-                pending.0 += lo;
+                let Some(sum) = pending.0.checked_add(lo) else { return false };
+                pending.0 = sum;
                 pending.1 = match (pending.1, hi) {
-                    (Some(a), Some(b)) => Some(a + b),
+                    (Some(a), Some(b)) => {
+                        let Some(sum) = a.checked_add(b) else { return false };
+                        Some(sum)
+                    },
                     _ => None,
                 };
                 Self::expect_steps(right, out, pending)
