@@ -212,6 +212,29 @@ fn inline_instantiations_inner(
                                     assignments,
                                 } = &pd.kind
                                 {
+                                    // #2852: a dimension-less typedef alias
+                                    // (`typedef t_t arr_t [1:0]; parameter
+                                    // arr_t TP`) resolves to the ELEMENT width
+                                    // here, so this re-evaluation would
+                                    // clobber the full-width value the hoist
+                                    // settled with a one-element value.
+                                    // Re-attach the alias's range so the value
+                                    // is sized like the inline spelling
+                                    // (`t_t [1:0]`); the step declines before
+                                    // the typedef tables exist and the raw
+                                    // declarator flows on.
+                                    let stepped;
+                                    let data_type = match typedef_step_with_dims(
+                                        data_type,
+                                        &elab.typedef_types,
+                                        &elab.typedef_unpacked_dims,
+                                    ) {
+                                        Some(resolved) => {
+                                            stepped = resolved;
+                                            &stepped
+                                        }
+                                        None => data_type,
+                                    };
                                     let base_width = resolve_type_width(
                                         data_type,
                                         Some(&elab.parameters),
@@ -393,6 +416,29 @@ fn inline_instantiations_inner(
                                 assignments,
                             } = &pd.kind
                             {
+                                // #2852: a dimension-less typedef alias
+                                // (`typedef t_t arr_t [1:0]; parameter
+                                // arr_t TP`) resolves to the ELEMENT width
+                                // here, so this re-evaluation would
+                                // clobber the full-width value the hoist
+                                // settled with a one-element value.
+                                // Re-attach the alias's range so the value
+                                // is sized like the inline spelling
+                                // (`t_t [1:0]`); the step declines before
+                                // the typedef tables exist and the raw
+                                // declarator flows on.
+                                let stepped;
+                                let data_type = match typedef_step_with_dims(
+                                    data_type,
+                                    &elab.typedef_types,
+                                    &elab.typedef_unpacked_dims,
+                                ) {
+                                    Some(resolved) => {
+                                        stepped = resolved;
+                                        &stepped
+                                    }
+                                    None => data_type,
+                                };
                                 let base_width = resolve_type_width(
                                     data_type,
                                     Some(&elab.parameters),
