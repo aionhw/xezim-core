@@ -55,7 +55,9 @@ pub(crate) fn apply(
         }
         return Ok(None);
     };
-    for c in configs.values() {
+    let mut ordered: Vec<_> = configs.values().collect();
+    ordered.sort_by_key(|c| &c.name.name);
+    for c in ordered {
         check(c)?;
     }
     let mut binder = Binder::new(descs, &configs);
@@ -310,8 +312,21 @@ impl<'c> Binder<'c> {
             ));
         }
         let mut found: Vec<(usize, ModuleInstantiation, Vec<Seg>)> = Vec::new();
-        if affects(scope, abs)
-            && let Some((_, items)) = self.def(def)
+        // A skipped subtree still uses the original forms of its
+        // descendants. Reserve them before materializing sibling variants.
+        if !affects(scope, abs) {
+            let mut pending = vec![def.to_owned()];
+            while let Some(name) = pending.pop() {
+                if !self.keys.entry(name.clone()).or_default().insert(String::new()) {
+                    continue;
+                }
+                if let Some((_, items)) = self.def(&name) {
+                    visit(items, &mut Vec::new(), &mut |mi, _| {
+                        pending.push(mi.module_name.name.clone());
+                    });
+                }
+            }
+        } else if let Some((_, items)) = self.def(def)
         {
             visit(items, &mut Vec::new(), &mut |mi, segs| {
                 found.push((found.len(), mi.clone(), segs.to_vec()));
@@ -319,14 +334,17 @@ impl<'c> Binder<'c> {
         }
         let mut changes = Vec::new();
         for (ordinal, mi, segs) in found {
-            if !self.defs.contains_key(&mi.module_name.name) {
-                continue; // a primitive, a UDP or a missing module
-            }
             for (j, inst) in mi.instances.iter().enumerate() {
                 let mut child: Vec<Seg> = abs.to_vec();
                 child.extend(segs.iter().cloned());
                 child.push(Some(inst.name.name.clone()));
                 let (cell, params, sub) = self.resolve(scope, &child, &mi.module_name.name)?;
+                // §33.4.1.6: a use rule may supply a definition even
+                // when the cell as written has none. Leave unmatched
+                // primitives and unknown cells for ordinary elaboration.
+                if cell == mi.module_name.name && !self.defs.contains_key(&cell) && sub.is_none() {
+                    continue;
+                }
                 if !self.defs.contains_key(&cell) {
                     return Err(format!(
                         "configuration '{}': '{cell}' is not a module (IEEE 1800-2023 §33.4.1.6)",

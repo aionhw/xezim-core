@@ -261,3 +261,13 @@ fn macro_formals_span_lines() {
     assert!(flat.contains("(2 * 3 * 4)"), "{out}");
     assert!(flat.contains("$display(9)"), "{out}");
 }
+
+/// §33.4.1.1. A missing terminator must not spin on a non-identifier.
+#[test]
+fn config_design_requires_a_terminator() {
+    for tail in ["endconfig", ", foo; endconfig", "instance a use b; endconfig"] {
+        let source = format!("config c; design top {tail}");
+        let result = parse(&source);
+        assert!(!result.errors.is_empty(), "{tail}");
+    }
+}

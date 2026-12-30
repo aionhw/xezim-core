@@ -4039,7 +4039,7 @@ impl<'a> Parser<'a> {
             // `until` / `s_until` over `(left and right)` by the infix loop.
             TokenKind::KwUntil_with => Some((BinaryOp::Until, 2, 3)),
             TokenKind::KwS_until_with => Some((BinaryOp::SUntil, 2, 3)),
-            TokenKind::KwIntersect => Some((BinaryOp::Intersect, 4, 5)),
+            TokenKind::KwIntersect => Some((BinaryOp::Intersect, 5, 6)),
             // §16.9 sequence `and`/`or` — only inside a property/sequence body
             // (the `in_sva_seq` flag), else `or` is an event-list separator and
             // `and` a gate primitive. Bind just above intersect/below throughout.

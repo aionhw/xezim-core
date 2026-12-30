@@ -74,8 +74,18 @@ fn const_fn_array_pattern_actual<P: ParamLookup>(
         if items.len() > dim.len() + usize::from(default.is_some()) {
             return None;
         }
-        for _ in dim {
-            match ordered.next() {
+        // §10.9.1: a key names the declared index, not the storage offset.
+        let mut keyed = HashMap::default();
+        for item in items {
+            if let AssignmentPatternItem::Keyed(key, value) = item {
+                let index = eval_const_expr_val_inner(key, env, &mut types).to_i64()?;
+                if !dim.contains(&index) || keyed.insert(index, value).is_some() {
+                    return None;
+                }
+            }
+        }
+        for index in dim {
+            match keyed.get(index).copied().or_else(|| ordered.next()) {
                 Some(item) => leaves(item, rest, elem, env, out)?,
                 None => {
                     let item = default?;
@@ -1659,21 +1669,16 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                                     locals.insert(n, Value::from_f64(nf));
                                     return Some(Flow::Normal);
                                 }
-                                let cur = cur_v.to_i64().unwrap_or(0);
-                                let nv = if matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr) {
-                                    cur + 1
+                                // §11.4.2: retain both the width and signing of the lvalue.
+                                let mut one = Value::from_u64(1, cur_v.width);
+                                one.is_signed = cur_v.is_signed;
+                                let mut next = if matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr) {
+                                    cur_v.add(&one)
                                 } else {
-                                    cur - 1
+                                    cur_v.sub(&one)
                                 };
-                                // §11.4.2 / §6.24.1: the incremented value must
-                                // FIT the one-bit target before any later cast —
-                                // `bit x; x=1'b1; x++` wraps to 0, not 2. Resize
-                                // to the stored width (the local's declared width).
-                                locals.insert(
-                                    n,
-                                    Value::from_u64(nv as u64, cur_v.width)
-                                        .resize_for_assign(cur_v.width),
-                                );
+                                next.is_signed = cur_v.is_signed;
+                                locals.insert(n, next);
                                 return Some(Flow::Normal);
                             }
                         }
@@ -1718,18 +1723,16 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
                             locals.insert(n, Value::from_f64(nf));
                             return Some(());
                         }
-                        let cur = cur_v.to_i64().unwrap_or(0);
-                        let nv = if matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr) {
-                            cur + 1
+                        // §11.4.2: retain both the width and signing of the lvalue.
+                        let mut one = Value::from_u64(1, cur_v.width);
+                        one.is_signed = cur_v.is_signed;
+                        let mut next = if matches!(op, UnaryOp::PostIncr | UnaryOp::PreIncr) {
+                            cur_v.add(&one)
                         } else {
-                            cur - 1
+                            cur_v.sub(&one)
                         };
-                        // §11.4.2 / §6.24.1: wrap to the target width (one-bit).
-                        locals.insert(
-                            n,
-                            Value::from_u64(nv as u64, cur_v.width)
-                                .resize_for_assign(cur_v.width),
-                        );
+                        next.is_signed = cur_v.is_signed;
+                        locals.insert(n, next);
                         return Some(());
                     }
                 }
