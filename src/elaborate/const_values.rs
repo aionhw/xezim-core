@@ -1637,8 +1637,7 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             const_method_value(expr, params).unwrap_or_else(|| Value::zero(32))
         }
         ExprKind::Call(_bx_call2) => {
-            const_eval_user_call(expr, Some(&params.to_hashmap()))
-                .unwrap_or_else(|| Value::zero(32))
+            const_eval_user_call(expr, Some(params)).unwrap_or_else(|| Value::zero(32))
         }
         // §10.9: a typed pattern has its type's value, packed against the
         // typedef snapshot.

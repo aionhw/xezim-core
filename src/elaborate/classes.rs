@@ -439,7 +439,7 @@ fn class_spec_const<P: ParamLookup>(
     params: &P,
 ) -> Option<Value> {
     let mut consts = Vec::new();
-    class_spec_consts(cls, args, &params.to_hashmap(), 0, &mut consts)?;
+    class_spec_consts(cls, args, params, 0, &mut consts)?;
     consts
         .into_iter()
         .rev()
@@ -454,10 +454,17 @@ fn class_spec_const<P: ParamLookup>(
 /// read the derived environment (`extends A#(Q + 1)`). A body constant
 /// that names an inherited one (`LPB = Q + LPA`) sees the base's value for
 /// THIS specialization, not the base's default.
+///
+/// Returns `None`, with `out` unchanged, when no class `cls` is registered, or
+/// past 64 levels of `extends`. A base that answers `None` only adds nothing:
+/// the derived class's own constants are still returned. The constants are laid
+/// over `params`, which is never copied: it can hold every parameter of a
+/// design, and `Cfg.XLEN` of a structure parameter is tried here as a class
+/// constant too.
 pub(super) fn class_spec_consts(
     cls: &str,
     args: &[(Option<String>, Option<Expression>)],
-    params: &HashMap<String, Value>,
+    params: &dyn ParamLookup,
     depth: usize,
     out: &mut Vec<(String, Value)>,
 ) -> Option<()> {
@@ -477,10 +484,10 @@ pub(super) fn class_spec_consts(
                 None => continue,
             },
         };
-        overrides.insert(pname, eval_const_expr_val_inner(e, params, &mut const_context::Types::default()));
+        overrides.insert(pname, eval_const_expr_val_env(e, &params));
     }
     // Header parameters first: the base's arguments may read them.
-    let mut env = params.clone();
+    let mut bound: HashMap<String, Value> = HashMap::default();
     let mut own: Vec<(String, Value)> = Vec::new();
     let header_count = decl
         .values
@@ -494,30 +501,52 @@ pub(super) fn class_spec_consts(
     for (n, init) in &decl.values[..header_count] {
         let v = match (overrides.remove(n), init) {
             (Some(v), _) => v,
-            (None, Some(init)) => eval_const_expr_val(init, &env),
+            (None, Some(init)) => eval_const_expr_val_env(
+                init,
+                &StackedParamEnv {
+                    base: params,
+                    top: &bound,
+                },
+            ),
             (None, None) => continue,
         };
         let v = conform(n, v);
-        env.insert(n.clone(), v.clone());
+        bound.insert(n.clone(), v.clone());
         own.push((n.clone(), v));
     }
     if let Some(base) = &decl.extends {
         let mut inherited = Vec::new();
-        if class_spec_consts(base, &decl.extends_args, &env, depth + 1, &mut inherited).is_some() {
-            for (n, v) in &inherited {
-                env.insert(n.clone(), v.clone());
-            }
+        let derived = StackedParamEnv {
+            base: params,
+            top: &bound,
+        };
+        if class_spec_consts(
+            base,
+            &decl.extends_args,
+            &derived,
+            depth + 1,
+            &mut inherited,
+        )
+        .is_some()
+        {
+            bound.extend(inherited.iter().cloned());
             out.extend(inherited);
         }
     }
     for (n, init) in &decl.values[header_count..] {
         let v = match (overrides.remove(n), init) {
             (Some(v), _) => v,
-            (None, Some(init)) => eval_const_expr_val(init, &env),
+            (None, Some(init)) => eval_const_expr_val_env(
+                init,
+                &StackedParamEnv {
+                    base: params,
+                    top: &bound,
+                },
+            ),
             (None, None) => continue,
         };
         let v = conform(n, v);
-        env.insert(n.clone(), v.clone());
+        bound.insert(n.clone(), v.clone());
         own.push((n.clone(), v));
     }
     out.extend(own);

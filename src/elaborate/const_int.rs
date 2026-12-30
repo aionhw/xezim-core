@@ -184,9 +184,12 @@ pub(super) fn const_unpacked_decl_bounds(
 /// return its result at the function's DECLARED return type (width and
 /// signedness, or real). None when the call's shape, the function or any
 /// argument cannot be resolved — callers keep their prior fallback.
-pub(super) fn const_eval_user_call(
+///
+/// A plain table of `params` stays the caller's. Overlaid rows are flattened
+/// into a new table, once, which ends in the shell of the call.
+pub(super) fn const_eval_user_call<P: ParamLookup>(
     expr: &Expression,
-    params: Option<&HashMap<String, Value>>,
+    params: Option<&P>,
 ) -> Option<Value> {
     let ExprKind::Call(bx_call1) = &expr.kind else {
         return None;
@@ -250,9 +253,20 @@ pub(super) fn const_eval_user_call(
             .cloned()
     })?;
     let mut shell = ElaboratedModule::new(String::new());
-    if let Some(p) = params {
-        shell.parameters = p.clone();
-    }
+    // A table made for this call (an overlay, flattened) moves into the shell.
+    // A borrowed one is copied and stays in use: `imported_parameter` knows an
+    // instance's scope by the address of its table.
+    let params = match params.map(ParamLookup::to_hashmap) {
+        Some(std::borrow::Cow::Owned(table)) => {
+            shell.parameters = table;
+            None
+        }
+        Some(std::borrow::Cow::Borrowed(table)) => {
+            shell.parameters = table.clone();
+            Some(table)
+        }
+        None => None,
+    };
     shell.functions = FuncTable::from_shared(Rc::clone(&funcs));
     // Generate-if conditions reach this shell with no typedef table. A formal
     // `fmt_unit_types_t` then has no element width, so `types[i] == MERGED`
@@ -1861,7 +1875,7 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
         // fallback below only fires when the declaration isn't visible, and
         // silently assumes $clog2 semantics (wrong for floor-log2 variants).
         ExprKind::Call(bx_call3) => {let (func, args) = (&bx_call3.func, &bx_call3.args);
-            if let Some(v) = const_eval_user_call(expr, params.map(ParamLookup::to_hashmap).as_deref()) {
+            if let Some(v) = const_eval_user_call(expr, params) {
                 return v.to_i64();
             }
             let fname = match &func.kind {
