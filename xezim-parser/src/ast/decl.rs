@@ -2105,6 +2105,8 @@ pub struct ClassDeclaration {
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_final: bool,
     pub name: Identifier,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
     pub params: Vec<ParameterDeclaration>,
     pub extends: Option<ClassExtends>,
     pub implements: Vec<Identifier>,

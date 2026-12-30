@@ -271,6 +271,7 @@ impl<'a> Parser<'a> {
             is_interface: is_iface,
             is_final,
             name,
+            decl: Default::default(),
             params,
             extends,
             implements,
