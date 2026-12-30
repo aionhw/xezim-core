@@ -331,6 +331,7 @@ pub fn elaborate_module_with_defs(
             }
         }
         elab.unit_member_slots = contested_unit_member_slots(defs, &elab);
+        sync_interface_class_inherited_typedefs(&mut elab);
     }
 
     crate::oom_trace::checkpoint("elaborate.global_definitions.ready", &[("functions", elab.functions.len())]);
@@ -1755,6 +1756,7 @@ pub fn elaborate_module_with_defs(
         }
     }
     if has_local_class {
+        sync_interface_class_inherited_typedefs(&mut elab);
         for item in module.items() {
             if let ModuleItem::TypedefDeclaration(td) = item
                 && !td.forward
@@ -5248,6 +5250,9 @@ pub fn elaborate_module_with_defs(
                 let cls = std::sync::Arc::new(ec);
                 elab.classes.insert(cd.name.name.clone(), cls);
                 register_nested_classes(cd, &cd.name.name, &mut elab)?;
+                if cd.is_interface {
+                    sync_interface_class_inherited_typedefs(&mut elab);
+                }
             }
             ModuleItem::LetDeclaration(ld) => {
                 elab.lets.insert(ld.name.name.clone(), ld.as_ref().clone());

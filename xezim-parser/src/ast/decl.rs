@@ -2110,6 +2110,8 @@ pub struct ClassDeclaration {
     pub params: Vec<ParameterDeclaration>,
     pub extends: Option<ClassExtends>,
     pub implements: Vec<Identifier>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub implements_args: Vec<(String, Vec<ParamValue>)>,
     pub items: Vec<ClassItem>,
     pub endlabel: Option<Identifier>,
     pub span: Span,

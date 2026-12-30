@@ -2569,6 +2569,10 @@ pub struct ElaboratedClass {
     /// Names listed in the `implements` clause.
     #[serde(default)]
     pub implements: std::sync::Arc<Vec<String>>,
+    /// Parameter specialization arguments for `implements` / extra interface
+    /// `extends` bases (`interface class M extends A#(16), B#(24);`).
+    #[serde(default)]
+    pub implements_param_values: std::sync::Arc<Vec<(String, Vec<crate::ast::decl::ParamValue>)>>,
     /// Names of type parameters declared on the class.
     #[serde(default)]
     pub type_param_names: std::sync::Arc<Vec<String>>,

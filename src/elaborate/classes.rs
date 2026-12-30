@@ -2509,6 +2509,7 @@ fn elaborate_class_in_scope(
         is_final: c.is_final,
         has_pure_virtual,
         implements: std::sync::Arc::new(c.implements.iter().map(|i| i.name.clone()).collect()),
+        implements_param_values: std::sync::Arc::new(c.implements_args.clone()),
         type_param_names: std::sync::Arc::new(type_param_names),
         type_param_defaults: std::sync::Arc::new(type_param_defaults),
         type_param_default_types: std::sync::Arc::new(type_param_default_types),

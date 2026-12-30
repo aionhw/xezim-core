@@ -461,7 +461,8 @@ pub use value::Value;
 ///         v0xb3: retain coverage bin set expressions.
 ///         v0xb5: charge-aware switch drivers.
 ///         v0xb4: signal of a clocking block's output edge skews (§14.4).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb5";
+///         v0xb6: parameter bindings for interface class multi-extends / implements.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb6";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
 const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfc";
