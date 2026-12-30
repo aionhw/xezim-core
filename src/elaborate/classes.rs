@@ -340,6 +340,29 @@ pub(super) fn register_class_consts(
                 elab.set_param(line!(), format!("{}::{}", pfx, name), v.clone());
             }
         }
+        // #2852: a class-scope packed parameter read through the class scope
+        // (`C::CP[1]`, `C::CLP[1].f`) resolves to the qualified key `C::CP`,
+        // where the declared-packed read path looks up the element geometry,
+        // the declared type, and the element field layout — the same three a
+        // package parameter gets under `pkg::name`. Registered only as a
+        // constant value, the whole-vector read (`C::CP`) was already right
+        // while an element select degraded to a bit-select and a member
+        // select read 0. A value-parameterized class is skipped: its
+        // constants belong to the specialization (`class_spec_const`).
+        for item in &c.items {
+            if let ClassItem::Parameter(pd) = item
+                && let ParameterKind::Data {
+                    data_type,
+                    assignments,
+                } = &pd.kind
+            {
+                for a in assignments {
+                    for pfx in prefixes {
+                        register_scope_packed_elem(elab, pfx, &a.name.name, data_type);
+                    }
+                }
+            }
+        }
     }
     CLASS_CONST_DECLS_TLS.with(|m| {
         m.borrow_mut().insert(c.name.name.clone(), Rc::new(decl));
