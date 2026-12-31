@@ -54,6 +54,18 @@ pub(super) fn atom_keyword_width(name: &str) -> Option<u32> {
     })
 }
 
+/// §20.6.2: the size in bits of a built-in type given by its keyword, as in
+/// `$bits(logic)` or `$bits(real)`. None for a type without a fixed size
+/// (`string`, `chandle`, `event`) and for a name that is no type keyword.
+pub(super) fn builtin_type_bits(name: &str) -> Option<u32> {
+    match name {
+        "bit" | "logic" | "reg" => Some(1),
+        "shortreal" => Some(32),
+        "real" | "realtime" => Some(64),
+        _ => atom_keyword_width(name),
+    }
+}
+
 /// §20.6.2 + §6.24.1: `$bits` of a cast is the width of the cast's target,
 /// whatever the operand (`$bits(int'(45))` is 32, `$bits(5'(45))` is 5).
 /// None when the target width is not known here.
