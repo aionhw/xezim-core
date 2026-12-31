@@ -1818,7 +1818,23 @@ impl<'a> Lw<'a> {
             "and" | "or" | "nand" | "nor" | "xor" | "xnor" => {
                 // BIT/BOOLEAN `and`, `or`, `nand`, `nor` evaluate the right
                 // operand only when needed (§9.2.2).
-                let (x, y) = (self.ex(&args[0]), self.ex(&args[1]));
+                let mut x = self.ex(&args[0]);
+                let mark = self.pre_stmts.len();
+                let y = self.ex(&args[1]);
+                if self.pre_stmts.len() > mark && !matches!(op, "xor" | "xnor") {
+                    // So are the temporaries of the right operand.
+                    let right = self.pre_stmts.split_off(mark);
+                    self.tmp += 1;
+                    let left = format!("vh_l{}", self.tmp);
+                    let store = format!("{} = ({}) != 0;", left, x);
+                    self.pre_stmts.push((left.clone(), "bit".into(), store));
+                    let not = if matches!(op, "or" | "nor") { "!" } else { "" };
+                    for (n, ty, st) in right {
+                        let st = format!("if ({}{}) begin\n{}\nend", not, left, st.trim_end());
+                        self.pre_stmts.push((n, ty, st));
+                    }
+                    x = left;
+                }
                 match op {
                     "and" => format!("(({}) && ({}))", x, y),
                     "or" => format!("(({}) || ({}))", x, y),
@@ -3502,6 +3518,7 @@ impl<'a> Lw<'a> {
             } => {
                 let (f, l, c) = self.file_line(&s.loc);
                 let is_assert = cond.is_some();
+                let test = cond.as_ref().map(|c| self.condition(c, ind));
                 let sev = match severity {
                     Some(x) => self.ex(x),
                     None => {
@@ -3525,10 +3542,16 @@ impl<'a> Lw<'a> {
                     msg,
                     is_assert as u8
                 );
-                match cond {
-                    Some(cnd) => {
-                        let c = self.ex(cnd);
-                        format!("{}if (!({})) {}\n", pad, c, call)
+                match test {
+                    // The message and the severity are evaluated only when
+                    // the condition is false (§10.3).
+                    Some((pre, c)) => {
+                        let body = self.flush_pre(ind + 2);
+                        if body.is_empty() {
+                            format!("{pre}{pad}if (!({c})) {call}\n")
+                        } else {
+                            format!("{pre}{pad}if (!({c})) begin\n{body}{pad}  {call}\n{pad}end\n")
+                        }
                     }
                     None => format!("{}{}\n", pad, call),
                 }
@@ -3538,20 +3561,25 @@ impl<'a> Lw<'a> {
                 // its branch, or the branches after it.
                 let mut out = String::new();
                 let mut n = 0;
+                let mut nested = 0;
                 let mut taken = false;
                 for (c, body) in branches {
-                    let cv = match self.static_cond(c) {
+                    let (pre, cv) = match self.static_cond(c) {
                         Some(false) => continue,
-                        Some(true) => "1".to_string(),
-                        None => self.ex(c),
+                        Some(true) => (String::new(), "1".to_string()),
+                        None => self.condition(c, ind),
                     };
-                    let _ = writeln!(
-                        out,
-                        "{}{}if ({}) begin",
-                        pad,
-                        if n == 0 { "" } else { "end else " },
-                        cv
-                    );
+                    // §10.8: a condition is evaluated only when the ones
+                    // before it are false. The temporaries of an `elsif` go
+                    // into the `else`, with the test nested after them.
+                    let mut lead = if n == 0 { "" } else { "end else " };
+                    if n > 0 && !pre.is_empty() {
+                        let _ = writeln!(out, "{}end else begin", pad);
+                        nested += 1;
+                        lead = "";
+                    }
+                    out.push_str(&pre);
+                    let _ = writeln!(out, "{}{}if ({}) begin", pad, lead, cv);
                     out.push_str(&self.stmts(body, ind + 2));
                     n += 1;
                     if cv == "1" {
@@ -3569,7 +3597,9 @@ impl<'a> Lw<'a> {
                     out.push_str(&self.stmts(e, ind + 2));
                 }
                 if n > 0 {
-                    let _ = writeln!(out, "{}end", pad);
+                    for _ in 0..=nested {
+                        let _ = writeln!(out, "{}end", pad);
+                    }
                 }
                 out
             }
@@ -3638,8 +3668,10 @@ impl<'a> Lw<'a> {
             let x = self.ex(expr);
             let name = self.arr_name(expr.ty, &expr.loc);
             let fat = self.fat_repr(expr.ty, &expr.loc);
-            let mut first = true;
-            for (choices, body) in alts {
+            // §10.9: the expression is evaluated once, before any choice is
+            // compared, so its temporaries come before the first test.
+            let mut heads = Vec::new();
+            for (choices, _) in alts {
                 let mut conds = Vec::new();
                 for c in choices {
                     conds.push(match c {
@@ -3657,22 +3689,21 @@ impl<'a> Lw<'a> {
                         HChoice::Range(_) => "0".to_string(),
                     });
                 }
-                let _ = writeln!(
-                    out,
-                    "{}{}if ({}) begin",
-                    pad,
-                    if first { "" } else { "end else " },
-                    conds.join(" || ")
-                );
+                heads.push(conds.join(" || "));
+            }
+            out.push_str(&self.flush_pre(ind));
+            for (k, ((_, body), head)) in alts.iter().zip(heads).enumerate() {
+                let lead = if k == 0 { "" } else { "end else " };
+                let _ = writeln!(out, "{}{}if ({}) begin", pad, lead, head);
                 out.push_str(&self.stmts(body, ind + 2));
-                first = false;
             }
             let _ = writeln!(out, "{}end", pad);
             return out;
         }
         let x = self.ex(expr);
-        let _ = writeln!(out, "{}case ({}) inside", pad, x);
-        for (choices, body) in alts {
+        // As above (§10.9): the temporaries come before the `case`.
+        let mut heads = Vec::new();
+        for (choices, _) in alts {
             let mut labels = Vec::new();
             let mut others = false;
             for c in choices {
@@ -3689,11 +3720,15 @@ impl<'a> Lw<'a> {
                     }
                 }
             }
-            let head = if others {
+            heads.push(if others {
                 "default".to_string()
             } else {
                 labels.join(", ")
-            };
+            });
+        }
+        out.push_str(&self.flush_pre(ind));
+        let _ = writeln!(out, "{}case ({}) inside", pad, x);
+        for ((_, body), head) in alts.iter().zip(heads) {
             let _ = writeln!(out, "{}  {}: begin", pad, head);
             out.push_str(&self.stmts(body, ind + 4));
             let _ = writeln!(out, "{}  end", pad);
@@ -3741,8 +3776,16 @@ impl<'a> Lw<'a> {
                 let _ = writeln!(out, "{}forever begin", pad);
             }
             HLoop::While(c) => {
-                let cv = self.ex(c);
-                let _ = writeln!(out, "{}while ({}) begin", pad, cv);
+                let (pre, cv) = self.condition(c, ind + 2);
+                if pre.is_empty() {
+                    let _ = writeln!(out, "{}while ({}) begin", pad, cv);
+                } else {
+                    // §10.10: the condition is evaluated before each turn,
+                    // and so are its temporaries.
+                    let _ = writeln!(out, "{}forever begin", pad);
+                    out.push_str(&pre);
+                    let _ = writeln!(out, "{}  if (!({})) break;", pad, cv);
+                }
             }
             HLoop::For(o, r) => {
                 let (a, b, dn) = self.range_parts(r);
@@ -4212,14 +4255,30 @@ impl<'a> Lw<'a> {
     }
 
     fn flush_pre(&mut self, ind: usize) -> String {
+        self.flush_pre_from(0, ind)
+    }
+
+    /// The pending statements from number `mark` on.
+    fn flush_pre_from(&mut self, mark: usize, ind: usize) -> String {
         let mut out = String::new();
-        for (name, ty, st) in std::mem::take(&mut self.pre_stmts) {
+        for (name, ty, st) in self.pre_stmts.split_off(mark) {
             self.temps.push((name, ty));
             for line in st.lines() {
                 let _ = writeln!(out, "{}{}", " ".repeat(ind), line);
             }
         }
         out
+    }
+
+    /// A condition, and the statements to run each time just before it is
+    /// tested (the temporaries that hold an array element or a function's
+    /// result to select from). They belong neither in the branch that the
+    /// condition guards nor before the conditions that come first (§10.2,
+    /// §10.3, §10.8, §10.10).
+    pub(super) fn condition(&mut self, c: &HExpr, ind: usize) -> (String, String) {
+        let mark = self.pre_stmts.len();
+        let cv = self.ex(c);
+        (self.flush_pre_from(mark, ind), cv)
     }
 
     /// The SV element type of an array struct (from its name).
