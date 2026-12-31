@@ -77,6 +77,10 @@ pub struct Region {
     pub parent: Option<RegionId>,
     pub syms: HashMap<String, Vec<Sym>>,
     pub uses: Vec<UseItem>,
+    /// The base types whose predefined operations are declared here: those
+    /// of this region's type declarations and type aliases (§5.3,
+    /// §6.6).
+    pub op_types: Vec<TypeId>,
 }
 
 /// Where a design unit's source is.
@@ -456,7 +460,8 @@ impl Design {
 
     /// The named entities `name` denotes in `region` (§12.3, §12.4):
     /// directly visible declarations, inner hiding outer, then the names use
-    /// clauses make potentially visible. Overloadable names accumulate.
+    /// clauses make potentially visible. Overloadable names accumulate, but
+    /// for homographs of a declaration further in.
     pub fn lookup(&mut self, region: RegionId, name: &str) -> Vec<Sym> {
         // The methods of a protected type, as method calls name them.
         if name.starts_with("<m") {
@@ -469,6 +474,7 @@ impl Design {
         let mut out: Vec<Sym> = Vec::new();
         let mut r = Some(region);
         while let Some(id) = r {
+            let inner = out.len();
             if let Some(syms) = self.regions[id].syms.get(name) {
                 for s in syms.clone() {
                     if !s.overloadable() {
@@ -477,14 +483,17 @@ impl Design {
                         }
                         return out;
                     }
-                    if !out.contains(&s) {
+                    if !out.contains(&s) && !self.has_homograph(&out[..inner], &s) {
                         out.push(s);
                     }
                 }
             }
             r = self.regions[id].parent;
         }
-        // Potentially visible through use clauses.
+        // Potentially visible through use clauses: made directly visible,
+        // but not within the immediate scope of a homograph (§12.4). Two
+        // homographs from use clauses are both kept, so a call is ambiguous.
+        let direct = out.len();
         let mut r = Some(region);
         let mut found_non_overloadable: Vec<Sym> = Vec::new();
         while let Some(id) = r {
@@ -500,7 +509,7 @@ impl Design {
                 };
                 for s in syms {
                     if s.overloadable() {
-                        if !out.contains(&s) {
+                        if !out.contains(&s) && !self.has_homograph(&out[..direct], &s) {
                             out.push(s);
                         }
                     } else if !found_non_overloadable.contains(&s) {
@@ -520,6 +529,64 @@ impl Design {
                 return vec![Sym::Library(lib)];
             }
         }
+        out
+    }
+
+    /// Whether one of `decls` is a homograph of `s` (§12.3): a subprogram of
+    /// the same name with the same parameter and result type profile
+    /// (§4.5.1), whatever its parameters are called. An enumeration literal
+    /// has the profile of a function without parameters that returns its
+    /// type (§5.2.2.1).
+    fn has_homograph(&self, decls: &[Sym], s: &Sym) -> bool {
+        decls.iter().any(|d| match (d, s) {
+            (Sym::Sub(a), Sym::Sub(b)) => self.same_profile(*a, *b),
+            (Sym::EnumLit(t, _), Sym::Sub(f)) | (Sym::Sub(f), Sym::EnumLit(t, _)) => {
+                self.own_params(*f).is_empty() && self.returns(*f, *t)
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether `f` is a function whose result has the base type of `t`.
+    fn returns(&self, f: SubId, t: TypeId) -> bool {
+        self.subprograms[f]
+            .ret
+            .is_some_and(|r| self.base(r) == self.base(t))
+    }
+
+    /// The base types whose predefined operator `op` (without quotes) is
+    /// visible in `region`: declared in it or around it (§12.3), or made
+    /// visible by a use clause for the whole package, the operator, or the
+    /// type (§12.4). In the order the types were declared. Analyses a used
+    /// package on demand, as `lookup` does.
+    pub fn visible_op_types(&mut self, region: RegionId, op: &str) -> Vec<TypeId> {
+        let key = format!("\"{}\"", op);
+        let mut out: Vec<TypeId> = Vec::new();
+        let mut r = Some(region);
+        while let Some(id) = r {
+            out.extend(&self.regions[id].op_types);
+            for u in self.regions[id].uses.clone() {
+                let (UseItem::All(pkg) | UseItem::Named(pkg, _)) = &u else {
+                    continue;
+                };
+                let Some(pr) = self.package_region(pkg).map(|p| &self.regions[p]) else {
+                    continue;
+                };
+                match &u {
+                    UseItem::Named(_, n) if *n != key => {
+                        if let Some(Sym::Type(t)) = pr.syms.get(n).and_then(|v| v.first())
+                            && pr.op_types.contains(&self.base(*t))
+                        {
+                            out.push(self.base(*t));
+                        }
+                    }
+                    _ => out.extend(&pr.op_types),
+                }
+            }
+            r = self.regions[id].parent;
+        }
+        out.sort_unstable();
+        out.dedup();
         out
     }
 
