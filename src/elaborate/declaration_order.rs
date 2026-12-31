@@ -958,9 +958,28 @@ pub(super) fn check_module_use_before_decl(
                     self.cross_select(a, scope);
                     self.cross_select(b, scope);
                 }
-                CrossSelect::With(s, e) => {
+                CrossSelect::With(s, e, m) => {
                     self.cross_select(s, scope);
                     self.expr(e, scope);
+                    if let Some(crate::ast::decl::CrossMatches::Count(n)) = m {
+                        self.expr(n, scope);
+                    }
+                }
+                CrossSelect::Set { expr, matches } => {
+                    self.expr(expr, scope);
+                    if let Some(crate::ast::decl::CrossMatches::Count(n)) = matches {
+                        self.expr(n, scope);
+                    }
+                }
+                CrossSelect::Tuples { tuples, matches } => {
+                    for t in tuples {
+                        for v in t {
+                            self.expr(v, scope);
+                        }
+                    }
+                    if let Some(crate::ast::decl::CrossMatches::Count(n)) = matches {
+                        self.expr(n, scope);
+                    }
                 }
                 CrossSelect::All => {}
             }
@@ -979,6 +998,13 @@ pub(super) fn check_module_use_before_decl(
                     CovergroupItem::Cross(c) => {
                         if let Some(n) = &c.name {
                             inner.locals.insert(n.name.clone());
+                        }
+                        // §19.6.1.3: the cross's implicit types and its
+                        // body functions are in scope in the cross body.
+                        inner.locals.insert("CrossValType".to_string());
+                        inner.locals.insert("CrossQueueType".to_string());
+                        for f in &c.functions {
+                            inner.locals.insert(f.name.name.name.clone());
                         }
                     }
                     _ => {}
@@ -1050,6 +1076,9 @@ pub(super) fn check_module_use_before_decl(
                             if let Some(e) = &b.iff_guard {
                                 self.expr(e, &inner);
                             }
+                        }
+                        for f in &c.functions {
+                            self.function(f, &inner);
                         }
                     }
                 }

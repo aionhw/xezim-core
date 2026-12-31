@@ -1199,6 +1199,12 @@ pub struct Cross {
     /// §19.7 cross-level `option.NAME = expr;` items.
     #[cfg_attr(feature = "serde", serde(default))]
     pub options: Vec<(String, Expression)>,
+    /// §19.6.1 / A.2.11 `cross_body_item`: function declarations in the
+    /// cross body, callable from its bins selections (typically returning
+    /// the cross's implicit `CrossQueueType`, §19.6.1.3/§19.6.1.4). Their
+    /// scope is the cross itself.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub functions: Vec<FunctionDeclaration>,
     pub span: Span,
 }
 
@@ -1227,11 +1233,47 @@ pub enum CrossSelect {
     Not(Box<CrossSelect>),
     And(Box<CrossSelect>, Box<CrossSelect>),
     Or(Box<CrossSelect>, Box<CrossSelect>),
-    /// `select with (expr)`: the product bins holding a value tuple for
-    /// which `expr`, over the coverpoint names, is true.
-    With(Box<CrossSelect>, Expression),
+    /// `select with (expr) [matches policy]` (§19.6.1.2): the product bins
+    /// holding enough value tuples for which `expr`, over the cross item
+    /// names, is true.
+    With(Box<CrossSelect>, Expression, Option<CrossMatches>),
+    /// §19.6.1.4 `cross_set_expression [matches policy]`: an expression
+    /// evaluating to the cross's `CrossQueueType` (a queue of value
+    /// tuples), e.g. a cross-body function call, a queue variable, a
+    /// `CrossQueueType'(q)` cast, or an assignment-pattern tuple list
+    /// `'{'{1,2}, '{3,4}}`. Evaluated when the covergroup instance is
+    /// constructed, like a coverpoint set expression (§19.5.1.2).
+    Set {
+        expr: Expression,
+        matches: Option<CrossMatches>,
+    },
+    /// A §19.6.1.4 set expression after construction-time evaluation: the
+    /// value tuples it yielded, one value per cross item in order.
+    Tuples {
+        tuples: Vec<Vec<Expression>>,
+        matches: Option<CrossMatches>,
+    },
     /// The cross's own name: every product bin.
     All,
+}
+
+/// §19.6.1.2/§19.6.1.4 `matches` selection policy: a candidate bin tuple
+/// is selected when at least this many of its value tuples satisfy the
+/// `with` expression / are present in the set expression. The default
+/// (no clause) is one; `matches $` requires every value tuple.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CrossMatches {
+    Count(Expression),
+    All,
+}
+
+impl CrossMatches {
+    pub fn for_each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        if let CrossMatches::Count(e) = self {
+            f(e);
+        }
+    }
 }
 
 impl CrossSelect {
@@ -1248,8 +1290,29 @@ impl CrossSelect {
                 b.for_each_expr_mut(f);
             }
             // A `with` expression names the cross's coverpoints, not design
-            // objects: left out.
-            CrossSelect::With(a, _) => a.for_each_expr_mut(f),
+            // objects: left out. Its `matches` count names design objects.
+            CrossSelect::With(a, _, m) => {
+                a.for_each_expr_mut(f);
+                if let Some(m) = m {
+                    m.for_each_expr_mut(f);
+                }
+            }
+            CrossSelect::Set { expr, matches } => {
+                f(expr);
+                if let Some(m) = matches {
+                    m.for_each_expr_mut(f);
+                }
+            }
+            CrossSelect::Tuples { tuples, matches } => {
+                for t in tuples {
+                    for v in t {
+                        f(v);
+                    }
+                }
+                if let Some(m) = matches {
+                    m.for_each_expr_mut(f);
+                }
+            }
             CrossSelect::All => {}
         }
     }

@@ -897,6 +897,13 @@ fn rename_covergroup_refs(c: &mut CovergroupDeclaration) {
                 }
             }
         }
+        if let CovergroupItem::Cross(x) = it {
+            for f in &mut x.functions {
+                f.return_type = gen_type(&f.return_type);
+                rename_subroutine_ports(&mut f.ports);
+                f.items = rename_subroutine_body(&f.items, &f.ports);
+            }
+        }
     }
 }
 
