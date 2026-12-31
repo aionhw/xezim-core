@@ -996,6 +996,7 @@ pub(super) fn process_import(
                                     elab,
                                     &prop.name.name,
                                     &prop.port_defaults,
+                                    &prop.port_types,
                                 );
                             } else {
                                 elab.sequences.insert(prop.name.name.clone());
@@ -1015,6 +1016,7 @@ pub(super) fn process_import(
                                     elab,
                                     &seq.name.name,
                                     &seq.port_defaults,
+                                    &seq.port_types,
                                 );
                             } else {
                                 elab.sequences.insert(seq.name.name.clone());

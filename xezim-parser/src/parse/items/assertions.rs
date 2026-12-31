@@ -628,8 +628,11 @@ impl<'a> Parser<'a> {
     /// (`= expr`); the port name is the last identifier before the default
     /// (or before the segment end). Called with the cursor ON the `(`.
     /// The formal port names of a property or sequence declaration, its
-    /// §16.8.2 `local [input]` formals with their types, and the §16.8
-    /// default actual argument of each formal (parallel to the names).
+    /// §16.8.2 `local [input]` formals with their types, the §16.8
+    /// default actual argument of each formal, and the §16.8.1 declared
+    /// type of each formal (both parallel to the names; `None` for an
+    /// untyped, `sequence` or `event` formal, with inheritance from a
+    /// preceding typed formal resolved here).
     #[allow(clippy::type_complexity)]
     pub(super) fn parse_sva_port_names(
         &mut self,
@@ -637,10 +640,18 @@ impl<'a> Parser<'a> {
         Vec<Identifier>,
         Vec<(Identifier, DataType)>,
         Vec<Option<Expression>>,
+        Vec<Option<DataType>>,
     ) {
         let mut ports: Vec<Identifier> = Vec::new();
         let mut local_ports: Vec<(Identifier, DataType)> = Vec::new();
         let mut defaults: Vec<Option<Expression>> = Vec::new();
+        let mut port_types: Vec<Option<DataType>> = Vec::new();
+        // §16.8.1: the type the formal being read inherits, and the
+        // type it declares itself (`None` until one is read; an
+        // explicit `untyped`/`sequence`/`event` clears the inheritance
+        // for itself and the formals after it).
+        let mut inherited_type: Option<DataType> = None;
+        let mut current_type: Option<Option<DataType>> = None;
         // The default of the formal being read.
         let mut default: Option<Expression> = None;
         // Whether the formal being read is declared with a type.
@@ -655,16 +666,27 @@ impl<'a> Parser<'a> {
         let finish = |last: &mut Option<Identifier>,
                       local: &mut Option<DataType>,
                       default: &mut Option<Expression>,
+                      current: &mut Option<Option<DataType>>,
+                      inherited: &mut Option<DataType>,
                       ports: &mut Vec<Identifier>,
                       local_ports: &mut Vec<(Identifier, DataType)>,
-                      defaults: &mut Vec<Option<Expression>>| {
+                      defaults: &mut Vec<Option<Expression>>,
+                      port_types: &mut Vec<Option<DataType>>| {
             let default = default.take();
             if let Some(id) = last.take() {
+                let is_local = local.is_some();
                 if let Some(dt) = local.take() {
                     local_ports.push((id.clone(), dt));
                 }
                 ports.push(id);
                 defaults.push(default);
+                // A `local` formal's type is modelled with the local
+                // itself, not as a cast on the actual (§16.8.2).
+                let declared = current.take().unwrap_or_else(|| inherited.clone());
+                *inherited = declared.clone();
+                port_types.push(if is_local { None } else { declared });
+            } else {
+                *current = None;
             }
             *local = None;
         };
@@ -702,7 +724,54 @@ impl<'a> Parser<'a> {
                 // `local output` / `local inout` formals stay plain
                 // substitutions (not modelled as locals).
                 typed = !matches!(dt, DataType::Implicit { .. });
+                current_type = Some(typed.then(|| dt.clone()));
                 local_type = input.then_some(dt);
+            } else if port_start && depth == 1 {
+                // §16.8.1: a typed formal (`bit x`, `my_t x`,
+                // `logic [3:0] x`). Speculatively read a data type;
+                // it is the formal's type only when a formal name
+                // follows it, otherwise the segment is an untyped
+                // formal (or a shape this reader leaves to the token
+                // loop) and the tokens are re-read as before.
+                match self.current_kind() {
+                    TokenKind::KwUntyped | TokenKind::KwSequence | TokenKind::KwEvent => {
+                        current_type = Some(None);
+                    }
+                    _ if self.is_type_start() => {
+                        let named_now = matches!(
+                            self.current_kind(),
+                            TokenKind::Identifier | TokenKind::EscapedIdentifier
+                        ) && matches!(
+                            self.peek_kind(),
+                            TokenKind::Comma | TokenKind::RParen | TokenKind::Assign
+                        );
+                        if !named_now {
+                            let save_pos = self.pos;
+                            let save_diag = self.diagnostics.len();
+                            let dt = self.parse_data_type();
+                            let name_follows = matches!(
+                                self.current_kind(),
+                                TokenKind::Identifier | TokenKind::EscapedIdentifier
+                            ) && matches!(
+                                self.peek_kind(),
+                                TokenKind::Comma
+                                    | TokenKind::RParen
+                                    | TokenKind::Assign
+                                    | TokenKind::LBracket
+                            );
+                            if name_follows
+                                && !matches!(dt, DataType::Implicit { .. })
+                            {
+                                typed = true;
+                                current_type = Some(Some(dt));
+                            } else {
+                                self.pos = save_pos;
+                                self.diagnostics.truncate(save_diag);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             port_start = false;
             match self.current_kind() {
@@ -718,9 +787,12 @@ impl<'a> Parser<'a> {
                             &mut last_ident,
                             &mut local_type,
                             &mut default,
+                            &mut current_type,
+                            &mut inherited_type,
                             &mut ports,
                             &mut local_ports,
                             &mut defaults,
+                            &mut port_types,
                         );
                     }
                     self.bump();
@@ -730,9 +802,12 @@ impl<'a> Parser<'a> {
                         &mut last_ident,
                         &mut local_type,
                         &mut default,
+                        &mut current_type,
+                        &mut inherited_type,
                         &mut ports,
                         &mut local_ports,
                         &mut defaults,
+                        &mut port_types,
                     );
                     in_default = false;
                     typed = false;
@@ -786,7 +861,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        (ports, local_ports, defaults)
+        (ports, local_ports, defaults, port_types)
     }
 
     /// §16.8: the actual argument of an untyped formal is cast to its
