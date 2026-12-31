@@ -1208,6 +1208,20 @@ impl<'a> Lw<'a> {
                 let Repr::Arr(name, _) = fat.clone() else {
                     return "0".into();
                 };
+                if let Repr::Pk(w, n) = br
+                    && let Some(bb) = self.shape(b)
+                    && let TypeKind::Array { elem, .. } = &self.d.types[self.base(b.ty)].kind
+                    && self.pack_elem(*elem).is_some()
+                {
+                    // Only the elements of the slice leave the vector.
+                    let func = self.pk_slice_fn(&name, w, n);
+                    let (bl, _, bdn) = self.bounds_sv(bb);
+                    let (left, right, dn) = self.range_parts(r);
+                    return format!(
+                        "{func}({base}, {bl}, {bdn}, {left}, {right}, {dn}, {}, {l})",
+                        sv_string(&f)
+                    );
+                }
                 let bsv = self.shape(b).map(|x| self.bounds_sv(x));
                 let base = self.coerce(base, &br, &fat, bsv, &h.loc);
                 let (left, right, dn) = self.range_parts(r);
