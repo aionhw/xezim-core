@@ -743,9 +743,9 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                                     .or_else(|| m.get(n).copied())
                             })
                         })
-                        // §20.6.2 over a BUILT-IN integer atom type — see the
-                        // matching arm in `const_eval_i64_with_params`.
-                        .or_else(|| atom_keyword_width(n))
+                        // §20.6.2 over a BUILT-IN type — see the matching arm
+                        // in `const_eval_i64_with_params`.
+                        .or_else(|| builtin_type_bits(n))
                         .unwrap_or(0)
                 }
                 // §20.6.2, §8.25: `$bits(cls#(args)::td)` — see the matching

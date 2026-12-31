@@ -11,6 +11,7 @@ mod const_fn_struct_array_writes;
 mod const_fn_struct_cast;
 mod const_function_locals_737;
 mod const_packed_param_part_select;
+mod constant_bits_of_builtin_type;
 mod constant_bits_of_cast;
 mod constant_concatenation_bound;
 mod constant_expression_types_1143;

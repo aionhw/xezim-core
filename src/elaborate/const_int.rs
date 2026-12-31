@@ -1301,21 +1301,16 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                                         .map(|w| w as i64)
                                 })
                             })
-                            // §20.6.2 over a BUILT-IN integer atom type.
-                            // `$bits(int)` parses to a bare Ident (the operand
-                            // is not a typedef and not a parameter), so both
-                            // lookups above miss and the call answered 0 — a
-                            // `localparam W = $bits(int)` used as a vector
-                            // width then declared a degenerate vector.
-                            .or_else(|| atom_keyword_width(name).map(|w| w as i64))
-                            // §20.7: the non-atom builtins too (real family,
-                            // string container, 1-bit scalars, void).
+                            // §20.6.2 over a BUILT-IN type. `$bits(int)` parses
+                            // to a bare Ident (the operand is not a typedef and
+                            // not a parameter), so both lookups above miss and
+                            // the call answered 0 — a `localparam W = $bits(int)`
+                            // used as a vector width then declared a degenerate
+                            // vector.
+                            .or_else(|| builtin_type_bits(name).map(i64::from))
+                            // §20.7: the string container and void.
                             .or_else(|| match name {
-                                "real" => Some(64),
-                                "shortreal" => Some(32),
-                                "realtime" => Some(64),
                                 "string" => Some(1024),
-                                "bit" | "logic" | "reg" => Some(1),
                                 "void" => Some(0),
                                 _ => None,
                             })
