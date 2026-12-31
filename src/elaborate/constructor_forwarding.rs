@@ -423,6 +423,12 @@ fn apply(
         &mut saw_super_new,
         &mut saw_super_default,
     );
+    if ext_default && saw_super_default {
+        return Err(format!(
+            "Class '{}' cannot specify 'extends Base(default)' together with 'super.new(default)' (IEEE 1800-2023 §8.17)",
+            cname
+        ));
+    }
     if saw_super_default && default_pos.is_none() && !ext_default {
         return Err(format!(
             "Class '{}' calls 'super.new(default)' in a constructor that does not specify 'default' (IEEE 1800-2023 §8.17)",

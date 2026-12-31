@@ -201,12 +201,23 @@ fn validate_extern_definition(
             ));
         }
         // §8.24: a default may be omitted in the definition (the prototype's
-        // applies), but a default must not appear ONLY in the definition.
+        // applies), but a default must not appear ONLY in the definition, and
+        // a repeated default must match the prototype's value.
         if d.default.is_some() && p.default.is_none() {
             return Err(format!(
                 "Default value for argument '{}' not allowed in out-of-block method '{class_name}::{method_name}' when not specified in its class",
                 d.name.name
             ));
+        }
+        if let (Some(pd), Some(dd)) = (&p.default, &d.default) {
+            let pv = super::const_values::eval_const_expr_val(pd, &HashMap::default());
+            let dv = super::const_values::eval_const_expr_val(dd, &HashMap::default());
+            if !pv.has_xz() && !dv.has_xz() && pv != dv {
+                return Err(format!(
+                    "Default value for argument '{}' in out-of-block method '{class_name}::{method_name}' differs from its prototype (IEEE 1800-2023 §8.24)",
+                    d.name.name
+                ));
+            }
         }
     }
     Ok(())
@@ -363,11 +374,22 @@ pub fn link_extern_methods(
             // `pure virtual` prototype declared in the class.
             let existing = methods.get(&method_name).map(|m| m.kind.clone());
             if let Some(proto) = existing {
-                let kind =
+                let linked_kind =
                     complete_prototype(&method_name, &key, &proto, kind.clone(), &|dt| {
                         super::collections::resolve_typedef_chain(dt, &elab.typedef_types).clone()
                     })?;
-                methods.get_mut(&method_name).expect("present").kind = kind;
+                if let ClassMethodKind::Function(f) = &kind
+                    && let DataType::TypeReference { name: rt_name, .. } = &f.return_type
+                    && !rt_name.has_scope()
+                    && !rt_name.name.name.contains("::")
+                    && cls.typedef_names.contains(&rt_name.name.name)
+                {
+                    return Err(format!(
+                        "Return type '{}' of out-of-block method '{key}::{method_name}' must be prefixed with '{key}::' (IEEE 1800-2023 §8.24)",
+                        rt_name.name.name
+                    ));
+                }
+                methods.get_mut(&method_name).expect("present").kind = linked_kind;
             } else {
                 // §8.24: an out-of-block method body must have a matching
                 // `extern`/`pure virtual` prototype in the class; attaching a
@@ -600,12 +622,34 @@ where
 {
     use crate::ast::decl::{ClassMethodKind, ModuleItem};
     let own = (!is_top).then(|| ExternBodies::of(items));
+    let mut seen_classes: std::collections::HashSet<&str> = std::collections::HashSet::default();
     for (at, item) in items.iter().enumerate() {
         if own.as_ref().is_some_and(|own| own.owns(at)) {
             continue;
         }
         match item {
+            ModuleItem::ClassDeclaration(c) => {
+                seen_classes.insert(c.name.name.as_str());
+                if is_top {
+                    link_class_items(c, &c.name.name, attach)?;
+                }
+            }
             ModuleItem::FunctionDeclaration(f) if f.name.has_scope() => {
+                if is_top
+                    && let Some(head) = f.name.scopes.first()
+                    && !seen_classes.contains(head.name.name.as_str())
+                    && items[at + 1..].iter().any(|later| {
+                        matches!(
+                            later,
+                            ModuleItem::ClassDeclaration(c) if c.name.name == head.name.name
+                        )
+                    })
+                {
+                    return Err(format!(
+                        "Out-of-block method '{}::{}' appears before class '{}' is declared (IEEE 1800-2023 §8.24)",
+                        head.name.name, f.name.name.name, head.name.name
+                    ));
+                }
                 let scope = f
                     .name
                     .scopes
@@ -621,6 +665,21 @@ where
                 )?;
             }
             ModuleItem::TaskDeclaration(t) if t.name.has_scope() => {
+                if is_top
+                    && let Some(head) = t.name.scopes.first()
+                    && !seen_classes.contains(head.name.name.as_str())
+                    && items[at + 1..].iter().any(|later| {
+                        matches!(
+                            later,
+                            ModuleItem::ClassDeclaration(c) if c.name.name == head.name.name
+                        )
+                    })
+                {
+                    return Err(format!(
+                        "Out-of-block method '{}::{}' appears before class '{}' is declared (IEEE 1800-2023 §8.24)",
+                        head.name.name, t.name.name.name, head.name.name
+                    ));
+                }
                 let scope = t
                     .name
                     .scopes
@@ -634,9 +693,6 @@ where
                     ClassMethodKind::Task(t.as_ref().clone()),
                     t.span,
                 )?;
-            }
-            ModuleItem::ClassDeclaration(c) if is_top => {
-                link_class_items(c, &c.name.name, attach)?
             }
             _ => {}
         }

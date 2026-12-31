@@ -823,6 +823,7 @@ pub(super) fn validate_class_usage(
         }
     }
     // §8.26.4: `implements T` where T is a class type parameter is illegal.
+    // §8.26.2: `implements C` where C is a non-interface class is illegal.
     for cls in elab.classes.values() {
         for imp in cls.implements.iter() {
             if cls.type_param_names.iter().any(|n| n == imp) {
@@ -830,6 +831,15 @@ pub(super) fn validate_class_usage(
                     "Class '{}' cannot implement type parameter '{}'",
                     cls.name, imp
                 ));
+            }
+            if !cls.is_interface {
+                let base = imp.split('#').next().unwrap_or(imp);
+                if elab.classes.get(base).is_some_and(|b| !b.is_interface) {
+                    return Err(format!(
+                        "Class '{}' cannot implement non-interface class '{}' (IEEE 1800-2023 §8.26.2)",
+                        cls.name, imp
+                    ));
+                }
             }
         }
     }
@@ -1221,6 +1231,17 @@ pub(super) fn validate_class_usage(
                                 cls.name, mname, sp.name.name, anc_cls.name, mname
                             ));
                         }
+                        if sp.default.is_some() != ap.default.is_some() {
+                            return Err(format!(
+                                "Virtual method override '{}::{}' argument '{}' {} a default value compared to '{}::{}' (IEEE 1800-2023 §8.20)",
+                                cls.name,
+                                mname,
+                                sp.name.name,
+                                if sp.default.is_some() { "adds" } else { "drops" },
+                                anc_cls.name,
+                                mname
+                            ));
+                        }
                     }
                 }
                 (ClassMethodKind::Task(st), ClassMethodKind::Task(at)) => {
@@ -1264,6 +1285,17 @@ pub(super) fn validate_class_usage(
                             return Err(format!(
                                 "Virtual task override '{}::{}' argument '{}' type is incompatible with '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname
+                            ));
+                        }
+                        if sp.default.is_some() != ap.default.is_some() {
+                            return Err(format!(
+                                "Virtual task override '{}::{}' argument '{}' {} a default value compared to '{}::{}' (IEEE 1800-2023 §8.20)",
+                                cls.name,
+                                mname,
+                                sp.name.name,
+                                if sp.default.is_some() { "adds" } else { "drops" },
+                                anc_cls.name,
+                                mname
                             ));
                         }
                     }
@@ -1349,6 +1381,127 @@ pub(super) fn validate_class_usage(
                     "Concrete class '{}' does not implement pure virtual method '{}' (IEEE 1800-2023 §8.21)",
                     cls.name, mname
                 ));
+            }
+        }
+    }
+
+    // §8.26, §8.26.2, §8.26.7: a concrete or virtual class implementing an
+    // interface class must declare every interface method (or inherit it, or
+    // re-declare it pure virtual in a virtual class), and any concrete
+    // implementation of an interface method must be virtual.
+    for cls in elab.classes.values() {
+        if cls.is_interface {
+            continue;
+        }
+        let mut iface_methods: Vec<String> = Vec::new();
+        let mut seen_iface_m: HashSet<String> = HashSet::default();
+        let mut queue: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::default();
+        for imp in cls.implements.iter() {
+            queue.push(imp.clone());
+        }
+        let mut cur_ext = cls.extends.as_deref();
+        let mut eguard = 0;
+        while let Some(cname) = cur_ext {
+            eguard += 1;
+            if eguard > 64 {
+                break;
+            }
+            let base = cname.split('#').next().unwrap_or(cname);
+            let Some(c) = elab.classes.get(cname).or_else(|| elab.classes.get(base)) else {
+                break;
+            };
+            for imp in c.implements.iter() {
+                queue.push(imp.clone());
+            }
+            cur_ext = c.extends.as_deref();
+        }
+        let mut iguard = 0;
+        while let Some(cname) = queue.pop() {
+            iguard += 1;
+            if iguard > 128 || !visited.insert(cname.clone()) {
+                continue;
+            }
+            let base = cname.split('#').next().unwrap_or(&cname);
+            let Some(c) = elab.classes.get(&cname).or_else(|| elab.classes.get(base)) else {
+                continue;
+            };
+            if c.is_interface {
+                for mname in c.methods.keys() {
+                    if seen_iface_m.insert(mname.clone()) {
+                        iface_methods.push(mname.clone());
+                    }
+                }
+            }
+            if let Some(ext) = &c.extends {
+                queue.push(ext.clone());
+            }
+            for imp in c.implements.iter() {
+                queue.push(imp.clone());
+            }
+        }
+        for mname in iface_methods {
+            let mut found_concrete = false;
+            let mut found_any = false;
+            let mut any_virtual = false;
+            let mut cur = Some(cls.name.as_str());
+            let mut cguard = 0;
+            while let Some(cname) = cur {
+                cguard += 1;
+                if cguard > 64 {
+                    break;
+                }
+                let base = cname.split('#').next().unwrap_or(cname);
+                let Some(c) = elab.classes.get(cname).or_else(|| elab.classes.get(base)) else {
+                    break;
+                };
+                if let Some(m) = c.methods.get(&mname) {
+                    found_any = true;
+                    if method_is_virtual(m) {
+                        any_virtual = true;
+                    }
+                    if !matches!(m.kind, ClassMethodKind::PureVirtual(_)) {
+                        found_concrete = true;
+                    }
+                }
+                cur = c.extends.as_deref();
+            }
+            if cls.is_virtual && !found_any {
+                return Err(format!(
+                    "Virtual class '{}' leaves interface method '{}' undeclared (IEEE 1800-2023 §8.26.7)",
+                    cls.name, mname
+                ));
+            }
+            if found_concrete && !any_virtual {
+                return Err(format!(
+                    "Class '{}' implements interface method '{}' without 'virtual' (IEEE 1800-2023 §8.26.2)",
+                    cls.name, mname
+                ));
+            }
+        }
+    }
+
+    // §8.26.8: default argument values on interface class methods must be constant expressions.
+    for cls in elab.classes.values() {
+        if !cls.is_interface {
+            continue;
+        }
+        for (mname, m) in cls.methods.iter() {
+            let ports = match &m.kind {
+                ClassMethodKind::Function(f)
+                | ClassMethodKind::PureVirtual(f)
+                | ClassMethodKind::Extern(f) => &f.ports,
+                ClassMethodKind::Task(t) => &t.ports,
+            };
+            for p in ports {
+                if let Some(def) = &p.default
+                    && !iface_default_is_const(def, cls, elab)
+                {
+                    return Err(format!(
+                        "Interface class '{}' method '{}' argument '{}' default value must be a constant expression (IEEE 1800-2023 §8.26.8)",
+                        cls.name, mname, p.name.name
+                    ));
+                }
             }
         }
     }
@@ -1774,6 +1927,50 @@ pub(super) fn collect_expr_idents(expr: &Expression, out: &mut HashSet<String>) 
             collect_expr_idents(else_expr, out);
         }
         _ => {}
+    }
+}
+
+fn iface_default_is_const(
+    expr: &Expression,
+    cls: &ElaboratedClass,
+    elab: &ElaboratedModule,
+) -> bool {
+    use crate::ast::expr::ExprKind;
+    match &expr.kind {
+        ExprKind::Number(_) | ExprKind::StringLiteral(_) | ExprKind::Null => true,
+        ExprKind::Paren(e) | ExprKind::Unary { operand: e, .. } => {
+            iface_default_is_const(e, cls, elab)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            iface_default_is_const(left, cls, elab) && iface_default_is_const(right, cls, elab)
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            iface_default_is_const(condition, cls, elab)
+                && iface_default_is_const(then_expr, cls, elab)
+                && iface_default_is_const(else_expr, cls, elab)
+        }
+        ExprKind::Concatenation(xs) => xs.iter().all(|x| iface_default_is_const(x, cls, elab)),
+        ExprKind::Replication(r) => {
+            iface_default_is_const(&r.count, cls, elab)
+                && r.exprs.iter().all(|x| iface_default_is_const(x, cls, elab))
+        }
+        ExprKind::Ident(h) => {
+            if h.path.len() >= 2 && h.path[1..].iter().all(|s| s.scoped) {
+                true
+            } else if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
+                let n = &h.path[0].name.name;
+                elab.parameters.contains_key(n)
+                    || cls.param_defaults.iter().any(|(pn, _)| pn == n)
+            } else {
+                false
+            }
+        }
+        ExprKind::MemberAccess(ma) => ma.scoped,
+        _ => false,
     }
 }
 

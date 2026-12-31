@@ -60,6 +60,8 @@ pub(crate) struct ExternBodies<'a> {
     owned: HashSet<usize>,
     /// The scope's typedefs, for the headers' types.
     typedefs: HashMap<&'a str, &'a DataType>,
+    /// §8.24: out-of-block method body written before its class declaration.
+    early_error: Option<String>,
 }
 
 impl<'a> ExternBodies<'a> {
@@ -82,11 +84,29 @@ impl<'a> ExternBodies<'a> {
                     bodies.typedefs.insert(&t.name.name, &t.data_type);
                 }
                 _ => {
-                    if let Some(head) = body_scopes(item).first()
-                        && let Some(&class) = classes.get(head.name.name.as_str())
-                    {
-                        bodies.by_class.entry(class).or_default().push(item);
-                        bodies.owned.insert(at);
+                    if let Some(head) = body_scopes(item).first() {
+                        if let Some(&class) = classes.get(head.name.name.as_str()) {
+                            bodies.by_class.entry(class).or_default().push(item);
+                            bodies.owned.insert(at);
+                        } else if bodies.early_error.is_none()
+                            && items[at + 1..].iter().any(|later| {
+                                matches!(
+                                    later,
+                                    ModuleItem::ClassDeclaration(c)
+                                        if c.name.name == head.name.name
+                                )
+                            })
+                        {
+                            let mname = match item {
+                                ModuleItem::FunctionDeclaration(f) => f.name.name.name.as_str(),
+                                ModuleItem::TaskDeclaration(t) => t.name.name.name.as_str(),
+                                _ => "",
+                            };
+                            bodies.early_error = Some(format!(
+                                "Out-of-block method '{}::{}' appears before class '{}' is declared (IEEE 1800-2023 §8.24)",
+                                head.name.name, mname, head.name.name
+                            ));
+                        }
                     }
                 }
             }
@@ -108,6 +128,9 @@ impl<'a> ExternBodies<'a> {
         class: &'a ClassDeclaration,
         outer_types: &HashMap<String, DataType>,
     ) -> Result<std::borrow::Cow<'a, ClassDeclaration>, String> {
+        if let Some(err) = &self.early_error {
+            return Err(err.clone());
+        }
         let bodies = self.by_class.get(&at).map(Vec::as_slice).unwrap_or_default();
         if bodies.is_empty() && !holds_nested_bodies(class) {
             return Ok(std::borrow::Cow::Borrowed(class));
@@ -181,6 +204,62 @@ fn attach_bodies(
             continue;
         }
         let name = method_type_name(&body.kind).name.name.clone();
+        // §8.24: if the out-of-block function's return type is an unscoped
+        // type defined inside this class (typedef or nested class), it must be
+        // prefixed with `Class::`.
+        if let ClassMethodKind::Function(f) = &body.kind
+            && let DataType::TypeReference { name: rt_name, .. } = &f.return_type
+            && !rt_name.has_scope()
+            && !rt_name.name.name.contains("::")
+            && class.items.iter().any(|it| match it {
+                ClassItem::Typedef(td) => td.name.name == rt_name.name.name,
+                ClassItem::Class(nc) => nc.name.name == rt_name.name.name,
+                _ => false,
+            })
+        {
+            return Err(format!(
+                "Return type '{}' of out-of-block method '{owner}::{name}' must be prefixed with '{owner}::' (IEEE 1800-2023 §8.24)",
+                rt_name.name.name
+            ));
+        }
+        // §8.24: if an unscoped return type in the body resolves in the
+        // enclosing scope to a different type than in the class prototype,
+        // reject the mismatch.
+        if let ClassMethodKind::Function(f) = &body.kind
+            && let DataType::TypeReference { name: rt_name, .. } = &f.return_type
+            && !rt_name.has_scope()
+            && let Some(outer_dt) = outer
+                .module
+                .get(rt_name.name.name.as_str())
+                .copied()
+                .or_else(|| outer.outer.get(&rt_name.name.name))
+            && let Some(proto_m) = class.items.iter().find_map(|item| match item {
+                ClassItem::Method(m) if method_type_name(&m.kind).name.name == name => {
+                    if let ClassMethodKind::Function(pf)
+                    | ClassMethodKind::Extern(pf)
+                    | ClassMethodKind::PureVirtual(pf) = &m.kind
+                    {
+                        Some(&pf.return_type)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+        {
+            let proto_resolved = types.resolve(proto_m);
+            let body_resolved = outer.resolve(outer_dt);
+            if format!("{proto_resolved:?}") != format!("{body_resolved:?}")
+                && let DataType::TypeReference { name: pn, .. } = proto_m
+                && !pn.has_scope()
+                && pn.name.name == rt_name.name.name
+            {
+                return Err(format!(
+                    "Return type '{}' of out-of-block method '{owner}::{name}' resolves to a different declaration than in its prototype (IEEE 1800-2023 §8.24)",
+                    rt_name.name.name
+                ));
+            }
+        }
         let prototype = class.items.iter_mut().find_map(|item| match item {
             ClassItem::Method(m) if method_type_name(&m.kind).name.name == name => {
                 Some::<&mut ClassMethod>(m)
