@@ -332,7 +332,10 @@ module topl; import p::*; initial pf(); endmodule",
 #[test]
 fn block_parameters_bound_a_part_select() {
     let elaborate = |body: &str| {
-        let source = format!("module top; localparam W = 8; logic [W-1:0] d; int n; {body} endmodule");
+        let source = format!(
+            "module top; localparam W = 8; typedef logic [3:0] t; logic [W-1:0] d; int n;
+             function automatic real half(int x); return x / 2.0; endfunction {body} endmodule"
+        );
         xezim_core::parse_and_elaborate_multi(&[source], Some("top"), &[], &["t.sv".into()], &[])
             .map(|r| r.1)
     };
@@ -340,6 +343,16 @@ fn block_parameters_bound_a_part_select() {
         "initial begin localparam HI = 3; $display(d[HI:0]); end",
         "always_comb begin localparam N = W / 2, HI = N - 1; if (d[HI:0] != 0) begin n = d[HI+1 -: N]; end end",
         "initial begin localparam HI = $clog2(W); begin localparam LO = HI - 2; d[HI:LO] = 0; end end",
+        "initial begin localparam int N = $bits($time); $display(N); end",
+        // Constants that go through a real or a string.
+        "initial begin localparam real R = 3.0; localparam int HI = int'(R); $display(d[HI:0]); end",
+        "initial begin localparam real R = 1.5; localparam int M = int'(R * 2.0); begin localparam int HI = M; $display(d[HI:0]); end end",
+        "initial begin localparam real R = 3.0; localparam t HI = t'(R); $display(d[HI:0]); end",
+        "initial begin localparam real R = 3.0; localparam int HI = R > 2.0 ? 3 : 1; $display(d[0 +: HI + 1]); end",
+        "initial begin localparam real R = 3.0; localparam int HI = $bits(d) - 5 + int'(R * 0.0); $display(d[HI:0]); end",
+        "initial begin localparam int HI = $ceil(2.5); $display(d[HI:0]); end",
+        "initial begin localparam int HI = int'(half(6)); $display(d[HI:0]); end",
+        "initial begin localparam HI = \"A\" - 62; $display(d[HI:0]); end",
     ] {
         elaborate(body).unwrap_or_else(|e| panic!("{body}: {e}"));
     }
@@ -352,6 +365,16 @@ fn block_parameters_bound_a_part_select() {
         "initial begin begin localparam HI = 3; end $display(d[HI:0]); end",
         "initial begin localparam LO = 0; $display(d[n:LO]); end",
         "initial begin localparam HI = 3; begin int HI; $display(d[HI:0]); end end",
+        "initial begin localparam int HI = int'(1.0 * n); $display(d[HI:0]); end",
+        "initial begin int k; begin localparam int HI = int'(1.0 * k); $display(d[HI:0]); end end",
+        "initial begin localparam real R = 3.0; begin real R; localparam int HI = int'(R); $display(d[HI:0]); end end",
+        "initial begin localparam int M = int'(1.0 * n); localparam int HI = M; $display(d[HI:0]); end",
+        "initial begin localparam int HI = int'(half(n)); $display(d[HI:0]); end",
+        // §11.2.1, §20.3. A cast does not make a time read constant.
+        "initial begin localparam int HI = int'($realtime) + 3; $display(d[HI:0]); end",
+        "initial begin localparam int HI = int'(1.0 * $stime) + 3; $display(d[HI:0]); end",
+        "initial begin localparam time T = $time; $display(T); end",
+        "initial begin localparam int HI = $urandom_range(3); $display(d[HI:0]); end",
     ] {
         assert!(elaborate(body).is_err(), "{body} is accepted");
     }
