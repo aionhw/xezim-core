@@ -203,6 +203,12 @@ fn attach_bodies(
             nested.push(body);
             continue;
         }
+        // §8.24 diagnostics name the out-of-block body; render them at its
+        // declared name's own span (TLS sources are published before this).
+        let body_span = method_type_name(&body.kind).span;
+        let body_err = |m: String| {
+            Err(crate::elaborate::tls_span_error(body_span, &m))
+        };
         let name = method_type_name(&body.kind).name.name.clone();
         // §8.24: if the out-of-block function's return type is an unscoped
         // type defined inside this class (typedef or nested class), it must be
@@ -217,7 +223,7 @@ fn attach_bodies(
                 _ => false,
             })
         {
-            return Err(format!(
+            return body_err(format!(
                 "Return type '{}' of out-of-block method '{owner}::{name}' must be prefixed with '{owner}::' (IEEE 1800-2023 §8.24)",
                 rt_name.name.name
             ));
@@ -254,7 +260,7 @@ fn attach_bodies(
                 && !pn.has_scope()
                 && pn.name.name == rt_name.name.name
             {
-                return Err(format!(
+                return body_err(format!(
                     "Return type '{}' of out-of-block method '{owner}::{name}' resolves to a different declaration than in its prototype (IEEE 1800-2023 §8.24)",
                     rt_name.name.name
                 ));
@@ -267,7 +273,10 @@ fn attach_bodies(
             _ => None,
         });
         let Some(method) = prototype else {
-            return Err(missing_prototype(owner, &name));
+            return Err(crate::elaborate::tls_span_error(
+                body_span,
+                &missing_prototype(owner, &name),
+            ));
         };
         method.kind = complete_prototype(&name, owner, &method.kind, body.kind, &|dt| {
             types.resolve(dt)
@@ -292,9 +301,9 @@ fn attach_bodies(
     match nested.first() {
         Some(body) => {
             let path: Vec<&str> = body.path.iter().map(String::as_str).collect();
-            Err(missing_prototype(
-                &format!("{owner}::{}", path.join("::")),
-                &method_type_name(&body.kind).name.name,
+            Err(crate::elaborate::tls_span_error(
+                method_type_name(&body.kind).span,
+                &missing_prototype(&format!("{owner}::{}", path.join("::")), &method_type_name(&body.kind).name.name),
             ))
         }
         None => Ok(()),

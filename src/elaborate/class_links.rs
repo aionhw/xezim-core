@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::ast::Span;
 use crate::ast::decl::ClassMethodKind;
 use crate::ast::expr::Expression;
 
@@ -318,7 +319,8 @@ pub fn link_extern_methods(
     // Attach a single out-of-body method body to its class, replacing the
     // `extern`/`pure virtual` prototype after validating the body's header
     // against it (§8.24).
-    let mut attach = |class_name: String, method_name: String, kind: ClassMethodKind, _span: _| -> Result<(), String> {
+    let mut attach = |class_name: String, method_name: String, kind: ClassMethodKind, span: Span| -> Result<(), String> {
+        let link_err = |m: String| Err(crate::elaborate::tls_span_error(span, &m));
         // §8.24/§8.23: `outer::inner::m` names the nested class, which is
         // registered both under its chain and its own name: attach to each.
         // The bare key may hold another class — a top-level `class inner`
@@ -384,7 +386,7 @@ pub fn link_extern_methods(
                     && !rt_name.name.name.contains("::")
                     && cls.typedef_names.contains(&rt_name.name.name)
                 {
-                    return Err(format!(
+                    return link_err(format!(
                         "Return type '{}' of out-of-block method '{key}::{method_name}' must be prefixed with '{key}::' (IEEE 1800-2023 §8.24)",
                         rt_name.name.name
                     ));
@@ -395,7 +397,7 @@ pub fn link_extern_methods(
                 // `extern`/`pure virtual` prototype in the class; attaching a
                 // body for a method the class never declared (extern or not)
                 // is an error.
-                return Err(missing_prototype(&key, &method_name));
+                return link_err(missing_prototype(&key, &method_name));
             }
             for alias in aliases {
                 elab.classes.insert(alias, linked.clone());
