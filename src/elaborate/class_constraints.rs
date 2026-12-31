@@ -35,7 +35,10 @@ fn validate_class_constraint_expr(
         ExprKind::Ident(bx_ident) if (&**bx_ident).path.len() == 1 => { let hier = &**bx_ident;
             let n = &hier.path[0].name.name;
             if n != "this" && n != "super" && n != "new" && !names.contains(n, locals) {
-                return Err(format!("Undeclared identifier '{}' in class constraint", n));
+                return Err(crate::elaborate::tls_span_error(
+                    hier.path[0].name.span,
+                    &format!("Undeclared identifier '{}' in class constraint", n),
+                ));
             }
         }
         ExprKind::Unary { operand, .. } => validate_class_constraint_expr(operand, names, locals)?,
@@ -171,17 +174,17 @@ fn validate_constraint_item_names(
         ConstraintItem::Solve { before, after, .. } => {
             for id in before {
                 if !names.contains(&id.name, locals) {
-                    return Err(format!(
-                        "Undeclared identifier '{}' in class constraint",
-                        id.name
+                    return Err(crate::elaborate::tls_span_error(
+                        id.span,
+                        &format!("Undeclared identifier '{}' in class constraint", id.name),
                     ));
                 }
             }
             for id in after {
                 if !names.contains(&id.name, locals) {
-                    return Err(format!(
-                        "Undeclared identifier '{}' in class constraint",
-                        id.name
+                    return Err(crate::elaborate::tls_span_error(
+                        id.span,
+                        &format!("Undeclared identifier '{}' in class constraint", id.name),
                     ));
                 }
             }

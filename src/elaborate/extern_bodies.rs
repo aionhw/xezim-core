@@ -280,7 +280,7 @@ fn attach_bodies(
         };
         method.kind = complete_prototype(&name, owner, &method.kind, body.kind, &|dt| {
             types.resolve(dt)
-        })?;
+        }, body_span)?;
     }
     for item in &mut class.items {
         let ClassItem::Class(inner) = item else {

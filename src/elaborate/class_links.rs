@@ -141,7 +141,9 @@ fn validate_extern_definition(
     proto: &ClassMethodKind,
     def: &ClassMethodKind,
     resolve: &dyn Fn(&DataType) -> DataType,
+    span: Span,
 ) -> Result<(), String> {
+    let def_err = |m: String| Err(crate::elaborate::tls_span_error(span, &m));
     let (proto_ret, proto_ps) = proto_ports(proto);
     let (def_ret, def_ps) = proto_ports(def);
 
@@ -150,7 +152,7 @@ fn validate_extern_definition(
         (Some(a), Some(b))
             if extern_type_shape(a, resolve) != extern_type_shape(b, resolve) =>
         {
-            return Err(format!(
+            return def_err(format!(
                 "Return type of extern method '{class_name}::{method_name}' does not match its prototype"
             ));
         }
@@ -174,7 +176,7 @@ fn validate_extern_definition(
                 "Out-of-block method '{class_name}::{method_name}' omits argument(s) declared in its prototype"
             )
         };
-        return Err(msg);
+        return def_err(msg);
     }
 
     for (p, d) in proto_ps.iter().zip(def_ps.iter()) {
@@ -182,21 +184,21 @@ fn validate_extern_definition(
         // synthesised `__arg<N>` placeholder name (#655); the out-of-block
         // body may give it a real name, so skip those.
         if !p.name.name.starts_with("__arg") && p.name.name != d.name.name {
-            return Err(format!(
+            return def_err(format!(
                 "Name of argument '{}' for extern method '{class_name}::{method_name}' does not match its prototype",
                 d.name.name
             ));
         }
         // Types must match (after typedef resolution).
         if extern_type_shape(&p.data_type, resolve) != extern_type_shape(&d.data_type, resolve) {
-            return Err(format!(
+            return def_err(format!(
                 "Type of argument '{}' for extern method '{class_name}::{method_name}' does not match its prototype",
                 d.name.name
             ));
         }
         // Directions must match.
         if p.direction != d.direction {
-            return Err(format!(
+            return def_err(format!(
                 "Mode of argument '{}' for extern method '{class_name}::{method_name}' does not match its prototype",
                 d.name.name
             ));
@@ -205,7 +207,7 @@ fn validate_extern_definition(
         // applies), but a default must not appear ONLY in the definition, and
         // a repeated default must match the prototype's value.
         if d.default.is_some() && p.default.is_none() {
-            return Err(format!(
+            return def_err(format!(
                 "Default value for argument '{}' not allowed in out-of-block method '{class_name}::{method_name}' when not specified in its class",
                 d.name.name
             ));
@@ -214,7 +216,7 @@ fn validate_extern_definition(
             let pv = super::const_values::eval_const_expr_val(pd, &HashMap::default());
             let dv = super::const_values::eval_const_expr_val(dd, &HashMap::default());
             if !pv.has_xz() && !dv.has_xz() && pv != dv {
-                return Err(format!(
+                return def_err(format!(
                     "Default value for argument '{}' in out-of-block method '{class_name}::{method_name}' differs from its prototype (IEEE 1800-2023 §8.24)",
                     d.name.name
                 ));
@@ -252,18 +254,22 @@ pub(super) fn complete_prototype(
     proto: &ClassMethodKind,
     mut def: ClassMethodKind,
     resolve: &dyn Fn(&DataType) -> DataType,
+    span: Span,
 ) -> Result<ClassMethodKind, String> {
     // Attaching a second body (or a body for a method already defined with a
     // body in the class) is a duplicate/illegal redefinition, not a valid
     // prototype completion.
     if !is_extern_prototype(proto) {
-        return Err(format!(
-            "Out-of-block method '{class_name}::{method_name}' would re-define a method that already has a body in its class (IEEE 1800-2017 §8.24)"
+        return Err(crate::elaborate::tls_span_error(
+            span,
+            &format!(
+                "Out-of-block method '{class_name}::{method_name}' would re-define a method that already has a body in its class (IEEE 1800-2017 §8.24)"
+            ),
         ));
     }
     // Validate the body's header against the prototype before linking
     // (return type, args, direction, defaults).
-    validate_extern_definition(method_name, class_name, proto, &def, resolve)?;
+    validate_extern_definition(method_name, class_name, proto, &def, resolve, span)?;
     // §8.24/§8.23: the out-of-block body replaces the prototype; default
     // values live on the prototype, so the class keeps the prototype's
     // defaults when the body omits them.
@@ -379,7 +385,7 @@ pub fn link_extern_methods(
                 let linked_kind =
                     complete_prototype(&method_name, &key, &proto, kind.clone(), &|dt| {
                         super::collections::resolve_typedef_chain(dt, &elab.typedef_types).clone()
-                    })?;
+                    }, span)?;
                 if let ClassMethodKind::Function(f) = &kind
                     && let DataType::TypeReference { name: rt_name, .. } = &f.return_type
                     && !rt_name.has_scope()
@@ -505,7 +511,7 @@ pub fn link_extern_methods(
 /// report it at elaboration instead. `pure virtual` prototypes are a
 /// different kind and are not affected.
 pub fn validate_extern_methods_linked(elab: &ElaboratedModule) -> Result<(), String> {
-    let mut unlinked: Vec<String> = Vec::new();
+    let mut unlinked: Vec<(String, Span)> = Vec::new();
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for (cname, cd) in &elab.classes {
         if !seen.insert(std::sync::Arc::as_ptr(cd) as usize) {
@@ -521,15 +527,17 @@ pub fn validate_extern_methods_linked(elab: &ElaboratedModule) -> Result<(), Str
                         && fd.ports.is_empty()
                         && fd.strict_body_ports.is_empty());
                 if !invalid_hook {
-                    unlinked.push(format!("{cname}::{mname}"));
+                    unlinked.push((format!("{cname}::{mname}"), fd.name.span));
                 }
             }
         }
     }
-    unlinked.sort();
+    unlinked.sort_by(|a, b| a.0.cmp(&b.0));
     match unlinked.first() {
-        Some(first) => Err(format!(
-            "Extern method '{first}' has no out-of-block definition (IEEE 1800-2017 §8.24)"
+        Some((first, span)) => Err(span_error(
+            elab,
+            *span,
+            &format!("Extern method '{first}' has no out-of-block definition (IEEE 1800-2017 §8.24)"),
         )),
         None => Ok(()),
     }
@@ -647,9 +655,12 @@ where
                         )
                     })
                 {
-                    return Err(format!(
-                        "Out-of-block method '{}::{}' appears before class '{}' is declared (IEEE 1800-2023 §8.24)",
-                        head.name.name, f.name.name.name, head.name.name
+                    return Err(crate::elaborate::tls_span_error(
+                        f.span,
+                        &format!(
+                            "Out-of-block method '{}::{}' appears before class '{}' is declared (IEEE 1800-2023 §8.24)",
+                            head.name.name, f.name.name.name, head.name.name
+                        ),
                     ));
                 }
                 let scope = f
@@ -677,9 +688,12 @@ where
                         )
                     })
                 {
-                    return Err(format!(
-                        "Out-of-block method '{}::{}' appears before class '{}' is declared (IEEE 1800-2023 §8.24)",
-                        head.name.name, t.name.name.name, head.name.name
+                    return Err(crate::elaborate::tls_span_error(
+                        t.span,
+                        &format!(
+                            "Out-of-block method '{}::{}' appears before class '{}' is declared (IEEE 1800-2023 §8.24)",
+                            head.name.name, t.name.name.name, head.name.name
+                        ),
                     ));
                 }
                 let scope = t
