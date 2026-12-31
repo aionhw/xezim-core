@@ -2253,13 +2253,17 @@ impl<'a> Lw<'a> {
             _ => None,
         };
         let guarded = self.sig_kind(sig).is_some();
+        let moving = self.moving_slice(target);
         for (i, w) in waves.iter().enumerate() {
             let t = match &w.after {
                 Some(a) => self.ex(a),
                 None => "64'sd0".into(),
             };
             let (val, nl) = match &w.value {
-                Some(v) => (self.store_value(target, v), ", 0"),
+                Some(v) => match moving {
+                    Some((w, n)) => (self.moving_value(v, w, n), ", 0"),
+                    None => (self.store_value(target, v), ", 0"),
+                },
                 // A null transaction (§10.5.2.2): turns the driver off.
                 None if path.is_none() => (format!("vh_dv{}_{}", sig, p), ", 1"),
                 None => {
@@ -2328,11 +2332,23 @@ impl<'a> Lw<'a> {
                 }
                 Some(path) => {
                     // The value once, then a transaction per scalar leaf.
-                    let vt = self.erepr(target).sv();
+                    let vt = match moving {
+                        Some((w, n)) => Repr::Pk(w, n).sv(),
+                        None => self.erepr(target).sv(),
+                    };
                     let tmp = format!("vh_tv{}", self.tmp);
                     self.tmp += 1;
                     self.temps.push((tmp.clone(), vt.clone()));
                     let _ = writeln!(out, "{}{} = {};", pad, tmp, val);
+                    if moving.is_some()
+                        && let HExprKind::Slice(b, _) = &target.kind
+                    {
+                        // Packed: the storage of the array it is part of.
+                        let st = self.storage_type(b);
+                        let path = self.moving_path(path, &pad, &mut out);
+                        out.push_str(&self.drive_path(sig, p, &path, st, &tmp, (&t, &rej, mode), ind));
+                        continue;
+                    }
                     if let Some(DSel::Slice(_, n, _)) = path.last()
                         && !vt.starts_with("bit [")
                     {
