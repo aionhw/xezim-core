@@ -4078,6 +4078,9 @@ impl<'a> Lw<'a> {
                 inits.push_str(&open);
             }
         }
+        if let Some(fast) = self.std_logic_read(&info) {
+            inits.push_str(&fast);
+        }
         let stmts = self.stmts(&body.stmts, 4);
         let mut temps = String::new();
         for (n, t) in std::mem::take(&mut self.temps) {
