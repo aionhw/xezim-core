@@ -126,11 +126,16 @@ pub fn wide_enum_value_map(
     params: &crate::hasher::HashMap<String, Value>,
 ) -> crate::hasher::HashMap<String, Value> {
     let mut map: crate::hasher::HashMap<String, Value> = crate::hasher::HashMap::default();
+    // §6.19: a member initializer may name an earlier member of the same
+    // enum (`enum {a = P, b = a + 1}`), so each member joins the constant
+    // scope the next initializer folds against.
+    let mut scope = params.clone();
     let mut next = Value::from_u64(0, width);
     for member in &et.members {
-        let (entries, nv) = expand_enum_member_wide(member, &next, width, params);
+        let (entries, nv) = expand_enum_member_wide(member, &next, width, &scope);
         next = nv;
         for (nm, v) in entries {
+            scope.insert(nm.clone(), v.clone());
             map.insert(nm, v);
         }
     }
@@ -182,10 +187,13 @@ pub fn anon_enum_members_ordered(
         let mut next_val: u64 = 0;
         let base_width = resolve_type_width(dt, Some(params), None);
         let mut ordered: Vec<(String, u64)> = Vec::new();
+        // §6.19: earlier members are in scope for later initializers.
+        let mut scope = params.clone();
         for member in &et.members {
-            let (entries, nv) = expand_enum_member(member, next_val, base_width, params);
+            let (entries, nv) = expand_enum_member(member, next_val, base_width, &scope);
             next_val = nv;
             for (nm, val) in entries {
+                scope.insert(nm.clone(), Value::from_u64(val, base_width));
                 ordered.push((nm, val));
             }
         }
@@ -207,17 +215,21 @@ pub fn enum_members_values(
     let mut next_val: u64 = 0;
     let wide_vals = (base_width > 64).then(|| wide_enum_value_map(et, base_width, params));
     let mut out = Vec::with_capacity(et.members.len());
+    // §6.19: earlier members are in scope for later initializers
+    // (`enum {a = P, b = a + 1}` with `P = 1` gives `b = 2`, not 1).
+    let mut scope = params.clone();
     for member in &et.members {
-        let (entries, nv) = expand_enum_member(member, next_val, base_width, params);
+        let (entries, nv) = expand_enum_member(member, next_val, base_width, &scope);
         next_val = nv;
         for (nm, val) in entries {
-            let mut v = enum_member_4state(member, val, base_width, params);
+            let mut v = enum_member_4state(member, val, base_width, &scope);
             if let Some(w) = wide_vals.as_ref().and_then(|m| m.get(&nm)) {
                 v = w.clone();
             }
             if !v.is_real {
                 v.is_signed = enum_signed;
             }
+            scope.insert(nm.clone(), v.clone());
             out.push((nm, val, v));
         }
     }
