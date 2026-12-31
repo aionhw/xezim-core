@@ -2752,15 +2752,24 @@ impl<'a> Parser<'a> {
         Statement::new(StatementKind::RandCase { items }, span)
     }
 
-    /// `randsequence ( name ) production_list endsequence`.
-    /// Lowered by recursively expanding `name`. Productions are kept in a map.
+    /// `randsequence ( [name] ) production_list endsequence` (§18.17,
+    /// Syntax 18-13: the production identifier is optional; when omitted
+    /// the first production is the entry production).
+    /// Lowered by recursively expanding the entry production.
     fn parse_randsequence(&mut self) -> Statement {
         let start = self.current_span().start;
         self.expect(TokenKind::KwRandsequence);
         let main_name = if self.eat(TokenKind::LParen).is_some() {
-            let id = self.parse_identifier();
-            self.expect(TokenKind::RParen);
-            id.name
+            if self.at(TokenKind::RParen) {
+                self.bump();
+                // Omitted identifier: resolved to the first production
+                // below (the `first_name` fallback).
+                String::new()
+            } else {
+                let id = self.parse_identifier();
+                self.expect(TokenKind::RParen);
+                id.name
+            }
         } else {
             "main".to_string()
         };
