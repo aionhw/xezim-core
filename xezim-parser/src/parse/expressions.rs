@@ -2072,6 +2072,26 @@ impl<'a> Parser<'a> {
                 }
             }
 
+            // §6.24.1 const cast: `const'(expr)` — `const` is a casting_type.
+            // The operand's type passes through unchanged; the marker lets
+            // the simulator take the operand's current (not sampled) value
+            // in a concurrent assertion (§16.5.1) and its queued value in a
+            // procedural one (§16.14.6.1, e.g. `foo[const'(i)]`).
+            TokenKind::KwConst if self.followed_by_cast_quote() => {
+                self.bump(); // skip const
+                self.bump(); // skip '
+                self.expect(TokenKind::LParen);
+                let inner = self.parse_expression();
+                self.expect(TokenKind::RParen);
+                Expression::new(
+                    ExprKind::SystemCall(Box::new(SystemCallData {
+                        name: "$__xz_const_cast".to_string(),
+                        args: vec![inner],
+                    })),
+                    self.span_from(start),
+                )
+            }
+
             // Type cast: type'(expr) — e.g., logic'(x), int'(x), bit'(x), void'(x)
             // These are SystemVerilog casting expressions (IEEE 1800-2017 §6.24.1)
             // For simulation, treat as pass-through (the cast is a type/size hint).

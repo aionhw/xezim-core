@@ -1080,6 +1080,12 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                 eval_const_expr_val_inner(&args[1], params, types)
             }
         }
+        // §6.24.1 const cast: the operand's type and value pass through.
+        ExprKind::SystemCall(bx_system_call_const) if bx_system_call_const.name == "$__xz_const_cast" => {let args = &bx_system_call_const.args;
+            args.first()
+                .map(|a| eval_const_expr_val_inner(a, params, types))
+                .unwrap_or_else(|| Value::zero(32))
+        }
         ExprKind::SystemCall(bx_system_call11) if bx_system_call11.name == "$unsigned" || bx_system_call11.name == "$signed" => {let (name, args) = (&bx_system_call11.name, &bx_system_call11.args);
             let mut v = args
                 .first()
