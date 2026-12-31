@@ -2600,6 +2600,69 @@ fn parse_and_elaborate(
     // source order, as the fallback for modules with no timescale of their
     // own.
     let mut unit_scope_ts: (Option<i32>, Option<i32>) = (None, None);
+    // §3.14.2.3(a): a nested module/interface definition inherits the time
+    // unit (and, by the same precedence, the time precision) of the enclosing
+    // definition; its own declaration overrides the inherited field. Nested
+    // definitions are hoisted under the qualified key `<parent>::<inner>`
+    // (see `hoist_nested` below), so register that key here — without an
+    // entry they fell back to the global tick as both unit and precision and
+    // their delays scaled by the tick (a `#2` under an enclosing 1ns/1ps ran
+    // 2ps). Registering before the tick is chosen also lets a nested
+    // definition's own finer precision refine the global tick (§3.14.2.3).
+    fn register_nested_timescales(
+        items: &[ast::decl::ModuleItem],
+        parent: &str,
+        parent_exp: (i32, i32),
+        force: Option<(i32, i32)>,
+        eff_ts: &mut crate::hasher::HashMap<String, (f64, f64)>,
+    ) {
+        use ast::decl::ModuleItem;
+        for item in items {
+            match item {
+                ModuleItem::NestedModule(inner) => {
+                    let mut local_u: Option<i32> = None;
+                    let mut local_p: Option<i32> = None;
+                    for it in &inner.items {
+                        if let ModuleItem::TimeunitsDecl(td) = it {
+                            if let Some(u) = &td.unit {
+                                local_u = Some(elaborate::time_literal_to_exp(u));
+                            }
+                            if let Some(p) = &td.precision {
+                                local_p = Some(elaborate::time_literal_to_exp(p));
+                            }
+                        }
+                    }
+                    let exp = force.unwrap_or((
+                        local_u.unwrap_or(parent_exp.0),
+                        local_p.unwrap_or(parent_exp.1),
+                    ));
+                    let key = format!("{}::{}", parent, inner.name.name);
+                    eff_ts.insert(
+                        key.clone(),
+                        (elaborate::exp_to_secs(exp.0), elaborate::exp_to_secs(exp.1)),
+                    );
+                    register_nested_timescales(&inner.items, &key, exp, force, eff_ts);
+                }
+                ModuleItem::GenerateRegion(gr) => {
+                    register_nested_timescales(&gr.items, parent, parent_exp, force, eff_ts)
+                }
+                ModuleItem::GenerateIf(gi) => {
+                    for (_, branch) in &gi.branches {
+                        register_nested_timescales(branch, parent, parent_exp, force, eff_ts);
+                    }
+                }
+                ModuleItem::GenerateCase(gc) => {
+                    for arm in &gc.arms {
+                        register_nested_timescales(&arm.items, parent, parent_exp, force, eff_ts);
+                    }
+                }
+                ModuleItem::GenerateFor(gf) => {
+                    register_nested_timescales(&gf.items, parent, parent_exp, force, eff_ts)
+                }
+                _ => {}
+            }
+        }
+    }
     for desc in &all_descriptions {
         if let ast::Description::TimeunitsDecl(td) = desc {
             if let Some(u) = &td.unit {
@@ -2706,6 +2769,7 @@ fn parse_and_elaborate(
                     name.clone(),
                     (elaborate::exp_to_secs(u), elaborate::exp_to_secs(p)),
                 );
+                register_nested_timescales(ts_items, name, (u, p), cli.force, &mut eff_ts);
             }
         }
     }
@@ -2744,6 +2808,7 @@ fn parse_and_elaborate(
         });
         if let Some((u, p)) = effective {
             eff_ts.insert(name.clone(), (elaborate::exp_to_secs(u), elaborate::exp_to_secs(p)));
+            register_nested_timescales(items, name, (u, p), cli.force, &mut eff_ts);
         }
     }
     // §3.14.2.2 — a design that MIXES timed and untimed modules is a common
