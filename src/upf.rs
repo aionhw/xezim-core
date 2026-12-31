@@ -1663,6 +1663,8 @@ const VERSIONED_OPTIONS: &[VersionedOption] = &[
         "-use_functional_equivalence in IEEE 1801-2018 (UPF 3.1)"),
     VersionedOption::new("set_repeater", "use_functional_equivalence", V3_1, None, OptionStatus::Current,
         "-use_equivalence in IEEE 1801-2015 (UPF 3.0)"),
+    VersionedOption::new("use_interface_cell", "update_any", V2_1, Some(V3_1), OptionStatus::Current,
+        "present in IEEE 1801-2013 (UPF 2.1) through IEEE 1801-2018 (UPF 3.1) and removed in IEEE 1801-2024 (UPF 4.0)"),
 ];
 
 /// The options each modelled command has in IEEE 1801-2015, with the clause
@@ -1969,7 +1971,7 @@ const LRM_OPTIONS: &[(&str, &str, &[&str])] = &[
     ("map_retention_cell", "6.36", &["domain", "elements", "exclude_elements", "lib_cells", "lib_cell_type", "lib_model_name", "port_map"]),
     ("map_isolation_cell", "6.30", &["domain", "lib_cells", "port_map"]),
     ("map_level_shifter_cell", "6.31", &["domain", "lib_cells", "port_map"]),
-    ("use_interface_cell", "6.59", &["strategy", "domain", "lib_cells", "port_map", "elements", "exclude_elements", "applies_to_clamp", "force_function", "inverter_supply_set"]),
+    ("use_interface_cell", "6.59", &["strategy", "domain", "lib_cells", "port_map", "elements", "exclude_elements", "applies_to_clamp", "update_any", "force_function", "inverter_supply_set"]),
     ("define_always_on_cell", "7.2", &["cells", "power", "ground", "power_switchable", "ground_switchable", "isolated_pins", "enable"]),
     ("define_diode_clamp", "7.3", &["cells", "data_pins", "type", "power", "ground"]),
     ("define_isolation_cell", "7.4", &["cells", "power", "ground", "enable", "clamp_cell", "pin_groups", "no_enable", "always_on_pins", "aux_enables", "power_switchable", "ground_switchable", "valid_location", "non_dedicated"]),
@@ -2250,7 +2252,7 @@ const UNMODELLED_OPTIONS: &[(&str, &[&str])] = &[
     ),
     (
         "use_interface_cell",
-        &["elements", "exclude_elements", "applies_to_clamp", "force_function", "inverter_supply_set"],
+        &["elements", "exclude_elements", "applies_to_clamp", "update_any", "force_function", "inverter_supply_set"],
     ),
     (
         "set_retention",
@@ -4575,6 +4577,9 @@ fn parse_upf_file(
                     }
                     if strategy.restore_period_condition.is_some() {
                         existing.restore_period_condition = strategy.restore_period_condition;
+                    }
+                    if strategy.async_set_reset_effect.is_some() {
+                        existing.async_set_reset_effect = strategy.async_set_reset_effect;
                     }
                 } else if control {
                     model.warnings.push(format!(
@@ -8271,10 +8276,10 @@ fn generate(
                     iso.name
                 ));
             }
-            let async_value = iso.async_clamp_value.clone().or_else(|| {
-                // IEEE 1801 §6.48/§6.51: UPF_async_clamp_value is attached to
-                // a port by `set_port_attributes`, which may name the port
-                // relative to its instance (for example `q` for `u_b/q`).
+            // IEEE 1801 §6.48/§6.51: UPF_async_clamp_value is attached to
+            // a port by `set_port_attributes`, which may name the port
+            // relative to its instance (for example `q` for `u_b/q`).
+            let find_async_attr = || -> Option<String> {
                 let normalize = |value: &str| value.trim_matches('/').replace('.', "/");
                 iso.elements.iter().find_map(|element| {
                     let key = model.scoped(element);
@@ -8293,7 +8298,20 @@ fn generate(
                         matches.then(|| v.clone()).flatten()
                     })
                 })
-            });
+            };
+            // IEEE 1801-2024 §6.48: an explicit -async_clamp_value shall be
+            // an error if it conflicts with the UPF_async_clamp_value attribute.
+            if let Some(specified) = &iso.async_clamp_value
+                && model.std_version.is_some_and(|v| v >= V4_0)
+                && let Some(attr) = find_async_attr()
+                && attr.trim_start_matches('\'') != specified.trim_start_matches('\'')
+            {
+                warnings.push(format!(
+                    "error: isolation strategy '{}': -async_clamp_value conflicts with the UPF_async_clamp_value attribute '{attr}' (IEEE 1801-2024 §6.48)",
+                    iso.name
+                ));
+            }
+            let async_value = iso.async_clamp_value.clone().or_else(find_async_attr);
             match async_value.as_deref() {
                 Some("0" | "1") => {
                     let active = if sense == "high" { "1'b1" } else { "1'b0" };
@@ -8561,6 +8579,26 @@ fn generate(
                         }
                     }
                     rule.powered = gates.join(" && ");
+                }
+            }
+            // IEEE 1801 §6.48: it is erroneous if an isolation strategy
+            // isolates its own isolation control signal.
+            let normalize = |s: &str| s.trim_start_matches('/').replace(['/', '.'], ".");
+            let self_control = targets.iter().any(|(target, _)| {
+                let path = normalize(&target.path);
+                let port_key = normalize(&key);
+                rules.iter().any(|r| {
+                    let sig = normalize(&r.signal);
+                    sig == path || sig == port_key
+                })
+            });
+            if self_control {
+                let msg = format!(
+                    "error: isolation strategy '{}': isolates its own isolation control signal (IEEE 1801 §6.48)",
+                    iso.name
+                );
+                if !warnings.contains(&msg) {
+                    warnings.push(msg);
                 }
             }
             isolated_ports.insert(formal);
@@ -10466,13 +10504,19 @@ fn generate(
         if let Some(lib) = &rule.lib {
             selectors.push(format!("lib {lib}"));
         }
+        let effect = match rule.behavior.as_str() {
+            "DISABLE" => "disables simstate and internal corruption",
+            "PORT_CORR_ONLY" => "hard-macro port corruption only; internal corruption disabled",
+            _ => "applied to internal corruption",
+        };
         report.push(format!(
-            "simstate behavior {}{}: applied to internal corruption{}",
+            "simstate behavior {}{}: {}{}",
             rule.behavior,
             selectors
                 .is_empty()
                 .then(String::new)
                 .unwrap_or_else(|| format!(" on {}", selectors.join(", "))),
+            effect,
             if rule.behavior == "PORT_CORR_ONLY" {
                 "; hard-macro pin attributes remain report-only"
             } else {
@@ -10567,7 +10611,11 @@ fn generate(
             for power in [true, false] {
                 if let Some(source) = model.supply_set_rail(&repeater.supply_set, power) {
                     let net = net_of(&source).unwrap_or(source);
-                    rails.push(sup(&net));
+                    let g = sup(&net);
+                    // §9.10: a PARTIAL_ON rail has a non-NORMAL simstate, and
+                    // `supply_partial_on` changes only `_partial` while the
+                    // rail state stays 1'b1.
+                    rails.extend([g.clone(), format!("{g}_partial")]);
                     on.push(fully_on(&net));
                 }
             }
@@ -15725,7 +15773,7 @@ set_simstate_behavior DISABLE -models {top}
         let glue = glue_for(DESIGN, "top", upf, None);
         let report = glue.report.join("\n");
         assert!(report.contains("power domain PD:") && report.contains("1 corruptible signals"), "{report}");
-        assert!(report.contains("simstate behavior DISABLE on models [top]: applied"));
+        assert!(report.contains("simstate behavior DISABLE on models [top]: disables simstate and internal corruption"));
         assert!(!glue.items.contains("force q") && !glue.items.contains("force clk"));
         assert!(glue.items.contains("force u_b.q"), "a child model needs its own DISABLE rule:\n{}", glue.items);
     }
@@ -17493,6 +17541,126 @@ set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clam
                 .join("\n")
                 .contains("conflicts with the UPF_clamp_value attribute"),
             "IEEE 1801-2024 §6.48: a conflicting -clamp_value must be reported:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// IEEE 1801 §9.10: a repeater corrupts its output when its supply set
+    /// has a non-NORMAL simstate. Partial-on changes only `_partial`, so a
+    /// process sensitive to the rail state alone never fires.
+    #[test]
+    fn repeater_watches_partial_on_rail_state() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 3.0
+set_repeater REP -domain PD_TOP -elements {{u_b/q}} -repeater_supply PD_TOP.primary
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        let line = glue
+            .items
+            .lines()
+            .find(|l| l.contains("upf_repeater__REP_"))
+            .unwrap_or_else(|| panic!("no repeater process:\n{}", glue.items));
+        assert!(
+            line.contains("upf__VDD_partial") && line.contains("upf__VSS_partial"),
+            "IEEE 1801 §9.10: partial-on must trigger the repeater process:\n{line}"
+        );
+    }
+
+    /// IEEE 1801 §6.55/§6.59 (2013-2018): `-update_any` is a published
+    /// `use_interface_cell` option in UPF 2.1/3.0/3.1.
+    #[test]
+    fn use_interface_cell_update_any_is_a_published_option() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 3.0
+create_power_switch SW -domain PD_TOP -input_supply_port {{in VDD}} -output_supply_port {{out VDD}} -control_port {{ctrl clk}} -on_state {{on in {{clk}}}}
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value 0
+use_interface_cell IC -strategy ISO -domain PD_TOP -lib_cells {{ISO1}} -update_any 1
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            !glue
+                .report
+                .iter()
+                .any(|r| r.contains("-update_any is not an option")),
+            "IEEE 1801-2015 §6.55: -update_any is published:\n{:?}",
+            glue.report
+        );
+        assert!(
+            glue.report
+                .iter()
+                .any(|r| r.contains("-update_any is parsed but has no effect")),
+            "a published unmodelled option must report that it has no effect:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// IEEE 1801-2015 §6.49: `-update` adds information to the base command,
+    /// including `-async_set_reset_effect`.
+    #[test]
+    fn set_retention_update_merges_async_set_reset_effect() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 3.0
+set_retention RET -domain PD_TOP -retention_supply PD_TOP.primary -save_signal {{clk posedge}} -restore_signal {{clk negedge}} -async_set_reset_effect ignored
+set_retention RET -domain PD_TOP -update -async_set_reset_effect retained_value
+"
+        );
+        let path = std::env::temp_dir().join(format!(
+            "xezim_core_upf_ret_update_{}.upf",
+            std::process::id()
+        ));
+        std::fs::write(&path, upf).unwrap();
+        let mut model = Model::default();
+        parse_upf_file(path.to_str().unwrap(), &mut model, &mut HashMap::new(), 0).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            model.retentions[0].async_set_reset_effect.as_deref(),
+            Some("retained_value"),
+            "IEEE 1801 §6.53: -update must modify the existing effect"
+        );
+    }
+
+    /// IEEE 1801 §6.48: it is erroneous if an isolation strategy isolates its
+    /// own control signal.
+    #[test]
+    fn isolation_strategy_isolating_its_own_control_is_reported() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal u_b/q -clamp_value 0
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.report
+                .join("\n")
+                .contains("isolates its own isolation control signal"),
+            "IEEE 1801 §6.48: isolating the control signal is erroneous:\n{:?}",
+            glue.report
+        );
+    }
+
+    /// IEEE 1801 §6.48: an explicit `-async_clamp_value` shall be an error if
+    /// it conflicts with the port's `UPF_async_clamp_value` attribute.
+    #[test]
+    fn upf_4_reports_async_clamp_value_conflicting_with_port_attribute() {
+        let upf = format!(
+            "{ROOT_UPF}
+upf_version 4.0
+set_port_attributes -ports {{u_b/q}} -async_clamp_value 0
+set_isolation ISO -domain PD_TOP -elements {{u_b/q}} -isolation_signal clk -clamp_value latch -async_set_reset {{rst high}} -async_clamp_value 1
+"
+        );
+        let glue = glue_for(DESIGN, "top", &upf, None);
+        assert!(
+            glue.report
+                .join("\n")
+                .contains("conflicts with the UPF_async_clamp_value attribute"),
+            "IEEE 1801-2024 §6.48: conflicting -async_clamp_value must be reported:\n{:?}",
             glue.report
         );
     }
