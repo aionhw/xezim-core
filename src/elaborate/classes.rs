@@ -2504,6 +2504,7 @@ fn elaborate_class_in_scope(
     });
     ElaboratedClass {
         name: c.name.name.clone(),
+        span: c.name.span,
         enclosing: None,
         declaring_module: None,
         extends: c.extends.as_ref().map(|e| e.name.name.clone()),

@@ -2498,6 +2498,8 @@ impl PendingContAssign {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ElaboratedClass {
     pub name: String,
+    #[serde(default = "crate::ast::Span::dummy")]
+    pub span: crate::ast::Span,
     pub extends: Option<String>,
     pub properties: std::sync::Arc<HashMap<String, Signal>>,
     /// Property names in DECLARATION order. `properties` is a HashMap and so

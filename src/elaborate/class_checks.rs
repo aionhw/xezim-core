@@ -49,9 +49,13 @@ pub(super) fn validate_method_override_markers(elab: &ElaboratedModule) -> Resul
             let mut cur = cdef.extends.clone();
             while let Some(parent_name) = cur {
                 if !visited.insert(parent_name.clone()) {
-                    return Err(format!(
-                        "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
-                        cname
+                    return Err(span_error(
+                        elab,
+                        cdef.span,
+                        &format!(
+                            "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
+                            cname
+                        ),
                     ));
                 }
                 let Some(parent) = elab.classes.get(&parent_name) else {
@@ -67,22 +71,34 @@ pub(super) fn validate_method_override_markers(elab: &ElaboratedModule) -> Resul
             }
             if spec.is_extends() {
                 if !found_in_ancestor {
-                    return Err(format!(
-                        "Class '{}' method '{}' is marked `:extends` but no ancestor declares it (IEEE 1800-2023 §8.20.5)",
-                        cname, mname
+                    return Err(span_error(
+                        elab,
+                        m.span,
+                        &format!(
+                            "Class '{}' method '{}' is marked `:extends` but no ancestor declares it (IEEE 1800-2023 §8.20.5)",
+                            cname, mname
+                        ),
                     ));
                 }
                 if !found_virtual_in_ancestor {
-                    return Err(format!(
-                        "Class '{}' method '{}' is marked `:extends` but ancestor method is not virtual (IEEE 1800-2023 §8.20, §8.20.5)",
-                        cname, mname
+                    return Err(span_error(
+                        elab,
+                        m.span,
+                        &format!(
+                            "Class '{}' method '{}' is marked `:extends` but ancestor method is not virtual (IEEE 1800-2023 §8.20, §8.20.5)",
+                            cname, mname
+                        ),
                     ));
                 }
             } else if spec.is_initial() && found_virtual_in_ancestor {
-                return Err(format!(
-                    "Class '{}' method '{}' is marked `:initial` but overrides a virtual \
-                     ancestor method (IEEE 1800-2023 §8.20)",
-                    cname, mname
+                return Err(span_error(
+                    elab,
+                    m.span,
+                    &format!(
+                        "Class '{}' method '{}' is marked `:initial` but overrides a virtual \
+                         ancestor method (IEEE 1800-2023 §8.20)",
+                        cname, mname
+                    ),
                 ));
             }
         }
@@ -771,9 +787,13 @@ pub(super) fn validate_class_usage(
         let mut cur = cls.extends.as_deref();
         while let Some(parent_name) = cur {
             if !visited.insert(parent_name) {
-                return Err(format!(
-                    "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
-                    cls.name
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
+                        cls.name
+                    ),
                 ));
             }
             cur = elab
@@ -785,9 +805,13 @@ pub(super) fn validate_class_usage(
             if !cls.is_interface
                 && elab.classes.get(ext).is_some_and(|p| p.is_interface)
             {
-                return Err(format!(
-                    "Class '{}' cannot extend interface class '{}' (IEEE 1800-2023 §8.13, §8.26)",
-                    cls.name, ext
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Class '{}' cannot extend interface class '{}' (IEEE 1800-2023 §8.13, §8.26)",
+                        cls.name, ext
+                    ),
                 ));
             }
             if !cls.type_param_names.iter().any(|tp| tp == ext)
@@ -827,17 +851,25 @@ pub(super) fn validate_class_usage(
     for cls in elab.classes.values() {
         for imp in cls.implements.iter() {
             if cls.type_param_names.iter().any(|n| n == imp) {
-                return Err(format!(
-                    "Class '{}' cannot implement type parameter '{}'",
-                    cls.name, imp
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Class '{}' cannot implement type parameter '{}'",
+                        cls.name, imp
+                    ),
                 ));
             }
             if !cls.is_interface {
                 let base = imp.split('#').next().unwrap_or(imp);
                 if elab.classes.get(base).is_some_and(|b| !b.is_interface) {
-                    return Err(format!(
-                        "Class '{}' cannot implement non-interface class '{}' (IEEE 1800-2023 §8.26.2)",
-                        cls.name, imp
+                    return Err(span_error(
+                        elab,
+                        cls.span,
+                        &format!(
+                            "Class '{}' cannot implement non-interface class '{}' (IEEE 1800-2023 §8.26.2)",
+                            cls.name, imp
+                        ),
                     ));
                 }
             }
@@ -1377,9 +1409,13 @@ pub(super) fn validate_class_usage(
                 cur = c.extends.as_deref();
             }
             if !implemented {
-                return Err(format!(
-                    "Concrete class '{}' does not implement pure virtual method '{}' (IEEE 1800-2023 §8.21)",
-                    cls.name, mname
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Concrete class '{}' does not implement pure virtual method '{}' (IEEE 1800-2023 §8.21)",
+                        cls.name, mname
+                    ),
                 ));
             }
         }
@@ -1467,15 +1503,23 @@ pub(super) fn validate_class_usage(
                 cur = c.extends.as_deref();
             }
             if cls.is_virtual && !found_any {
-                return Err(format!(
-                    "Virtual class '{}' leaves interface method '{}' undeclared (IEEE 1800-2023 §8.26.7)",
-                    cls.name, mname
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Virtual class '{}' leaves interface method '{}' undeclared (IEEE 1800-2023 §8.26.7)",
+                        cls.name, mname
+                    ),
                 ));
             }
             if found_concrete && !any_virtual {
-                return Err(format!(
-                    "Class '{}' implements interface method '{}' without 'virtual' (IEEE 1800-2023 §8.26.2)",
-                    cls.name, mname
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Class '{}' implements interface method '{}' without 'virtual' (IEEE 1800-2023 §8.26.2)",
+                        cls.name, mname
+                    ),
                 ));
             }
         }
@@ -1497,9 +1541,13 @@ pub(super) fn validate_class_usage(
                 if let Some(def) = &p.default
                     && !iface_default_is_const(def, cls, elab)
                 {
-                    return Err(format!(
-                        "Interface class '{}' method '{}' argument '{}' default value must be a constant expression (IEEE 1800-2023 §8.26.8)",
-                        cls.name, mname, p.name.name
+                    return Err(span_error(
+                        elab,
+                        p.span,
+                        &format!(
+                            "Interface class '{}' method '{}' argument '{}' default value must be a constant expression (IEEE 1800-2023 §8.26.8)",
+                            cls.name, mname, p.name.name
+                        ),
                     ));
                 }
             }
