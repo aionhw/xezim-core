@@ -364,7 +364,7 @@ impl<'a> Parser<'a> {
             lifetime,
             imports: header_imports,
             params,
-            ports,
+            mut ports,
             port_exprs,
         } = self.parse_design_header(&name.name, false, lifetime);
         self.expect(TokenKind::Semicolon);
@@ -382,7 +382,7 @@ impl<'a> Parser<'a> {
             items = prefixed;
         }
         self.apply_nonansi_default_net_type(&ports, &mut items, start);
-        self.lower_port_expressions(&ports, &mut items, port_exprs);
+        self.lower_port_expressions(&mut ports, &mut items, port_exprs);
         default_subroutine_lifetime(&mut items, lifetime);
 
         self.expect(TokenKind::KwEndmodule);
@@ -420,7 +420,7 @@ impl<'a> Parser<'a> {
             lifetime,
             imports: header_imports,
             params,
-            ports,
+            mut ports,
             port_exprs,
         } = self.parse_design_header(&name.name, true, lifetime);
         self.expect(TokenKind::Semicolon);
@@ -438,7 +438,7 @@ impl<'a> Parser<'a> {
             items = prefixed;
         }
         self.apply_nonansi_default_net_type(&ports, &mut items, start);
-        self.lower_port_expressions(&ports, &mut items, port_exprs);
+        self.lower_port_expressions(&mut ports, &mut items, port_exprs);
         default_subroutine_lifetime(&mut items, lifetime);
 
         self.expect(TokenKind::KwEndinterface);
@@ -472,7 +472,7 @@ impl<'a> Parser<'a> {
         let name = self.parse_identifier();
         let header_imports = self.parse_module_header_imports();
         let params = self.parse_parameter_port_list();
-        let ports = self.parse_port_list();
+        let mut ports = self.parse_port_list();
         let port_exprs = std::mem::take(&mut self.port_exprs);
         self.expect(TokenKind::Semicolon);
 
@@ -489,7 +489,7 @@ impl<'a> Parser<'a> {
             items = prefixed;
         }
         self.apply_nonansi_default_net_type(&ports, &mut items, start);
-        self.lower_port_expressions(&ports, &mut items, port_exprs);
+        self.lower_port_expressions(&mut ports, &mut items, port_exprs);
         default_subroutine_lifetime(&mut items, lifetime);
 
         self.expect(TokenKind::KwEndprogram);

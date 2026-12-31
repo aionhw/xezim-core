@@ -32,7 +32,17 @@ impl<'a> Parser<'a> {
                 if self.at(TokenKind::RParen) || self.at(TokenKind::Eof) {
                     break;
                 }
-                let mut port = self.parse_ansi_port();
+                let (mut port, explicit_expr) = self.parse_ansi_port();
+                if let Some(e) = explicit_expr {
+                    self.port_exprs.push((ports.len(), e));
+                }
+                // §23.2.2.2: an explicit-name port (`.P(expr)`) takes its
+                // type from the expression, lowered after the body; it
+                // inherits only an omitted direction (§23.2.2.3).
+                let explicit = self.port_exprs.last().is_some_and(|(i, _)| *i == ports.len())
+                    && port.data_type.is_none()
+                    && port.net_type.is_none()
+                    && !port.var_kw;
                 // §23.2.2.3: a later port that omits its direction, port kind
                 // and data type all three takes all three from the previous
                 // port, as that port ended up (`output var a, b`: b is a
@@ -42,7 +52,11 @@ impl<'a> Parser<'a> {
                 // `input logic [7:0] d, input clk, rst_n` the port `rst_n` is
                 // a scalar like `clk`, and `wire y` after `inout [5:0] x` is
                 // one bit.
-                if let Some(prev) = ports.last() {
+                if explicit {
+                    if port.direction.is_none() {
+                        port.direction = ports.last().and_then(|prev| prev.direction);
+                    }
+                } else if let Some(prev) = ports.last() {
                     if port.direction.is_none()
                         && port.net_type.is_none()
                         && !port.var_kw
@@ -64,7 +78,7 @@ impl<'a> Parser<'a> {
                 // §23.2.2.3: a default pull applies to inferred net ports
                 // after inheritance. Explicit net kinds and variables retain
                 // their declaration.
-                if port.net_type.is_none() && !port.var_kw
+                if !explicit && port.net_type.is_none() && !port.var_kw
                     && !matches!(port.direction, Some(PortDirection::Ref))
                     && !matches!(&port.data_type, Some(DataType::Interface { .. }))
                     && (!matches!(port.direction, Some(PortDirection::Output))
@@ -187,11 +201,15 @@ impl<'a> Parser<'a> {
     /// as nets or variables.
     pub(super) fn lower_port_expressions(
         &mut self,
-        ports: &PortList,
+        ports: &mut PortList,
         items: &mut Vec<ModuleItem>,
         exprs: Vec<(usize, Expression)>,
     ) {
         if exprs.is_empty() {
+            return;
+        }
+        if let PortList::Ansi(ansi) = ports {
+            self.lower_ansi_port_expressions(ansi, items, exprs);
             return;
         }
         let PortList::NonAnsi(names) = ports else {
@@ -220,6 +238,229 @@ impl<'a> Parser<'a> {
         // Port declarations whose every name moved to a net or variable.
         items
             .retain(|it| !matches!(it, ModuleItem::PortDeclaration(d) if d.declarators.is_empty()));
+    }
+
+    /// §23.2.2.2: lower explicit-name ANSI ports (`.P(expr)`) once the body
+    /// is known. The port takes an implicit packed type as wide as its
+    /// expression and is joined to it by a continuous assignment (driving
+    /// it for an input, reading it for an output) or, for `inout`/`ref`,
+    /// by net aliasing so both names share drivers.
+    fn lower_ansi_port_expressions(
+        &mut self,
+        ports: &mut [AnsiPort],
+        items: &mut Vec<ModuleItem>,
+        exprs: Vec<(usize, Expression)>,
+    ) {
+        fn num(v: i64, span: crate::parse::Span) -> Expression {
+            Expression::new(
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
+                    size: None,
+                    signed: true,
+                    base: NumberBase::Decimal,
+                    value: v.to_string(),
+                    cached_val: crate::ast::cache::LiteralCache::new(None),
+                })),
+                span,
+            )
+        }
+        fn bin(op: BinaryOp, l: Expression, r: Expression, span: crate::parse::Span) -> Expression {
+            Expression::new(
+                ExprKind::Binary {
+                    op,
+                    left: Box::new(l),
+                    right: Box::new(r),
+                },
+                span,
+            )
+        }
+        fn range_width(l: &Expression, r: &Expression, span: crate::parse::Span) -> Expression {
+            bin(
+                BinaryOp::Add,
+                Expression::new(
+                    ExprKind::Conditional {
+                        condition: Box::new(bin(BinaryOp::Geq, l.clone(), r.clone(), span)),
+                        then_expr: Box::new(bin(BinaryOp::Sub, l.clone(), r.clone(), span)),
+                        else_expr: Box::new(bin(BinaryOp::Sub, r.clone(), l.clone(), span)),
+                    },
+                    span,
+                ),
+                num(1, span),
+                span,
+            )
+        }
+        fn dims_width(dims: &[PackedDimension], span: crate::parse::Span) -> Option<Expression> {
+            let mut width = num(1, span);
+            for d in dims {
+                match d {
+                    PackedDimension::Range { left, right, .. } => {
+                        width = bin(BinaryOp::Mul, width, range_width(left, right, span), span);
+                    }
+                    _ => return None,
+                }
+            }
+            Some(width)
+        }
+        fn type_width(dt: &DataType, span: crate::parse::Span) -> Option<Expression> {
+            match dt {
+                DataType::Implicit { dimensions, .. }
+                | DataType::IntegerVector { dimensions, .. } => dims_width(dimensions, span),
+                DataType::IntegerAtom { kind, .. } => Some(num(
+                    match kind {
+                        IntegerAtomType::Byte => 8,
+                        IntegerAtomType::ShortInt => 16,
+                        IntegerAtomType::Int | IntegerAtomType::Integer => 32,
+                        IntegerAtomType::LongInt | IntegerAtomType::Time => 64,
+                    },
+                    span,
+                )),
+                _ => None,
+            }
+        }
+        // The declared type of a body signal (or another header port), and
+        // whether it carries unpacked dimensions.
+        fn decl_type(
+            name: &str,
+            items: &[ModuleItem],
+            ports: &[AnsiPort],
+        ) -> Option<(DataType, bool)> {
+            for it in items {
+                match it {
+                    ModuleItem::DataDeclaration(d) => {
+                        if let Some(v) = d.declarators.iter().find(|v| v.name.name == name) {
+                            return Some((d.data_type.clone(), !v.dimensions.is_empty()));
+                        }
+                    }
+                    ModuleItem::NetDeclaration(d) => {
+                        if let Some(v) = d.declarators.iter().find(|v| v.name.name == name) {
+                            return Some((d.data_type.clone(), !v.dimensions.is_empty()));
+                        }
+                    }
+                    ModuleItem::PortDeclaration(d) => {
+                        if let Some(v) = d.declarators.iter().find(|v| v.name.name == name) {
+                            return Some((d.data_type.clone(), !v.dimensions.is_empty()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ports
+                .iter()
+                .find(|p| p.name.name == name)
+                .and_then(|p| p.data_type.clone().map(|dt| (dt, !p.dimensions.is_empty())))
+        }
+        fn expr_width(
+            e: &Expression,
+            items: &[ModuleItem],
+            ports: &[AnsiPort],
+        ) -> Result<Expression, String> {
+            let span = e.span;
+            match &e.kind {
+                ExprKind::Concatenation(parts) => {
+                    let mut width = num(0, span);
+                    for part in parts {
+                        width = bin(
+                            BinaryOp::Add,
+                            width,
+                            expr_width(part, items, ports)?,
+                            span,
+                        );
+                    }
+                    Ok(width)
+                }
+                ExprKind::RangeSelect(rs) => match rs.kind {
+                    RangeKind::Constant => Ok(range_width(&rs.left, &rs.right, span)),
+                    _ => Ok((*rs.right).clone()),
+                },
+                ExprKind::Index { expr, .. } => {
+                    // A bit-select of a packed signal is one bit; an element
+                    // of an unpacked array is as wide as its element type.
+                    if let ExprKind::Ident(h) = &expr.kind
+                        && h.path.len() == 1
+                        && let Some((dt, unpacked)) =
+                            decl_type(&h.path[0].name.name, items, ports)
+                        && unpacked
+                    {
+                        return type_width(&dt, span)
+                            .ok_or_else(|| "unsupported element type".to_string());
+                    }
+                    Ok(num(1, span))
+                }
+                ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                    let (dt, _) = decl_type(&h.path[0].name.name, items, ports)
+                        .ok_or_else(|| format!("'{}' is not declared", h.path[0].name.name))?;
+                    type_width(&dt, span)
+                        .ok_or_else(|| "unsupported signal type".to_string())
+                }
+                _ => Err(
+                    "only names, selects of names and concatenations are supported".into(),
+                ),
+            }
+        }
+
+        for (idx, e) in exprs {
+            let Some(port) = ports.get(idx) else { continue };
+            let (name, direction, span) = (
+                port.name.clone(),
+                port.direction.unwrap_or(PortDirection::Inout),
+                e.span,
+            );
+            let width = match expr_width(&e, items, ports) {
+                Ok(w) => w,
+                Err(msg) => {
+                    self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                        format!(
+                            "unsupported port expression for port '{}': {msg} \
+                             (IEEE 1800-2023 §23.2.2.2)",
+                            name.name
+                        ),
+                        span,
+                    ));
+                    continue;
+                }
+            };
+            ports[idx].direction = Some(direction);
+            ports[idx].data_type = Some(DataType::Implicit {
+                signing: None,
+                dimensions: vec![PackedDimension::Range {
+                    left: Box::new(bin(BinaryOp::Sub, width, num(1, span), span)),
+                    right: Box::new(num(0, span)),
+                    span,
+                }],
+                span,
+            });
+            let port_ref = Expression::new(
+                ExprKind::Ident(Box::new(HierarchicalIdentifier {
+                    root: None,
+                    module_scoped: false,
+                    path: vec![HierPathSegment {
+                        name,
+                        selects: Vec::new(),
+                        scoped: false,
+                    }],
+                    span,
+                    cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                    cached_resolved_name: crate::ast::cache::NameCache::new(),
+                    bound: crate::ast::binding::Bound::UNSET,
+                })),
+                span,
+            );
+            if matches!(direction, PortDirection::Inout | PortDirection::Ref) {
+                items.push(ModuleItem::AliasDecl(vec![port_ref, e]));
+                continue;
+            }
+            let (lhs, rhs) = match direction {
+                PortDirection::Input => (e, port_ref),
+                _ => (port_ref, e),
+            };
+            items.push(ModuleItem::ContinuousAssign(ContinuousAssign {
+                strength: None,
+                delay: None,
+                delay_fall: None,
+                delay_off: None,
+                assignments: vec![(lhs, rhs)],
+                span,
+            }));
+        }
     }
 
     fn lower_port_expression(
@@ -524,9 +765,37 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_ansi_port(&mut self) -> AnsiPort {
+    fn parse_ansi_port(&mut self) -> (AnsiPort, Option<Expression>) {
         let start = self.current_span().start;
         let direction = self.parse_optional_direction();
+        // §23.2.2.2: explicit-name ANSI port, `[direction] .name(expr)`.
+        // The expression is lowered once the body declares its signals
+        // (`lower_ansi_port_expressions`); the port's type comes from it.
+        if self.at(TokenKind::Dot) {
+            self.bump();
+            let name = self.parse_identifier();
+            self.expect(TokenKind::LParen);
+            let expr = if self.at(TokenKind::RParen) {
+                None
+            } else {
+                Some(self.parse_expression())
+            };
+            self.expect(TokenKind::RParen);
+            return (
+                AnsiPort {
+                    attrs: Vec::new(),
+                    direction,
+                    net_type: None,
+                    var_kw: false,
+                    data_type: None,
+                    name,
+                    dimensions: Vec::new(),
+                    default: None,
+                    span: self.span_from(start),
+                },
+                expr,
+            );
+        }
         let net_type = self.parse_optional_net_type();
         // §6.7.1: a net type keyword shall not be followed directly by `reg`.
         if net_type.is_some() && self.at(TokenKind::KwReg) {
@@ -676,16 +945,19 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        AnsiPort {
-            attrs: Vec::new(),
-            direction,
-            net_type,
-            var_kw,
-            data_type,
-            name,
-            dimensions,
-            default,
-            span: self.span_from(start),
-        }
+        (
+            AnsiPort {
+                attrs: Vec::new(),
+                direction,
+                net_type,
+                var_kw,
+                data_type,
+                name,
+                dimensions,
+                default,
+                span: self.span_from(start),
+            },
+            None,
+        )
     }
 }
