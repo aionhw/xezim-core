@@ -2819,6 +2819,7 @@ fn parse_and_elaborate(
     let mut top_level_lets = Vec::new();
     let mut top_level_functions: Vec<ast::decl::FunctionDeclaration> = Vec::new();
     let mut top_level_tasks: Vec<ast::decl::TaskDeclaration> = Vec::new();
+    let mut early_unit_methods: Vec<(String, String, ast::Span)> = Vec::new();
     let mut top_level_nettypes: Vec<ast::decl::NettypeDeclaration> = Vec::new();
     // §35.5.4: a compilation-unit `import "DPI-C"` is visible in every
     // module of the unit, exactly like a $unit function — it was the one
@@ -3146,12 +3147,30 @@ fn parse_and_elaborate(
                 top_level_lets.push(*l);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Function(mut f)) => {
+                if let Some(head) = f.name.scopes.first()
+                    && !class_defs.contains_key(head.name.name.as_str())
+                {
+                    early_unit_methods.push((
+                        head.name.name.clone(),
+                        f.name.name.name.clone(),
+                        f.span,
+                    ));
+                }
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
                 elaborate::scope_time_port_defaults(&mut f.ports, u, p);
                 elaborate::rewrite_scope_time_semantics(&mut f.items, u, p, tick_s);
                 top_level_functions.push(*f);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Task(mut t)) => {
+                if let Some(head) = t.name.scopes.first()
+                    && !class_defs.contains_key(head.name.name.as_str())
+                {
+                    early_unit_methods.push((
+                        head.name.name.clone(),
+                        t.name.name.name.clone(),
+                        t.span,
+                    ));
+                }
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
                 elaborate::scope_time_port_defaults(&mut t.ports, u, p);
                 elaborate::rewrite_scope_time_semantics(&mut t.items, u, p, tick_s);
@@ -3226,6 +3245,19 @@ fn parse_and_elaborate(
                 definitions.insert(name, SourceDefinition::Udp(Rc::new(u)));
             }
             _ => {}
+        }
+    }
+
+    // §8.24: an out-of-block method body at compilation-unit ($unit) scope must
+    // follow its class declaration in the unit.
+    for (cls, method, span) in early_unit_methods {
+        if class_defs.contains_key(&cls) {
+            return Err(elaborate::tls_span_error(
+                span,
+                &format!(
+                    "Out-of-block method '{cls}::{method}' appears before class '{cls}' is declared (IEEE 1800-2023 §8.24)"
+                ),
+            ));
         }
     }
 
