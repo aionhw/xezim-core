@@ -20,9 +20,24 @@ pub(super) fn register_nested_classes(
 ) -> Result<Vec<String>, String> {
     // §8.26.1: an interface class's body may not declare nested classes.
     let outer_base = outer.split('#').next().unwrap_or(outer);
-    if elab.classes.get(outer_base).is_some_and(|o| o.is_interface)
-        && c.items.iter().any(|i| matches!(i, ClassItem::Class(_)))
-    {
+    if elab.classes.get(outer_base).is_some_and(|o| o.is_interface) {
+        if let Some(nested_span) = c
+            .items
+            .iter()
+            .find_map(|i| match i {
+                ClassItem::Class(n) => Some(n.span),
+                _ => None,
+            })
+        {
+            return Err(span_error(
+                elab,
+                nested_span,
+                &format!(
+                    "Nested class within interface class '{}' is illegal (IEEE 1800-2023 §8.26.1)",
+                    outer_base
+                ),
+            ));
+        }
         return Err(format!(
             "Nested class within interface class '{}' is illegal (IEEE 1800-2023 §8.26.1)",
             outer_base
