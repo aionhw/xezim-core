@@ -130,3 +130,32 @@ fn empty_package_items() {
     clean("package p;\n ;\nendpackage\n");
     clean("package q;\n function void f(); endfunction\n ;\nendpackage\n");
 }
+
+/// §19.6.1.3/§19.6.1.4: a function in a cross body returning the
+/// cross's implicit `CrossQueueType`, bins defined by calling it, by a
+/// queue variable, by a `CrossQueueType'(q)` cast, and by a tuple list
+/// or `with` clause with a `matches` policy all parse; the function and
+/// the set expressions are kept in the AST.
+#[test]
+fn cross_function_set_expression_and_matches() {
+    let r = clean(
+        "module top; int a, b; int q[$];\n covergroup cg(int lim);\n  \
+         ca: coverpoint a; cb: coverpoint b;\n  \
+         X: cross ca, cb {\n    \
+         function CrossQueueType f(int n);\n      \
+         for (int i = 0; i < n; i++) f.push_back('{i, i});\n    \
+         endfunction\n    \
+         bins one = f(lim);\n    \
+         bins two = f(lim) matches 2;\n    \
+         bins three = CrossQueueType'(q) matches $;\n    \
+         bins four = '{'{0,0}, '{1,1}} matches 2;\n    \
+         bins five = binsof(ca) with (ca == cb) matches 2 && binsof(cb);\n  \
+         }\n endgroup\nendmodule\n",
+    );
+    let ast = format!("{:?}", r.source);
+    assert!(
+        ast.contains("CrossQueueType") && ast.contains("functions: [FunctionDeclaration")
+            && ast.contains("matches: Some(All)") && ast.contains("matches: Some(Count"),
+        "{ast}"
+    );
+}
