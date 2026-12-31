@@ -1,8 +1,11 @@
 # xezim-parser
 
-SystemVerilog parser — the front-end of [xezim](../).
+The `sv-parser` crate provides the SystemVerilog front end for
+[Xezim](https://github.com/aionhw/xezim). It preprocesses and parses
+IEEE 1800-2017 and 1800-2023 source into a typed AST. The `sv-parse`
+command also checks VHDL sources with `--ena-vhd`.
 
-Performs lexing, preprocessing, and parsing of SystemVerilog source (IEEE 1800-2017/2023) into a typed AST. No simulation or elaboration — just parsing.
+Run the commands below from `xezim-parser/` with Rust 1.100 or newer.
 
 ---
 
@@ -26,6 +29,8 @@ src/
 │   └── types.rs    — data types, nets, packed/unpacked dimensions
 ├── serde/          — optional serialization support (see below)
 ├── diagnostics/    — diagnostics & error reporting
+├── strict_check/   — additional SystemVerilog checks
+├── vhdl.rs         — VHDL input classification and revision selection
 ├── lib.rs          — crate root, public API
 ├── main.rs         — `sv-parse` binary (smoke-test runner)
 └── tests.rs
@@ -52,7 +57,8 @@ let result = parse_file(
     "design.sv",
     &["./includes"],            // -I include dirs
     &[("SYNTHESIS", "1")],      // -D defines
-);
+).expect("read design.sv");
+assert!(result.errors.is_empty());
 ```
 
 ---
@@ -61,7 +67,8 @@ let result = parse_file(
 
 | Feature | Default | Effect |
 |---|---|---|
-| `serde` | ✅ on | Enables `Serialize` / `Deserialize` on every AST type via gated `cfg_attr(feature="serde", ...)` derives. Code lives in `src/serde/`. |
+| `serde` | On | Enables `Serialize` / `Deserialize` on every AST type via gated `cfg_attr(feature="serde", ...)` derives. Code lives in `src/serde/`. |
+| `json-cli` | On | Enables `sv-parse --dump-json` for SystemVerilog and enables `serde`. |
 
 Disable serde to build the AST as pure data with no serialization trait impls:
 
@@ -97,7 +104,10 @@ and accepts `--std=19` for VHDL-2019. JSON output is limited to SystemVerilog.
 
 ## Scope
 
-This crate is deliberately parse-only. Everything downstream — elaboration, simulation, bytecode compilation, VCD / SDF handling — lives in the parent [xezim](../) crate, which consumes the AST produced here.
+[xezim-core](../README.md) elaborates the design. Use the
+[Xezim simulator](https://github.com/aionhw/xezim) to run a testbench,
+check runtime output or generate waveforms. A successful parse alone
+does not verify instance bindings or simulation behavior.
 
 ---
 
