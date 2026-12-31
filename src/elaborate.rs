@@ -2501,6 +2501,10 @@ pub struct ElaboratedClass {
     #[serde(default = "crate::ast::Span::dummy")]
     pub span: crate::ast::Span,
     pub extends: Option<String>,
+    /// Superclass constructor arguments (`extends Base #(8) (H)` -> `[H]`, or
+    /// `extends Base(a)` -> `[a]`). Empty when no explicit constructor args.
+    #[serde(default)]
+    pub extends_ctor_args: std::sync::Arc<Vec<Expression>>,
     pub properties: std::sync::Arc<HashMap<String, Signal>>,
     /// Property names in DECLARATION order. `properties` is a HashMap and so
     /// loses source order; `%p` (LRM §21.2.1.7) must print a class object as

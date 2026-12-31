@@ -463,7 +463,7 @@ pub use value::Value;
 ///         v0xb4: signal of a clocking block's output edge skews (§14.4).
 ///         v0xb6: parameter bindings for interface class multi-extends / implements.
 ///         v0xb7: ElaboratedClass::span for class diagnostic locations.
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb7";
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb8";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
 const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfc";
@@ -2258,6 +2258,29 @@ fn set_param_default(
     {
         assignments[ai].init = Some(value);
     }
+}
+
+/// Parse a type fragment (e.g. `logic [2:0]`, `byte`) into a `DataType`.
+pub(crate) fn parse_override_type(text: &str) -> Option<ast::types::DataType> {
+    use ast::decl::ModuleItem;
+    let src = format!("module __xezim_type_arg; typedef {} __xezim_t;\nendmodule\n", text);
+    let mut parser = sv_parser::parse::Parser::new(lexer::Lexer::new(&src).tokenize());
+    let parsed = parser.parse_source_text();
+    let has_err = parser
+        .diagnostics()
+        .iter()
+        .any(|d| d.severity == diagnostics::Severity::Error);
+    drop(parser);
+    if has_err {
+        return None;
+    }
+    let Some(ast::Description::Module(m)) = parsed.descriptions.into_iter().next() else {
+        return None;
+    };
+    m.items.into_iter().find_map(|it| match it {
+        ModuleItem::TypedefDeclaration(td) => Some(td.data_type),
+        _ => None,
+    })
 }
 
 /// Parse a `-g` value as a constant expression; None when it is not one.

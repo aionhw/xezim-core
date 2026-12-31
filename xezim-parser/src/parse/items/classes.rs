@@ -69,6 +69,7 @@ impl<'a> Parser<'a> {
             let args_at = self.pos;
             let mut ext_default_args = false;
             let mut has_ctor_args = false;
+            let mut ext_ctor_args = Vec::new();
             let mut args = if self.at(TokenKind::Hash) {
                 self.parse_param_args()
             } else {
@@ -93,6 +94,8 @@ impl<'a> Parser<'a> {
                     }
                     if args.is_empty() {
                         args = ctor_args;
+                    } else {
+                        ext_ctor_args = ctor_args;
                     }
                 }
             }
@@ -150,6 +153,7 @@ impl<'a> Parser<'a> {
                 scopes: base_scopes,
                 default_args: ext_default_args,
                 has_ctor_args,
+                ctor_args: (!ext_ctor_args.is_empty()).then(|| Box::new(ext_ctor_args)),
                 bound: Default::default(),
             })
         } else {

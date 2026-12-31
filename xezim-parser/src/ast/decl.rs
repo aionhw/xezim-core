@@ -2138,6 +2138,10 @@ pub struct ClassExtends {
     /// from `#(...)` class parameter specialization arguments).
     #[cfg_attr(feature = "serde", serde(default))]
     pub has_ctor_args: bool,
+    /// Superclass constructor arguments when `#(...)` is also present
+    /// (`extends Base #(8) (H)`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ctor_args: Option<Box<Vec<ParamValue>>>,
     /// §6.18, §8.13: the binding of an unscoped base's name (a typedef may
     /// name the class).
     #[cfg_attr(feature = "serde", serde(skip))]

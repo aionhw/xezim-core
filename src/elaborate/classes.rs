@@ -188,7 +188,57 @@ pub(super) fn class_spec_typedef_bits<P: ParamLookup>(
     let mut consts = Vec::new();
     class_spec_consts(cls, &args, &env, 0, &mut consts)?;
     env.extend(consts);
-    let dt = specialize_class_typedef(&*decl, leaf, &env)?;
+    let dt = match specialize_class_typedef(&*decl, leaf, &env) {
+        Some(d) => d,
+        None => class_typedef_target(&*decl, leaf).map(|(_, t)| t.clone())?,
+    };
+    let dt = if let DataType::TypeReference {
+        name,
+        dimensions,
+        ..
+    } = &dt
+        && !name.has_scope()
+        && decl.is_type_param(&name.name.name)
+    {
+        let raw_pieces = split_spec_arg_texts(type_args_text);
+        let bound_text = raw_pieces
+            .iter()
+            .enumerate()
+            .find_map(|(idx, piece)| {
+                let t = piece.trim();
+                if let Some(rest) = t.strip_prefix('.') {
+                    let rest = rest.trim_start();
+                    let (pn, body) = rest.find('(').map(|i| (rest[..i].trim(), rest[i + 1..].trim_end()))?;
+                    (pn == name.name.name).then(|| body.strip_suffix(')').unwrap_or(body).trim())
+                } else {
+                    decl.header_order
+                        .get(idx)
+                        .is_some_and(|p| p == &name.name.name)
+                        .then_some(t)
+                }
+            })
+            .unwrap_or("");
+        if let Some(mut bound_dt) = (!bound_text.is_empty())
+            .then(|| crate::parse_override_type(bound_text))
+            .flatten()
+        {
+            if !dimensions.is_empty() {
+                match &mut bound_dt {
+                    DataType::IntegerVector { dimensions: d, .. }
+                    | DataType::Implicit { dimensions: d, .. }
+                    | DataType::TypeReference { dimensions: d, .. } => {
+                        d.extend(dimensions.iter().cloned());
+                    }
+                    _ => {}
+                }
+            }
+            bound_dt
+        } else {
+            dt
+        }
+    } else {
+        dt
+    };
     let w = typedefs_snapshot(|td| resolve_type_width_env(&dt, Some(&env), td));
     (w > 0).then_some(i64::from(w))
 }
@@ -244,9 +294,28 @@ fn inherited_class_consts(
     // §8.26.5: an interface class inherits the constants of every interface
     // class it extends BEYOND the first (the extra ones folded into
     // `implements`), as well as any it implements directly.
-    let mut extra: Vec<String> = c.implements.iter().map(|i| i.name.as_str().to_string()).collect();
+    let mut extra: Vec<(String, Vec<(Option<String>, Option<Expression>)>)> = c
+        .implements
+        .iter()
+        .map(|i| {
+            let args = c
+                .implements_args
+                .iter()
+                .find(|(n, _)| n == &i.name)
+                .map(|(_, pvs)| {
+                    pvs.iter()
+                        .map(|a| match a {
+                            ParamValue::Expr(x) => (None, Some(x.clone())),
+                            ParamValue::Type(_) => (None, None),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (i.name.clone(), args)
+        })
+        .collect();
     let mut eguard = 0;
-    while let Some(iname) = extra.pop() {
+    while let Some((iname, imp_args)) = extra.pop() {
         eguard += 1;
         if eguard > 64 {
             break;
@@ -254,16 +323,28 @@ fn inherited_class_consts(
         let Some(decl) = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(&iname).cloned()) else {
             continue;
         };
-        for (n, _) in &decl.values {
-            if own.contains(n) || out.iter().any(|(o, _)| o == n) {
-                continue;
+        if !imp_args.is_empty() {
+            let mut spec_consts = Vec::new();
+            let env_ref = &params;
+            if class_spec_consts(&iname, &imp_args, env_ref, 0, &mut spec_consts).is_some() {
+                for (n, v) in spec_consts {
+                    if !own.contains(&n) && !out.iter().any(|(o, _)| o == &n) {
+                        out.push((n, v));
+                    }
+                }
             }
-            if let Some(v) = params
-                .get(&format!("{}::{}", iname, n))
-                .cloned()
-                .or_else(|| param_fallback_get(&format!("{}::{}", iname, n)))
-            {
-                out.push((n.clone(), v));
+        } else {
+            for (n, _) in &decl.values {
+                if own.contains(n) || out.iter().any(|(o, _)| o == n) {
+                    continue;
+                }
+                if let Some(v) = params
+                    .get(&format!("{}::{}", iname, n))
+                    .cloned()
+                    .or_else(|| param_fallback_get(&format!("{}::{}", iname, n)))
+                {
+                    out.push((n.clone(), v));
+                }
             }
         }
         // Follow the extra interface's own single-base extends chain too
@@ -271,7 +352,7 @@ fn inherited_class_consts(
         // which the ClassConstDecl does not carry, so transitively-rest them
         // here — the direct single-extends path is what consts need).
         if let Some(e) = &decl.extends {
-            extra.push(e.clone());
+            extra.push((e.clone(), decl.extends_args.clone()));
         }
     }
     out
@@ -323,7 +404,7 @@ pub(super) fn register_class_consts(
         }
     }
     if !class_binds_values(c) {
-        if has_ancestors {
+        if has_ancestors || !decl.typedefs.is_empty() || !decl.type_params.is_empty() {
             CLASS_CONST_DECLS_TLS.with(|m| {
                 m.borrow_mut().insert(c.name.name.clone(), Rc::new(decl));
             });
@@ -411,7 +492,7 @@ pub(super) fn hoist_class_consts(defs: &HashMap<String, Definition>, elab: &mut 
 /// spaces) into its arguments: `(Some(name), expr)` for `.name(expr)`,
 /// `(None, expr)` for a positional one. A type argument does not parse as an
 /// expression and yields `None` (its position still counts).
-pub(super) fn parse_spec_args(text: &str) -> Vec<(Option<String>, Option<Expression>)> {
+pub(super) fn split_spec_arg_texts(text: &str) -> Vec<String> {
     let mut pieces: Vec<String> = Vec::new();
     let mut depth = 0i32;
     let mut cur = String::new();
@@ -430,6 +511,11 @@ pub(super) fn parse_spec_args(text: &str) -> Vec<(Option<String>, Option<Express
     if !cur.trim().is_empty() || !pieces.is_empty() {
         pieces.push(cur);
     }
+    pieces
+}
+
+pub(super) fn parse_spec_args(text: &str) -> Vec<(Option<String>, Option<Expression>)> {
+    let pieces = split_spec_arg_texts(text);
     pieces
         .into_iter()
         .map(|piece| {
@@ -2502,12 +2588,28 @@ fn elaborate_class_in_scope(
             })
             .collect()
     });
+    let ctor_args: Vec<Expression> = c.extends.as_ref().map_or_else(Vec::new, |base| {
+        let src = if let Some(ca) = base.ctor_args.as_deref().filter(|v| !v.is_empty()) {
+            ca.as_slice()
+        } else if base.has_ctor_args {
+            &base.args[..]
+        } else {
+            &[][..]
+        };
+        src.iter()
+            .filter_map(|a| match a {
+                ParamValue::Expr(ex) => Some(ex.clone()),
+                ParamValue::Type(_) => None,
+            })
+            .collect()
+    });
     ElaboratedClass {
         name: c.name.name.clone(),
         span: c.name.span,
         enclosing: None,
         declaring_module: None,
         extends: c.extends.as_ref().map(|e| e.name.name.clone()),
+        extends_ctor_args: std::sync::Arc::new(ctor_args),
         extends_args: std::sync::Arc::new(
             base_args
                 .iter()
