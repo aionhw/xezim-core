@@ -339,6 +339,86 @@ impl<'a> Parser<'a> {
         (cp, bin)
     }
 
+    /// A tuple-list literal's tuples each hold one value per cross item
+    /// (§19.6.1.4); the `matches` form keeps the literal, so check its
+    /// arity here as `cross_tuple_select` does for the converted form.
+    fn check_cross_tuple_arity(&mut self, set: &Expression, items: &[Identifier]) {
+        let ExprKind::AssignmentPattern(list) = &set.kind else {
+            return;
+        };
+        for t in list {
+            if let AssignmentPatternItem::Ordered(e) = t
+                && let ExprKind::AssignmentPattern(vals) = &e.kind
+                && vals.len() != items.len()
+            {
+                self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                    format!(
+                        "a tuple of {} values for a cross of {} items (IEEE 1800-2023 §19.6.1.4)",
+                        vals.len(),
+                        items.len()
+                    ),
+                    set.span,
+                ));
+            }
+        }
+    }
+
+    /// §19.6.1.2/§19.6.1.4 `[matches policy]`: `matches $` (every value
+    /// tuple) or `matches integer_covergroup_expression` (at least that
+    /// many). The count stops before the select operators `&&`/`||` and
+    /// the bin's `iff` guard, so `binsof(ca) with (e) matches 2 &&
+    /// binsof(cb)` groups as `(binsof(ca) with (e) matches 2) &&
+    /// binsof(cb)`.
+    fn parse_cross_matches(&mut self) -> Option<crate::ast::decl::CrossMatches> {
+        use crate::ast::decl::CrossMatches;
+        self.eat(TokenKind::KwMatches)?;
+        if self.eat(TokenKind::Dollar).is_some() {
+            Some(CrossMatches::All)
+        } else {
+            Some(CrossMatches::Count(self.parse_expr_bp(16)))
+        }
+    }
+
+    /// §19.6.1.4 cross_set_expression: a queue-valued expression (a
+    /// cross-body function call, a queue variable, a
+    /// `CrossQueueType'(q)` cast, a tuple-list literal), optionally
+    /// followed by a `matches` policy. Parsed above the pattern-match
+    /// operator's binding power so the trailing `matches` is the policy
+    /// clause, not `expr matches pattern` (§12.6).
+    fn parse_cross_set_expression(
+        &mut self,
+    ) -> crate::ast::decl::CrossSelect {
+        let expr = self.parse_expr_bp(26);
+        let matches = self.parse_cross_matches();
+        crate::ast::decl::CrossSelect::Set { expr, matches }
+    }
+
+    /// Whether the bins right-hand side ahead is a §19.6.1.4
+    /// cross_set_expression rather than a §19.6.1 select_expression.
+    /// `binsof`, `!` and `(` start a select; the cross's own name starts
+    /// one too (`X`, `X with (...)`); anything else that can yield a
+    /// queue — a call, a queue variable, a cast or typed pattern, a
+    /// concatenation — is a set expression.
+    fn cross_rhs_is_set_expression(&self, cross_name: Option<&str>) -> bool {
+        match self.current_kind() {
+            TokenKind::ApostropheLBrace | TokenKind::LBrace => true,
+            TokenKind::Identifier | TokenKind::EscapedIdentifier => {
+                if Some(self.current_text().as_ref()) == cross_name {
+                    // `X matches 2` is not a select (matches needs a `with`
+                    // or a set expression); read it as a set expression so
+                    // the policy clause is consumed, and let evaluation
+                    // find no queue behind the cross name.
+                    return self.peek_kind() == TokenKind::KwMatches;
+                }
+                !matches!(
+                    self.peek_kind(),
+                    TokenKind::KwWith | TokenKind::LogAnd | TokenKind::LogOr
+                )
+            }
+            _ => false,
+        }
+    }
+
     fn parse_cross_select_or(&mut self) -> crate::ast::decl::CrossSelect {
         let mut l = self.parse_cross_select_and();
         while self.eat(TokenKind::LogOr).is_some() {
@@ -363,10 +443,8 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::LParen);
             let e = self.parse_expression();
             self.expect(TokenKind::RParen);
-            if self.eat(TokenKind::KwMatches).is_some() {
-                let _ = self.parse_expression();
-            }
-            s = crate::ast::decl::CrossSelect::With(Box::new(s), e);
+            let matches = self.parse_cross_matches();
+            s = crate::ast::decl::CrossSelect::With(Box::new(s), e, matches);
         }
         s
     }
@@ -858,6 +936,7 @@ impl<'a> Parser<'a> {
                 let iff_guard = self.parse_cover_iff_guard();
                 let mut bins: Vec<crate::ast::decl::CrossBin> = Vec::new();
                 let mut options: Vec<(String, crate::ast::expr::Expression)> = Vec::new();
+                let mut functions: Vec<crate::ast::decl::FunctionDeclaration> = Vec::new();
                 if self.at(TokenKind::LBrace) {
                     self.bump();
                     // §19.6.1 cross body: bins selections and options. Other
@@ -894,13 +973,34 @@ impl<'a> Parser<'a> {
                             let bin_name = self.parse_identifier();
                             self.expect(TokenKind::Assign);
                             let (select, tuple_guard) =
-                                if self.at(TokenKind::ApostropheLBrace) {
+                                if self.at(TokenKind::ApostropheLBrace)
+                                    && self.peek_kind() != TokenKind::KwMatches
+                                {
                                     // The tuple list absorbs a following
                                     // `iff` guard the same way a coverpoint
-                                    // expression does.
-                                    let parsed = self.parse_expression();
-                                    let (set, guard) = self.split_cover_iff(parsed);
-                                    (self.cross_tuple_select(&set, &ids), guard)
+                                    // expression does. (A tuple list with a
+                                    // `matches` policy is a set expression:
+                                    // the policy counts its tuples, which
+                                    // the binsof conversion cannot.)
+                                    let parsed = self.parse_expr_bp(26);
+                                    if self.at(TokenKind::KwMatches) {
+                                        let matches = self.parse_cross_matches();
+                                        self.check_cross_tuple_arity(&parsed, &ids);
+                                        (
+                                            crate::ast::decl::CrossSelect::Set {
+                                                expr: parsed,
+                                                matches,
+                                            },
+                                            None,
+                                        )
+                                    } else {
+                                        let guard = self.parse_cover_iff_guard();
+                                        (self.cross_tuple_select(&parsed, &ids), guard)
+                                    }
+                                } else if self.cross_rhs_is_set_expression(
+                                    name.as_ref().map(|n| n.name.as_str()),
+                                ) {
+                                    (self.parse_cross_set_expression(), None)
                                 } else {
                                     let names =
                                         ids.iter().map(|i| i.name.clone()).collect();
@@ -918,6 +1018,15 @@ impl<'a> Parser<'a> {
                                 select,
                                 iff_guard,
                             });
+                            continue;
+                        }
+                        if self.at(TokenKind::KwFunction) {
+                            // §19.6.1/A.2.11 cross_body_item: a function
+                            // declaration, e.g. returning the cross's
+                            // implicit CrossQueueType (§19.6.1.3) for a
+                            // bins set expression (§19.6.1.4). It may be
+                            // declared after the bins that call it.
+                            functions.push(self.parse_function_declaration());
                             continue;
                         }
                         if self.at(TokenKind::Identifier)
@@ -959,6 +1068,7 @@ impl<'a> Parser<'a> {
                     iff_guard,
                     bins,
                     options,
+                    functions,
                     span: self.span_from(start),
                 })
             }
