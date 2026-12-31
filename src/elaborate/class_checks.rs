@@ -268,12 +268,13 @@ fn reject_abstract_or_iface_type(
     tn: &str,
     elab: &ElaboratedModule,
     ctx: NewCheckCtx<'_>,
+    span: Span,
 ) -> Result<(), String> {
     let Some(cls) = resolve_new_target(tn, elab, ctx) else {
         return Ok(());
     };
     if cls.is_interface {
-        return Err(format!("Cannot instantiate interface class '{}'", tn));
+        return Err(span_error(elab, span, &format!("Cannot instantiate interface class '{}'", tn)));
     }
     if cls.is_virtual || cls.has_pure_virtual {
         let is_self = ctx
@@ -281,7 +282,7 @@ fn reject_abstract_or_iface_type(
             .and_then(|cc| elab.classes.get(cc))
             .is_some_and(|own| std::sync::Arc::ptr_eq(own, cls));
         if !(ctx.defer_to_runtime && is_self) {
-            return Err(format!("Cannot instantiate abstract class '{}'", tn));
+            return Err(span_error(elab, span, &format!("Cannot instantiate abstract class '{}'", tn)));
         }
     }
     Ok(())
@@ -360,7 +361,7 @@ fn check_new_assignment(
     locals: &HashMap<String, (DataType, bool)>,
 ) -> Result<(), String> {
     if let Some(explicit_cls) = expr_explicit_new_class(rvalue) {
-        reject_abstract_or_iface_type(&explicit_cls, elab, ctx)?;
+        reject_abstract_or_iface_type(&explicit_cls, elab, ctx, rvalue.span)?;
     }
     if !expr_is_new(rvalue) {
         return Ok(());
@@ -370,7 +371,7 @@ fn check_new_assignment(
         None => return Ok(()),
     };
     if let Some(tn) = resolve_var_type_in_scope(&name, elab, ctx, locals) {
-        reject_abstract_or_iface_type(&tn, elab, ctx)?;
+        reject_abstract_or_iface_type(&tn, elab, ctx, rvalue.span)?;
     }
     Ok(())
 }
@@ -386,7 +387,7 @@ fn check_expr_for_abstract_new(
             return;
         }
         if let Some(explicit_cls) = expr_explicit_new_class(sub) {
-            if let Err(msg) = reject_abstract_or_iface_type(&explicit_cls, elab, ctx) {
+            if let Err(msg) = reject_abstract_or_iface_type(&explicit_cls, elab, ctx, sub.span) {
                 err = Some(msg);
             }
         }
@@ -422,7 +423,7 @@ fn walk_stmt_for_class_new(
                     check_expr_for_abstract_new(init, elab, ctx)?;
                     if !is_arr && expr_is_new(init) {
                         if let Some(tn) = qualified_type_name(data_type) {
-                            reject_abstract_or_iface_type(&tn, elab, ctx)?;
+                            reject_abstract_or_iface_type(&tn, elab, ctx, init.span)?;
                         }
                     }
                 }
@@ -472,7 +473,7 @@ fn walk_stmt_for_class_new(
                         if expr_is_new(init)
                             && let Some(tn) = qualified_type_name(data_type)
                         {
-                            reject_abstract_or_iface_type(&tn, elab, ctx)?;
+                            reject_abstract_or_iface_type(&tn, elab, ctx, init.span)?;
                         }
                     }
                 }
@@ -500,7 +501,7 @@ fn walk_stmt_for_class_new(
             if expr_is_new(e)
                 && let Some(tn) = ctx.return_type
             {
-                reject_abstract_or_iface_type(tn, elab, ctx)?;
+                reject_abstract_or_iface_type(tn, elab, ctx, e.span)?;
             }
         }
         _ => {}
@@ -837,9 +838,13 @@ pub(super) fn validate_class_usage(
                         }
                         break;
                     } else {
-                        return Err(format!(
-                            "Class '{}' extends non-class typedef '{}' (IEEE 1800-2023 §8.13)",
-                            cls.name, ext
+                        return Err(span_error(
+                            elab,
+                            cls.span,
+                            &format!(
+                                "Class '{}' extends non-class typedef '{}' (IEEE 1800-2023 §8.13)",
+                                cls.name, ext
+                            ),
                         ));
                     }
                 }
@@ -887,9 +892,13 @@ pub(super) fn validate_class_usage(
         if let Some(ext) = &cls.extends {
             let base = ext.split('#').next().unwrap_or(ext);
             if !elab.classes.get(base).is_some_and(|p| p.is_interface) {
-                return Err(format!(
-                    "Interface class '{}' cannot extend non-interface class '{}' (IEEE 1800-2023 §8.26.2)",
-                    cls.name, ext
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Interface class '{}' cannot extend non-interface class '{}' (IEEE 1800-2023 §8.26.2)",
+                        cls.name, ext
+                    ),
                 ));
             }
         }
@@ -908,16 +917,24 @@ pub(super) fn validate_class_usage(
             if param_names.contains(pname.as_str()) {
                 continue;
             }
-            return Err(format!(
-                "Property '{pname}' cannot be declared in interface class '{}' (IEEE 1800-2023 §8.26.1)",
-                cls.name
+            return Err(span_error(
+                elab,
+                cls.span,
+                &format!(
+                    "Property '{pname}' cannot be declared in interface class '{}' (IEEE 1800-2023 §8.26.1)",
+                    cls.name
+                ),
             ));
         }
         if !cls.constraints.is_empty() {
             let cname = cls.constraints.keys().next().map(|s| s.as_str()).unwrap_or("constraint");
-            return Err(format!(
-                "Constraint block '{cname}' cannot be declared in interface class '{}' (IEEE 1800-2023 §8.26.1)",
-                cls.name
+            return Err(span_error(
+                elab,
+                cls.span,
+                &format!(
+                    "Constraint block '{cname}' cannot be declared in interface class '{}' (IEEE 1800-2023 §8.26.1)",
+                    cls.name
+                ),
             ));
         }
         for (mname, m) in cls.methods.iter() {
@@ -929,9 +946,13 @@ pub(super) fn validate_class_usage(
             let is_pure = matches!(m.kind, ClassMethodKind::PureVirtual(_))
                 || m.qualifiers.contains(&ClassQualifier::Pure);
             if !is_pure {
-                return Err(format!(
-                    "Method '{mname}' of interface class '{}' must be pure virtual (IEEE 1800-2023 §8.26.1)",
-                    cls.name
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Method '{mname}' of interface class '{}' must be pure virtual (IEEE 1800-2023 §8.26.1)",
+                        cls.name
+                    ),
                 ));
             }
         }
@@ -1030,9 +1051,13 @@ pub(super) fn validate_class_usage(
             let mut seen_classes = HashSet::default();
             if let Err(mname) = gather_methods(elab, base, &mut seen_classes, &hidden, &mut seen_methods)
             {
-                return Err(format!(
-                    "Class '{}' has conflicting return types for inherited method '{}' (IEEE 1800-2023 §8.26.6.1)",
-                    cls.name, mname
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Class '{}' has conflicting return types for inherited method '{}' (IEEE 1800-2023 §8.26.6.1)",
+                        cls.name, mname
+                    ),
                 ));
             }
         }
@@ -1106,9 +1131,13 @@ pub(super) fn validate_class_usage(
                 }
                 match origin.get(&n) {
                     Some(prev) if prev != &from => {
-                        return Err(format!(
-                            "Interface class '{}' inherits '{}' from '{}' and '{}' and must declare it itself (IEEE 1800-2023 §8.26.6.2)",
-                            cls.name, n, prev, from
+                        return Err(span_error(
+                            elab,
+                            cls.span,
+                            &format!(
+                                "Interface class '{}' inherits '{}' from '{}' and '{}' and must declare it itself (IEEE 1800-2023 §8.26.6.2)",
+                                cls.name, n, prev, from
+                            ),
                         ));
                     }
                     None => {
@@ -1128,9 +1157,13 @@ pub(super) fn validate_class_usage(
                 && !cls.param_defaults.iter().any(|(n, _)| n == pname)
                 && !cls.property_inits.contains_key(pname)
             {
-                return Err(format!(
-                    "Static const property '{}::{}' must be initialized at declaration (IEEE 1800-2023 §8.19)",
-                    cls.name, pname
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Static const property '{}::{}' must be initialized at declaration (IEEE 1800-2023 §8.19)",
+                        cls.name, pname
+                    ),
                 ));
             }
         }
@@ -1153,9 +1186,13 @@ pub(super) fn validate_class_usage(
                 if ctor.qualifiers.contains(&ClassQualifier::Local)
                     && !super::member_visibility::class_is_nested_inside(elab, &cls.name, &anc_name)
                 {
-                    return Err(format!(
-                        "Class '{}' cannot extend class '{}' whose constructor is `local` (IEEE 1800-2023 §8.17)",
-                        cls.name, anc_name
+                    return Err(span_error(
+                        elab,
+                        cls.span,
+                        &format!(
+                            "Class '{}' cannot extend class '{}' whose constructor is `local` (IEEE 1800-2023 §8.17)",
+                            cls.name, anc_name
+                        ),
                     ));
                 }
                 break;
@@ -1616,14 +1653,14 @@ pub(super) fn validate_class_usage(
         };
         for (prop, init) in cls.property_inits.iter() {
             if let Some(explicit) = expr_explicit_new_class(init) {
-                reject_abstract_or_iface_type(&explicit, elab, prop_ctx)?;
+                reject_abstract_or_iface_type(&explicit, elab, prop_ctx, init.span)?;
             } else if expr_is_new(init)
                 && let Some(tn) = cls
                     .property_types
                     .get(prop)
                     .and_then(qualified_type_name)
             {
-                reject_abstract_or_iface_type(&tn, elab, prop_ctx)?;
+                reject_abstract_or_iface_type(&tn, elab, prop_ctx, init.span)?;
             }
         }
         for (mname, m) in cls.methods.iter() {
@@ -1766,9 +1803,13 @@ pub(super) fn validate_class_usage(
                             continue;
                         }
                         if iface_only_typedefs.contains(&name.name.name) {
-                            return Err(format!(
-                                "Class '{}' method '{}' references type '{}' — typedefs from implemented interfaces are not inherited",
-                                cls.name, f.name.name.name, name.name.name
+                            return Err(span_error(
+                                elab,
+                                cls.span,
+                                &format!(
+                                    "Class '{}' method '{}' references type '{}' — typedefs from implemented interfaces are not inherited",
+                                    cls.name, f.name.name.name, name.name.name
+                                ),
                             ));
                         }
                     }
@@ -1783,9 +1824,10 @@ pub(super) fn validate_class_usage(
     for cls in elab.classes.values() {
         for reserved in RESERVED_METHODS {
             if cls.methods.contains_key(*reserved) {
-                return Err(format!(
-                    "Class '{}' cannot override built-in method '{}'",
-                    cls.name, reserved
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!("Class '{}' cannot override built-in method '{}'", cls.name, reserved),
                 ));
             }
         }
@@ -1800,9 +1842,13 @@ pub(super) fn validate_class_usage(
                     .out_of_class_constraints
                     .contains(&(cls.name.clone(), cname.clone()));
                 if !defined {
-                    return Err(format!(
-                        "Class '{}' declares extern constraint '{}' with no external definition",
-                        cls.name, cname
+                    return Err(span_error(
+                        elab,
+                        cls.span,
+                        &format!(
+                            "Class '{}' declares extern constraint '{}' with no external definition",
+                            cls.name, cname
+                        ),
                     ));
                 }
             }
@@ -1814,7 +1860,7 @@ pub(super) fn validate_class_usage(
     for cls in elab.classes.values() {
         for con in cls.constraints.values() {
             for item in &con.items {
-                check_randc_restrictions(item, &cls.randc_properties, &cls.name)?;
+                check_randc_restrictions(item, &cls.randc_properties, &cls.name, cls.span)?;
             }
         }
     }
@@ -1826,6 +1872,7 @@ fn check_randc_restrictions(
     item: &ConstraintItem,
     randc: &HashSet<String>,
     cls: &str,
+    span: Span,
 ) -> Result<(), String> {
     if randc.is_empty() {
         return Ok(());
@@ -1838,9 +1885,9 @@ fn check_randc_restrictions(
         } => {
             if let Some(n) = simple_expr_name(expr) {
                 if randc.contains(&n) {
-                    return Err(format!(
-                        "Class '{}': dist constraint cannot be applied to randc variable '{}'",
-                        cls, n
+                    return Err(crate::elaborate::tls_span_error(
+                        span,
+                        &format!("Class '{}': dist constraint cannot be applied to randc variable '{}'", cls, n),
                     ));
                 }
             }
@@ -1848,36 +1895,36 @@ fn check_randc_restrictions(
         ConstraintItem::Solve { before, after, .. } => {
             for id in before.iter().chain(after.iter()) {
                 if randc.contains(&id.name) {
-                    return Err(format!(
-                        "Class '{}': randc variable '{}' cannot appear in solve..before",
-                        cls, id.name
+                    return Err(crate::elaborate::tls_span_error(
+                        span,
+                        &format!("Class '{}': randc variable '{}' cannot appear in solve..before", cls, id.name),
                     ));
                 }
             }
         }
         ConstraintItem::Soft(inner) => {
-            collect_soft_randc(inner, randc, cls)?;
+            collect_soft_randc(inner, randc, cls, span)?;
         }
         ConstraintItem::Block(items) => {
             for i in items {
-                check_randc_restrictions(i, randc, cls)?;
+                check_randc_restrictions(i, randc, cls, span)?;
             }
         }
         ConstraintItem::Implication { constraint, .. } => {
-            check_randc_restrictions(constraint, randc, cls)?;
+            check_randc_restrictions(constraint, randc, cls, span)?;
         }
         ConstraintItem::IfElse {
             then_item,
             else_item,
             ..
         } => {
-            check_randc_restrictions(then_item, randc, cls)?;
+            check_randc_restrictions(then_item, randc, cls, span)?;
             if let Some(e) = else_item {
-                check_randc_restrictions(e, randc, cls)?;
+                check_randc_restrictions(e, randc, cls, span)?;
             }
         }
         ConstraintItem::Foreach { item, .. } => {
-            check_randc_restrictions(item, randc, cls)?;
+            check_randc_restrictions(item, randc, cls, span)?;
         }
         _ => {}
     }
@@ -1888,15 +1935,16 @@ fn collect_soft_randc(
     item: &ConstraintItem,
     randc: &HashSet<String>,
     cls: &str,
+    span: Span,
 ) -> Result<(), String> {
     // Any randc variable referenced inside a soft constraint is illegal.
     let mut names: HashSet<String> = HashSet::default();
     collect_constraint_idents(item, &mut names);
     for n in &names {
         if randc.contains(n) {
-            return Err(format!(
-                "Class '{}': soft constraint cannot reference randc variable '{}'",
-                cls, n
+            return Err(crate::elaborate::tls_span_error(
+                span,
+                &format!("Class '{}': soft constraint cannot reference randc variable '{}'", cls, n),
             ));
         }
     }
