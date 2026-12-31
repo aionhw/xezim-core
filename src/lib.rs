@@ -2759,10 +2759,10 @@ fn parse_and_elaborate(
         }
     }
     // §10: warn on a named assignment that matched no module definition.
-    for name in cli.named.keys() {
-        if !named_matched.contains(name) {
-            eprintln!("[warn] --module-timescale did not match module '{}'", name);
-        }
+    let mut unmatched: Vec<_> = cli.named.keys().filter(|name| !named_matched.contains(*name)).collect();
+    unmatched.sort_unstable();
+    for name in unmatched {
+        eprintln!("[warn] --module-timescale did not match module '{}'", name);
     }
 
     // Global simulation tick = the finest precision across the design

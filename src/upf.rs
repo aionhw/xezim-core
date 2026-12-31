@@ -2306,8 +2306,8 @@ struct Model {
     supply_sets: HashMap<String, SupplySet>,
     nets: Vec<String>,
     ports: Vec<(String, String)>,
-    low_supply_connections: HashMap<String, String>,
-    high_supply_connections: HashMap<String, String>,
+    low_supply_connections: std::collections::BTreeMap<String, String>,
+    high_supply_connections: std::collections::BTreeMap<String, String>,
     logic_connections: std::collections::BTreeMap<String, String>,
     /// IEEE 1801 §6.18 `create_logic_net` / `create_logic_port`: declared
     /// connection points that model interconnect, not a runtime effect.
@@ -10499,7 +10499,8 @@ fn generate(
     // IEEE 1801 §9.1 b): an unresolved supply subnet may have only one root
     // supply source. Distinct top-level supply ports aliased onto the same net
     // are separate sources, even though they share the net's state.
-    let mut port_sources: HashMap<&str, Vec<&str>> = HashMap::new();
+    // Ordered by net, so that the report is the same in every run.
+    let mut port_sources = std::collections::BTreeMap::<&str, Vec<&str>>::new();
     for (port, _) in &model.ports {
         if let Some(net) = supply_aliases.get(port)
             && !switched.contains(net.as_str())
@@ -15837,6 +15838,29 @@ create_supply_set C -function {ground VSS}
         );
         let report = glue_for(DESIGN, "top", &upf, None).report;
         assert!(report.iter().any(|r| r.starts_with("power domain u_b/PD:") && r.contains("VDD1")), "{report:#?}");
+    }
+
+    /// The messages about supply nets come in the order of the names in every
+    /// run (IEEE 1801 §6.14, §9.1 b)).
+    #[test]
+    fn supply_net_messages_keep_their_order() {
+        let mut upf = "set_design_top top\n".to_string();
+        for i in [3, 1, 5, 2, 4] {
+            upf += &format!(
+                "create_supply_net N{i}\ncreate_supply_port A{i}\ncreate_supply_port B{i}\n\
+                 connect_supply_net N{i} -ports {{A{i}}}\nconnect_supply_net N{i} -ports {{B{i}}}\n\
+                 create_supply_port P{i}\nconnect_supply_net NONE{i} -ports {{P{i}}}\n"
+            );
+        }
+        // Each `HashMap` hashes the names with new keys.
+        for _ in 0..8 {
+            let report = glue_for("module top; endmodule", "top", &upf, None).report;
+            for message in ["has multiple sources", "has not been created"] {
+                let found: Vec<_> = report.iter().filter(|r| r.contains(message)).collect();
+                assert_eq!(found.len(), 5, "{report:#?}");
+                assert!(found.is_sorted(), "{found:#?}");
+            }
+        }
     }
 
     /// IEEE 1801 §9.1 b): an unresolved supply subnet shall have exactly one
