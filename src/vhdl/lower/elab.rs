@@ -2025,9 +2025,9 @@ impl<'a> Lw<'a> {
             }
             None => "-64'sd1".into(),
         };
-        let cond = match until {
-            Some(c) => self.ex(c),
-            None => "1".into(),
+        let (pre, cond) = match until {
+            Some(c) => self.condition(c, ind + 2),
+            None => (String::new(), "1".into()),
         };
         let mut out = String::new();
         let _ = writeln!(out, "{}vh_dl[{}] = {};", pad, p, deadline);
@@ -2039,7 +2039,15 @@ impl<'a> Lw<'a> {
             p = p,
             site = site
         );
-        let _ = writeln!(out, "{}  if (vh_tmoh[{}] || ({})) break;", pad, p, cond);
+        if pre.is_empty() {
+            let _ = writeln!(out, "{}  if (vh_tmoh[{}] || ({})) break;", pad, p, cond);
+        } else {
+            // §10.2: the condition is evaluated at an event, not when the
+            // timeout ends the wait, and so are its temporaries.
+            let _ = writeln!(out, "{}  if (vh_tmoh[{}]) break;", pad, p);
+            out.push_str(&pre);
+            let _ = writeln!(out, "{}  if ({}) break;", pad, cond);
+        }
         let _ = writeln!(out, "{}end", pad);
         out
     }
