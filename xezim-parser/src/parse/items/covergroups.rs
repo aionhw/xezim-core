@@ -426,7 +426,9 @@ impl<'a> Parser<'a> {
         // Optional coverage event: either `@(event)` / `@@(block_event)` or a
         // `with function sample(tf_port_list)` clause (SV 19.4). The sample
         // function turns the covergroup into one sampled explicitly by call.
-        let event = if self.at(TokenKind::At) {
+        let event = if self.at(TokenKind::At) && self.peek_kind() == TokenKind::At {
+            Some(self.parse_block_event_control())
+        } else if self.at(TokenKind::At) {
             Some(self.parse_event_control())
         } else {
             None
@@ -481,6 +483,59 @@ impl<'a> Parser<'a> {
             endlabel,
             span: self.span_from(start),
         }
+    }
+
+    /// §19.3 (Syntax 19-1): `@@( block_event_expression )`, where
+    /// `block_event_expression ::= block_event_expression or
+    /// block_event_expression | begin hierarchical_task_identifier |
+    /// end hierarchical_task_identifier`. Each term is carried as a
+    /// `$__xz_block_event("begin"|"end", task)` marker expression in the
+    /// event list; the simulator arms sampling on task entry/exit.
+    fn parse_block_event_control(&mut self) -> crate::ast::stmt::EventControl {
+        let start = self.current_span().start;
+        self.expect(TokenKind::At);
+        self.expect(TokenKind::At);
+        self.expect(TokenKind::LParen);
+        let mut terms = Vec::new();
+        loop {
+            let term_start = self.current_span().start;
+            let kind = match self.current_kind() {
+                TokenKind::KwBegin => "begin",
+                TokenKind::KwEnd => "end",
+                _ => {
+                    self.error(format!(
+                        "expected 'begin' or 'end' in a covergroup block event, found '{}' (§19.3)",
+                        self.current_text()
+                    ));
+                    "begin"
+                }
+            };
+            self.bump();
+            let task = self.parse_hierarchical_identifier_expr();
+            let span = self.span_from(term_start);
+            let expr = Expression::new(
+                ExprKind::SystemCall(Box::new(SystemCallData {
+                    name: "$__xz_block_event".to_string(),
+                    args: vec![
+                        Expression::new(ExprKind::StringLiteral(kind.to_string()), span),
+                        task,
+                    ],
+                })),
+                span,
+            );
+            terms.push(crate::ast::stmt::EventExpr {
+                edge: None,
+                expr,
+                iff: None,
+                span,
+            });
+            if self.eat(TokenKind::KwOr).is_none() {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen);
+        let _ = start;
+        crate::ast::stmt::EventControl::EventExpr(terms)
     }
 
     fn parse_covergroup_item(&mut self) -> CovergroupItem {
