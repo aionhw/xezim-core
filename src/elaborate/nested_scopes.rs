@@ -38,10 +38,6 @@ pub(super) fn register_nested_classes(
                 ),
             ));
         }
-        return Err(format!(
-            "Nested class within interface class '{}' is illegal (IEEE 1800-2023 §8.26.1)",
-            outer_base
-        ));
     }
     let mut all_scoped: Vec<String> = Vec::new();
     for item in &c.items {
