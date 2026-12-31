@@ -1199,6 +1199,10 @@ pub(super) fn validate_class_usage(
             if !any_virtual {
                 continue;
             }
+            // Emit every §8.20 override-mismatch diagnostic at the offending
+            // method's own span (not the enclosing class span) so the
+            // negative class tests can pointer-match the exact construct.
+            let override_err = |msg: String| Err(span_error(elab, m.span, &msg));
             match (&m.kind, &anc_m.kind) {
                 (
                     ClassMethodKind::Function(sf)
@@ -1209,7 +1213,7 @@ pub(super) fn validate_class_usage(
                     | ClassMethodKind::Extern(af),
                 ) => {
                     if sf.ports.len() != af.ports.len() {
-                        return Err(format!(
+                        return override_err(format!(
                             "Virtual method override '{}::{}' port count ({}) does not match '{}::{}' ({}) (IEEE 1800-2023 §8.20)",
                             cls.name,
                             mname,
@@ -1227,14 +1231,14 @@ pub(super) fn validate_class_usage(
                         anc_cls,
                         true,
                     ) {
-                        return Err(format!(
+                        return override_err(format!(
                             "Virtual method override '{}::{}' return type is incompatible with '{}::{}' (IEEE 1800-2023 §8.20)",
                             cls.name, mname, anc_cls.name, mname
                         ));
                     }
                     for (sp, ap) in sf.ports.iter().zip(af.ports.iter()) {
                         if sp.direction != ap.direction {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual method override '{}::{}' argument '{}' direction differs from '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname
                             ));
@@ -1245,7 +1249,7 @@ pub(super) fn validate_class_usage(
                             && !ap.name.name.starts_with("__arg")
                             && sp.name.name != ap.name.name
                         {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual method override '{}::{}' argument name '{}' differs from '{}::{}' formal '{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname, ap.name.name
                             ));
@@ -1258,13 +1262,13 @@ pub(super) fn validate_class_usage(
                             anc_cls,
                             false,
                         ) {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual method override '{}::{}' argument '{}' type is incompatible with '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname
                             ));
                         }
                         if sp.default.is_some() != ap.default.is_some() {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual method override '{}::{}' argument '{}' {} a default value compared to '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name,
                                 mname,
@@ -1278,7 +1282,7 @@ pub(super) fn validate_class_usage(
                 }
                 (ClassMethodKind::Task(st), ClassMethodKind::Task(at)) => {
                     if st.ports.len() != at.ports.len() {
-                        return Err(format!(
+                        return override_err(format!(
                             "Virtual task override '{}::{}' port count ({}) does not match '{}::{}' ({}) (IEEE 1800-2023 §8.20)",
                             cls.name,
                             mname,
@@ -1290,7 +1294,7 @@ pub(super) fn validate_class_usage(
                     }
                     for (sp, ap) in st.ports.iter().zip(at.ports.iter()) {
                         if sp.direction != ap.direction {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual task override '{}::{}' argument '{}' direction differs from '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname
                             ));
@@ -1301,7 +1305,7 @@ pub(super) fn validate_class_usage(
                             && !ap.name.name.starts_with("__arg")
                             && sp.name.name != ap.name.name
                         {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual task override '{}::{}' argument name '{}' differs from '{}::{}' formal '{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname, ap.name.name
                             ));
@@ -1314,13 +1318,13 @@ pub(super) fn validate_class_usage(
                             anc_cls,
                             false,
                         ) {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual task override '{}::{}' argument '{}' type is incompatible with '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname
                             ));
                         }
                         if sp.default.is_some() != ap.default.is_some() {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual task override '{}::{}' argument '{}' {} a default value compared to '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name,
                                 mname,
@@ -1333,7 +1337,7 @@ pub(super) fn validate_class_usage(
                     }
                 }
                 _ => {
-                    return Err(format!(
+                    return override_err(format!(
                         "Virtual method override '{}::{}' mismatches function/task kind of '{}::{}' (IEEE 1800-2023 §8.20)",
                         cls.name, mname, anc_cls.name, mname
                     ));
