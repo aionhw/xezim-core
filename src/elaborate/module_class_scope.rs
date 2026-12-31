@@ -632,6 +632,29 @@ pub(super) fn class(
     result
 }
 
+/// §6.20.3, §8.13, §23.10: the base of a class can be a type parameter of the
+/// module, whose type in this instance is registered as `prefix` + name.
+pub(super) fn bind_base_type_param(
+    class: &mut ClassDeclaration,
+    prefix: &str,
+    typedefs: &HashMap<String, DataType>,
+) {
+    let Some(base) = &mut class.extends else {
+        return;
+    };
+    let bound = cat2(prefix, &base.name.name);
+    if !base.scopes.is_empty() || !typedefs.contains_key(&bound) {
+        return;
+    }
+    // §8.25, §23.9: a parameter of the class hides the module's.
+    let mut own = HashSet::default();
+    for decl in &class.params {
+        decl_param_names(decl, &mut own);
+    }
+    if !own.contains(&base.name.name) {
+        base.name.name = bound;
+    }
+}
 
 /// §8.3, §23.9: a class declared by an instance sizes its members in
 /// that instance's parameter scope. Keep the class's own parameters for
