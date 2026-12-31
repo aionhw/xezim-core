@@ -1191,7 +1191,7 @@ fn validate_event_idents(
         // marker. It is only legal when a `default clocking` block exists —
         // a clocking block declared WITHOUT `default` does not qualify.
         EventControl::Identifier(id)
-            if (id.name == "__xz_default_clocking" || id.name == "__xz_default_clocking0")
+            if is_default_clocking_marker(&id.name)
                 && !elab.clocking_blocks.values().any(|cd| cd.is_default) =>
         {
             let loc = span_location(elab, id.span)
@@ -1211,8 +1211,7 @@ fn validate_event_idents(
             if !elab.signals.contains_key(&id.name) && !elab.parameters.contains_key(&id.name)
                 && !elab.has_named_sva(&id.name) && !locals.contains(&id.name)
                 && !elab.clocking_blocks.contains_key(&id.name)
-                && id.name != "__xz_default_clocking"
-                && id.name != "__xz_default_clocking0"
+                && !is_default_clocking_marker(&id.name)
             => {
                 return Err(span_error(
                     elab,
@@ -1236,6 +1235,316 @@ fn validate_event_idents(
             ));
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// §14.11: the parser desugars a procedural cycle delay `##N` to a wait on
+/// this reserved marker (`##0` on the `0` form). Elaboration stamps the
+/// marker with the scope it was written in (`a.__xz_default_clocking`), so
+/// each scope resolves against its own `default clocking` (§14.12).
+pub(super) fn is_default_clocking_marker(name: &str) -> bool {
+    name == "__xz_default_clocking"
+        || name == "__xz_default_clocking0"
+        || name.ends_with(".__xz_default_clocking")
+        || name.ends_with(".__xz_default_clocking0")
+}
+
+fn marker_scope(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((scope, _)) => scope,
+        None => "",
+    }
+}
+
+fn marker_is_zero(name: &str) -> bool {
+    name.ends_with("__xz_default_clocking0")
+}
+
+/// Scopes that declare a `default clocking` block: the clocking-block key
+/// minus its leaf name (`a.cb` -> `a`, a bare `cb` -> the root scope).
+fn default_clocking_scopes(elab: &ElaboratedModule) -> HashSet<String> {
+    elab.clocking_blocks
+        .iter()
+        .filter(|(_, cd)| cd.is_default)
+        .map(|(key, _)| marker_scope(key).to_string())
+        .collect()
+}
+
+/// §14.11: a cycle delay is legal only when a default clocking has been
+/// specified for the current module, interface, or program. Candidate
+/// scopes run from the statement's scope up through enclosing generate
+/// scopes, stopping at the innermost enclosing instance: a default in a
+/// parent (or nested) scope does not qualify.
+fn scope_resolves(
+    default_scopes: &HashSet<String>,
+    instance_paths: &[String],
+    scope: &str,
+) -> bool {
+    let module_scope = instance_paths
+        .iter()
+        .filter(|p| scope == p.as_str() || scope.starts_with(&format!("{p}.")))
+        .max_by_key(|p| p.len())
+        .map(String::as_str)
+        .unwrap_or("");
+    let mut cur = scope;
+    loop {
+        if default_scopes.contains(cur) {
+            return true;
+        }
+        if cur == module_scope || cur.is_empty() {
+            return false;
+        }
+        cur = marker_scope(cur);
+    }
+}
+
+
+/// First cycle-delay marker in `stmt`, with its span.
+fn find_default_clocking_marker(stmt: &Statement) -> Option<Span> {
+    let mut found = None;
+    walk_default_clocking_markers(stmt, &mut |id| {
+        if found.is_none() {
+            found = Some(id.span);
+        }
+    });
+    found
+}
+
+fn walk_default_clocking_markers(stmt: &Statement, f: &mut dyn FnMut(&Identifier)) {
+    match &stmt.kind {
+        StatementKind::TimingControl { control, stmt } => {
+            if let TimingControl::Event(EventControl::Identifier(id)) = control
+                && is_default_clocking_marker(&id.name)
+            {
+                f(id);
+            }
+            walk_default_clocking_markers(stmt, f);
+        }
+        StatementKind::If {
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
+            walk_default_clocking_markers(then_stmt, f);
+            if let Some(e) = else_stmt {
+                walk_default_clocking_markers(e, f);
+            }
+        }
+        StatementKind::Case { items, .. } => {
+            for it in items {
+                walk_default_clocking_markers(&it.stmt, f);
+            }
+        }
+        StatementKind::For { body, .. }
+        | StatementKind::Foreach { body, .. }
+        | StatementKind::While { body, .. }
+        | StatementKind::DoWhile { body, .. }
+        | StatementKind::Repeat { body, .. }
+        | StatementKind::Forever { body }
+        | StatementKind::ForeverTail { body }
+        | StatementKind::RsAction { body }
+        | StatementKind::Wait { stmt: body, .. } => walk_default_clocking_markers(body, f),
+        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+            for c in stmts.iter() {
+                walk_default_clocking_markers(c, f);
+            }
+        }
+        StatementKind::RandCase { items } => {
+            for (_, c) in items {
+                walk_default_clocking_markers(c, f);
+            }
+        }
+        StatementKind::WaitOrder { pass, fail, .. } => {
+            if let Some(c) = pass {
+                walk_default_clocking_markers(c, f);
+            }
+            if let Some(c) = fail {
+                walk_default_clocking_markers(c, f);
+            }
+        }
+        StatementKind::Assertion(a) => {
+            if let Some(c) = &a.action {
+                walk_default_clocking_markers(c, f);
+            }
+            if let Some(c) = &a.else_action {
+                walk_default_clocking_markers(c, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn stamp_default_clocking_markers(stmt: &mut Statement, scope: &str) {
+    match &mut stmt.kind {
+        StatementKind::TimingControl { control, stmt } => {
+            if let TimingControl::Event(EventControl::Identifier(id)) = control
+                && is_default_clocking_marker(&id.name)
+            {
+                let leaf = if marker_is_zero(&id.name) {
+                    "__xz_default_clocking0"
+                } else {
+                    "__xz_default_clocking"
+                };
+                id.name = if scope.is_empty() {
+                    leaf.to_string()
+                } else {
+                    format!("{scope}.{leaf}")
+                };
+            }
+            stamp_default_clocking_markers(stmt, scope);
+        }
+        StatementKind::If {
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
+            stamp_default_clocking_markers(then_stmt, scope);
+            if let Some(e) = else_stmt {
+                stamp_default_clocking_markers(e, scope);
+            }
+        }
+        StatementKind::Case { items, .. } => {
+            for it in items {
+                stamp_default_clocking_markers(&mut it.stmt, scope);
+            }
+        }
+        StatementKind::For { body, .. }
+        | StatementKind::Foreach { body, .. }
+        | StatementKind::While { body, .. }
+        | StatementKind::DoWhile { body, .. }
+        | StatementKind::Repeat { body, .. }
+        | StatementKind::Forever { body }
+        | StatementKind::ForeverTail { body }
+        | StatementKind::RsAction { body }
+        | StatementKind::Wait { stmt: body, .. } => stamp_default_clocking_markers(body, scope),
+        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+            for c in stmts.iter_mut() {
+                stamp_default_clocking_markers(c, scope);
+            }
+        }
+        StatementKind::RandCase { items } => {
+            for (_, c) in items {
+                stamp_default_clocking_markers(c, scope);
+            }
+        }
+        StatementKind::WaitOrder { pass, fail, .. } => {
+            if let Some(c) = pass {
+                stamp_default_clocking_markers(c, scope);
+            }
+            if let Some(c) = fail {
+                stamp_default_clocking_markers(c, scope);
+            }
+        }
+        StatementKind::Assertion(a) => {
+            if let Some(c) = &mut a.action {
+                stamp_default_clocking_markers(c, scope);
+            }
+            if let Some(c) = &mut a.else_action {
+                stamp_default_clocking_markers(c, scope);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Stamp a materialized pending block's cycle-delay markers with its full
+/// scope (instance plus generate scope); the instance rewrite alone only
+/// reaches the instance scope.
+pub(super) fn stamp_pending_default_clocking(stmt: &mut Statement, scope: &str) {
+    // Guarded so a body without a cycle delay keeps its shared storage.
+    if find_default_clocking_marker(stmt).is_some() {
+        stamp_default_clocking_markers(stmt, scope);
+    }
+}
+
+/// §14.11/§14.12: stamp every materialized process and task body with the
+/// scope its cycle delays were written in, and reject a cycle delay whose
+/// own module/interface/program scope specifies no default clocking.
+/// Pending instance blocks are checked against their recorded scope; their
+/// markers are stamped when they materialize.
+pub(crate) fn resolve_default_clocking_scopes(elab: &mut ElaboratedModule) -> Result<(), String> {
+    let defaults = default_clocking_scopes(elab);
+    let instances: Vec<String> = elab
+        .instances
+        .iter()
+        .map(|i| i.path.as_str().to_string())
+        .collect();
+    let check = |elab: &ElaboratedModule, stmt: &Statement, scope: &str| -> Result<(), String> {
+        if let Some(span) = find_default_clocking_marker(stmt)
+            && !scope_resolves(&defaults, &instances, scope)
+        {
+            let loc = span_location(elab, span)
+                .map(|l| format!(" at {l}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "A default clocking block must be specified to use the ##n \
+                 timing statement{loc}"
+            ));
+        }
+        Ok(())
+    };
+    // Checks first, against the un-stamped markers, so an error leaves the
+    // module untouched.
+    for ib in elab
+        .initial_blocks
+        .iter()
+        .chain(&elab.program_initial_blocks)
+        .chain(&elab.final_blocks)
+    {
+        check(elab, &ib.stmt, &ib.scope)?;
+    }
+    for ab in &elab.always_blocks {
+        check(elab, &ab.stmt, &ab.scope)?;
+    }
+    for p in &elab.pending_initial {
+        check(elab, &p.source, &p.scope())?;
+    }
+    for p in &elab.pending_always {
+        check(elab, &p.source, &p.scope())?;
+    }
+    let task_scopes: Vec<(String, String)> = elab
+        .tasks
+        .keys()
+        .map(|k| (k.clone(), marker_scope(k).to_string()))
+        .collect();
+    for (key, scope) in &task_scopes {
+        if let Some(td) = elab.tasks.get(key) {
+            for stmt in td.items.iter() {
+                check(elab, stmt, scope)?;
+            }
+        }
+    }
+    // Stamp only bodies that carry a marker, so shared task/process
+    // storage stays shared when there is nothing to stamp.
+    for ib in elab
+        .initial_blocks
+        .iter_mut()
+        .chain(&mut elab.program_initial_blocks)
+        .chain(&mut elab.final_blocks)
+    {
+        if find_default_clocking_marker(&ib.stmt).is_some() {
+            let scope = ib.scope.clone();
+            stamp_default_clocking_markers(&mut ib.stmt, &scope);
+        }
+    }
+    for ab in &mut elab.always_blocks {
+        if find_default_clocking_marker(&ab.stmt).is_some() {
+            let scope = ab.scope.clone();
+            stamp_default_clocking_markers(&mut ab.stmt, &scope);
+        }
+    }
+    for (key, scope) in &task_scopes {
+        if let Some(td) = elab.tasks.get_mut(key)
+            && td
+                .items
+                .iter()
+                .any(|stmt| find_default_clocking_marker(stmt).is_some())
+        {
+            for stmt in td.items.iter_mut() {
+                stamp_default_clocking_markers(stmt, scope);
+            }
+        }
     }
     Ok(())
 }

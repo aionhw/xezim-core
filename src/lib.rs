@@ -4878,6 +4878,10 @@ fn parse_and_elaborate(
     }
     elaborate::validate_inlined_procedural_drivers(&elab)?;
     elaborate::validate_pending_cont_assigns(&elab)?;
+    // §14.11/§14.12: cycle delays resolve against the default clocking of
+    // their own scope. After inlining, every instance scope, pending
+    // block, and scope's clocking blocks are registered.
+    elaborate::resolve_default_clocking_scopes(&mut elab)?;
     elab_phase("inline instantiations", &mut phase_t);
     // §26.3: a bare `$unit` enum member that a package also declares reads
     // the `$unit` value at run time, not the last package registered.

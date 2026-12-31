@@ -166,6 +166,7 @@ pub use gen_renames::*;
 pub use generate::*;
 pub use hier_names::*;
 use ident_checks::*;
+pub(crate) use ident_checks::resolve_default_clocking_scopes;
 use implicit_nets::*;
 use imports::*;
 pub use inline::*;
@@ -2299,11 +2300,15 @@ impl PendingAlways {
                 self.ctx.port_map.keys().collect::<Vec<_>>()
             );
         }
-        let stmt = self.rewrite(&self.source);
+        let mut stmt = self.rewrite(&self.source);
+        let scope = self.scope();
+        if !self.gen_scope.is_empty() {
+            ident_checks::stamp_pending_default_clocking(&mut stmt, &scope);
+        }
         AlwaysBlock {
             kind: self.kind,
             stmt,
-            scope: self.scope(),
+            scope,
         }
     }
 
@@ -2389,8 +2394,11 @@ impl PendingInitial {
             &self.ctx.interface_map,
         );
         clear_type_bind_tls();
-        let stmt = substitute_type_params_stmt(stmt, &self.ctx.type_binds, &self.ctx.prefix);
+        let mut stmt = substitute_type_params_stmt(stmt, &self.ctx.type_binds, &self.ctx.prefix);
         let scope = self.scope();
+        if !self.gen_scope.is_empty() {
+            ident_checks::stamp_pending_default_clocking(&mut stmt, &scope);
+        }
         InitialBlock { stmt, scope }
     }
 }
