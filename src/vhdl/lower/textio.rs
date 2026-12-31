@@ -90,6 +90,7 @@ const TEXTIO: &str = r#"
   // indices; an empty rest is a new empty line (1 to 0) unless keep.
   function automatic void vh_tio_used(inout longint l, input longint n, input bit keep);
     vh_a_u8 cur;
+    byte unsigned q[$];
     byte unsigned t[];
     longint m;
     cur = vh_heap_vh_a_u8[l];
@@ -98,8 +99,11 @@ const TEXTIO: &str = r#"
       vh_heap_vh_a_u8[l] = vh_str("");
       return;
     end
-    t = new[m];
-    for (longint i = 0; i < m; i++) t[i] = cur.d[n + i];
+    // One copy, not a loop: a line read by character costs this each time.
+    q = cur.d;
+    if (m == 0) q = {};
+    else q = q[n:$];
+    t = q;
     vh_heap_vh_a_u8[l] = vh_a_u8_mk(cur.dn ? cur.l - n : cur.l + n, cur.r, cur.dn, t);
   endfunction
   function automatic bit vh_tio_ws(byte unsigned c);
@@ -234,6 +238,7 @@ const TEXTIO: &str = r#"
     byte unsigned b[];
     int c, dv;
     n = v.d.size();
+    if (n == 0) return 0;
     nd = (n + w - 1) / w;
     b = new[nd * w];
     p = vh_tio_skip(s, 0);
@@ -453,7 +458,13 @@ impl<'a> Lw<'a> {
         };
         let _ = writeln!(out, "{}{} = {};", pad, used, call);
         if vt != std.integer || name != "read" {
-            let _ = writeln!(out, "{}{} = {} != 0;", pad, good, used);
+            // A value without elements is read, and uses nothing.
+            let empty = if is_arr {
+                format!(" || {}.d.size() == 0", val)
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "{}{} = {} != 0{};", pad, good, used, empty);
         }
         let _ = writeln!(
             out,
@@ -499,6 +510,85 @@ impl<'a> Lw<'a> {
             );
         }
         out
+    }
+
+    /// The start of STD_LOGIC_1164's READ, OREAD and HREAD of a vector
+    /// lowered as packed bits: when the line has, after whitespace, all the
+    /// digits the vector takes, they are read in one step and the procedure
+    /// returns. The body takes them one READ of a character and one slice
+    /// at a time. Anything else (`_`, metavalues, a short line, a
+    /// truncated value) leaves the line alone and runs the body, whose
+    /// reports and results stay those of the IEEE source.
+    pub(super) fn std_logic_read(&mut self, info: &SubInfo) -> Option<String> {
+        let path = info.path.to_ascii_lowercase();
+        let (w, format) = match path.strip_prefix("ieee.std_logic_1164.")? {
+            "read" => (1, 'b'),
+            "oread" => (3, 'o'),
+            "hread" => (4, 'h'),
+            _ => return None,
+        };
+        let (line, value, good) = match info.params[..] {
+            [l, v] => (l, v, None),
+            [l, v, g] => (l, v, Some(g)),
+            _ => return None,
+        };
+        let loc = self.d.objects[value].loc.clone();
+        let vt = self.d.base(self.d.objects[value].ty);
+        if !self.d.is_access(self.d.objects[line].ty)
+            || self.d.element_subtype(vt).map(|e| self.d.base(e)) != self.d.std.std_ulogic
+        {
+            return None;
+        }
+        let Repr::Pk(4, n) = self.obj_repr(value, &loc) else {
+            return None;
+        };
+        self.textio = true;
+        let f = format!("vh_tio_r{}_{}", format, n);
+        if self.pk_fns.insert(f.clone()) {
+            let digits = (n + w - 1) / w;
+            let bits = digits * w;
+            let spread = self.spr_fn(n);
+            let truncated = if bits > n {
+                format!("    if (x[{}:{}] != 0) return 0;\n", bits - 1, n)
+            } else {
+                String::new()
+            };
+            // `$sscanf` also takes `_`, `x` and `z`: a value that does not
+            // print as the text it came from was not all digits. A
+            // character that a string cannot hold changes the length.
+            let _ = write!(
+                self.sub_items,
+                r#"  function automatic bit {f}(inout longint l, inout bit [{hi}:0] v);
+    vh_a_u8 cur;
+    string s, t;
+    int p;
+    bit [{last}:0] x;
+    if (l == 0) return 0;
+    cur = vh_heap_vh_a_u8[l];
+    s = string'({{>>{{cur.d}}}});
+    if (s.len() != cur.d.size()) return 0;
+    p = 0;
+    while (p < s.len() && vh_tio_ws(s.getc(p))) p++;
+    if (p + {digits} > s.len()) return 0;
+    t = s.substr(p, p + {digits} - 1);
+    if ($sscanf(t, "%{format}", x) != 1) return 0;
+    if ($sformatf("%{format}", x) != t.tolower()) return 0;
+{truncated}    vh_tio_used(l, p + {digits}, 0);
+    v = {spread}(x[{top}:0]);
+    return 1;
+  endfunction
+"#,
+                hi = 4 * n - 1,
+                last = bits - 1,
+                top = n - 1,
+            );
+        }
+        let (l, v) = (self.obj_name(line), self.obj_name(value));
+        let done = match good {
+            Some(g) => format!("begin {} = 1; return; end", self.obj_name(g)),
+            None => "return;".into(),
+        };
+        Some(format!("    if ({f}({l}, {v})) {done}\n"))
     }
 
     /// A value read into a target: an integer is range checked.
