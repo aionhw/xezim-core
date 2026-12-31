@@ -486,6 +486,32 @@ impl<'a> Parser<'a> {
     fn parse_covergroup_item(&mut self) -> CovergroupItem {
         let start = self.current_span().start;
         let mut name = None;
+        // §19.5 (Syntax 19-2): `[data_type_or_implicit]
+        // coverpoint_identifier : coverpoint expression` — an explicit
+        // coverpoint type (`bit [7:0] d: coverpoint x`) truncates the
+        // sampled value to that type (§19.5.7). Speculatively parse a
+        // data type; it is one only when an identifier, a colon and
+        // `coverpoint` follow, otherwise rewind.
+        let mut coverpoint_type = None;
+        if !(self.at(TokenKind::Identifier) && self.peek_kind() == TokenKind::Colon)
+            && !matches!(
+                self.current_kind(),
+                TokenKind::KwCoverpoint | TokenKind::KwCross
+            )
+        {
+            let (save_pos, save_diag) = (self.pos, self.diagnostics.len());
+            let dt = self.parse_data_type();
+            if self.at(TokenKind::Identifier)
+                && self.peek_kind() == TokenKind::Colon
+                && self.peek_kind_n(2) == TokenKind::KwCoverpoint
+                && self.diagnostics.len() == save_diag
+            {
+                coverpoint_type = Some(dt);
+            } else {
+                self.pos = save_pos;
+                self.diagnostics.truncate(save_diag);
+            }
+        }
         if self.at(TokenKind::Identifier) && self.peek_kind() == TokenKind::Colon {
             name = Some(self.parse_identifier());
             self.expect(TokenKind::Colon);
@@ -507,6 +533,26 @@ impl<'a> Parser<'a> {
                 // works as a fallback.
                 let parsed = self.parse_expression();
                 let (expr, mut iff_guard) = self.split_cover_iff(parsed);
+                // §19.5.7: the explicit type truncates the sampled value,
+                // exactly as a type cast of the coverpoint expression.
+                let expr = match coverpoint_type {
+                    Some(dt) => crate::ast::expr::Expression::new(
+                        crate::ast::expr::ExprKind::SystemCall(Box::new(
+                            crate::ast::expr::SystemCallData {
+                                name: "$__xz_type_cast".to_string(),
+                                args: vec![
+                                    crate::ast::expr::Expression::new(
+                                        crate::ast::expr::ExprKind::TypeLiteral(Box::new(dt)),
+                                        self.span_from(start),
+                                    ),
+                                    expr,
+                                ],
+                            },
+                        )),
+                        self.span_from(start),
+                    ),
+                    None => expr,
+                };
                 if let Some(g) = self.parse_cover_iff_guard() {
                     iff_guard = Some(g);
                 }
