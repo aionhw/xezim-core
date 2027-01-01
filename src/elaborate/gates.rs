@@ -306,7 +306,19 @@ pub(super) fn gate_inst_to_assign_pairs(gi: &GateInstantiation) -> Vec<(Expressi
             GateType::Buf => {
                 let (input, outs) = inst.terminals.split_last().unwrap_or((&in1, &[]));
                 for o in outs {
-                    pairs.push((o.clone(), input.clone()));
+                    // §28.5 Table 28-4: a `buf` with a `z` input drives `x`
+                    // (the gate is a buffer, not a switch). `i ^ '0` maps z
+                    // to x and passes 0, 1 and x unchanged, as in the bufif
+                    // arm above; `not`'s `~i` already does.
+                    let rhs = Expression::new(
+                        ExprKind::Binary {
+                            op: BinaryOp::BitXor,
+                            left: Box::new(input.clone()),
+                            right: Box::new(make_fill_expr(false, o.span)),
+                        },
+                        o.span,
+                    );
+                    pairs.push((o.clone(), rhs));
                 }
             }
             _ => {}
