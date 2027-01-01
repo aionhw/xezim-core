@@ -378,15 +378,18 @@ fn apply(
     has_base: bool,
     local_members: &HashMap<String, HashSet<String>>,
 ) -> Result<(), String> {
+    // §8.17 diagnostics name the offending constructor; render them at its
+    // own span (the TLS sources are published before this pass).
+    let ctor_err = |m: String| Err(crate::elaborate::tls_span_error(f.span, &m));
     let default_pos = f.default_args_index();
     if !has_base && default_pos.is_some() {
-        return Err(format!(
+        return ctor_err(format!(
             "Class '{}' declares constructor 'function new(default)' without a base class (IEEE 1800-2023 §8.17)",
             cname
         ));
     }
     if ext_default && default_pos.is_none() {
-        return Err(format!(
+        return ctor_err(format!(
             "Class '{}' specifies 'extends Base(default)' with an explicit constructor that omits 'default' (IEEE 1800-2023 §8.17)",
             cname
         ));
@@ -397,7 +400,7 @@ fn apply(
                 .iter()
                 .any(|(sp, _)| sp.name.name == ep.name.name)
             {
-                return Err(format!(
+                return ctor_err(format!(
                     "Class '{}' constructor formal '{}' collides with forwarded superclass constructor formal (IEEE 1800-2023 §8.17)",
                     cname, ep.name.name
                 ));
@@ -423,8 +426,14 @@ fn apply(
         &mut saw_super_new,
         &mut saw_super_default,
     );
+    if ext_default && saw_super_default {
+        return ctor_err(format!(
+            "Class '{}' cannot specify 'extends Base(default)' together with 'super.new(default)' (IEEE 1800-2023 §8.17)",
+            cname
+        ));
+    }
     if saw_super_default && default_pos.is_none() && !ext_default {
-        return Err(format!(
+        return ctor_err(format!(
             "Class '{}' calls 'super.new(default)' in a constructor that does not specify 'default' (IEEE 1800-2023 §8.17)",
             cname
         ));
@@ -436,7 +445,7 @@ fn apply(
                 && let Some(locals) = local_members.get(owner)
                 && let Some(mem) = expr_refs_local(def, locals)
             {
-                return Err(format!(
+                return ctor_err(format!(
                     "Class '{}' forwards superclass constructor argument '{}' whose default value references 'local' member '{}' in '{}' (IEEE 1800-2023 §8.17)",
                     cname, sp.name.name, mem, owner
                 ));

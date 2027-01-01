@@ -307,7 +307,7 @@ pub(super) fn elaborate_generate_for(
             gen_scope_name(gf.name.as_ref(), &gf.implicit_name),
             i
         );
-        let mut renamed = rename_decls_in_iter(&subst, &scope);
+        let mut renamed = rename_decls_in_for_iter(&subst, &scope);
         stamp_gen_scope(&mut renamed, &scope);
         // §27.4: the iteration implicitly declares a localparam of the
         // genvar's name in its block, referenceable by hierarchical name

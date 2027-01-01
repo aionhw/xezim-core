@@ -109,7 +109,7 @@ pub(super) fn expand_generates(
                         gen_scope_name(gf.name.as_ref(), &gf.implicit_name),
                         i
                     );
-                    let subst = rename_decls_in_iter(&subst, &scope);
+                    let subst = rename_decls_in_for_iter(&subst, &scope);
                     let mut inner = expand_generates(&subst, &local_params, strict)?;
                     prefix_gen_scope(&mut inner, &scope, Some(i));
                     result.extend(inner);

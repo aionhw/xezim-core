@@ -1905,9 +1905,13 @@ pub(super) fn validate_final_method_overrides(elab: &ElaboratedModule) -> Result
         if let Some(parent_name) = &cdef.extends {
             if let Some(parent) = elab.classes.get(parent_name) {
                 if parent.is_final {
-                    return Err(format!(
-                        "Class '{}' extends `final` class '{}' (IEEE 1800-2023 §8.20.5)",
-                        cname, parent_name
+                    return Err(span_error(
+                        elab,
+                        cdef.span,
+                        &format!(
+                            "Class '{}' extends `final` class '{}' (IEEE 1800-2023 §8.20.5)",
+                            cname, parent_name
+                        ),
                     ));
                 }
             }
@@ -1918,19 +1922,29 @@ pub(super) fn validate_final_method_overrides(elab: &ElaboratedModule) -> Result
         let mut cur = cdef.extends.clone();
         while let Some(parent_name) = cur {
             if !visited.insert(parent_name.clone()) {
-                return Err(format!(
-                    "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
-                    cname
+                return Err(span_error(
+                    elab,
+                    cdef.span,
+                    &format!(
+                        "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
+                        cname
+                    ),
                 ));
             }
             let Some(parent) = elab.classes.get(&parent_name) else {
                 break;
             };
             for (mname, pmethod) in parent.methods.iter() {
-                if method_is_final(pmethod) && cdef.methods.contains_key(mname) {
-                    return Err(format!(
-                        "Class '{}' overrides `:final` method '{}' from ancestor '{}' (IEEE 1800-2023 §8.20.5)",
-                        cname, mname, parent_name
+                if method_is_final(pmethod)
+                    && let Some(cm) = cdef.methods.get(mname)
+                {
+                    return Err(span_error(
+                        elab,
+                        cm.span,
+                        &format!(
+                            "Class '{}' overrides `:final` method '{}' from ancestor '{}' (IEEE 1800-2023 §8.20.5)",
+                            cname, mname, parent_name
+                        ),
                     ));
                 }
             }

@@ -25,7 +25,7 @@ pub(super) fn install_ooc_constraint_body(
         .get_mut(class_name)
         .map(std::sync::Arc::make_mut)
     {
-        if let Some(existing) = cd.constraints.get_mut(constraint_name) {
+        if let Some(existing) = std::sync::Arc::make_mut(&mut cd.constraints).get_mut(constraint_name) {
             let existing = std::sync::Arc::make_mut(existing);
             existing.items = items.to_vec();
             existing.has_body = true;
@@ -188,7 +188,57 @@ pub(super) fn class_spec_typedef_bits<P: ParamLookup>(
     let mut consts = Vec::new();
     class_spec_consts(cls, &args, &env, 0, &mut consts)?;
     env.extend(consts);
-    let dt = specialize_class_typedef(&*decl, leaf, &env)?;
+    let dt = match specialize_class_typedef(&*decl, leaf, &env) {
+        Some(d) => d,
+        None => class_typedef_target(&*decl, leaf).map(|(_, t)| t.clone())?,
+    };
+    let dt = if let DataType::TypeReference {
+        name,
+        dimensions,
+        ..
+    } = &dt
+        && !name.has_scope()
+        && decl.is_type_param(&name.name.name)
+    {
+        let raw_pieces = split_spec_arg_texts(type_args_text);
+        let bound_text = raw_pieces
+            .iter()
+            .enumerate()
+            .find_map(|(idx, piece)| {
+                let t = piece.trim();
+                if let Some(rest) = t.strip_prefix('.') {
+                    let rest = rest.trim_start();
+                    let (pn, body) = rest.find('(').map(|i| (rest[..i].trim(), rest[i + 1..].trim_end()))?;
+                    (pn == name.name.name).then(|| body.strip_suffix(')').unwrap_or(body).trim())
+                } else {
+                    decl.header_order
+                        .get(idx)
+                        .is_some_and(|p| p == &name.name.name)
+                        .then_some(t)
+                }
+            })
+            .unwrap_or("");
+        if let Some(mut bound_dt) = (!bound_text.is_empty())
+            .then(|| crate::parse_override_type(bound_text))
+            .flatten()
+        {
+            if !dimensions.is_empty() {
+                match &mut bound_dt {
+                    DataType::IntegerVector { dimensions: d, .. }
+                    | DataType::Implicit { dimensions: d, .. }
+                    | DataType::TypeReference { dimensions: d, .. } => {
+                        d.extend(dimensions.iter().cloned());
+                    }
+                    _ => {}
+                }
+            }
+            bound_dt
+        } else {
+            dt
+        }
+    } else {
+        dt
+    };
     let w = typedefs_snapshot(|td| resolve_type_width_env(&dt, Some(&env), td));
     (w > 0).then_some(i64::from(w))
 }
@@ -244,9 +294,28 @@ fn inherited_class_consts(
     // §8.26.5: an interface class inherits the constants of every interface
     // class it extends BEYOND the first (the extra ones folded into
     // `implements`), as well as any it implements directly.
-    let mut extra: Vec<String> = c.implements.iter().map(|i| i.name.as_str().to_string()).collect();
+    let mut extra: Vec<(String, Vec<(Option<String>, Option<Expression>)>)> = c
+        .implements
+        .iter()
+        .map(|i| {
+            let args = c
+                .implements_args
+                .iter()
+                .find(|(n, _)| n == &i.name)
+                .map(|(_, pvs)| {
+                    pvs.iter()
+                        .map(|a| match a {
+                            ParamValue::Expr(x) => (None, Some(x.clone())),
+                            ParamValue::Type(_) => (None, None),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (i.name.clone(), args)
+        })
+        .collect();
     let mut eguard = 0;
-    while let Some(iname) = extra.pop() {
+    while let Some((iname, imp_args)) = extra.pop() {
         eguard += 1;
         if eguard > 64 {
             break;
@@ -254,16 +323,28 @@ fn inherited_class_consts(
         let Some(decl) = CLASS_CONST_DECLS_TLS.with(|m| m.borrow().get(&iname).cloned()) else {
             continue;
         };
-        for (n, _) in &decl.values {
-            if own.contains(n) || out.iter().any(|(o, _)| o == n) {
-                continue;
+        if !imp_args.is_empty() {
+            let mut spec_consts = Vec::new();
+            let env_ref = &params;
+            if class_spec_consts(&iname, &imp_args, env_ref, 0, &mut spec_consts).is_some() {
+                for (n, v) in spec_consts {
+                    if !own.contains(&n) && !out.iter().any(|(o, _)| o == &n) {
+                        out.push((n, v));
+                    }
+                }
             }
-            if let Some(v) = params
-                .get(&format!("{}::{}", iname, n))
-                .cloned()
-                .or_else(|| param_fallback_get(&format!("{}::{}", iname, n)))
-            {
-                out.push((n.clone(), v));
+        } else {
+            for (n, _) in &decl.values {
+                if own.contains(n) || out.iter().any(|(o, _)| o == n) {
+                    continue;
+                }
+                if let Some(v) = params
+                    .get(&format!("{}::{}", iname, n))
+                    .cloned()
+                    .or_else(|| param_fallback_get(&format!("{}::{}", iname, n)))
+                {
+                    out.push((n.clone(), v));
+                }
             }
         }
         // Follow the extra interface's own single-base extends chain too
@@ -271,7 +352,7 @@ fn inherited_class_consts(
         // which the ClassConstDecl does not carry, so transitively-rest them
         // here — the direct single-extends path is what consts need).
         if let Some(e) = &decl.extends {
-            extra.push(e.clone());
+            extra.push((e.clone(), decl.extends_args.clone()));
         }
     }
     out
@@ -323,7 +404,7 @@ pub(super) fn register_class_consts(
         }
     }
     if !class_binds_values(c) {
-        if has_ancestors {
+        if has_ancestors || !decl.typedefs.is_empty() || !decl.type_params.is_empty() {
             CLASS_CONST_DECLS_TLS.with(|m| {
                 m.borrow_mut().insert(c.name.name.clone(), Rc::new(decl));
             });
@@ -411,7 +492,7 @@ pub(super) fn hoist_class_consts(defs: &HashMap<String, Definition>, elab: &mut 
 /// spaces) into its arguments: `(Some(name), expr)` for `.name(expr)`,
 /// `(None, expr)` for a positional one. A type argument does not parse as an
 /// expression and yields `None` (its position still counts).
-pub(super) fn parse_spec_args(text: &str) -> Vec<(Option<String>, Option<Expression>)> {
+pub(super) fn split_spec_arg_texts(text: &str) -> Vec<String> {
     let mut pieces: Vec<String> = Vec::new();
     let mut depth = 0i32;
     let mut cur = String::new();
@@ -430,6 +511,11 @@ pub(super) fn parse_spec_args(text: &str) -> Vec<(Option<String>, Option<Express
     if !cur.trim().is_empty() || !pieces.is_empty() {
         pieces.push(cur);
     }
+    pieces
+}
+
+pub(super) fn parse_spec_args(text: &str) -> Vec<(Option<String>, Option<Expression>)> {
+    let pieces = split_spec_arg_texts(text);
     pieces
         .into_iter()
         .map(|piece| {
@@ -2502,114 +2588,139 @@ fn elaborate_class_in_scope(
             })
             .collect()
     });
-    ElaboratedClass {
-        name: c.name.name.clone(),
-        enclosing: None,
-        declaring_module: None,
-        extends: c.extends.as_ref().map(|e| e.name.name.clone()),
-        extends_args: base_args
-            .iter()
+    let ctor_args: Vec<Expression> = c.extends.as_ref().map_or_else(Vec::new, |base| {
+        let src = if let Some(ca) = base.ctor_args.as_deref().filter(|v| !v.is_empty()) {
+            ca.as_slice()
+        } else if base.has_ctor_args {
+            &base.args[..]
+        } else {
+            &[][..]
+        };
+        src.iter()
             .filter_map(|a| match a {
                 ParamValue::Expr(ex) => Some(ex.clone()),
                 ParamValue::Type(_) => None,
             })
-            .collect(),
-        extends_type_args: base_args.iter().map(param_value_to_arg_string).collect(),
-        extends_param_values: base_args,
-        properties,
-        property_types,
-        param_types,
-        property_order,
-        string_properties,
+            .collect()
+    });
+    ElaboratedClass {
+        name: c.name.name.clone(),
+        span: c.name.span,
+        enclosing: None,
+        declaring_module: None,
+        extends: c.extends.as_ref().map(|e| e.name.name.clone()),
+        extends_ctor_args: std::sync::Arc::new(ctor_args),
+        extends_args: std::sync::Arc::new(
+            base_args
+                .iter()
+                .filter_map(|a| match a {
+                    ParamValue::Expr(ex) => Some(ex.clone()),
+                    ParamValue::Type(_) => None,
+                })
+                .collect(),
+        ),
+        extends_type_args: std::sync::Arc::new(
+            base_args.iter().map(param_value_to_arg_string).collect(),
+        ),
+        extends_param_values: std::sync::Arc::new(base_args),
+        properties: std::sync::Arc::new(properties),
+        property_types: std::sync::Arc::new(property_types),
+        param_types: std::sync::Arc::new(param_types),
+        property_order: std::sync::Arc::new(property_order),
+        string_properties: std::sync::Arc::new(string_properties),
         methods: std::sync::Arc::new(methods),
-        random_properties,
-        protected_properties,
-        local_properties,
-        virtual_iface_properties,
-        randc_properties,
-        constraints,
-        param_defaults,
+        random_properties: std::sync::Arc::new(random_properties),
+        protected_properties: std::sync::Arc::new(protected_properties),
+        local_properties: std::sync::Arc::new(local_properties),
+        virtual_iface_properties: std::sync::Arc::new(virtual_iface_properties),
+        randc_properties: std::sync::Arc::new(randc_properties),
+        constraints: std::sync::Arc::new(constraints),
+        param_defaults: std::sync::Arc::new(param_defaults),
         is_interface: c.is_interface,
         is_virtual: c.virtual_kw,
         is_final: c.is_final,
         has_pure_virtual,
-        implements: c.implements.iter().map(|i| i.name.clone()).collect(),
-        type_param_names,
-        type_param_defaults,
-        type_param_default_types,
-        param_order,
-        property_type_args,
-        typedef_names: c
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
-                    Some(td.name.name.clone())
-                }
-                _ => None,
-            })
-            .collect(),
-        typedef_targets: c
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                // §8.23: a struct member sized by a constant (`m[Q]`).
-                ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
-                    let dt = size_struct_member_dims(
-                        &td.data_type,
-                        const_scope,
-                        &HashMap::default(),
-                        !class_has_value_params(c),
-                    )
-                    .unwrap_or_else(|| td.data_type.clone());
-                    let dt = fold_packed_dims_with(
-                        &dt,
-                        const_scope,
-                        &|l, r| !range_refs_class_header_param(c, l, r),
-                    )
-                    .unwrap_or(dt);
-                    Some((td.name.name.clone(), dt))
-                }
-                _ => None,
-            })
-            .collect(),
-        typedef_unpacked_dims: c
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                ClassItem::Typedef(td) if !td.dimensions.is_empty() => {
-                    Some((td.name.name.clone(), td.dimensions.clone()))
-                }
-                _ => None,
-            })
-            .collect(),
-        static_properties,
-        static_methods,
-        assoc_properties,
-        assoc_key_types,
-        assoc_index_props,
-        assoc_key_decl_types,
-        queue_properties,
-        queue_property_names,
-        queue_property_bounds,
-        property_inits,
-        static_collections,
-        static_assoc_key_types,
-        static_assoc_index_props,
-        wildcard_assoc_props,
-        static_wildcard_assoc_props,
-        assoc_key_struct_props,
-        static_assoc_key_struct_props,
-        static_fixed_arrays,
-        static_nd_arrays,
-        array_properties,
-        param_sized_props,
-        array_nd_properties,
-        array_of_coll_properties,
-        dynamic_assoc_properties,
-        dynamic_tail_properties,
-        prop_coll_shapes,
-        array_prop_decl_dims,
+        implements: std::sync::Arc::new(c.implements.iter().map(|i| i.name.clone()).collect()),
+        implements_param_values: std::sync::Arc::new(c.implements_args.clone()),
+        type_param_names: std::sync::Arc::new(type_param_names),
+        type_param_defaults: std::sync::Arc::new(type_param_defaults),
+        type_param_default_types: std::sync::Arc::new(type_param_default_types),
+        param_order: std::sync::Arc::new(param_order),
+        property_type_args: std::sync::Arc::new(property_type_args),
+        typedef_names: std::sync::Arc::new(
+            c.items
+                .iter()
+                .filter_map(|it| match it {
+                    ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
+                        Some(td.name.name.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        typedef_targets: std::sync::Arc::new(
+            c.items
+                .iter()
+                .filter_map(|it| match it {
+                    // §8.23: a struct member sized by a constant (`m[Q]`).
+                    ClassItem::Typedef(td) if !forward_nested_class_typedef(c, td) => {
+                        let dt = size_struct_member_dims(
+                            &td.data_type,
+                            const_scope,
+                            &HashMap::default(),
+                            !class_has_value_params(c),
+                        )
+                        .unwrap_or_else(|| td.data_type.clone());
+                        let dt = fold_packed_dims_with(
+                            &dt,
+                            const_scope,
+                            &|l, r| !range_refs_class_header_param(c, l, r),
+                        )
+                        .unwrap_or(dt);
+                        Some((td.name.name.clone(), dt))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        typedef_unpacked_dims: std::sync::Arc::new(
+            c.items
+                .iter()
+                .filter_map(|it| match it {
+                    ClassItem::Typedef(td) if !td.dimensions.is_empty() => {
+                        Some((td.name.name.clone(), td.dimensions.clone()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        static_properties: std::sync::Arc::new(static_properties),
+        static_methods: std::sync::Arc::new(static_methods),
+        assoc_properties: std::sync::Arc::new(assoc_properties),
+        assoc_key_types: std::sync::Arc::new(assoc_key_types),
+        assoc_index_props: std::sync::Arc::new(assoc_index_props),
+        assoc_key_decl_types: std::sync::Arc::new(assoc_key_decl_types),
+        queue_properties: std::sync::Arc::new(queue_properties),
+        queue_property_names: std::sync::Arc::new(queue_property_names),
+        queue_property_bounds: std::sync::Arc::new(queue_property_bounds),
+        property_inits: std::sync::Arc::new(property_inits),
+        static_collections: std::sync::Arc::new(static_collections),
+        static_assoc_key_types: std::sync::Arc::new(static_assoc_key_types),
+        static_assoc_index_props: std::sync::Arc::new(static_assoc_index_props),
+        wildcard_assoc_props: std::sync::Arc::new(wildcard_assoc_props),
+        static_wildcard_assoc_props: std::sync::Arc::new(static_wildcard_assoc_props),
+        assoc_key_struct_props: std::sync::Arc::new(assoc_key_struct_props),
+        static_assoc_key_struct_props: std::sync::Arc::new(static_assoc_key_struct_props),
+        static_fixed_arrays: std::sync::Arc::new(static_fixed_arrays),
+        static_nd_arrays: std::sync::Arc::new(static_nd_arrays),
+        array_properties: std::sync::Arc::new(array_properties),
+        param_sized_props: std::sync::Arc::new(param_sized_props),
+        array_nd_properties: std::sync::Arc::new(array_nd_properties),
+        array_of_coll_properties: std::sync::Arc::new(array_of_coll_properties),
+        dynamic_assoc_properties: std::sync::Arc::new(dynamic_assoc_properties),
+        dynamic_tail_properties: std::sync::Arc::new(dynamic_tail_properties),
+        prop_coll_shapes: std::sync::Arc::new(prop_coll_shapes),
+        array_prop_decl_dims: std::sync::Arc::new(array_prop_decl_dims),
     }
 }
 
@@ -2658,7 +2769,7 @@ fn resize_specialized_scope_properties(
     }
     let own: HashSet<String> = cls.param_defaults.iter().map(|(p, _)| p.clone()).collect();
     let mut out: Option<ElaboratedClass> = None;
-    for pname in &cls.property_order {
+    for pname in cls.property_order.iter() {
         let Some(DataType::TypeReference {
             name,
             dimensions,
@@ -2720,8 +2831,8 @@ fn resize_specialized_scope_properties(
             // Declared like an anonymous struct property: no type name
             // leads back to the default specialization's table entry.
             let c = out.get_or_insert_with(|| cls.clone());
-            c.property_types.insert(pname.clone(), st);
-            if let Some(s) = c.properties.get_mut(pname) {
+            std::sync::Arc::make_mut(&mut c.property_types).insert(pname.clone(), st);
+            if let Some(s) = std::sync::Arc::make_mut(&mut c.properties).get_mut(pname) {
                 s.type_name = None;
             }
         }
@@ -2737,14 +2848,14 @@ fn resize_specialized_scope_properties(
         }
         let c = out.get_or_insert_with(|| cls.clone());
         if let Some((lo, hi, _)) = array {
-            c.array_properties.insert(pname.clone(), (lo, hi, w));
+            std::sync::Arc::make_mut(&mut c.array_properties).insert(pname.clone(), (lo, hi, w));
         }
         if let Some((_, cap)) = queue {
-            c.queue_properties.insert(pname.clone(), (w, cap));
+            std::sync::Arc::make_mut(&mut c.queue_properties).insert(pname.clone(), (w, cap));
         }
         // The scalar's own storage (an array's or queue's carrier keeps the
         // element width it was given, as at registration).
-        if let Some(s) = c.properties.get_mut(pname)
+        if let Some(s) = std::sync::Arc::make_mut(&mut c.properties).get_mut(pname)
             && (elem.is_none() || s.width == elem.unwrap_or(0))
         {
             let mut v = if s.value.has_xz() {

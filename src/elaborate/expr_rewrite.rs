@@ -1442,7 +1442,13 @@ pub(super) fn rewrite_expr_impl<'a>(
                         }
                         Api::Named(n, e) => {
                             let mut n = n.clone();
-                            let typedef = |k| k == crate::ast::binding::DeclKind::Typedef;
+                            let typedef = |k| {
+                                matches!(
+                                    k,
+                                    crate::ast::binding::DeclKind::Typedef
+                                        | crate::ast::binding::DeclKind::Class
+                                )
+                            };
                             if let Some(key) = gen_renamed(n.bound, n.type_key_name(), typedef) {
                                 n.type_key = Some(key.into_boxed_str());
                             }

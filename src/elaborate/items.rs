@@ -1415,6 +1415,9 @@ pub(super) fn elaborate_items(
                     std::sync::Arc::new(elaborate_class_with_params(cd, Some(&elab.parameters)));
                 elab.classes.insert(cd.name.name.clone(), cls);
                 register_nested_classes(cd, &cd.name.name, elab)?;
+                if cd.is_interface {
+                    sync_interface_class_inherited_typedefs(elab);
+                }
             }
             ModuleItem::ClockingDeclaration(cd) => {
                 // §14.12 standalone designation `default clocking <name>;`

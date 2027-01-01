@@ -354,6 +354,37 @@ fn span_error_impl(
     }
 }
 
+/// Render an elaboration error at `span` like `span_error`, but using ONLY the
+/// TLS-published sources (`set_elab_sources`). Several elaboration passes
+/// (`constructor_forwarding::forward`, extern-body attachment) run before an
+/// `ElaboratedModule` exists, so they cannot hand one to `span_error`; the
+/// sources are already published by then and resolve the span via the unique
+/// file that can hold it. Without a location the message is unchanged.
+pub fn tls_span_error(span: Span, message: &str) -> String {
+    if span.start == 0 && span.end == 0 {
+        return message.to_string(); // Span::dummy()
+    }
+    let located = ELAB_SOURCES_TLS.with(|c| {
+        let b = c.borrow();
+        let mut fits = b
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| (span.start as usize) < t.len());
+        let Some((i, text)) = fits.next() else {
+            return None;
+        };
+        if fits.next().is_some() {
+            return None; // ambiguous across retained files
+        }
+        ELAB_LINE_MAPS_TLS.with(|m| m.borrow().get(i)?.as_ref()?.locate(text, span))
+    });
+    match located {
+        Some(loc) => sv_parser::diagnostics::render("error", message, &loc),
+        None => message.to_string(),
+    }
+}
+
 /// Build the message for an illegal re-declaration (§6.x). The bare
 /// "duplicate declaration of 'X'" gave a user no way to find either
 /// declaration in a large multi-file design, so report WHERE the offending

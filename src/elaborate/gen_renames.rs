@@ -315,13 +315,16 @@ pub(super) struct GenRename {
 /// §18.5: a constraint takes a block's subroutines and types; the solver
 /// reads data by its bare name.
 pub(crate) fn constraint_takes(k: DeclKind) -> bool {
-    matches!(k, DeclKind::Function | DeclKind::Task | DeclKind::Typedef)
+    matches!(
+        k,
+        DeclKind::Function | DeclKind::Task | DeclKind::Typedef | DeclKind::Class
+    )
 }
 
 /// §6.21: a process local's type and dimensions take a block's parameters
 /// and types.
 pub(crate) fn local_type_takes(k: DeclKind) -> bool {
-    matches!(k, DeclKind::Param | DeclKind::Typedef)
+    matches!(k, DeclKind::Param | DeclKind::Typedef | DeclKind::Class)
 }
 
 /// §27.6: `n` of block `scope` is `scope.n`; a name an enclosing block
@@ -470,13 +473,56 @@ pub(super) fn gen_rename(decl: Bound, name: &mut String) {
 /// block's calls, and a block's `t` was a false duplicate of the module's.
 /// Which references are the block's is the binding's decision.
 pub(super) fn rename_decls_in_iter(items: &[ModuleItem], scope: &str) -> Vec<ModuleItem> {
+    rename_decls_in_iter_with_classes(items, scope, false)
+}
+
+/// §27.4: each iteration of a `generate for` loop also gets its own copy of
+/// any class declared inside the loop so per-iteration captures (genvar,
+/// local variables) do not collapse onto a single shared class entry.
+pub(super) fn rename_decls_in_for_iter(items: &[ModuleItem], scope: &str) -> Vec<ModuleItem> {
+    rename_decls_in_iter_with_classes(items, scope, true)
+}
+
+fn visit_renamed_classes(
+    items: &[ModuleItem],
+    visit: &mut dyn FnMut(&str, Bound, DeclKind),
+) {
+    for item in items {
+        match item {
+            ModuleItem::ClassDeclaration(c) => visit(&c.name.name, c.decl, DeclKind::Class),
+            ModuleItem::GenerateRegion(gr) => visit_renamed_classes(&gr.items, visit),
+            ModuleItem::GenerateIf(gi) => {
+                for (_cond, branch) in &gi.branches {
+                    visit_renamed_classes(branch, visit);
+                }
+            }
+            ModuleItem::GenerateCase(gc) => {
+                for arm in &gc.arms {
+                    visit_renamed_classes(&arm.items, visit);
+                }
+            }
+            ModuleItem::GenerateFor(gf) => visit_renamed_classes(&gf.items, visit),
+            _ => {}
+        }
+    }
+}
+
+fn rename_decls_in_iter_with_classes(
+    items: &[ModuleItem],
+    scope: &str,
+    rename_classes: bool,
+) -> Vec<ModuleItem> {
     let mut renamed = HashMap::default();
-    visit_renamed_decls(items, &mut |n, stamp, kind| {
+    let mut add = |n: &str, stamp: Bound, kind: DeclKind| {
         debug_assert!(stamp.as_decl().is_some(), "an unbound declaration {n}");
         if let Some(d) = stamp.as_decl() {
             renamed.insert(d, (kind, n.to_string()));
         }
-    });
+    };
+    visit_renamed_decls(items, &mut add);
+    if rename_classes {
+        visit_renamed_classes(items, &mut add);
+    }
     if renamed.is_empty() {
         return items.to_vec();
     }
@@ -797,6 +843,7 @@ fn rename_item_decls(item: &ModuleItem) -> ModuleItem {
                 ModuleItem::PropertyDeclaration(p) => gen_rename(p.decl, &mut p.name.name),
                 ModuleItem::SequenceDeclaration(p) => gen_rename(p.decl, &mut p.name.name),
                 ModuleItem::ClockingDeclaration(c) => gen_rename(c.decl, &mut c.name.name),
+                ModuleItem::ClassDeclaration(c) => gen_rename(c.decl, &mut c.name.name),
                 _ => {}
             }
             out
@@ -930,7 +977,9 @@ fn rename_class_refs(c: &mut ClassDeclaration) {
     c.params.iter_mut().for_each(param);
     if let Some(e) = &mut c.extends {
         if e.scopes.is_empty() {
-            if let Some(key) = gen_renamed(e.bound, &e.name.name, |k| k == DeclKind::Typedef) {
+            if let Some(key) = gen_renamed(e.bound, &e.name.name, |k| {
+                matches!(k, DeclKind::Typedef | DeclKind::Class)
+            }) {
                 e.name.name = key;
             }
         }
@@ -1187,7 +1236,13 @@ pub(super) fn rewrite_data_type_scoped(
         } => {
             let mut name = name.clone();
             if name.scopes.is_empty() {
-                let typedef = |k| k == crate::ast::binding::DeclKind::Typedef;
+                let typedef = |k| {
+                    matches!(
+                        k,
+                        crate::ast::binding::DeclKind::Typedef
+                            | crate::ast::binding::DeclKind::Class
+                    )
+                };
                 if let Some(key) = gen_renamed(name.bound, &name.name.name, typedef) {
                     name.name.name = key;
                 }

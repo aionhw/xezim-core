@@ -463,12 +463,13 @@ fn check_member_visibility(
         };
         if !allowed {
             let kw = if is_local { "local" } else { "protected" };
-            let loc = span_location(elab, span)
-                .map(|l| format!(" at {}", l))
-                .unwrap_or_default();
-            return Err(format!(
-                "Illegal access to {} member '{}'{} (member of class '{}')",
-                kw, member_name, loc, declaring
+            return Err(crate::elaborate::span_error(
+                elab,
+                span,
+                &format!(
+                    "Illegal access to {} member '{}' (member of class '{}')",
+                    kw, member_name, declaring
+                ),
             ));
         }
     }
@@ -1657,11 +1658,14 @@ fn check_ctor_const_assigned_once(
             && !cd.static_properties.contains(&name)
             && !cd.property_inits.contains_key(&name);
         if instance_const && !seen.insert(name.clone()) {
-            let loc = span_location(elab, lv.span).map(|l| format!(" at {}", l)).unwrap_or_default();
-            return Err(format!(
-                "Cannot assign to const property '{}::{}'{}: it is already assigned in the \
-                 constructor (IEEE 1800-2023 §8.19)",
-                cd.name, name, loc
+            return Err(crate::elaborate::span_error(
+                elab,
+                lv.span,
+                &format!(
+                    "Cannot assign to const property '{}::{}': it is already assigned in the \
+                     constructor (IEEE 1800-2023 §8.19)",
+                    cd.name, name
+                ),
             ));
         }
     }

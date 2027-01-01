@@ -2179,9 +2179,13 @@ pub struct ClassDeclaration {
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_final: bool,
     pub name: Identifier,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub decl: super::binding::Bound,
     pub params: Vec<ParameterDeclaration>,
     pub extends: Option<ClassExtends>,
     pub implements: Vec<Identifier>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub implements_args: Vec<(String, Vec<ParamValue>)>,
     pub items: Vec<ClassItem>,
     pub endlabel: Option<Identifier>,
     pub span: Span,
@@ -2208,6 +2212,10 @@ pub struct ClassExtends {
     /// from `#(...)` class parameter specialization arguments).
     #[cfg_attr(feature = "serde", serde(default))]
     pub has_ctor_args: bool,
+    /// Superclass constructor arguments when `#(...)` is also present
+    /// (`extends Base #(8) (H)`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ctor_args: Option<Box<Vec<ParamValue>>>,
     /// §6.18, §8.13: the binding of an unscoped base's name (a typedef may
     /// name the class).
     #[cfg_attr(feature = "serde", serde(skip))]

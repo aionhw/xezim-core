@@ -26,7 +26,9 @@ fn method_is_virtual(m: &crate::ast::decl::ClassMethod) -> bool {
 /// `validate_final_method_overrides` above).
 ///
 /// - `:extends foo` — `foo` MUST be defined as a virtual method in some ancestor.
-/// - `:initial foo` — `foo` must NOT be defined in any ancestor.
+/// - `:initial foo` — `foo` must not already be a VIRTUAL method in an ancestor.
+///   The §8.20 NOTE makes `:initial` legal on a method that overrides a
+///   NON-virtual ancestor method; `:initial` never makes a method virtual.
 ///
 /// These markers exist precisely to catch refactor-induced silent shadowing
 /// or accidental redeclaration; without enforcement they are visual noise.
@@ -47,9 +49,13 @@ pub(super) fn validate_method_override_markers(elab: &ElaboratedModule) -> Resul
             let mut cur = cdef.extends.clone();
             while let Some(parent_name) = cur {
                 if !visited.insert(parent_name.clone()) {
-                    return Err(format!(
-                        "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
-                        cname
+                    return Err(span_error(
+                        elab,
+                        cdef.span,
+                        &format!(
+                            "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
+                            cname
+                        ),
                     ));
                 }
                 let Some(parent) = elab.classes.get(&parent_name) else {
@@ -65,21 +71,34 @@ pub(super) fn validate_method_override_markers(elab: &ElaboratedModule) -> Resul
             }
             if spec.is_extends() {
                 if !found_in_ancestor {
-                    return Err(format!(
-                        "Class '{}' method '{}' is marked `:extends` but no ancestor declares it (IEEE 1800-2023 §8.20.5)",
-                        cname, mname
+                    return Err(span_error(
+                        elab,
+                        m.span,
+                        &format!(
+                            "Class '{}' method '{}' is marked `:extends` but no ancestor declares it (IEEE 1800-2023 §8.20.5)",
+                            cname, mname
+                        ),
                     ));
                 }
                 if !found_virtual_in_ancestor {
-                    return Err(format!(
-                        "Class '{}' method '{}' is marked `:extends` but ancestor method is not virtual (IEEE 1800-2023 §8.20, §8.20.5)",
-                        cname, mname
+                    return Err(span_error(
+                        elab,
+                        m.span,
+                        &format!(
+                            "Class '{}' method '{}' is marked `:extends` but ancestor method is not virtual (IEEE 1800-2023 §8.20, §8.20.5)",
+                            cname, mname
+                        ),
                     ));
                 }
-            } else if spec.is_initial() && found_in_ancestor {
-                return Err(format!(
-                    "Class '{}' method '{}' is marked `:initial` but an ancestor already declares it (IEEE 1800-2023 §8.20.5)",
-                    cname, mname
+            } else if spec.is_initial() && found_virtual_in_ancestor {
+                return Err(span_error(
+                    elab,
+                    m.span,
+                    &format!(
+                        "Class '{}' method '{}' is marked `:initial` but overrides a virtual \
+                         ancestor method (IEEE 1800-2023 §8.20)",
+                        cname, mname
+                    ),
                 ));
             }
         }
@@ -249,12 +268,13 @@ fn reject_abstract_or_iface_type(
     tn: &str,
     elab: &ElaboratedModule,
     ctx: NewCheckCtx<'_>,
+    span: Span,
 ) -> Result<(), String> {
     let Some(cls) = resolve_new_target(tn, elab, ctx) else {
         return Ok(());
     };
     if cls.is_interface {
-        return Err(format!("Cannot instantiate interface class '{}'", tn));
+        return Err(span_error(elab, span, &format!("Cannot instantiate interface class '{}'", tn)));
     }
     if cls.is_virtual || cls.has_pure_virtual {
         let is_self = ctx
@@ -262,7 +282,7 @@ fn reject_abstract_or_iface_type(
             .and_then(|cc| elab.classes.get(cc))
             .is_some_and(|own| std::sync::Arc::ptr_eq(own, cls));
         if !(ctx.defer_to_runtime && is_self) {
-            return Err(format!("Cannot instantiate abstract class '{}'", tn));
+            return Err(span_error(elab, span, &format!("Cannot instantiate abstract class '{}'", tn)));
         }
     }
     Ok(())
@@ -341,7 +361,7 @@ fn check_new_assignment(
     locals: &HashMap<String, (DataType, bool)>,
 ) -> Result<(), String> {
     if let Some(explicit_cls) = expr_explicit_new_class(rvalue) {
-        reject_abstract_or_iface_type(&explicit_cls, elab, ctx)?;
+        reject_abstract_or_iface_type(&explicit_cls, elab, ctx, rvalue.span)?;
     }
     if !expr_is_new(rvalue) {
         return Ok(());
@@ -351,7 +371,7 @@ fn check_new_assignment(
         None => return Ok(()),
     };
     if let Some(tn) = resolve_var_type_in_scope(&name, elab, ctx, locals) {
-        reject_abstract_or_iface_type(&tn, elab, ctx)?;
+        reject_abstract_or_iface_type(&tn, elab, ctx, rvalue.span)?;
     }
     Ok(())
 }
@@ -367,7 +387,7 @@ fn check_expr_for_abstract_new(
             return;
         }
         if let Some(explicit_cls) = expr_explicit_new_class(sub) {
-            if let Err(msg) = reject_abstract_or_iface_type(&explicit_cls, elab, ctx) {
+            if let Err(msg) = reject_abstract_or_iface_type(&explicit_cls, elab, ctx, sub.span) {
                 err = Some(msg);
             }
         }
@@ -403,7 +423,7 @@ fn walk_stmt_for_class_new(
                     check_expr_for_abstract_new(init, elab, ctx)?;
                     if !is_arr && expr_is_new(init) {
                         if let Some(tn) = qualified_type_name(data_type) {
-                            reject_abstract_or_iface_type(&tn, elab, ctx)?;
+                            reject_abstract_or_iface_type(&tn, elab, ctx, init.span)?;
                         }
                     }
                 }
@@ -453,7 +473,7 @@ fn walk_stmt_for_class_new(
                         if expr_is_new(init)
                             && let Some(tn) = qualified_type_name(data_type)
                         {
-                            reject_abstract_or_iface_type(&tn, elab, ctx)?;
+                            reject_abstract_or_iface_type(&tn, elab, ctx, init.span)?;
                         }
                     }
                 }
@@ -481,7 +501,7 @@ fn walk_stmt_for_class_new(
             if expr_is_new(e)
                 && let Some(tn) = ctx.return_type
             {
-                reject_abstract_or_iface_type(tn, elab, ctx)?;
+                reject_abstract_or_iface_type(tn, elab, ctx, e.span)?;
             }
         }
         _ => {}
@@ -768,9 +788,13 @@ pub(super) fn validate_class_usage(
         let mut cur = cls.extends.as_deref();
         while let Some(parent_name) = cur {
             if !visited.insert(parent_name) {
-                return Err(format!(
-                    "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
-                    cls.name
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Circular class inheritance involving '{}' (IEEE 1800-2023 §8.13)",
+                        cls.name
+                    ),
                 ));
             }
             cur = elab
@@ -782,9 +806,13 @@ pub(super) fn validate_class_usage(
             if !cls.is_interface
                 && elab.classes.get(ext).is_some_and(|p| p.is_interface)
             {
-                return Err(format!(
-                    "Class '{}' cannot extend interface class '{}' (IEEE 1800-2023 §8.13, §8.26)",
-                    cls.name, ext
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Class '{}' cannot extend interface class '{}' (IEEE 1800-2023 §8.13, §8.26)",
+                        cls.name, ext
+                    ),
                 ));
             }
             if !cls.type_param_names.iter().any(|tp| tp == ext)
@@ -810,9 +838,13 @@ pub(super) fn validate_class_usage(
                         }
                         break;
                     } else {
-                        return Err(format!(
-                            "Class '{}' extends non-class typedef '{}' (IEEE 1800-2023 §8.13)",
-                            cls.name, ext
+                        return Err(span_error(
+                            elab,
+                            cls.span,
+                            &format!(
+                                "Class '{}' extends non-class typedef '{}' (IEEE 1800-2023 §8.13)",
+                                cls.name, ext
+                            ),
                         ));
                     }
                 }
@@ -820,13 +852,31 @@ pub(super) fn validate_class_usage(
         }
     }
     // §8.26.4: `implements T` where T is a class type parameter is illegal.
+    // §8.26.2: `implements C` where C is a non-interface class is illegal.
     for cls in elab.classes.values() {
-        for imp in &cls.implements {
+        for imp in cls.implements.iter() {
             if cls.type_param_names.iter().any(|n| n == imp) {
-                return Err(format!(
-                    "Class '{}' cannot implement type parameter '{}'",
-                    cls.name, imp
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Class '{}' cannot implement type parameter '{}'",
+                        cls.name, imp
+                    ),
                 ));
+            }
+            if !cls.is_interface {
+                let base = imp.split('#').next().unwrap_or(imp);
+                if elab.classes.get(base).is_some_and(|b| !b.is_interface) {
+                    return Err(span_error(
+                        elab,
+                        cls.span,
+                        &format!(
+                            "Class '{}' cannot implement non-interface class '{}' (IEEE 1800-2023 §8.26.2)",
+                            cls.name, imp
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -842,9 +892,13 @@ pub(super) fn validate_class_usage(
         if let Some(ext) = &cls.extends {
             let base = ext.split('#').next().unwrap_or(ext);
             if !elab.classes.get(base).is_some_and(|p| p.is_interface) {
-                return Err(format!(
-                    "Interface class '{}' cannot extend non-interface class '{}' (IEEE 1800-2023 §8.26.2)",
-                    cls.name, ext
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Interface class '{}' cannot extend non-interface class '{}' (IEEE 1800-2023 §8.26.2)",
+                        cls.name, ext
+                    ),
                 ));
             }
         }
@@ -859,20 +913,28 @@ pub(super) fn validate_class_usage(
         // `param_defaults`, so they are exempted.
         let param_names: std::collections::HashSet<&str> =
             cls.param_defaults.iter().map(|(n, _)| n.as_str()).collect();
-        for pname in &cls.property_order {
+        for pname in cls.property_order.iter() {
             if param_names.contains(pname.as_str()) {
                 continue;
             }
-            return Err(format!(
-                "Property '{pname}' cannot be declared in interface class '{}' (IEEE 1800-2023 §8.26.1)",
-                cls.name
+            return Err(span_error(
+                elab,
+                cls.span,
+                &format!(
+                    "Property '{pname}' cannot be declared in interface class '{}' (IEEE 1800-2023 §8.26.1)",
+                    cls.name
+                ),
             ));
         }
         if !cls.constraints.is_empty() {
             let cname = cls.constraints.keys().next().map(|s| s.as_str()).unwrap_or("constraint");
-            return Err(format!(
-                "Constraint block '{cname}' cannot be declared in interface class '{}' (IEEE 1800-2023 §8.26.1)",
-                cls.name
+            return Err(span_error(
+                elab,
+                cls.span,
+                &format!(
+                    "Constraint block '{cname}' cannot be declared in interface class '{}' (IEEE 1800-2023 §8.26.1)",
+                    cls.name
+                ),
             ));
         }
         for (mname, m) in cls.methods.iter() {
@@ -884,9 +946,13 @@ pub(super) fn validate_class_usage(
             let is_pure = matches!(m.kind, ClassMethodKind::PureVirtual(_))
                 || m.qualifiers.contains(&ClassQualifier::Pure);
             if !is_pure {
-                return Err(format!(
-                    "Method '{mname}' of interface class '{}' must be pure virtual (IEEE 1800-2023 §8.26.1)",
-                    cls.name
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Method '{mname}' of interface class '{}' must be pure virtual (IEEE 1800-2023 §8.26.1)",
+                        cls.name
+                    ),
                 ));
             }
         }
@@ -985,9 +1051,13 @@ pub(super) fn validate_class_usage(
             let mut seen_classes = HashSet::default();
             if let Err(mname) = gather_methods(elab, base, &mut seen_classes, &hidden, &mut seen_methods)
             {
-                return Err(format!(
-                    "Class '{}' has conflicting return types for inherited method '{}' (IEEE 1800-2023 §8.26.6.1)",
-                    cls.name, mname
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Class '{}' has conflicting return types for inherited method '{}' (IEEE 1800-2023 §8.26.6.1)",
+                        cls.name, mname
+                    ),
                 ));
             }
         }
@@ -1061,9 +1131,13 @@ pub(super) fn validate_class_usage(
                 }
                 match origin.get(&n) {
                     Some(prev) if prev != &from => {
-                        return Err(format!(
-                            "Interface class '{}' inherits '{}' from '{}' and '{}' and must declare it itself (IEEE 1800-2023 §8.26.6.2)",
-                            cls.name, n, prev, from
+                        return Err(span_error(
+                            elab,
+                            cls.span,
+                            &format!(
+                                "Interface class '{}' inherits '{}' from '{}' and '{}' and must declare it itself (IEEE 1800-2023 §8.26.6.2)",
+                                cls.name, n, prev, from
+                            ),
                         ));
                     }
                     None => {
@@ -1076,16 +1150,20 @@ pub(super) fn validate_class_usage(
     }
     // §8.19: `static const` class properties must be initialized at declaration.
     for cls in elab.classes.values() {
-        for (pname, sig) in &cls.properties {
+        for (pname, sig) in cls.properties.iter() {
             if sig.is_const
                 && cls.static_properties.contains(pname)
                 && cls.property_types.contains_key(pname)
                 && !cls.param_defaults.iter().any(|(n, _)| n == pname)
                 && !cls.property_inits.contains_key(pname)
             {
-                return Err(format!(
-                    "Static const property '{}::{}' must be initialized at declaration (IEEE 1800-2023 §8.19)",
-                    cls.name, pname
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Static const property '{}::{}' must be initialized at declaration (IEEE 1800-2023 §8.19)",
+                        cls.name, pname
+                    ),
                 ));
             }
         }
@@ -1108,9 +1186,13 @@ pub(super) fn validate_class_usage(
                 if ctor.qualifiers.contains(&ClassQualifier::Local)
                     && !super::member_visibility::class_is_nested_inside(elab, &cls.name, &anc_name)
                 {
-                    return Err(format!(
-                        "Class '{}' cannot extend class '{}' whose constructor is `local` (IEEE 1800-2023 §8.17)",
-                        cls.name, anc_name
+                    return Err(span_error(
+                        elab,
+                        cls.span,
+                        &format!(
+                            "Class '{}' cannot extend class '{}' whose constructor is `local` (IEEE 1800-2023 §8.17)",
+                            cls.name, anc_name
+                        ),
                     ));
                 }
                 break;
@@ -1154,6 +1236,10 @@ pub(super) fn validate_class_usage(
             if !any_virtual {
                 continue;
             }
+            // Emit every §8.20 override-mismatch diagnostic at the offending
+            // method's own span (not the enclosing class span) so the
+            // negative class tests can pointer-match the exact construct.
+            let override_err = |msg: String| Err(span_error(elab, m.span, &msg));
             match (&m.kind, &anc_m.kind) {
                 (
                     ClassMethodKind::Function(sf)
@@ -1164,7 +1250,7 @@ pub(super) fn validate_class_usage(
                     | ClassMethodKind::Extern(af),
                 ) => {
                     if sf.ports.len() != af.ports.len() {
-                        return Err(format!(
+                        return override_err(format!(
                             "Virtual method override '{}::{}' port count ({}) does not match '{}::{}' ({}) (IEEE 1800-2023 §8.20)",
                             cls.name,
                             mname,
@@ -1182,14 +1268,14 @@ pub(super) fn validate_class_usage(
                         anc_cls,
                         true,
                     ) {
-                        return Err(format!(
+                        return override_err(format!(
                             "Virtual method override '{}::{}' return type is incompatible with '{}::{}' (IEEE 1800-2023 §8.20)",
                             cls.name, mname, anc_cls.name, mname
                         ));
                     }
                     for (sp, ap) in sf.ports.iter().zip(af.ports.iter()) {
                         if sp.direction != ap.direction {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual method override '{}::{}' argument '{}' direction differs from '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname
                             ));
@@ -1200,7 +1286,7 @@ pub(super) fn validate_class_usage(
                             && !ap.name.name.starts_with("__arg")
                             && sp.name.name != ap.name.name
                         {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual method override '{}::{}' argument name '{}' differs from '{}::{}' formal '{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname, ap.name.name
                             ));
@@ -1213,16 +1299,27 @@ pub(super) fn validate_class_usage(
                             anc_cls,
                             false,
                         ) {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual method override '{}::{}' argument '{}' type is incompatible with '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname
+                            ));
+                        }
+                        if sp.default.is_some() != ap.default.is_some() {
+                            return override_err(format!(
+                                "Virtual method override '{}::{}' argument '{}' {} a default value compared to '{}::{}' (IEEE 1800-2023 §8.20)",
+                                cls.name,
+                                mname,
+                                sp.name.name,
+                                if sp.default.is_some() { "adds" } else { "drops" },
+                                anc_cls.name,
+                                mname
                             ));
                         }
                     }
                 }
                 (ClassMethodKind::Task(st), ClassMethodKind::Task(at)) => {
                     if st.ports.len() != at.ports.len() {
-                        return Err(format!(
+                        return override_err(format!(
                             "Virtual task override '{}::{}' port count ({}) does not match '{}::{}' ({}) (IEEE 1800-2023 §8.20)",
                             cls.name,
                             mname,
@@ -1234,7 +1331,7 @@ pub(super) fn validate_class_usage(
                     }
                     for (sp, ap) in st.ports.iter().zip(at.ports.iter()) {
                         if sp.direction != ap.direction {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual task override '{}::{}' argument '{}' direction differs from '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname
                             ));
@@ -1245,7 +1342,7 @@ pub(super) fn validate_class_usage(
                             && !ap.name.name.starts_with("__arg")
                             && sp.name.name != ap.name.name
                         {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual task override '{}::{}' argument name '{}' differs from '{}::{}' formal '{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname, ap.name.name
                             ));
@@ -1258,15 +1355,26 @@ pub(super) fn validate_class_usage(
                             anc_cls,
                             false,
                         ) {
-                            return Err(format!(
+                            return override_err(format!(
                                 "Virtual task override '{}::{}' argument '{}' type is incompatible with '{}::{}' (IEEE 1800-2023 §8.20)",
                                 cls.name, mname, sp.name.name, anc_cls.name, mname
+                            ));
+                        }
+                        if sp.default.is_some() != ap.default.is_some() {
+                            return override_err(format!(
+                                "Virtual task override '{}::{}' argument '{}' {} a default value compared to '{}::{}' (IEEE 1800-2023 §8.20)",
+                                cls.name,
+                                mname,
+                                sp.name.name,
+                                if sp.default.is_some() { "adds" } else { "drops" },
+                                anc_cls.name,
+                                mname
                             ));
                         }
                     }
                 }
                 _ => {
-                    return Err(format!(
+                    return override_err(format!(
                         "Virtual method override '{}::{}' mismatches function/task kind of '{}::{}' (IEEE 1800-2023 §8.20)",
                         cls.name, mname, anc_cls.name, mname
                     ));
@@ -1299,7 +1407,7 @@ pub(super) fn validate_class_usage(
         if let Some(ext) = &cls.extends {
             queue.push(ext.clone());
         }
-        for imp in &cls.implements {
+        for imp in cls.implements.iter() {
             queue.push(imp.clone());
         }
         let mut guard = 0;
@@ -1316,7 +1424,7 @@ pub(super) fn validate_class_usage(
             if let Some(ext) = &c.extends {
                 queue.push(ext.clone());
             }
-            for imp in &c.implements {
+            for imp in c.implements.iter() {
                 queue.push(imp.clone());
             }
         }
@@ -1342,10 +1450,147 @@ pub(super) fn validate_class_usage(
                 cur = c.extends.as_deref();
             }
             if !implemented {
-                return Err(format!(
-                    "Concrete class '{}' does not implement pure virtual method '{}' (IEEE 1800-2023 §8.21)",
-                    cls.name, mname
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Concrete class '{}' does not implement pure virtual method '{}' (IEEE 1800-2023 §8.21)",
+                        cls.name, mname
+                    ),
                 ));
+            }
+        }
+    }
+
+    // §8.26, §8.26.2, §8.26.7: a concrete or virtual class implementing an
+    // interface class must declare every interface method (or inherit it, or
+    // re-declare it pure virtual in a virtual class), and any concrete
+    // implementation of an interface method must be virtual.
+    for cls in elab.classes.values() {
+        if cls.is_interface {
+            continue;
+        }
+        let mut iface_methods: Vec<String> = Vec::new();
+        let mut seen_iface_m: HashSet<String> = HashSet::default();
+        let mut queue: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::default();
+        for imp in cls.implements.iter() {
+            queue.push(imp.clone());
+        }
+        let mut cur_ext = cls.extends.as_deref();
+        let mut eguard = 0;
+        while let Some(cname) = cur_ext {
+            eguard += 1;
+            if eguard > 64 {
+                break;
+            }
+            let base = cname.split('#').next().unwrap_or(cname);
+            let Some(c) = elab.classes.get(cname).or_else(|| elab.classes.get(base)) else {
+                break;
+            };
+            for imp in c.implements.iter() {
+                queue.push(imp.clone());
+            }
+            cur_ext = c.extends.as_deref();
+        }
+        let mut iguard = 0;
+        while let Some(cname) = queue.pop() {
+            iguard += 1;
+            if iguard > 128 || !visited.insert(cname.clone()) {
+                continue;
+            }
+            let base = cname.split('#').next().unwrap_or(&cname);
+            let Some(c) = elab.classes.get(&cname).or_else(|| elab.classes.get(base)) else {
+                continue;
+            };
+            if c.is_interface {
+                for mname in c.methods.keys() {
+                    if seen_iface_m.insert(mname.clone()) {
+                        iface_methods.push(mname.clone());
+                    }
+                }
+            }
+            if let Some(ext) = &c.extends {
+                queue.push(ext.clone());
+            }
+            for imp in c.implements.iter() {
+                queue.push(imp.clone());
+            }
+        }
+        for mname in iface_methods {
+            let mut found_concrete = false;
+            let mut found_any = false;
+            let mut any_virtual = false;
+            let mut cur = Some(cls.name.as_str());
+            let mut cguard = 0;
+            while let Some(cname) = cur {
+                cguard += 1;
+                if cguard > 64 {
+                    break;
+                }
+                let base = cname.split('#').next().unwrap_or(cname);
+                let Some(c) = elab.classes.get(cname).or_else(|| elab.classes.get(base)) else {
+                    break;
+                };
+                if let Some(m) = c.methods.get(&mname) {
+                    found_any = true;
+                    if method_is_virtual(m) {
+                        any_virtual = true;
+                    }
+                    if !matches!(m.kind, ClassMethodKind::PureVirtual(_)) {
+                        found_concrete = true;
+                    }
+                }
+                cur = c.extends.as_deref();
+            }
+            if cls.is_virtual && !found_any {
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Virtual class '{}' leaves interface method '{}' undeclared (IEEE 1800-2023 §8.26.7)",
+                        cls.name, mname
+                    ),
+                ));
+            }
+            if found_concrete && !any_virtual {
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!(
+                        "Class '{}' implements interface method '{}' without 'virtual' (IEEE 1800-2023 §8.26.2)",
+                        cls.name, mname
+                    ),
+                ));
+            }
+        }
+    }
+
+    // §8.26.8: default argument values on interface class methods must be constant expressions.
+    for cls in elab.classes.values() {
+        if !cls.is_interface {
+            continue;
+        }
+        for (mname, m) in cls.methods.iter() {
+            let ports = match &m.kind {
+                ClassMethodKind::Function(f)
+                | ClassMethodKind::PureVirtual(f)
+                | ClassMethodKind::Extern(f) => &f.ports,
+                ClassMethodKind::Task(t) => &t.ports,
+            };
+            for p in ports {
+                if let Some(def) = &p.default
+                    && !iface_default_is_const(def, cls, elab)
+                {
+                    return Err(span_error(
+                        elab,
+                        p.span,
+                        &format!(
+                            "Interface class '{}' method '{}' argument '{}' default value must be a constant expression (IEEE 1800-2023 §8.26.8)",
+                            cls.name, mname, p.name.name
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -1406,16 +1651,16 @@ pub(super) fn validate_class_usage(
             defer_to_runtime: false,
             return_type: None,
         };
-        for (prop, init) in &cls.property_inits {
+        for (prop, init) in cls.property_inits.iter() {
             if let Some(explicit) = expr_explicit_new_class(init) {
-                reject_abstract_or_iface_type(&explicit, elab, prop_ctx)?;
+                reject_abstract_or_iface_type(&explicit, elab, prop_ctx, init.span)?;
             } else if expr_is_new(init)
                 && let Some(tn) = cls
                     .property_types
                     .get(prop)
                     .and_then(qualified_type_name)
             {
-                reject_abstract_or_iface_type(&tn, elab, prop_ctx)?;
+                reject_abstract_or_iface_type(&tn, elab, prop_ctx, init.span)?;
             }
         }
         for (mname, m) in cls.methods.iter() {
@@ -1505,16 +1750,16 @@ pub(super) fn validate_class_usage(
         }
         // Gather typedef names contributed only by implemented interfaces.
         let mut iface_only_typedefs: HashSet<String> = HashSet::default();
-        for iname in &cls.implements {
+        for iname in cls.implements.iter() {
             if let Some(iface) = elab.classes.get(iname) {
-                for t in &iface.typedef_names {
+                for t in iface.typedef_names.iter() {
                     iface_only_typedefs.insert(t.clone());
                 }
             }
         }
         // Remove anything the class itself (or its extends chain) defines,
         // plus names reachable through module-level typedefs.
-        for t in &cls.typedef_names {
+        for t in cls.typedef_names.iter() {
             iface_only_typedefs.remove(t);
         }
         let mut cur = cls.extends.clone();
@@ -1525,7 +1770,7 @@ pub(super) fn validate_class_usage(
                 break;
             }
             if let Some(b) = elab.classes.get(&base) {
-                for t in &b.typedef_names {
+                for t in b.typedef_names.iter() {
                     iface_only_typedefs.remove(t);
                 }
                 cur = b.extends.clone();
@@ -1558,9 +1803,13 @@ pub(super) fn validate_class_usage(
                             continue;
                         }
                         if iface_only_typedefs.contains(&name.name.name) {
-                            return Err(format!(
-                                "Class '{}' method '{}' references type '{}' — typedefs from implemented interfaces are not inherited",
-                                cls.name, f.name.name.name, name.name.name
+                            return Err(span_error(
+                                elab,
+                                cls.span,
+                                &format!(
+                                    "Class '{}' method '{}' references type '{}' — typedefs from implemented interfaces are not inherited",
+                                    cls.name, f.name.name.name, name.name.name
+                                ),
                             ));
                         }
                     }
@@ -1575,9 +1824,10 @@ pub(super) fn validate_class_usage(
     for cls in elab.classes.values() {
         for reserved in RESERVED_METHODS {
             if cls.methods.contains_key(*reserved) {
-                return Err(format!(
-                    "Class '{}' cannot override built-in method '{}'",
-                    cls.name, reserved
+                return Err(span_error(
+                    elab,
+                    cls.span,
+                    &format!("Class '{}' cannot override built-in method '{}'", cls.name, reserved),
                 ));
             }
         }
@@ -1586,15 +1836,19 @@ pub(super) fn validate_class_usage(
     // §18.5.1: `extern constraint c;` must be accompanied by an out-of-class
     // definition `constraint ClassName::c { ... }`.
     for cls in elab.classes.values() {
-        for (cname, con) in &cls.constraints {
+        for (cname, con) in cls.constraints.iter() {
             if con.is_extern && !con.has_body {
                 let defined = elab
                     .out_of_class_constraints
                     .contains(&(cls.name.clone(), cname.clone()));
                 if !defined {
-                    return Err(format!(
-                        "Class '{}' declares extern constraint '{}' with no external definition",
-                        cls.name, cname
+                    return Err(span_error(
+                        elab,
+                        cls.span,
+                        &format!(
+                            "Class '{}' declares extern constraint '{}' with no external definition",
+                            cls.name, cname
+                        ),
                     ));
                 }
             }
@@ -1606,7 +1860,7 @@ pub(super) fn validate_class_usage(
     for cls in elab.classes.values() {
         for con in cls.constraints.values() {
             for item in &con.items {
-                check_randc_restrictions(item, &cls.randc_properties, &cls.name)?;
+                check_randc_restrictions(item, &cls.randc_properties, &cls.name, cls.span)?;
             }
         }
     }
@@ -1618,6 +1872,7 @@ fn check_randc_restrictions(
     item: &ConstraintItem,
     randc: &HashSet<String>,
     cls: &str,
+    span: Span,
 ) -> Result<(), String> {
     if randc.is_empty() {
         return Ok(());
@@ -1630,9 +1885,9 @@ fn check_randc_restrictions(
         } => {
             if let Some(n) = simple_expr_name(expr) {
                 if randc.contains(&n) {
-                    return Err(format!(
-                        "Class '{}': dist constraint cannot be applied to randc variable '{}'",
-                        cls, n
+                    return Err(crate::elaborate::tls_span_error(
+                        span,
+                        &format!("Class '{}': dist constraint cannot be applied to randc variable '{}'", cls, n),
                     ));
                 }
             }
@@ -1640,36 +1895,36 @@ fn check_randc_restrictions(
         ConstraintItem::Solve { before, after, .. } => {
             for id in before.iter().chain(after.iter()) {
                 if randc.contains(&id.name) {
-                    return Err(format!(
-                        "Class '{}': randc variable '{}' cannot appear in solve..before",
-                        cls, id.name
+                    return Err(crate::elaborate::tls_span_error(
+                        span,
+                        &format!("Class '{}': randc variable '{}' cannot appear in solve..before", cls, id.name),
                     ));
                 }
             }
         }
         ConstraintItem::Soft(inner) => {
-            collect_soft_randc(inner, randc, cls)?;
+            collect_soft_randc(inner, randc, cls, span)?;
         }
         ConstraintItem::Block(items) => {
             for i in items {
-                check_randc_restrictions(i, randc, cls)?;
+                check_randc_restrictions(i, randc, cls, span)?;
             }
         }
         ConstraintItem::Implication { constraint, .. } => {
-            check_randc_restrictions(constraint, randc, cls)?;
+            check_randc_restrictions(constraint, randc, cls, span)?;
         }
         ConstraintItem::IfElse {
             then_item,
             else_item,
             ..
         } => {
-            check_randc_restrictions(then_item, randc, cls)?;
+            check_randc_restrictions(then_item, randc, cls, span)?;
             if let Some(e) = else_item {
-                check_randc_restrictions(e, randc, cls)?;
+                check_randc_restrictions(e, randc, cls, span)?;
             }
         }
         ConstraintItem::Foreach { item, .. } => {
-            check_randc_restrictions(item, randc, cls)?;
+            check_randc_restrictions(item, randc, cls, span)?;
         }
         _ => {}
     }
@@ -1680,15 +1935,16 @@ fn collect_soft_randc(
     item: &ConstraintItem,
     randc: &HashSet<String>,
     cls: &str,
+    span: Span,
 ) -> Result<(), String> {
     // Any randc variable referenced inside a soft constraint is illegal.
     let mut names: HashSet<String> = HashSet::default();
     collect_constraint_idents(item, &mut names);
     for n in &names {
         if randc.contains(n) {
-            return Err(format!(
-                "Class '{}': soft constraint cannot reference randc variable '{}'",
-                cls, n
+            return Err(crate::elaborate::tls_span_error(
+                span,
+                &format!("Class '{}': soft constraint cannot reference randc variable '{}'", cls, n),
             ));
         }
     }
@@ -1771,6 +2027,50 @@ pub(super) fn collect_expr_idents(expr: &Expression, out: &mut HashSet<String>) 
             collect_expr_idents(else_expr, out);
         }
         _ => {}
+    }
+}
+
+fn iface_default_is_const(
+    expr: &Expression,
+    cls: &ElaboratedClass,
+    elab: &ElaboratedModule,
+) -> bool {
+    use crate::ast::expr::ExprKind;
+    match &expr.kind {
+        ExprKind::Number(_) | ExprKind::StringLiteral(_) | ExprKind::Null => true,
+        ExprKind::Paren(e) | ExprKind::Unary { operand: e, .. } => {
+            iface_default_is_const(e, cls, elab)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            iface_default_is_const(left, cls, elab) && iface_default_is_const(right, cls, elab)
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            iface_default_is_const(condition, cls, elab)
+                && iface_default_is_const(then_expr, cls, elab)
+                && iface_default_is_const(else_expr, cls, elab)
+        }
+        ExprKind::Concatenation(xs) => xs.iter().all(|x| iface_default_is_const(x, cls, elab)),
+        ExprKind::Replication(r) => {
+            iface_default_is_const(&r.count, cls, elab)
+                && r.exprs.iter().all(|x| iface_default_is_const(x, cls, elab))
+        }
+        ExprKind::Ident(h) => {
+            if h.path.len() >= 2 && h.path[1..].iter().all(|s| s.scoped) {
+                true
+            } else if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
+                let n = &h.path[0].name.name;
+                elab.parameters.contains_key(n)
+                    || cls.param_defaults.iter().any(|(pn, _)| pn == n)
+            } else {
+                false
+            }
+        }
+        ExprKind::MemberAccess(ma) => ma.scoped,
+        _ => false,
     }
 }
 

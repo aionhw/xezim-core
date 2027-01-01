@@ -60,6 +60,107 @@ pub fn register_class_scoped_typedef_aliases(
     sync_typedefs_tls(&elab.typedefs);
 }
 
+/// §8.26.5: after interface classes and their `extends`/`implements` bases are
+/// registered in `elab.classes`, populate/refresh `elab.typedefs` (and
+/// `TYPEDEFS_TLS`) for every typedef declared on or inherited by an interface
+/// class with `extends` or `implements`, so elaboration-time constant
+/// evaluation (`$bits(ext_if::wide_t)`, `$bits(M::a_t)`) sees the substituted
+/// widths rather than the pre-inheritance placeholder.
+pub fn sync_interface_class_inherited_typedefs(elab: &mut ElaboratedModule) {
+    let iface_keys: Vec<String> = elab
+        .classes
+        .iter()
+        .filter(|(_, c)| c.is_interface && (c.extends.is_some() || !c.implements.is_empty()))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if iface_keys.is_empty() {
+        return;
+    }
+    let mut updates: Vec<(String, u32, DataType, Vec<UnpackedDimension>)> = Vec::new();
+    for cls_key in &iface_keys {
+        let mut td_names: Vec<String> = Vec::new();
+        let mut seen_cls: HashSet<String> = HashSet::default();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        queue.push_back(cls_key.clone());
+        while let Some(cn) = queue.pop_front() {
+            if !seen_cls.insert(cn.clone()) {
+                continue;
+            }
+            let Some(c) = elab.classes.get(&cn) else {
+                continue;
+            };
+            for td in c.typedef_names.iter() {
+                if !td_names.contains(td) {
+                    td_names.push(td.clone());
+                }
+            }
+            if let Some(ext) = c.extends.as_deref() {
+                queue.push_back(ext.to_string());
+            }
+            if c.is_interface {
+                for imp in c.implements.iter() {
+                    queue.push_back(imp.clone());
+                }
+            }
+        }
+        let Some(start_cls) = elab.classes.get(cls_key) else {
+            continue;
+        };
+        let mut type_binds: HashMap<String, DataType> = HashMap::default();
+        let mut type_udims: HashMap<String, Vec<UnpackedDimension>> = HashMap::default();
+        let mut visiting = HashSet::default();
+        let params = class_val_params_with_extends(
+            start_cls,
+            &HashMap::default(),
+            &mut type_binds,
+            &mut type_udims,
+            &elab.parameters,
+            elab,
+            &mut visiting,
+            0,
+        );
+        for leaf in td_names {
+            let mut v = HashSet::default();
+            if let Some(res) = resolve_member_in_class_or_base(
+                start_cls,
+                &leaf,
+                &[],
+                &params,
+                &type_binds,
+                &type_udims,
+                &elab.parameters,
+                elab,
+                &mut v,
+                0,
+            ) {
+                updates.push((
+                    format!("{cls_key}::{leaf}"),
+                    res.width,
+                    res.data_type,
+                    res.unpacked_dims,
+                ));
+            }
+        }
+    }
+    if updates.is_empty() {
+        return;
+    }
+    for (key, w, dt, udims) in updates {
+        typedefs_insert_traced(
+            &mut elab.typedefs,
+            "insert:iface_inherited_typedef",
+            key.clone(),
+            w,
+        );
+        elab.typedef_types.insert(key.clone(), dt);
+        if !udims.is_empty() {
+            elab.typedef_unpacked_dims.insert(key, udims);
+        }
+    }
+    type_trace_tls_refresh("iface_inherited_typedef", &elab.typedefs);
+    sync_typedefs_tls(&elab.typedefs);
+}
+
 /// §6.18: `typedef class C;` in a class body, resolved by the class `C`
 /// nested in the same class. It names that class, which is registered
 /// itself, so it adds no class-scope typedef: a `Void` placeholder there
@@ -1030,7 +1131,7 @@ fn fill_class_type_param_defaults(
     val_params: &HashMap<String, Value>,
     elab: &ElaboratedModule,
 ) {
-    for (tpn, default_dt) in &cls.type_param_default_types {
+    for (tpn, default_dt) in cls.type_param_default_types.iter() {
         if !type_binds.contains_key(tpn) {
             let mut substituted = match default_dt {
                 DataType::TypeReference {
@@ -1071,82 +1172,78 @@ fn resolve_member_in_class_or_base(
     if depth >= 16 {
         return None;
     }
-    let mut cur_cls = start_cls;
-    let mut cur_vals = val_params.clone();
-    let mut cur_tbinds = type_binds.clone();
-    let mut cur_tudims = type_udims.clone();
+    let cur_cls = start_cls;
+    let cur_vals = val_params;
+    let cur_tbinds = type_binds;
+    let cur_tudims = type_udims;
 
-    for _ in 0..16 {
-        let target = cur_cls.typedef_targets.get(leaf).or_else(|| {
-            let mut qualified = cur_cls
-                .typedef_targets
-                .iter()
-                .filter(|(k, _)| k.rsplit_once("::").is_some_and(|(_, l)| l == leaf));
-            let first = qualified.next()?;
-            qualified.next().is_none().then_some(first.1)
-        });
-        if let Some(target) = target {
-            let inserted = visiting.insert(leaf.to_string());
-            let (mut resolved_dt, inner_udims) = subst_class_dt(
-                target,
-                cur_cls,
-                &cur_vals,
-                &cur_tbinds,
-                &cur_tudims,
-                caller_params,
-                elab,
-                visiting,
-                depth + 1,
-            );
-            if inserted {
-                visiting.remove(leaf);
-            }
-            resolved_dt = apply_outer_packed_dims_dt(resolved_dt, outer_packed, caller_params);
-            let td_udims = cur_cls
-                .typedef_unpacked_dims
-                .get(leaf)
-                .map(|d| fold_unpacked_dims(d, &cur_vals, &elab.typedef_types))
-                .unwrap_or_default();
-            let mut udims = td_udims;
-            udims.extend(inner_udims);
-            let caller_overlay = ParamEnv::Overlay {
-                base: &elab.parameters,
-                top: caller_params,
-            };
-            let width_env = ChainedParams {
-                first: &cur_vals,
-                second: &caller_overlay,
-            };
-            let w =
-                resolve_type_width_env(&resolved_dt, Some(&width_env), Some(&elab.typedefs)).max(1);
-            let elem_w = packed_inner_elem_width(&resolved_dt, &cur_vals, &elab.typedefs);
-            let signed = is_type_signed_resolved(&resolved_dt, &elab.typedef_types);
-            return Some(ResolvedClassTypedef {
-                data_type: resolved_dt,
-                width: w,
-                elem_width: elem_w,
-                unpacked_dims: udims,
-                signed,
-            });
+    let target = cur_cls.typedef_targets.get(leaf).or_else(|| {
+        let mut qualified = cur_cls
+            .typedef_targets
+            .iter()
+            .filter(|(k, _)| k.rsplit_once("::").is_some_and(|(_, l)| l == leaf));
+        let first = qualified.next()?;
+        qualified.next().is_none().then_some(first.1)
+    });
+    if let Some(target) = target {
+        let inserted = visiting.insert(leaf.to_string());
+        let (mut resolved_dt, inner_udims) = subst_class_dt(
+            target,
+            cur_cls,
+            cur_vals,
+            cur_tbinds,
+            cur_tudims,
+            caller_params,
+            elab,
+            visiting,
+            depth + 1,
+        );
+        if inserted {
+            visiting.remove(leaf);
         }
-        let Some(base_name) = cur_cls.extends.as_deref() else {
-            break;
+        resolved_dt = apply_outer_packed_dims_dt(resolved_dt, outer_packed, caller_params);
+        let td_udims = cur_cls
+            .typedef_unpacked_dims
+            .get(leaf)
+            .map(|d| fold_unpacked_dims(d, cur_vals, &elab.typedef_types))
+            .unwrap_or_default();
+        let mut udims = td_udims;
+        udims.extend(inner_udims);
+        let caller_overlay = ParamEnv::Overlay {
+            base: &elab.parameters,
+            top: caller_params,
         };
-        let Some(base_cls) = elab.classes.get(base_name) else {
-            break;
+        let width_env = ChainedParams {
+            first: cur_vals,
+            second: &caller_overlay,
         };
+        let w =
+            resolve_type_width_env(&resolved_dt, Some(&width_env), Some(&elab.typedefs)).max(1);
+        let elem_w = packed_inner_elem_width(&resolved_dt, cur_vals, &elab.typedefs);
+        let signed = is_type_signed_resolved(&resolved_dt, &elab.typedef_types);
+        return Some(ResolvedClassTypedef {
+            data_type: resolved_dt,
+            width: w,
+            elem_width: elem_w,
+            unpacked_dims: udims,
+            signed,
+        });
+    }
+    if let Some(base_name) = cur_cls.extends.as_deref()
+        && let Some(base_cls) = elab.classes.get(base_name)
+    {
         let (next_val_overrides, mut next_tbinds, mut next_tudims) = eval_extends_bindings(
             cur_cls,
             base_cls,
-            &cur_vals,
-            &cur_tbinds,
-            &cur_tudims,
+            cur_vals,
+            cur_tbinds,
+            cur_tudims,
             caller_params,
             elab,
             visiting,
             depth,
         );
-        cur_vals = class_val_params_with_extends(
+        let next_vals = class_val_params_with_extends(
             base_cls,
             &next_val_overrides,
             &mut next_tbinds,
@@ -1156,9 +1253,73 @@ fn resolve_member_in_class_or_base(
             visiting,
             depth + 1,
         );
-        cur_tbinds = next_tbinds;
-        cur_tudims = next_tudims;
-        cur_cls = base_cls;
+        if let Some(res) = resolve_member_in_class_or_base(
+            base_cls,
+            leaf,
+            outer_packed,
+            &next_vals,
+            &next_tbinds,
+            &next_tudims,
+            caller_params,
+            elab,
+            visiting,
+            depth + 1,
+        ) {
+            return Some(res);
+        }
+    }
+    // §8.26.5: an interface class inherits types and parameters from every
+    // extended interface class beyond the first (stored in `implements` and
+    // `implements_param_values`).
+    if cur_cls.is_interface {
+        for imp_name in cur_cls.implements.iter() {
+            let Some(imp_cls) = elab.classes.get(imp_name.as_str()) else {
+                continue;
+            };
+            let imp_pvs: &[crate::ast::decl::ParamValue] = cur_cls
+                .implements_param_values
+                .iter()
+                .find(|(n, _)| n == imp_name)
+                .map(|(_, pvs)| pvs.as_slice())
+                .unwrap_or(&[]);
+            let (next_val_overrides, mut next_tbinds, mut next_tudims) = eval_base_bindings(
+                imp_pvs,
+                &[],
+                cur_cls,
+                imp_cls,
+                cur_vals,
+                cur_tbinds,
+                cur_tudims,
+                caller_params,
+                elab,
+                visiting,
+                depth,
+            );
+            let next_vals = class_val_params_with_extends(
+                imp_cls,
+                &next_val_overrides,
+                &mut next_tbinds,
+                &mut next_tudims,
+                caller_params,
+                elab,
+                visiting,
+                depth + 1,
+            );
+            if let Some(res) = resolve_member_in_class_or_base(
+                imp_cls,
+                leaf,
+                outer_packed,
+                &next_vals,
+                &next_tbinds,
+                &next_tudims,
+                caller_params,
+                elab,
+                visiting,
+                depth + 1,
+            ) {
+                return Some(res);
+            }
+        }
     }
     None
 }
@@ -1243,16 +1404,48 @@ fn eval_extends_bindings(
     HashMap<String, DataType>,
     HashMap<String, Vec<UnpackedDimension>>,
 ) {
+    eval_base_bindings(
+        &cur_cls.extends_param_values,
+        &cur_cls.extends_type_args,
+        cur_cls,
+        base_cls,
+        cur_vals,
+        cur_tbinds,
+        cur_tudims,
+        caller_params,
+        elab,
+        visiting,
+        depth,
+    )
+}
+
+fn eval_base_bindings(
+    param_values: &[crate::ast::decl::ParamValue],
+    type_args_text: &[String],
+    cur_cls: &ElaboratedClass,
+    base_cls: &ElaboratedClass,
+    cur_vals: &HashMap<String, Value>,
+    cur_tbinds: &HashMap<String, DataType>,
+    cur_tudims: &HashMap<String, Vec<UnpackedDimension>>,
+    caller_params: &HashMap<String, Value>,
+    elab: &ElaboratedModule,
+    visiting: &mut HashSet<String>,
+    depth: u32,
+) -> (
+    HashMap<String, Value>,
+    HashMap<String, DataType>,
+    HashMap<String, Vec<UnpackedDimension>>,
+) {
     use crate::ast::decl::ParamValue;
     let mut next_val_overrides: HashMap<String, Value> = HashMap::default();
     let mut next_tbinds: HashMap<String, DataType> = HashMap::default();
     let mut next_tudims: HashMap<String, Vec<UnpackedDimension>> = HashMap::default();
-    if !cur_cls.extends_param_values.is_empty() {
+    if !param_values.is_empty() {
         let env = ParamEnv::Overlay {
             base: caller_params,
             top: cur_vals,
         };
-        for (idx, pv) in cur_cls.extends_param_values.iter().enumerate() {
+        for (idx, pv) in param_values.iter().enumerate() {
             match pv {
                 ParamValue::Expr(e) => match &e.kind {
                     ExprKind::NamedArg(bx_named_arg2) if bx_named_arg2.expr.is_some() => { let Some(inner) = bx_named_arg2.expr.as_ref() else { unreachable!() }; let pn = &bx_named_arg2.name; bind_extends_expr(
@@ -1321,7 +1514,7 @@ fn eval_extends_bindings(
         return (next_val_overrides, next_tbinds, next_tudims);
     }
 
-    for (idx, arg_txt) in cur_cls.extends_type_args.iter().enumerate() {
+    for (idx, arg_txt) in type_args_text.iter().enumerate() {
         let Some(pn) = base_cls.param_order.get(idx) else {
             continue;
         };
@@ -1360,7 +1553,7 @@ fn class_val_params_with_extends(
             && !cls.type_param_names.iter().any(|t| t == pn)
     };
     let mut params: HashMap<String, Value> = bound.clone();
-    for (pn, init) in &cls.param_defaults {
+    for (pn, init) in cls.param_defaults.iter() {
         if !is_header_val(pn) || params.contains_key(pn) {
             continue;
         }
@@ -1404,7 +1597,7 @@ fn class_val_params_with_extends(
             params.entry(k).or_insert(v);
         }
     }
-    for (pn, init) in &cls.param_defaults {
+    for (pn, init) in cls.param_defaults.iter() {
         if is_header_val(pn) || bound.contains_key(pn) {
             continue;
         }
@@ -1663,12 +1856,27 @@ fn specialization_binding<'a>(
                     .collect();
                 (key, cls, name.scopes[i].type_args.clone(), nested)
             }
-            None => name.scopes.iter().enumerate().rev().find_map(|(i, s)| {
-                let (c, a, mut n) = typedef_specialization(&s.name.name, elab)?;
-                let cls = elab.classes.get(&c)?.as_ref();
-                n.extend(name.scopes[i + 1..].iter().map(|s| s.name.name.as_str()));
-                Some((c, cls, a.to_vec(), n))
-            })?,
+            None => name
+                .scopes
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, s)| {
+                    let (c, a, mut n) = typedef_specialization(&s.name.name, elab)?;
+                    let cls = elab.classes.get(&c)?.as_ref();
+                    n.extend(name.scopes[i + 1..].iter().map(|s| s.name.name.as_str()));
+                    Some((c, cls, a.to_vec(), n))
+                })
+                .or_else(|| {
+                    (0..name.scopes.len()).find_map(|i| {
+                        let (c, cls) = find_class_entry(&name.scopes, i, elab)?;
+                        let n = name.scopes[i + 1..]
+                            .iter()
+                            .map(|s| s.name.name.as_str())
+                            .collect();
+                        Some((c, cls, Vec::new(), n))
+                    })
+                })?,
         };
     let overrides = bind_spec_args(cls, &type_args, elab, scope);
     Some((cls_key, type_args, nested, overrides))
@@ -1943,12 +2151,27 @@ fn specialized_class_scope_resolve_at(
                     .collect();
                 (key, cls, name.scopes[i].type_args.clone(), nested)
             }
-            None => name.scopes.iter().enumerate().rev().find_map(|(i, s)| {
-                let (c, a, mut n) = typedef_specialization(&s.name.name, elab)?;
-                let cls = elab.classes.get(&c)?.as_ref();
-                n.extend(name.scopes[i + 1..].iter().map(|s| s.name.name.as_str()));
-                Some((c, cls, a.to_vec(), n))
-            })?,
+            None => name
+                .scopes
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, s)| {
+                    let (c, a, mut n) = typedef_specialization(&s.name.name, elab)?;
+                    let cls = elab.classes.get(&c)?.as_ref();
+                    n.extend(name.scopes[i + 1..].iter().map(|s| s.name.name.as_str()));
+                    Some((c, cls, a.to_vec(), n))
+                })
+                .or_else(|| {
+                    (0..name.scopes.len()).find_map(|i| {
+                        let (c, cls) = find_class_entry(&name.scopes, i, elab)?;
+                        let n = name.scopes[i + 1..]
+                            .iter()
+                            .map(|s| s.name.name.as_str())
+                            .collect();
+                        Some((c, cls, Vec::new(), n))
+                    })
+                })?,
         };
     let mut val_overrides: HashMap<String, Value> = HashMap::default();
     let mut type_binds: HashMap<String, DataType> = HashMap::default();
@@ -2051,7 +2274,7 @@ fn class_default_values(
     base_params: &HashMap<String, Value>,
 ) -> HashMap<String, Value> {
     let mut params: HashMap<String, Value> = bound.clone();
-    for (pn, init) in &cls.param_defaults {
+    for (pn, init) in cls.param_defaults.iter() {
         if bound.contains_key(pn) {
             continue;
         }

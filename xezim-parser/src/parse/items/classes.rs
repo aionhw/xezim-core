@@ -47,6 +47,7 @@ impl<'a> Parser<'a> {
         // (cast/is_a, constant/method inheritance) reaches them. Only legal
         // on interface classes; a regular class extends a single class.
         let mut ext_extra: Vec<Identifier> = Vec::new();
+        let mut ext_extra_args: Vec<(String, Vec<ParamValue>)> = Vec::new();
         let extends = if self.eat(TokenKind::KwExtends).is_some() {
             let ext_start = self.current_span().start;
             // §8.13: the base class may be package/class-scoped —
@@ -68,6 +69,7 @@ impl<'a> Parser<'a> {
             let args_at = self.pos;
             let mut ext_default_args = false;
             let mut has_ctor_args = false;
+            let mut ext_ctor_args = Vec::new();
             let mut args = if self.at(TokenKind::Hash) {
                 self.parse_param_args()
             } else {
@@ -92,6 +94,8 @@ impl<'a> Parser<'a> {
                     }
                     if args.is_empty() {
                         args = ctor_args;
+                    } else {
+                        ext_ctor_args = ctor_args;
                     }
                 }
             }
@@ -117,10 +121,28 @@ impl<'a> Parser<'a> {
                     // additional implemented interfaces so every one is
                     // reachable for cast, constant and method inheritance.
                     ext_extra.push(other.clone());
+                } else {
+                    // §8.13: a non-interface class may extend only ONE
+                    // class. Rejecting `class Bad extends A, B;` instead of
+                    // silently consuming the extra base.
+                    self.diagnostics.push(crate::diagnostics::Diagnostic::error(
+                        format!(
+                            "class '{}' extends {} base classes; only interface classes may \
+                             extend multiple (IEEE 1800-2023 §8.13)",
+                            name.name,
+                            bases.len() + 1
+                        ),
+                        other.span,
+                    ));
                 }
                 let at = self.pos;
-                if self.at(TokenKind::Hash) || self.at(TokenKind::LParen) {
-                    let _ = self.parse_param_args();
+                let extra_args = if self.at(TokenKind::Hash) || self.at(TokenKind::LParen) {
+                    self.parse_param_args()
+                } else {
+                    Vec::new()
+                };
+                if is_iface && !extra_args.is_empty() {
+                    ext_extra_args.push((other.name.clone(), extra_args));
                 }
                 bases.push((other.name, self.param_args_text(at)));
             }
@@ -131,6 +153,7 @@ impl<'a> Parser<'a> {
                 scopes: base_scopes,
                 default_args: ext_default_args,
                 has_ctor_args,
+                ctor_args: (!ext_ctor_args.is_empty()).then(|| Box::new(ext_ctor_args)),
                 bound: Default::default(),
             })
         } else {
@@ -160,6 +183,7 @@ impl<'a> Parser<'a> {
             }
         }
         let mut implements = Vec::new();
+        let mut implements_args: Vec<(String, Vec<ParamValue>)> = Vec::new();
         if self.eat(TokenKind::KwImplements).is_some() {
             // §8.26.2: an interface class's base list is a comma-separated set
             // of interface classes via `extends`; a literal `implements` clause
@@ -182,11 +206,14 @@ impl<'a> Parser<'a> {
                     self.bump();
                     iface = self.parse_identifier();
                 }
+                let iface_name = iface.name.clone();
                 implements.push(iface);
-                // §8.26.1: `implements Iface#(params)` — consume and discard
-                // the parameterization (only the base name is recorded).
+                // §8.26.1: `implements Iface#(params)` — record specialization args.
                 if self.at(TokenKind::Hash) {
-                    let _ = self.parse_param_args();
+                    let imp_args = self.parse_param_args();
+                    if !imp_args.is_empty() {
+                        implements_args.push((iface_name, imp_args));
+                    }
                 }
                 if self.eat(TokenKind::Comma).is_none() {
                     break;
@@ -196,6 +223,7 @@ impl<'a> Parser<'a> {
         // §8.26: merge multi-`extends` extra interface bases in so the
         // interface class satisfies every extended interface.
         implements.extend(ext_extra);
+        implements_args.extend(ext_extra_args);
         self.expect(TokenKind::Semicolon);
         // Push the class name onto the parser's class-context stack so
         // `type(this)` references resolve to this class (§6.20.2.1).
@@ -258,9 +286,11 @@ impl<'a> Parser<'a> {
             is_interface: is_iface,
             is_final,
             name,
+            decl: Default::default(),
             params,
             extends,
             implements,
+            implements_args,
             items,
             endlabel,
             span: self.span_from(start),
@@ -489,6 +519,12 @@ impl<'a> Parser<'a> {
                 ClassItem::Parameter(pd)
             }
             TokenKind::KwClass => ClassItem::Class(Box::new(self.parse_class_declaration())),
+            // §8.26: a nested `interface class Name; … endclass` inside a
+            // class body. `parse_class_declaration` itself consumes the
+            // leading `interface` keyword and sets `is_interface`.
+            TokenKind::KwInterface if self.peek_kind() == TokenKind::KwClass => {
+                ClassItem::Class(Box::new(self.parse_class_declaration()))
+            }
             TokenKind::KwCovergroup => {
                 ClassItem::Covergroup(Box::new(self.parse_covergroup_declaration()))
             }

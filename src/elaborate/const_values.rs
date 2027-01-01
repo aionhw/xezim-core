@@ -744,8 +744,17 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     let n = hier.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
                     // §26.3: prefer the qualified `P::T` key — the bare name is
                     // one global slot a same-named typedef elsewhere can own.
-                    let scoped = (hier.path.len() >= 2)
-                        .then(|| format!("{}::{}", hier.path[hier.path.len() - 2].name.name, n));
+                    let scoped = (hier.path.len() >= 2).then(|| {
+                        if hier.path[1..].iter().all(|s| s.scoped) {
+                            hier.path
+                                .iter()
+                                .map(|s| s.name.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join("::")
+                        } else {
+                            format!("{}::{}", hier.path[hier.path.len() - 2].name.name, n)
+                        }
+                    });
                     live_query_width(hier)
                         .or_else(|| params.get(n).map(|v| v.width))
                         // §20.6.2: a declared variable of this scope, then a

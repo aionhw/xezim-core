@@ -464,7 +464,9 @@ pub use value::Value;
 ///         v0xb4: signal of a clocking block's output edge skews (§14.4).
 ///         v0xb6: typed SVA formal types (§16.8.1).
 ///         v0xb7: cross body functions and cross set expressions (§19.6.1.3/§19.6.1.4).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb7";
+///         v0xb9: parameter bindings for interface class multi-extends / implements.
+///         v0xb9: ElaboratedClass::span for class diagnostic locations.
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb9";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
 const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfc";
@@ -2270,6 +2272,29 @@ fn set_param_default(
     }
 }
 
+/// Parse a type fragment (e.g. `logic [2:0]`, `byte`) into a `DataType`.
+pub(crate) fn parse_override_type(text: &str) -> Option<ast::types::DataType> {
+    use ast::decl::ModuleItem;
+    let src = format!("module __xezim_type_arg; typedef {} __xezim_t;\nendmodule\n", text);
+    let mut parser = sv_parser::parse::Parser::new(lexer::Lexer::new(&src).tokenize());
+    let parsed = parser.parse_source_text();
+    let has_err = parser
+        .diagnostics()
+        .iter()
+        .any(|d| d.severity == diagnostics::Severity::Error);
+    drop(parser);
+    if has_err {
+        return None;
+    }
+    let Some(ast::Description::Module(m)) = parsed.descriptions.into_iter().next() else {
+        return None;
+    };
+    m.items.into_iter().find_map(|it| match it {
+        ModuleItem::TypedefDeclaration(td) => Some(td.data_type),
+        _ => None,
+    })
+}
+
 /// Parse a `-g` value as a constant expression; None when it is not one.
 pub(crate) fn parse_override_value(text: &str) -> Option<ast::expr::Expression> {
     use ast::decl::{ModuleItem, ParameterKind};
@@ -2894,6 +2919,7 @@ fn parse_and_elaborate(
     let mut top_level_lets = Vec::new();
     let mut top_level_functions: Vec<ast::decl::FunctionDeclaration> = Vec::new();
     let mut top_level_tasks: Vec<ast::decl::TaskDeclaration> = Vec::new();
+    let mut early_unit_methods: Vec<(String, String, ast::Span)> = Vec::new();
     let mut top_level_nettypes: Vec<ast::decl::NettypeDeclaration> = Vec::new();
     // §35.5.4: a compilation-unit `import "DPI-C"` is visible in every
     // module of the unit, exactly like a $unit function — it was the one
@@ -3228,12 +3254,30 @@ fn parse_and_elaborate(
                 top_level_lets.push(*l);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Function(mut f)) => {
+                if let Some(head) = f.name.scopes.first()
+                    && !class_defs.contains_key(head.name.name.as_str())
+                {
+                    early_unit_methods.push((
+                        head.name.name.clone(),
+                        f.name.name.name.clone(),
+                        f.span,
+                    ));
+                }
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
                 elaborate::scope_time_port_defaults(&mut f.ports, u, p);
                 elaborate::rewrite_scope_time_semantics(&mut f.items, u, p, tick_s);
                 top_level_functions.push(*f);
             }
             ast::Description::PackageItem(ast::decl::PackageItem::Task(mut t)) => {
+                if let Some(head) = t.name.scopes.first()
+                    && !class_defs.contains_key(head.name.name.as_str())
+                {
+                    early_unit_methods.push((
+                        head.name.name.clone(),
+                        t.name.name.name.clone(),
+                        t.span,
+                    ));
+                }
                 let (u, p) = untimed_scope_exp(module_timescales.get("$unit").copied());
                 elaborate::scope_time_port_defaults(&mut t.ports, u, p);
                 elaborate::rewrite_scope_time_semantics(&mut t.items, u, p, tick_s);
@@ -3308,6 +3352,19 @@ fn parse_and_elaborate(
                 definitions.insert(name, SourceDefinition::Udp(Rc::new(u)));
             }
             _ => {}
+        }
+    }
+
+    // §8.24: an out-of-block method body at compilation-unit ($unit) scope must
+    // follow its class declaration in the unit.
+    for (cls, method, span) in early_unit_methods {
+        if class_defs.contains_key(&cls) {
+            return Err(elaborate::tls_span_error(
+                span,
+                &format!(
+                    "Out-of-block method '{cls}::{method}' appears before class '{cls}' is declared (IEEE 1800-2023 §8.24)"
+                ),
+            ));
         }
     }
 

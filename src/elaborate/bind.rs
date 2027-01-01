@@ -1531,6 +1531,7 @@ impl<'a> Binder<'a> {
     }
 
     fn class(&mut self, c: &mut ClassDeclaration) {
+        c.decl = self.own_decl(&c.name.name);
         // §6.18: a base may be a typedef of the enclosing scope.
         if let Some(e) = c.extends.as_mut().filter(|e| e.scopes.is_empty()) {
             e.bound = self.resolve(&e.name.name, false).bound();

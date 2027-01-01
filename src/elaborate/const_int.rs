@@ -1318,10 +1318,22 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                             // Then fall through to the thread-local typedef
                             // table (set by callers that have one available).
                             .or_else(|| {
+                                let scoped = (hier.path.len() >= 2
+                                    && hier.path[1..].iter().all(|s| s.scoped))
+                                .then(|| {
+                                    hier.path
+                                        .iter()
+                                        .map(|s| s.name.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("::")
+                                });
                                 TYPEDEFS_TLS.with(|td| {
-                                    td.borrow()
-                                        .as_ref()
-                                        .and_then(|m| m.get(name).copied())
+                                    let b = td.borrow();
+                                    let m = b.as_ref()?;
+                                    scoped
+                                        .as_deref()
+                                        .and_then(|k| m.get(k).copied())
+                                        .or_else(|| m.get(name).copied())
                                         .map(|w| w as i64)
                                 })
                             })
