@@ -2931,6 +2931,22 @@ impl<'a> Parser<'a> {
         RsSeq { items }
     }
 
+    /// One production item as an alternative. `rs_if_else` (§18.17.2) and
+    /// `rs_repeat` (§18.17.4) each take a single `production_item`, so
+    /// items after it belong to the enclosing rule: in
+    /// `if (c) d(5) else d(20) {x = d[1];}` the code block runs after the
+    /// whole if/else, and in `repeat (3) C B {…}` only `C` repeats.
+    /// Parsing a full sequence for the arm swallowed those items into it.
+    fn parse_rs_item_alt(&mut self) -> RsAlt {
+        let item = self.parse_rs_prod();
+        if let RsProd::Ref(name, _) = &item {
+            self.rs_values.push(name.clone());
+        }
+        RsAlt {
+            alts: vec![(RsSeq { items: vec![item] }, None)],
+        }
+    }
+
     fn parse_rs_prod(&mut self) -> RsProd {
         match self.current_kind() {
             TokenKind::LBrace => {
@@ -2952,9 +2968,9 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::LParen);
                 let cond = self.parse_expression();
                 self.expect(TokenKind::RParen);
-                let then_a = self.parse_rs_alt();
+                let then_a = self.parse_rs_item_alt();
                 let else_a = if self.eat(TokenKind::KwElse).is_some() {
-                    Some(Box::new(self.parse_rs_alt()))
+                    Some(Box::new(self.parse_rs_item_alt()))
                 } else {
                     None
                 };
@@ -2995,7 +3011,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::LParen);
                 let n = self.parse_expression();
                 self.expect(TokenKind::RParen);
-                let body = self.parse_rs_alt();
+                let body = self.parse_rs_item_alt();
                 RsProd::Repeat(n, Box::new(body))
             }
             TokenKind::KwRand => {
