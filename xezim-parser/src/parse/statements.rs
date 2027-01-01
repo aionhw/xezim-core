@@ -2890,6 +2890,74 @@ impl<'a> Parser<'a> {
         RsAlt { alts }
     }
 
+    /// True when the tokens ahead start the next production definition
+    /// (`[data_type] name [(params)] :`, §18.17) rather than another
+    /// production item of the rule being parsed. A compound item (`case`,
+    /// `if`, `repeat`) is not terminated by `;`, so without this stop
+    /// `S: case (d) 1: D; endcase D: {…};` reads the `D:` definition as a
+    /// further item of `S` and `D` is never defined — the case arm then
+    /// expands to nothing (§18.17.3).
+    fn at_rs_production_def(&self) -> bool {
+        let mut i = 0;
+        if self.is_data_type_keyword() {
+            // Return type: keyword, optional signing and packed dimensions.
+            i = 1;
+            loop {
+                match self.peek_kind_n(i) {
+                    TokenKind::KwSigned | TokenKind::KwUnsigned => i += 1,
+                    TokenKind::LBracket => {
+                        let mut depth = 0usize;
+                        loop {
+                            match self.peek_kind_n(i) {
+                                TokenKind::LBracket => depth += 1,
+                                TokenKind::RBracket => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        i += 1;
+                                        break;
+                                    }
+                                }
+                                TokenKind::Eof => return false,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        } else if self.at(TokenKind::Identifier)
+            && self.peek_kind() == TokenKind::Identifier
+        {
+            // Typedef return type: `my_t name : …`.
+            i = 1;
+        }
+        if self.peek_kind_n(i) != TokenKind::Identifier {
+            return false;
+        }
+        i += 1;
+        if self.peek_kind_n(i) == TokenKind::LParen {
+            // Parameter list of the definition.
+            let mut depth = 0usize;
+            loop {
+                match self.peek_kind_n(i) {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    TokenKind::Eof => return false,
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        self.peek_kind_n(i) == TokenKind::Colon
+    }
+
     fn parse_rs_seq(&mut self) -> RsSeq {
         let mut items = Vec::new();
         let mark = self.rs_values.len();
@@ -2905,6 +2973,9 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwEndcase
                 | TokenKind::KwElse => break,
                 _ => {}
+            }
+            if self.at_rs_production_def() {
+                break;
             }
             let item = self.parse_rs_prod();
             if let RsProd::Ref(name, _) = &item {
