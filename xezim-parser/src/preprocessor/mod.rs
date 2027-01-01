@@ -1054,6 +1054,26 @@ impl Preprocessor {
         self.undefined_used.borrow().clone()
     }
 
+    /// Command-line names that have not been explicitly undefined.
+    pub fn command_line_names(&self) -> &std::collections::HashSet<String> {
+        &self.command_line
+    }
+
+    /// Carry both definitions and their precedence into a new compilation unit.
+    pub fn inherit_defines(
+        &mut self,
+        definitions: &std::collections::HashMap<String, MacroDef>,
+        command_line: &std::collections::HashSet<String>,
+    ) {
+        for (name, definition) in definitions {
+            if command_line.contains(name) {
+                self.define_command_line(name.clone(), definition.clone());
+            } else {
+                self.define(name.clone(), definition.clone());
+            }
+        }
+    }
+
     pub fn snapshot_defines(&self) -> HashMap<String, MacroDef> {
         self.defines.clone()
     }

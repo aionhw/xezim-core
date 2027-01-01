@@ -869,6 +869,7 @@ struct LibraryMacros {
     /// did not undefine; under `Library` also the macros of the library
     /// files read so far.
     next: std::collections::HashMap<String, preprocessor::MacroDef>,
+    command_line: std::collections::HashSet<String>,
     /// The macros of the source files, and of the library files read so far,
     /// that `next` leaves out: an undefined macro use in a library file that
     /// names one gets a note naming the switch that carries it.
@@ -881,6 +882,7 @@ impl LibraryMacros {
         carry: LibraryMacroCarry,
         defines: &[(String, Option<String>)],
         source_macros: std::collections::HashMap<String, preprocessor::MacroDef>,
+        command_line: std::collections::HashSet<String>,
     ) -> Self {
         match carry {
             LibraryMacroCarry::None => {
@@ -890,6 +892,7 @@ impl LibraryMacros {
                     .filter(|k| !next.contains_key(k))
                     .collect();
                 Self {
+                    command_line: defines.iter().map(|(name, _)| name.clone()).collect(),
                     next,
                     from_sources,
                     ..Default::default()
@@ -897,6 +900,7 @@ impl LibraryMacros {
             }
             LibraryMacroCarry::Source | LibraryMacroCarry::Library => Self {
                 next: source_macros,
+                command_line,
                 ..Default::default()
             },
         }
@@ -914,6 +918,7 @@ impl LibraryMacros {
     ) {
         if carry == LibraryMacroCarry::Library {
             self.next = pp.snapshot_defines();
+            self.command_line.clone_from(pp.command_line_names());
             return;
         }
         for name in pp.undefined_macros() {
@@ -1550,6 +1555,7 @@ pub struct PreprocessedSources {
     /// Preprocessor errors over all files (empty on success).
     pub errors: Vec<String>,
     /// End-of-pass preprocessor state.
+    pub command_line_names: std::collections::HashSet<String>,
     pub macro_defines: std::collections::HashMap<String, preprocessor::MacroDef>,
     pub module_timescales: std::collections::HashMap<String, (f64, f64)>,
     /// Annex E.4–E.7: the delay mode directive each design element follows.
@@ -1617,6 +1623,7 @@ pub fn preprocess_design(
         texts,
         line_maps,
         errors: pp.errors().to_vec(),
+        command_line_names: pp.command_line_names().clone(),
         macro_defines: pp.snapshot_defines(),
         module_timescales: pp.module_timescales.clone(),
         module_delay_modes: pp.module_delay_modes.clone(),
@@ -2056,22 +2063,24 @@ fn parse_and_elaborate_multi_traced(
         line_maps.push(line_map);
     }
 
-    let (source_macros, module_timescales, module_ts_own_file, module_delay_modes) = match pre {
+    let (source_macros, command_line, module_timescales, module_ts_own_file, module_delay_modes) = match pre {
         Some(p) => (
             p.macro_defines,
+            p.command_line_names,
             p.module_timescales,
             p.module_ts_own_file,
             p.module_delay_modes,
         ),
         None => (
             pp.snapshot_defines(),
+            pp.command_line_names().clone(),
             pp.module_timescales.clone(),
             pp.module_ts_own_file.clone(),
             pp.module_delay_modes.clone(),
         ),
     };
     let macro_carry = library_macro_carry();
-    let lib_macros = LibraryMacros::new(macro_carry, defines, source_macros);
+    let lib_macros = LibraryMacros::new(macro_carry, defines, source_macros, command_line);
     // A `-v` library file supplies only modules, interfaces, programs and
     // primitives, so its packages are not compiled (#937). With
     // `--relax-library-packages` they are, as if the file were also a source
@@ -2099,6 +2108,7 @@ fn parse_and_elaborate_multi_traced(
         // branch of a later one in both passes: the package compiled here is
         // then the one the adopted module imports.
         let mut pkg_macros = lib_macros.next.clone();
+        let mut pkg_cli = lib_macros.command_line.clone();
         for file in lib_files {
             let path = std::path::PathBuf::from(&file);
             // An unreadable file is reported when the library is indexed.
@@ -2109,12 +2119,11 @@ fn parse_and_elaborate_multi_traced(
             for dir in include_dirs {
                 lpp.add_include_dir(std::path::PathBuf::from(dir));
             }
-            for (name, def) in &pkg_macros {
-                lpp.define(name.clone(), def.clone());
-            }
+            lpp.inherit_defines(&pkg_macros, &pkg_cli);
             let preprocessed = lpp.preprocess_file(&text, Some(&path));
             if macro_carry == LibraryMacroCarry::Library {
                 pkg_macros = lpp.snapshot_defines();
+                pkg_cli.clone_from(lpp.command_line_names());
             }
             let line_map = lpp.take_line_map();
             let result = sv_parser::parse_for_file(&preprocessed, Some(&path));
@@ -6074,9 +6083,7 @@ fn resolve_library_modules(
         for dir in include_dirs {
             pp.add_include_dir(std::path::PathBuf::from(dir));
         }
-        for (name, def) in lib_macros.next.iter() {
-            pp.define(name.clone(), def.clone());
-        }
+        pp.inherit_defines(&lib_macros.next, &lib_macros.command_line);
         let preprocessed = pp.preprocess_file(&source, Some(&path));
         if speculative && !has_standalone_design_keyword(&preprocessed) {
             return;
