@@ -3368,6 +3368,12 @@ pub struct ElaboratedModule {
     /// the CheckerDeclaration elab arm.
     #[serde(default)]
     pub checker_decls: HashMap<String, crate::ast::decl::CheckerDeclaration>,
+    /// §17.6/§17.7: elaborated signal names of checker variables (one
+    /// entry per checker instance). Their nonblocking updates commit in
+    /// the Re-NBA region, after Reactive-region readers such as a
+    /// sequence match item calling a covergroup `sample()`.
+    #[serde(default)]
+    pub checker_var_names: Vec<String>,
     /// LRM §16.6: named property declarations with a captured body
     /// expression (the common `@(clk) <expr>` shape — see the property
     /// parser). Used by `assert property (p_name)` to inline the body.
@@ -4046,6 +4052,7 @@ impl ElaboratedModule {
             interface_param_defaults: HashMap::default(),
             interface_param_default_exprs: HashMap::default(),
             checker_decls: HashMap::default(),
+            checker_var_names: Vec::new(),
             property_decls: Default::default(),
             property_params: Default::default(),
             property_param_defaults: HashMap::default(),
@@ -4439,6 +4446,14 @@ impl<'a> Definition<'a> {
             | Definition::Udp(_) => &PortList::Empty,
         }
     }
+    /// §17.2: a checker lowered to a module definition.
+    pub fn is_checker(&self) -> bool {
+        matches!(
+            self,
+            Definition::Module(m) if m.kind == crate::ast::module::ModuleKind::Checker
+        )
+    }
+
     pub fn items(&self) -> &[ModuleItem] {
         match self {
             Definition::Module(m) => &m.items,

@@ -1495,10 +1495,13 @@ pub(super) fn elaborate_items(
                 collect_port_constraint_names(&cd.ports, &mut names);
                 names.extend(direct_item_constraint_names(&cd.items));
                 elab.constraint_scope_stack.push(names);
+                let signals_before: std::collections::HashSet<String> =
+                    elab.signals.keys().map(|k| k.as_str().to_string()).collect();
                 let body = cd.items.clone();
                 let r = elaborate_items(&body, elab, all_defs);
                 elab.constraint_scope_stack.pop();
                 r?;
+                record_checker_vars(elab, &body, &signals_before);
             }
             ModuleItem::SpecifyBlock(sb) => {
                 let source = SpecifySource::new(sb);

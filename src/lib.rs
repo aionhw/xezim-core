@@ -464,7 +464,8 @@ pub use value::Value;
 ///         v0xb4: signal of a clocking block's output edge skews (§14.4).
 ///         v0xb6: typed SVA formal types (§16.8.1).
 ///         v0xb7: cross body functions and cross set expressions (§19.6.1.3/§19.6.1.4).
-pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb7";
+///         v0xb8: checker variable signal names (§17.6, §17.7).
+pub const XEZIM_BYTECODE_MAGIC: &[u8; 8] = b"XEZIMBC\xb8";
 // Distinguish mixed-language artifacts without changing the SV format.
 // Keep the seven-byte prefix recognized by the CLI artifact detector.
 const VHDL_MAGIC: &[u8; 8] = b"XEZIMBC\xfc";
@@ -3204,7 +3205,7 @@ fn parse_and_elaborate(
                     default_net_type: Some(ast::types::NetType::Wire),
                     lexical_parent: None,
                     attrs: Vec::new(),
-                    kind: ast::module::ModuleKind::Module,
+                    kind: ast::module::ModuleKind::Checker,
                     lifetime: None,
                     name: c.name,
                     params: Vec::new(),

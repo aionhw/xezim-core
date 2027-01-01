@@ -15,6 +15,10 @@ pub enum ModuleKind {
     /// `ModuleItem::NestedModule` until the nested-definition pass hoists it
     /// into the definitions map as an interface.
     Interface,
+    /// A checker declared at $unit or package scope (§17.2), lowered to a
+    /// module definition for instantiation; its variables are checker
+    /// variables (§17.7), not module variables.
+    Checker,
 }
 
 #[derive(Debug, Clone)]
