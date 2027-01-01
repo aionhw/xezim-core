@@ -2756,6 +2756,10 @@ impl<'a> Parser<'a> {
     /// Lowered by recursively expanding `name`. Productions are kept in a map.
     fn parse_randsequence(&mut self) -> Statement {
         let start = self.current_span().start;
+        // §18.17.7 implicit value names are scoped to one production of
+        // this randsequence; save any enclosing production's set (a
+        // randsequence inside a code block) and restore it afterwards.
+        let saved_rs_values = std::mem::take(&mut self.rs_values);
         self.expect(TokenKind::KwRandsequence);
         let main_name = if self.eat(TokenKind::LParen).is_some() {
             let id = self.parse_identifier();
@@ -2822,6 +2826,10 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(TokenKind::RParen);
             }
+            // Value names referenced anywhere in this production — direct
+            // items and items nested in if/case/repeat arms alike — stay
+            // visible to its later code blocks (§18.17.7).
+            self.rs_values.clear();
             let alt = if self.eat(TokenKind::Colon).is_some() {
                 let a = self.parse_rs_alt();
                 a
@@ -2837,6 +2845,7 @@ impl<'a> Parser<'a> {
             prods.insert(pname, RsProduction { return_type, params, alt });
         }
         self.expect(TokenKind::KwEndsequence);
+        self.rs_values = saved_rs_values;
         let span = self.span_from(start);
         let main = if prods.contains_key(&main_name) {
             main_name
@@ -2872,7 +2881,7 @@ impl<'a> Parser<'a> {
     fn parse_rs_alt(&mut self) -> RsAlt {
         let mut alts = Vec::new();
         loop {
-            let seq = self.parse_rs_seq();
+            let mut seq = self.parse_rs_seq();
             let weight = if self.eat(TokenKind::ColonAssign).is_some() {
                 // §18.17.1: `|` separates ALTERNATIVES here, so the weight must
                 // not be parsed as a bitwise-OR expression — bind tighter than
@@ -2882,6 +2891,14 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            // §18.17.1: `rs_rule ::= rs_production_list [:= weight
+            // [rs_code_block]]` — the code block after a weight belongs to
+            // this alternative (`add := 5 {return "+";}`, §18.17.7). It was
+            // left unconsumed, so the return never executed and the
+            // following tokens desynced the production list.
+            if weight.is_some() && self.at(TokenKind::LBrace) {
+                seq.items.push(self.parse_rs_prod());
+            }
             alts.push((seq, weight));
             if self.eat(TokenKind::BitOr).is_none() {
                 break;
@@ -2892,7 +2909,6 @@ impl<'a> Parser<'a> {
 
     fn parse_rs_seq(&mut self) -> RsSeq {
         let mut items = Vec::new();
-        let mark = self.rs_values.len();
         loop {
             match self.current_kind() {
                 TokenKind::BitOr
@@ -2912,7 +2928,6 @@ impl<'a> Parser<'a> {
             }
             items.push(item);
         }
-        self.rs_values.truncate(mark);
         RsSeq { items }
     }
 
@@ -3376,12 +3391,104 @@ fn rs_name(name: &str, span: crate::ast::Span) -> Expression {
     })), span)
 }
 
-fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut RsDepth, span: crate::ast::Span, result: Option<&Expression>) -> Statement {
+/// §18.17.7 implicit value variables of one production alternative:
+/// "Within each production, a variable of the same name is implicitly
+/// declared for each production that returns a value. … If the same
+/// production appears multiple times, then a one-dimensional array that
+/// starts at 1 is implicitly declared." Occurrences nested in `if`/`case`/
+/// `repeat` arms count too — `if (c) d(5) else d(20) {x = d[1]; y = d[2];}`
+/// declares `d[1:2]` in the enclosing production — so counting and index
+/// assignment walk the whole alternative in syntactic order and the
+/// declaration is emitted at its head.
+struct RsImplicit {
+    /// (production name, occurrence count) in first-occurrence order.
+    counts: Vec<(String, usize)>,
+    /// Next occurrence index to assign, per production name.
+    next: HashMap<String, usize>,
+}
+
+impl RsImplicit {
+    fn count_seq(prods: &ProdMap, seq: &RsSeq, counts: &mut Vec<(String, usize)>) {
+        for item in &seq.items {
+            Self::count_prod(prods, item, counts);
+        }
+    }
+
+    fn count_alt(prods: &ProdMap, alt: &RsAlt, counts: &mut Vec<(String, usize)>) {
+        for (seq, _) in &alt.alts {
+            Self::count_seq(prods, seq, counts);
+        }
+    }
+
+    fn count_prod(prods: &ProdMap, item: &RsProd, counts: &mut Vec<(String, usize)>) {
+        match item {
+            RsProd::Ref(name, _) => {
+                if prods.get(name).is_some_and(|p| p.return_type.is_some()) {
+                    match counts.iter_mut().find(|(n, _)| n == name) {
+                        Some((_, c)) => *c += 1,
+                        None => counts.push((name.clone(), 1)),
+                    }
+                }
+            }
+            RsProd::If(_, then_a, else_a) => {
+                Self::count_alt(prods, then_a, counts);
+                if let Some(else_a) = else_a {
+                    Self::count_alt(prods, else_a, counts);
+                }
+            }
+            RsProd::Case(_, items, default) => {
+                for (_, alt) in items {
+                    Self::count_alt(prods, alt, counts);
+                }
+                if let Some(default) = default {
+                    Self::count_alt(prods, default, counts);
+                }
+            }
+            RsProd::Repeat(_, body) => Self::count_alt(prods, body, counts),
+            // `rand join` items keep their previous behaviour (no implicit
+            // value assignment), so they are not counted here either.
+            RsProd::Block(_) | RsProd::RandJoin(..) | RsProd::Break | RsProd::Return => {}
+        }
+    }
+
+    /// The implicit variable (or array element) the next occurrence of
+    /// `name` assigns its return value to; `None` for a production that
+    /// returns no value or was not counted in this alternative.
+    fn output(&mut self, name: &str, span: crate::ast::Span) -> Option<Expression> {
+        let count = self.counts.iter().find(|(n, _)| n == name).map(|(_, c)| *c)?;
+        let index = self.next.entry(name.to_string()).or_insert(0);
+        *index += 1;
+        if *index > count {
+            return None;
+        }
+        let target = rs_name(name, span);
+        Some(if count == 1 {
+            target
+        } else {
+            Expression::new(
+                ExprKind::Index {
+                    expr: Box::new(target),
+                    index: Box::new(rs_integer(*index, span)),
+                },
+                span,
+            )
+        })
+    }
+}
+
+fn expand_alt(
+    prods: &ProdMap,
+    alt: &RsAlt,
+    depth: &mut RsDepth,
+    span: crate::ast::Span,
+    result: Option<&Expression>,
+    mut implicit: Option<&mut RsImplicit>,
+) -> Statement {
     // §18.17.1: one alternative is chosen at RUNTIME, weighted by its `:= w`
     // (default 1). A single alternative needs no draw. (This used to pick the
     // first non-zero-weight alternative at parse time — never random.)
     if alt.alts.len() == 1 {
-        return expand_seq(prods, &alt.alts[0].0, depth, span, result);
+        return expand_seq(prods, &alt.alts[0].0, depth, span, result, implicit);
     }
     let one = |sp| {
         Expression::new(
@@ -3395,14 +3502,18 @@ fn expand_alt(prods: &ProdMap, alt: &RsAlt, depth: &mut RsDepth, span: crate::as
             sp,
         )
     };
-    let items: Vec<(Expression, Statement)> = alt
-        .alts
-        .iter()
-        .map(|(seq, w)| {
-            let body = expand_seq(prods, seq, depth, span, result);
-            (w.clone().unwrap_or_else(|| one(span)), body)
-        })
-        .collect();
+    let mut items: Vec<(Expression, Statement)> = Vec::new();
+    for (seq, w) in &alt.alts {
+        let body = expand_seq(
+            prods,
+            seq,
+            depth,
+            span,
+            result,
+            implicit.as_mut().map(|s| &mut **s),
+        );
+        items.push((w.clone().unwrap_or_else(|| one(span)), body));
+    }
     if items.is_empty() {
         return Statement::new(StatementKind::Null, span);
     }
@@ -3415,52 +3526,49 @@ fn expand_seq(
     depth: &mut RsDepth,
     span: crate::ast::Span,
     result: Option<&Expression>,
+    implicit: Option<&mut RsImplicit>,
 ) -> Statement {
-    let mut counts = HashMap::new();
-    for item in &seq.items {
-        if let RsProd::Ref(name, _) = item
-            && prods.get(name).is_some_and(|p| p.return_type.is_some())
-        {
-            *counts.entry(name.as_str()).or_insert(0usize) += 1;
-        }
-    }
-    let mut indices = HashMap::new();
+    // The head of a production alternative (`implicit` is `None`) declares
+    // its implicit value variables; a nested arm sequence shares the
+    // enclosing alternative's state so its occurrences assign into them.
+    let mut owned;
     let mut stmts = Vec::new();
-    for item in &seq.items {
-        let mut output = None;
-        if let RsProd::Ref(name, _) = item
-            && let Some(&count) = counts.get(name.as_str())
-        {
-            let index = indices.entry(name.as_str()).or_insert(0usize);
-            *index += 1;
-            if *index == 1 {
-                let ranges = if count == 1 {
+    let state = match implicit {
+        Some(state) => state,
+        None => {
+            let mut counts = Vec::new();
+            RsImplicit::count_seq(prods, seq, &mut counts);
+            for (name, count) in &counts {
+                let ranges = if *count == 1 {
                     Vec::new()
                 } else {
                     vec![crate::ast::types::UnpackedDimension::Range {
                         left: Box::new(rs_integer(1, span)),
-                        right: Box::new(rs_integer(count, span)),
+                        right: Box::new(rs_integer(*count, span)),
                         span,
                     }]
                 };
-                stmts.push(rs_local(prods[name].return_type.clone().unwrap(), name.clone(), ranges, span));
+                stmts.push(rs_local(
+                    prods[name].return_type.clone().unwrap(),
+                    name.clone(),
+                    ranges,
+                    span,
+                ));
             }
-            let target = rs_name(name, span);
-            output = Some(if count == 1 {
-                target
-            } else {
-                Expression::new(ExprKind::Index {
-                    expr: Box::new(target),
-                    index: Box::new(rs_integer(*index, span)),
-                }, span)
-            });
+            owned = RsImplicit {
+                counts,
+                next: HashMap::new(),
+            };
+            &mut owned
         }
-        stmts.push(expand_prod(prods, item, depth, span, result, output));
+    };
+    for item in &seq.items {
+        stmts.push(expand_prod(prods, item, depth, span, result, Some(&mut *state)));
     }
     Statement::new(StatementKind::SeqBlock { name: None, stmts: stmts.into() }, span)
 }
 
-fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::ast::Span, result: Option<&Expression>, output: Option<Expression>) -> Statement {
+fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::ast::Span, result: Option<&Expression>, mut implicit: Option<&mut RsImplicit>) -> Statement {
     match p {
         RsProd::Block(s) => {
             let mut s = s.clone();
@@ -3471,6 +3579,9 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::as
             let Some(prod) = prods.get(name) else {
                 return Statement::new(StatementKind::Null, span);
             };
+            let output = implicit
+                .as_mut()
+                .and_then(|state| state.output(name, span));
             let slot_name = format!("$__rs_result_{}_{}", span.start, depth.level);
             let slot = output.as_ref().map(|_| rs_name(&slot_name, span));
             let body = expand_rs_ref(prods, name, depth, span, slot.as_ref());
@@ -3516,10 +3627,10 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::as
             }
         }
         RsProd::If(cond, then_a, else_a) => {
-            let then_s = expand_alt(prods, then_a, depth, span, result);
+            let then_s = expand_alt(prods, then_a, depth, span, result, implicit.as_mut().map(|s| &mut **s));
             let else_s = else_a
                 .as_ref()
-                .map(|a| Box::new(expand_alt(prods, a, depth, span, result)));
+                .map(|a| Box::new(expand_alt(prods, a, depth, span, result, implicit.as_mut().map(|s| &mut **s))));
             Statement::new(
                 StatementKind::If {
                     unique_priority: None,
@@ -3531,22 +3642,36 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::as
             )
         }
         RsProd::Case(head, items, default) => {
-            let mut case_items: Vec<CaseItem> = items
-                .iter()
-                .map(|(pats, alt)| CaseItem {
+            let mut case_items: Vec<CaseItem> = Vec::new();
+            for (pats, alt) in items {
+                case_items.push(CaseItem {
                     patterns: pats.clone(),
                     is_default: false,
-                    stmt: expand_alt(prods, alt, depth, span, result),
+                    stmt: expand_alt(
+                        prods,
+                        alt,
+                        depth,
+                        span,
+                        result,
+                        implicit.as_mut().map(|s| &mut **s),
+                    ),
                     span,
                     pattern: None,
                     guard: None,
-                })
-                .collect();
+                });
+            }
             if let Some(d) = default {
                 case_items.push(CaseItem {
                     patterns: Vec::new(),
                     is_default: true,
-                    stmt: expand_alt(prods, d, depth, span, result),
+                    stmt: expand_alt(
+                        prods,
+                        d,
+                        depth,
+                        span,
+                        result,
+                        implicit.as_mut().map(|s| &mut **s),
+                    ),
                     span,
                     pattern: None,
                     guard: None,
@@ -3563,7 +3688,7 @@ fn expand_prod(prods: &ProdMap, p: &RsProd, depth: &mut RsDepth, span: crate::as
             )
         }
         RsProd::Repeat(n, body) => {
-            let b = expand_alt(prods, body, depth, span, result);
+            let b = expand_alt(prods, body, depth, span, result, implicit.as_mut().map(|s| &mut **s));
             Statement::new(
                 StatementKind::Repeat {
                     count: n.clone(),
@@ -3593,7 +3718,7 @@ fn expand_rs_ref(
         depth.level += 1;
         depth.recursive += u32::from(recursive);
         depth.open.push(name.to_string());
-        let body = expand_alt(prods, &prod.alt, depth, span, result);
+        let body = expand_alt(prods, &prod.alt, depth, span, result, None);
         depth.open.pop();
         depth.level -= 1;
         Statement::new(StatementKind::RsAction { body: Box::new(body) }, span)
