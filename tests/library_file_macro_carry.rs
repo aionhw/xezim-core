@@ -125,8 +125,8 @@ fn library_file_macros_follow_the_carry_mode() {
             (Some(src(7, -1)), Some(7)),
             "{carry:?} source macro"
         );
-        // A command-line define reaches every library file; a source file
-        // that redefines it passes its own value on only when it carries.
+        // Command-line definitions survive plain redefinitions at either
+        // level. Explicit undef releases the name in the current unit.
         let (x, topx) = run(
             &dir,
             "",
@@ -141,6 +141,21 @@ fn library_file_macros_follow_the_carry_mode() {
         let (x, topx) = run(
             &dir,
             "`define W 7\n",
+            &[("W", "3")],
+            v(&["plain_mid.v", "leaf.v"], carry),
+        );
+        assert_eq!((x, topx), (Some(3), Some(3)), "{carry:?} source override");
+        write(&dir, "v/override.v", &format!("`define W 9\n{leaf}"));
+        let (x, topx) = run(
+            &dir,
+            "",
+            &[("W", "3")],
+            v(&["plain_mid.v", "override.v"], carry),
+        );
+        assert_eq!((x, topx), (Some(3), Some(3)), "{carry:?} library override");
+        let (x, topx) = run(
+            &dir,
+            "`undef W\n`define W 7\n",
             &[("W", "3")],
             v(&["plain_mid.v", "leaf.v"], carry),
         );
