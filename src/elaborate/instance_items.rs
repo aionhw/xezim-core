@@ -427,6 +427,9 @@ pub(super) fn inline_instantiation_items(
                 // Build port map and interface map
                 let mut port_map = HashMap::default();
                 let mut sub_interface_map = HashMap::default();
+                // §25.5.4: modport each interface formal's actual selects
+                // (`ua(i.A)`), for binding modport expression members.
+                let mut sub_iface_modports: HashMap<String, String> = HashMap::default();
 
                 // Interface ports of the SUB-module being instantiated. The
                 // connection code below must route interface actuals through
@@ -554,6 +557,12 @@ pub(super) fn inline_instantiation_items(
                                                 prefix,
                                                 &sibling_inst_names,
                                             );
+                                            if let Some(mp) =
+                                                iface_conn_modport(&rewritten_e, definitions)
+                                            {
+                                                sub_iface_modports
+                                                    .insert(name.name.clone(), mp);
+                                            }
                                             sub_interface_map
                                                 .insert(name.name.clone(), if_full_path);
                                         }
@@ -764,6 +773,13 @@ pub(super) fn inline_instantiation_items(
                                                     prefix,
                                                     &sibling_inst_names,
                                                 );
+                                                if let Some(mp) = iface_conn_modport(
+                                                    &rewritten_e,
+                                                    definitions,
+                                                ) {
+                                                    sub_iface_modports
+                                                        .insert(port_name.to_string(), mp);
+                                                }
                                                 sub_interface_map
                                                     .insert(port_name.to_string(), if_full_path);
                                             }
@@ -2738,6 +2754,29 @@ pub(super) fn inline_instantiation_items(
                 for (formal, bound) in &sub_interface_map {
                     elab.interface_port_aliases
                         .insert(cat2(&inst_prefix, formal), bound.clone());
+                    // §25.5.4: bind this port's modport expression members
+                    // (the formal's declared modport, else the actual's)
+                    // so same-named members of different modports of one
+                    // interface substitute their own expressions.
+                    let formal_modport = match sub_mod.ports() {
+                        PortList::Ansi(ports) => ports.iter().find_map(|port| {
+                            if port.name.name != *formal {
+                                return None;
+                            }
+                            match &port.data_type {
+                                Some(DataType::Interface { modport, .. }) => {
+                                    modport.as_ref().map(|m| m.name.clone())
+                                }
+                                _ => None,
+                            }
+                        }),
+                        _ => None,
+                    };
+                    if let Some(mp) =
+                        formal_modport.or_else(|| sub_iface_modports.get(formal).cloned())
+                    {
+                        bind_modport_port_expressions(&inst_prefix, formal, bound, &mp);
+                    }
                 }
                 // A range scan of the bound instance's keys, not a pass over
                 // the design-wide table per interface-port formal.

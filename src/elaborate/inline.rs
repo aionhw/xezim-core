@@ -1214,6 +1214,7 @@ fn inline_instantiations_inner(
     };
     // Recursively inline starting from the top module's items
     MODPORT_EXPR_TLS.with(|m| m.borrow_mut().clear());
+    MODPORT_PORT_EXPR_TLS.with(|m| m.borrow_mut().clear());
     for (name, value, signal) in header_values {
         elab.set_param(line!(), name.clone(), value);
         if let Some(signal) = signal {
