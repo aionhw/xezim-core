@@ -60,6 +60,8 @@ pub(super) fn expr_has_call(expr: &Expression) -> bool {
         }
         ExprKind::Index { expr, index } => expr_has_call(expr) || expr_has_call(index),
         ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; expr_has_call(expr) },
+        ExprKind::AssignmentPattern(items) => items.iter().any(|item| expr_has_call(item.expr())),
+        ExprKind::TypedPattern { pattern, .. } => expr_has_call(pattern),
         ExprKind::Concatenation(items) => items.iter().any(expr_has_call),
         ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
             expr_has_call(count) || exprs.iter().any(expr_has_call)

@@ -195,3 +195,54 @@ fn imported_packed_constant_value() {
     assert_eq!(m.parameters["p::C"].to_u64(), Some(0x34));
     assert_eq!(m.parameters["Y"].to_u64(), Some(0x34));
 }
+
+/// §7.4, §13.4.3, §20.6.2: select packed records through typedefs in
+/// package scope and keep unpacked elements at their declared width.
+#[test]
+fn packed_and_unpacked_record_elements() {
+    let m = elaborate(r#"
+package p;
+  typedef struct packed {logic active; logic [7:0] id;} row_t;
+  typedef row_t [1:0] rows_t;
+  localparam rows_t ROWS = '{'{1'b1,8'd9},'{1'b1,8'd5}};
+  localparam row_t TABLE[2] = '{9'h109,9'h105};
+  function automatic rows_t make();
+    rows_t r = '0;
+    r[1].active = 1;
+    r[0].id = 5;
+    return r;
+  endfunction
+endpackage
+module top;
+  localparam int N = p::ROWS[0].id;
+  localparam int W = $bits(p::TABLE[1]);
+  localparam p::rows_t A = p::make();
+  logic [N-1:0] q;
+endmodule
+"#.into());
+    assert_eq!(m.parameters["N"].to_u64(), Some(5));
+    assert_eq!(m.parameters["W"].to_u64(), Some(9));
+    assert_eq!(m.parameters["A"].to_u64(), Some(0x20005));
+    assert_eq!(m.signals.get("q").unwrap().width, 5);
+}
+
+/// §6.16, §23.6: string order and local declarations govern elaboration.
+#[test]
+fn lexical_order_and_enum_shadowing() {
+    let m = elaborate(r#"
+typedef enum logic {RED, BLUE} color_t;
+module child;
+  typedef enum logic {flag, other} status_t;
+endmodule
+module top;
+  parameter string A = "b", B = "aa";
+  localparam bit GT = A > B;
+  logic [7:0] RED, flag;
+  child c();
+endmodule
+"#.into());
+    assert_eq!(m.parameters["GT"].to_u64(), Some(1));
+    for name in ["RED", "flag"] {
+        assert_eq!(m.signals.get(name).unwrap().width, 8);
+    }
+}

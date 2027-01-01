@@ -341,6 +341,10 @@ impl ScopedStructLayouts {
     ) {
         let inlined = inline_instance_typedefs(dt);
         let dt = inlined.as_ref().unwrap_or(dt);
+        let qualified = qualify_const_fn_typedef(dt, elab);
+        let dt = qualified.as_ref().unwrap_or(dt);
+        let array = packed_struct_array_info_env(dt, params, &elab.typedef_types);
+        let dt = array.as_ref().map_or(dt, |(_, elem)| elem);
         let Some(fields) = flatten_struct_fields(dt, params, &elab.typedefs, &elab.typedef_types)
         else {
             return;
@@ -453,14 +457,20 @@ impl Drop for ConstFnPackedElems {
 /// function. The generate-if evaluator's shell does not import the name, so
 /// `fmt_unit_types_t` is only present as `fpnew_pkg::fmt_unit_types_t`.
 fn qualify_const_fn_typedef(dt: &DataType, elab: &ElaboratedModule) -> Option<DataType> {
-    let DataType::TypeReference { name, .. } = dt else {
-        return None;
-    };
-    if elab.typedef_types.contains_key(&name.name.name) {
-        return None;
-    }
     let pkg = CONST_FN_PACKAGE.with(|c| c.borrow().clone())?;
-    const_fn_package_typedef(&pkg, &name.name.name, elab).cloned()
+    let mut cur = dt.clone();
+    for _ in 0..16 {
+        let DataType::TypeReference { name, dimensions, .. } = &cur else {
+            return Some(cur);
+        };
+        let base = if name.scopes.is_empty() {
+            const_fn_package_typedef(&pkg, &name.name.name, elab)?
+        } else {
+            lookup_scoped_type(name, &elab.typedef_types)?
+        };
+        cur = type_param_subst::with_outer_packed_dims(base, dimensions)?;
+    }
+    None
 }
 
 /// `(low_bit, element_width)` of `name[idx]` when the name was bound as a
@@ -1199,7 +1209,11 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         if in_struct_arrays_call() {
             return Some(whole_type(dt, elab));
         }
-        inline_instance_typedefs(dt)
+        // Struct arrays require the declaration checks in uses_struct_arrays.
+        inline_instance_typedefs(dt).or_else(|| {
+            qualify_const_fn_typedef(dt, elab)
+                .filter(|ty| !matches!(ty, DataType::Struct(s) if !s.dimensions.is_empty()))
+        })
     }
 
     // §6.12.2 / §13.4.1: locals, formals and the return variable keep
@@ -1469,6 +1483,29 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
             && let Some((name, path)) = written_object(target)
         {
             rhs = two_state_value(&name, &path, rhs);
+        }
+        // §7.2.1, §7.4.1: the field offset is relative to the selected element.
+        if let ExprKind::MemberAccess(m) = &target.kind
+            && let Some((name, indices)) = const_fn_index_chain(&m.expr)
+            && let [index] = indices.as_slice()
+            && let Some(value) = locals.get(&name)
+            && let Some(idx) = index_value(eval_fn_expr(index, locals, elab, depth)?)
+            && let Some((lo, ew)) = const_fn_packed_slot(&name, value.width, idx as u64)
+        {
+            let (off, w) = STRUCT_FIELDS_TLS.with(|c| {
+                let fields = c.borrow();
+                fields.get(&name)?.iter().find(|(f, _, _)| f == &m.member.name)
+                    .map(|&(_, o, w)| (o, w))
+            })?;
+            if off.checked_add(w)? > ew {
+                return None;
+            }
+            let rhs = rhs.resize_for_assign(w);
+            let value = locals.get_mut(&name)?;
+            for bit in 0..w {
+                value.set_bit((lo + off + bit) as usize, rhs.get_bit(bit as usize));
+            }
+            return Some(());
         }
         // §7.4.2 / §11.5.1: `a[i0]…[in]` over an unpacked-array local, the
         // return variable or an array formal — the element local for the
@@ -2441,34 +2478,28 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         // with any further index selecting a bit of that element. Only for
         // index CHAINS: a single `p[i]` is already resolved by the generic
         // path from the parameter's packed whole.
-        if let Some((key, bits)) = {
-            match const_fn_index_chain(e) {
-                Some((name, idxs)) if idxs.len() >= 2 => {
-                    let first = eval_fn_expr(idxs[0], locals, elab, depth)?.to_i64()?;
-                    let key = format!("{name}[{first}]");
-                    locals.get(&key)?;
-                    let mut bits = Vec::new();
-                    for ie in &idxs[1..] {
-                        bits.push(eval_fn_expr(ie, locals, elab, depth)?.to_i64()?);
-                    }
-                    Some((key, bits))
-                }
-                _ => None,
-            }
-        }
-            && let Some(v) = locals.get(&key)
+        if let Some((name, idxs)) = const_fn_index_chain(e)
+            && idxs.len() >= 2
         {
-            if bits.is_empty() {
-                return Some(v.clone());
-            }
-            let mut out = Value::zero(bits.len() as u32);
-            for (pos, &b) in bits.iter().enumerate() {
-                if b < 0 || b as u32 >= v.width {
-                    return None;
+            // §7.4.2: use the longest unpacked parameter path.
+            // A multidimensional array need not have row entries.
+            let mut key = name;
+            let mut best = None;
+            let mut indices = Vec::new();
+            for ie in idxs {
+                let index = eval_fn_expr(ie, locals, elab, depth)?.to_i64()?;
+                indices.push(index);
+                key.push_str(&format!("[{index}]"));
+                if let Some(value) = locals.get(&key).or_else(|| elab.parameters.get(&key)) {
+                    best = Some((value, indices.len()));
                 }
-                out.set_bit(pos, v.get_bit(b as usize));
             }
-            return Some(out);
+            let (value, consumed) = best?;
+            let mut value = value.clone();
+            for &bit in &indices[consumed..] {
+                value = value.bit_select(usize::try_from(bit).ok()?);
+            }
+            return Some(value);
         }
         // §11.8.2 / §13.4: both arms determine the result type, but only
         // the selected arm runs. In particular an untaken recursive call
@@ -3330,6 +3361,21 @@ fn substitute_calls_in<P: ParamLookup>(
     let rebuild = |k: ExprKind| Expression::new(k, expr.span);
     let sub = |e: &Expression| substitute_const_fn_calls(e, params, elab, depth);
     Some(match &expr.kind {
+        // §10.9, §13.4.3: fold calls before packing the pattern by slot.
+        ExprKind::AssignmentPattern(items) => {
+            use crate::ast::expr::AssignmentPatternItem::*;
+            let mut items = items.clone();
+            for item in &mut items {
+                let value = match item {
+                    Ordered(e) | Named(_, e) | Typed(_, e) | Default(e) | Keyed(_, e) => e,
+                };
+                *value = sub(value)?;
+            }
+            rebuild(ExprKind::AssignmentPattern(items))
+        }
+        ExprKind::TypedPattern { ty, pattern } => rebuild(ExprKind::TypedPattern {
+            ty: ty.clone(), pattern: Box::new(sub(pattern)?),
+        }),
         ExprKind::Call(bx_call3) => {let (func, args) = (&bx_call3.func, &bx_call3.args);
             // §26.3: a scoped call `pkg::f(...)` reaches this pass as
             // MemberAccess{Ident(pkg), f} in inlined-submodule items (the

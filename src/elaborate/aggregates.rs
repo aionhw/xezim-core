@@ -1430,7 +1430,14 @@ pub(super) fn pack_struct_const_value_with_outer(
         };
         let val = match ve {
             Some(e) => {
-                if let Some(sub) = pack_struct_const_value_with_outer(
+                // §10.9: peel array dimensions before matching struct fields.
+                if packed_struct_array_info_env(mdt, params, typedef_types).is_some()
+                    && let Some(sub) = pack_packed_dt_pattern(
+                        mdt, e, params, Some(typedefs), typedef_types, sub_outer,
+                    )
+                {
+                    sub.resize(*mw)
+                } else if let Some(sub) = pack_struct_const_value_with_outer(
                     mdt,
                     e,
                     params,

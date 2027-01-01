@@ -353,6 +353,14 @@ pub fn elaborate_module_with_defs(
         // order instead of rebuilding them from a randomly seeded set.
         elab.wildcard_shadowed = compute_wildcard_shadowed(module.items(), module.params(), defs);
         elab.foreign_package_names = compute_foreign_package_names(module.items(), defs);
+        // §3.12.1: a local declaration can hide a compilation-unit literal.
+        for td in ordered_typedefs(defs) {
+            if let DataType::Enum(et) = &td.data_type {
+                for member in &et.members {
+                    elab.foreign_package_names.extend(enum_member_names(member, &elab.parameters));
+                }
+            }
+        }
     }
     // §26.3: an explicit import conflicts with a header declaration;
     // unlike a wildcard import, it cannot be displaced by that declaration.

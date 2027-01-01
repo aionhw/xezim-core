@@ -588,6 +588,19 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
                     eval_const_expr_val_inner(right, params, types),
                 ),
             };
+            // §6.16: string ordering compares bytes before numeric padding.
+            if matches!(op, BinaryOp::Lt | BinaryOp::Leq | BinaryOp::Gt | BinaryOp::Geq)
+                && (names_string_param(left, params) || names_string_param(right, params))
+            {
+                let ord = l.sv_string_bytes().cmp(&r.sv_string_bytes());
+                let result = match op {
+                    BinaryOp::Lt => ord.is_lt(),
+                    BinaryOp::Leq => ord.is_le(),
+                    BinaryOp::Gt => ord.is_gt(),
+                    _ => ord.is_ge(),
+                };
+                return Value::from_u64(result as u64, 1);
+            }
             if const_context::is_comparison(*op) && common.is_none() && !l.is_real && !r.is_real {
                 let w = l.width.max(r.width);
                 let signed = l.is_signed && r.is_signed;
@@ -700,6 +713,13 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             }
             // §20.6.2, §7.2: a member of a declared variable by its declared
             // type first, see `$bits` in `const_eval_i64_with_params`.
+            if let ExprKind::Index { .. } = &inner.kind {
+                let mut keys = Vec::new();
+                const_index_base_keys(inner, Some(params), &mut keys);
+                if let Some(value) = keys.iter().find_map(|key| params.get(key)) {
+                    return Value::from_u64(value.width as u64, 32);
+                }
+            }
             let declared =
                 decl_member_bits(inner, Some(params)).and_then(|b| u32::try_from(b).ok());
             let w: u32 = match &inner.kind {

@@ -3892,7 +3892,8 @@ pub(super) fn inline_instantiation_items(
                                     }
                                     Some(p) => p.to_u64() == Some(val),
                                 };
-                                if should_insert {
+                                // §23.6: preserve an enclosing variable.
+                                if should_insert && !elab.signals.contains_key(nm.as_str()) {
                                     elab.set_param(line!(), nm.clone(), v.clone());
                                     signals_insert_traced(
                                         &mut elab.signals,

@@ -864,6 +864,12 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 })
         }
         ExprKind::Binary { op, left, right } => {
+            if matches!(op, BinaryOp::Lt | BinaryOp::Leq | BinaryOp::Gt | BinaryOp::Geq)
+                && let Some(p) = params
+                && (names_string_param(left, p) || names_string_param(right, p))
+            {
+                return eval_const_expr_val_inner(expr, p, &mut const_context::Types::default()).to_i64();
+            }
             // LRM §11.4 — full operator set, evaluated in i64 context.
             // Short-circuit logical/conditional handled separately to avoid
             // unnecessary right-side eval (and to match LRM §11.4.7 logical
@@ -1261,6 +1267,15 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 // one, has the width that its declared type gives it. The field
                 // layouts below are kept by a variable's name alone, so theirs
                 // may be that of another module's variable.
+                // §20.6.2: an unpacked parameter element has its own
+                // declared width, including a package-qualified element.
+                if let ExprKind::Index { .. } = &inner.kind && let Some(p) = params {
+                    let mut keys = Vec::new();
+                    const_index_base_keys(inner, Some(p), &mut keys);
+                    if let Some(v) = keys.iter().find_map(|k| p.get(k)) {
+                        return Some(v.width as i64);
+                    }
+                }
                 let declared = decl_member_bits(inner, params);
                 match &inner.kind {
                     _ if declared.is_some() => declared,

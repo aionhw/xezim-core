@@ -317,7 +317,7 @@ pub(super) fn hoist_package_struct_params(
                     // what a following module localparam sees (high elements
                     // zero, `fp_width` returns 1).
                     if matches!(
-                        data_type,
+                        dt,
                         DataType::TypeReference { dimensions, .. } if !dimensions.is_empty()
                     ) {
                         // Repack element-by-element now that typedefs exist.
@@ -325,7 +325,9 @@ pub(super) fn hoist_package_struct_params(
                         // high elements at 0; the module parameter pass is
                         // next and would freeze `fp_width` at 1. A typeless
                         // eval of the pattern does the same.
-                        if let Some(v) = pack_packed_struct_array(data_type, init, width, elab) {
+                        if let Some(v) = pack_packed_array_const_value(
+                            dt, init, &elab.parameters, &elab.typedefs, &elab.typedef_types,
+                        ).or_else(|| pack_packed_struct_array(dt, init, width, elab)) {
                             alias_pkg_param(elab, &p.name.name, &assign.name.name, &v);
                             elab.set_param(line!(), assign.name.name.clone(), v);
                         }
@@ -333,7 +335,7 @@ pub(super) fn hoist_package_struct_params(
                         // slices the element and then the field. The array
                         // type is not itself a struct, so the layout pass
                         // below does not see it.
-                        let mut elem_ty = data_type.clone();
+                        let mut elem_ty = dt.clone();
                         if let DataType::TypeReference { dimensions, .. } = &mut elem_ty {
                             dimensions.clear();
                         }
@@ -360,7 +362,7 @@ pub(super) fn hoist_package_struct_params(
                                 // ... and its element width and bounds under
                                 // the qualified spellings.
                                 for key in [&dotted, &qualified] {
-                                    register_packed_param_index(elab, key, data_type, None);
+                                    register_packed_param_index(elab, key, dt, None);
                                 }
                             }
                         }

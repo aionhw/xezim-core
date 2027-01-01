@@ -221,7 +221,7 @@ pub(super) fn query_of_bound_type_param(name: &str, args: &[Expression]) -> Opti
 /// outside them (`logic [7:0]` becomes `logic [1:0][7:0]`). `None` for a
 /// type that cannot carry packed dimensions here (an atom such as `int`, an
 /// unpacked aggregate, a class), which keeps the declaration as written.
-fn with_outer_packed_dims(bound: &DataType, dims: &[PackedDimension]) -> Option<DataType> {
+pub(super) fn with_outer_packed_dims(bound: &DataType, dims: &[PackedDimension]) -> Option<DataType> {
     if dims.is_empty() {
         return Some(bound.clone());
     }
