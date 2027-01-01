@@ -172,6 +172,7 @@ use imports::*;
 pub use inline::*;
 use instance_arrays::*;
 use instance_items::*;
+pub(crate) use instance_items::checker_apply_clock_context;
 use items::*;
 use literal_dims::*;
 pub use member_visibility::validate_out_of_block_visibility;

@@ -594,7 +594,7 @@ impl Design {
     fn op_result_types(&mut self, r: RegionId, op: &str, sets: &[TypeSet], out: &mut TypeSet) {
         for sym in self.lookup(r, &format!("\"{}\"", op)) {
             if let Sym::Sub(id) = sym
-                && self.subprograms[id].params.len() == sets.len()
+                && self.own_params(id).len() == sets.len()
                 && let Some(rt) = self.subprograms[id].ret
             {
                 let ok = self.subprograms[id]
@@ -609,7 +609,7 @@ impl Design {
                 }
             }
         }
-        for id in self.predefined_ops(op, sets, None) {
+        for id in self.predefined_ops(r, op, sets, None) {
             let ok = self.subprograms[id]
                 .params
                 .clone()
@@ -1177,8 +1177,26 @@ impl Design {
                 _ => None,
             })
             .collect();
-        if args.is_empty() && !lits.is_empty() && subs.is_empty() {
-            return self.pick_enum_lit(&lits, expect, &name_text(n), n.span.clone());
+        let mut subs = subs;
+        if args.is_empty() && !lits.is_empty() {
+            // An enumeration literal is overloaded as a function without
+            // parameters is (§5.2): only the functions that a call
+            // without arguments fits compete with it (§12.5).
+            subs.retain(|c| self.subprograms[*c].is_function && self.min_args(*c) == 0);
+            // `lookup` leaves out hidden homographs, so where a literal and
+            // a function of one type are left, neither is preferred.
+            let fits = |t: TypeId| expect.is_none_or(|e| self.base(e) == self.base(t));
+            let returns = |t: TypeId| subs.iter().any(|f| self.returns(*f, t));
+            if lits.iter().any(|(t, _)| fits(*t) && returns(*t)) {
+                self.error(
+                    n.span.clone(),
+                    format!("ambiguous call of {}", name_text(n)),
+                );
+                return None;
+            }
+            if !expect.map_or(!subs.is_empty(), returns) {
+                return self.pick_enum_lit(&lits, expect, &name_text(n), n.span.clone());
+            }
         }
         if subs.is_empty() && lits.is_empty() {
             match syms.first() {
@@ -1244,26 +1262,17 @@ impl Design {
             return self.pick_enum_lit(&lits, expect, &name_text(n), n.span.clone());
         }
         let picked = self.resolve(r, &cands, args, expect, true, n.span.clone())?;
-        if args.is_empty() && !lits.is_empty() {
-            // An enumeration literal and a parameterless function of the
-            // same name: the literal if it fits.
-            if let Some(t) = expect
-                && lits.iter().any(|(lt, _)| self.base(*lt) == self.base(t))
-            {
-                return self.pick_enum_lit(&lits, expect, &name_text(n), n.span.clone());
-            }
-        }
         self.call_expr(r, picked, args, expect, loc)
     }
 
     pub fn same_profile_pub(&self, a: SubId, b: SubId) -> bool {
         let (sa, sb) = (&self.subprograms[a], &self.subprograms[b]);
-        sa.params.len() == sb.params.len()
+        let (pa, pb) = (self.own_params(a), self.own_params(b));
+        pa.len() == pb.len()
             && sa.ret.map(|t| self.base(t)) == sb.ret.map(|t| self.base(t))
-            && sa
-                .params
+            && pa
                 .iter()
-                .zip(&sb.params)
+                .zip(pb)
                 .all(|(x, y)| self.base(self.objects[*x].ty) == self.base(self.objects[*y].ty))
     }
 
@@ -1276,7 +1285,7 @@ impl Design {
     }
 
     fn arity_ok(&self, id: SubId, args: &[ast::Assoc]) -> bool {
-        let n = self.subprograms[id].params.len();
+        let n = self.own_params(id).len();
         args.len() <= n && self.min_args(id) <= args.len()
     }
 
@@ -1297,7 +1306,7 @@ impl Design {
             };
             match &a.formal {
                 None => {
-                    if pos >= params.len() {
+                    if pos >= self.own_params(id).len() {
                         return None;
                     }
                     out[pos] = Some(e);
@@ -1576,12 +1585,12 @@ impl Design {
             .lookup(r, key)
             .into_iter()
             .filter_map(|s| match s {
-                Sym::Sub(id) if self.subprograms[id].params.len() == operands.len() => Some(id),
+                Sym::Sub(id) if self.own_params(id).len() == operands.len() => Some(id),
                 _ => None,
             })
             .collect();
         let sets: Vec<TypeSet> = operands.iter().map(|e| self.possible_types(r, e)).collect();
-        for id in self.predefined_ops(sym, &sets, expect) {
+        for id in self.predefined_ops(r, sym, &sets, expect) {
             // An explicit declaration hides the predefined homograph.
             if !cands.iter().any(|c| self.same_profile_pub(*c, id)) {
                 cands.push(id);
@@ -1624,12 +1633,56 @@ impl Design {
             self.error(n.span.clone(), "a type conversion takes one operand");
             return None;
         };
-        let x = self.expr(r, e, None)?;
+        let errs = self.errors.len();
+        let x = match self.expr(r, e, None) {
+            Some(x) => x,
+            None => {
+                // More lenient than the standard, on purpose: the type of
+                // the operand is to be determined without the target type
+                // (§9.3.6), so `unsigned("000" & v)` is ambiguous where an
+                // array type of v's type is visible: "&" could also join two
+                // elements of that. Designs rely on tools that accept it. Of
+                // several possible types, take the only one that is closely
+                // related to the target; if more are, the error stays.
+                let mut types = self.possible_types(r, e).types;
+                let several = types.len() > 1;
+                types.retain(|x| self.closely_related(*x, t));
+                let [only] = types[..] else { return None };
+                if !several {
+                    return None;
+                }
+                self.errors.truncate(errs);
+                self.expr(r, e, Some(only))?
+            }
+        };
         Some(HExpr {
             kind: HExprKind::Convert(Box::new(x)),
             ty: t,
             loc,
         })
+    }
+
+    /// Whether two types are closely related (§9.3.6): the same type, two
+    /// abstract numeric types, or array types of the same number of
+    /// dimensions whose element types are closely related.
+    fn closely_related(&self, a: TypeId, b: TypeId) -> bool {
+        let (a, b) = (self.base(a), self.base(b));
+        let numeric = |t| self.is_integer(t) || self.is_real(t);
+        a == b
+            || numeric(a) && numeric(b)
+            || match (&self.types[a].kind, &self.types[b].kind) {
+                (
+                    TypeKind::Array {
+                        index: ia,
+                        elem: ea,
+                    },
+                    TypeKind::Array {
+                        index: ib,
+                        elem: eb,
+                    },
+                ) => ia.len() == ib.len() && self.closely_related(*ea, *eb),
+                _ => false,
+            }
     }
 
     /// `a(i, j)` (index) or `a(3 downto 0)` / `a(t'range)` (slice).

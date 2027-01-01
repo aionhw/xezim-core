@@ -3,8 +3,8 @@
 //! `Builtin` body on demand for the operand types in play, and the native
 //! subprograms of packages STANDARD, ENV and TEXTIO.
 
-use super::Design;
 use super::hir::*;
+use super::{Design, RegionId};
 
 /// The types an expression could have, before its context picks one
 /// (used by overload resolution, §12.5).
@@ -228,11 +228,13 @@ impl Design {
         id
     }
 
-    /// The predefined operators named `op` (without quotes) applicable to
-    /// operands whose possible types are `sets`, with `expect` (the result
-    /// type wanted, if known) as a hint for operands of no definite type.
+    /// The predefined operators named `op` (without quotes) applicable in
+    /// region `r` to operands whose possible types are `sets`, with `expect`
+    /// (the result type wanted, if known) as a hint for operands of no
+    /// definite type.
     pub fn predefined_ops(
         &mut self,
+        r: RegionId,
         op: &str,
         sets: &[TypeSet],
         expect: Option<TypeId>,
@@ -262,11 +264,20 @@ impl Design {
                 }
             }
         }
+        // Types that no operand has are candidates only where their operator
+        // is visible (§12.3, §12.4): an array type of another design unit is
+        // not one.
+        let strings = sets.iter().any(|s| s.string_lit.is_some());
+        let visible = if strings || op == "&" && expect.is_none() {
+            self.visible_op_types(r, op)
+        } else {
+            Vec::new()
+        };
         // String literal operands: every one-dimensional array type of a
         // character type is a candidate (overload resolution, §12.5).
-        if sets.iter().any(|s| s.string_lit.is_some()) {
-            for (id, ti) in self.types.iter().enumerate() {
-                if let TypeKind::Array { index, elem } = &ti.kind
+        if strings {
+            for &id in &visible {
+                if let TypeKind::Array { index, elem } = &self.types[id].kind
                     && index.len() == 1
                     && self
                         .enum_lits(*elem)
@@ -280,8 +291,8 @@ impl Design {
         // `"…" & c` with no context: the array types of c's type.
         if op == "&" && expect.is_none() {
             let elems: Vec<TypeId> = tys.clone();
-            for (id, ti) in self.types.iter().enumerate() {
-                if let TypeKind::Array { index, elem } = &ti.kind
+            for &id in &visible {
+                if let TypeKind::Array { index, elem } = &self.types[id].kind
                     && index.len() == 1
                     && elems.contains(&self.base(*elem))
                     && !tys.contains(&id)

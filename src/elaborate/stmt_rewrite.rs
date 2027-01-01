@@ -925,7 +925,24 @@ pub(super) fn rewrite_stmt(
         }
         other => other.clone(),
     };
-    Statement::new(new_kind, stmt.span)
+    let mut out = Statement::new(new_kind, stmt.span);
+    // §17.5/§16.14.6: a checker lowered to a module definition (declared
+    // at $unit or package scope) reaches here with its event formals
+    // expanded to the actual edge terms (`@(e2 or e3)` becomes
+    // `@(posedge clk1 or negedge rst)`); only now can the procedural
+    // assertion clock be inferred, the bare formals having carried no
+    // edge at parse time. Re-running inference on an already-inferred
+    // procedure restamps the same clock.
+    if matches!(
+        out.kind,
+        StatementKind::TimingControl {
+            control: TimingControl::Event(_),
+            ..
+        }
+    ) {
+        sv_parser::parse::Parser::infer_procedural_assertion_clocks(&mut out);
+    }
+    out
 }
 
 /// §9.6.2: a `disable` of a task names the task's key, as a call does: the

@@ -734,6 +734,41 @@ fn eval_text_arg_as_val(
     Some(eval_const_expr_val_env(&expr, &env))
 }
 
+/// §8.25.1: whether `cls` or one of its bases declares `leaf` as a typedef
+/// (by its bare or class-qualified key). A bare, argument-less reference
+/// inside the class's own typedef resolution names the CLASS's typedef —
+/// which the sibling arm of `subst_class_dt` resolves with the
+/// specialization's parameter bindings — not a module-scope typedef of the
+/// same name, so the scoped/specialized arm must not claim it first.
+/// Without this, `typedef self_t self2_t;` inside `Cn #(type T = Leaf, int
+/// N = 1)` resolved `Cn #(Leaf, 2)::self2_t` to the bare `self_t` instead
+/// of substituting the qualifier's arguments through it.
+fn class_chain_declares_typedef(
+    cls: &ElaboratedClass,
+    leaf: &str,
+    elab: &ElaboratedModule,
+) -> bool {
+    let mut cur = Some(cls);
+    for _ in 0..16 {
+        let Some(c) = cur else {
+            return false;
+        };
+        if c
+            .typedef_targets
+            .keys()
+            .any(|k| k == leaf || k.rsplit_once("::").is_some_and(|(_, l)| l == leaf))
+        {
+            return true;
+        }
+        cur = c
+            .extends
+            .as_deref()
+            .and_then(|e| elab.classes.get(e))
+            .map(std::sync::Arc::as_ref);
+    }
+    false
+}
+
 fn subst_class_dt(
     dt: &DataType,
     cur_cls: &ElaboratedClass,
@@ -755,7 +790,8 @@ fn subst_class_dt(
             ..
         } if name.has_scope()
             || (!type_args.is_empty() && elab.classes.contains_key(&name.name.name))
-            || typedef_specialization(&name.name.name, elab).is_some() =>
+            || (typedef_specialization(&name.name.name, elab).is_some()
+                && !class_chain_declares_typedef(cur_cls, &name.name.name, elab)) =>
         {
             let mut merged_params = caller_params.clone();
             for (k, v) in val_params {
@@ -891,7 +927,7 @@ fn subst_type_args_in_tr(
     dt: &DataType,
     type_binds: &HashMap<String, DataType>,
     val_params: &HashMap<String, Value>,
-    elab: &ElaboratedModule,
+    _elab: &ElaboratedModule,
 ) -> DataType {
     let DataType::TypeReference {
         name,
@@ -902,53 +938,76 @@ fn subst_type_args_in_tr(
     else {
         return dt.clone();
     };
-    let lit = |n: i64, sp: Span| int_literal(n, sp);
+    // §6.20.2 / §8.25: substitute one `#(...)` argument. A NAMED argument
+    // (`C #(.T(T), .N(N))`) carries the binding inside its expression, so
+    // rewrite that; leaving it unsubstituted dropped the whole named
+    // argument list and the specialization fell back to its declared
+    // defaults.
+    fn rewrite_one(
+        a: &Expression,
+        type_binds: &HashMap<String, DataType>,
+        val_params: &HashMap<String, Value>,
+    ) -> Expression {
+        match &a.kind {
+            ExprKind::NamedArg(bx_named_arg) => {
+                let Some(inner) = bx_named_arg.expr.as_deref() else {
+                    return a.clone();
+                };
+                let rewritten = rewrite_one(inner, type_binds, val_params);
+                Expression::new(
+                    ExprKind::NamedArg(Box::new(NamedArgData {
+                        name: bx_named_arg.name.clone(),
+                        expr: Some(Box::new(rewritten)),
+                    })),
+                    a.span,
+                )
+            }
+            ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 && (&**bx_ident1).path[0].selects.is_empty() => { let h = &**bx_ident1;
+                let s = &h.path[0].name.name;
+                if let Some(bound_dt) = type_binds.get(s) {
+                    Expression::new(ExprKind::TypeLiteral(Box::new(bound_dt.clone())), a.span)
+                } else if val_params.contains_key(s) {
+                    let v = eval_const_expr_val(a, val_params);
+                    if !v.has_xz() && !v.is_real && let Some(n) = v.to_i64() {
+                        return int_literal(n, a.span);
+                    }
+                    a.clone()
+                } else {
+                    a.clone()
+                }
+            }
+            ExprKind::TypeLiteral(inner_dt) => {
+                if let DataType::TypeReference {
+                    name: tn,
+                    dimensions: dims,
+                    type_args: ta,
+                    ..
+                } = inner_dt.as_ref()
+                    && tn.scopes.is_empty()
+                    && ta.is_empty()
+                    && let Some(bound_dt) = type_binds.get(&tn.name.name)
+                {
+                    let merged =
+                        apply_outer_packed_dims_dt(bound_dt.clone(), dims, val_params);
+                    Expression::new(ExprKind::TypeLiteral(Box::new(merged)), a.span)
+                } else {
+                    a.clone()
+                }
+            }
+            _ => {
+                if const_eval_i64_with_params(a, None).is_none()
+                    && let Some(n) = const_eval_i64_with_params(a, Some(val_params))
+                {
+                    int_literal(n, a.span)
+                } else {
+                    a.clone()
+                }
+            }
+        }
+    }
     let rewrite_args = |args: &[Expression]| -> Vec<Expression> {
         args.iter()
-            .map(|a| match &a.kind {
-                ExprKind::Ident(bx_ident1) if (&**bx_ident1).path.len() == 1 && (&**bx_ident1).path[0].selects.is_empty() => { let h = &**bx_ident1;
-                    let s = &h.path[0].name.name;
-                    if let Some(bound_dt) = type_binds.get(s) {
-                        Expression::new(ExprKind::TypeLiteral(Box::new(bound_dt.clone())), a.span)
-                    } else if val_params.contains_key(s) {
-                        let v = eval_const_expr_val(a, val_params);
-                        if !v.has_xz() && !v.is_real && let Some(n) = v.to_i64() {
-                            return lit(n, a.span);
-                        }
-                        a.clone()
-                    } else {
-                        a.clone()
-                    }
-                }
-                ExprKind::TypeLiteral(inner_dt) => {
-                    if let DataType::TypeReference {
-                        name: tn,
-                        dimensions: dims,
-                        type_args: ta,
-                        ..
-                    } = inner_dt.as_ref()
-                        && tn.scopes.is_empty()
-                        && ta.is_empty()
-                        && let Some(bound_dt) = type_binds.get(&tn.name.name)
-                    {
-                        let merged =
-                            apply_outer_packed_dims_dt(bound_dt.clone(), dims, val_params);
-                        Expression::new(ExprKind::TypeLiteral(Box::new(merged)), a.span)
-                    } else {
-                        let _ = elab;
-                        a.clone()
-                    }
-                }
-                _ => {
-                    if const_eval_i64_with_params(a, None).is_none()
-                        && let Some(n) = const_eval_i64_with_params(a, Some(val_params))
-                    {
-                        lit(n, a.span)
-                    } else {
-                        a.clone()
-                    }
-                }
-            })
+            .map(|a| rewrite_one(a, type_binds, val_params))
             .collect()
     };
     let mut new_name = name.clone();

@@ -992,7 +992,17 @@ impl<'a> Parser<'a> {
                                 self.bump();
                                 sig_skew = self.parse_clocking_skew_value();
                             }
+                            // A typed clockvar (`input logic q = sig;`) is
+                            // accepted and its type discarded; a net-type
+                            // qualifier (`input wire q = sig;`, §14.3/§14.5
+                            // binding) must be consumed the same way, or the
+                            // whole item was skipped to the `;` and the
+                            // clockvar silently never registered.
+                            if self.is_net_type_keyword() {
+                                let _ = self.parse_optional_net_type();
+                            }
                             if self.is_data_type_keyword()
+                                || self.at(TokenKind::LBracket)
                                 || (self.at(TokenKind::Identifier)
                                     && self.peek_kind() == TokenKind::Identifier)
                             {

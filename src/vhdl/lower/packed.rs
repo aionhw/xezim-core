@@ -861,6 +861,23 @@ impl<'a> Lw<'a> {
         fname
     }
 
+    /// The function making struct `name` from the elements `left` to `right`
+    /// of a packed vector whose left bound is `vh_l` (§8.5), with the checks
+    /// of `ARR_slice`. It reads only the slice, however long the vector is.
+    pub(super) fn pk_slice_fn(&mut self, name: &str, w: u32, n: i64) -> String {
+        let fname = format!("{}_spk{}_{}", name, w, n);
+        if self.pk_fns.insert(fname.clone()) {
+            let elem = self.arr_elem_sv(name);
+            let _ = write!(
+                self.type_defs,
+                "  function automatic {name} {fname}(bit [{hi}:0] vh_v, longint vh_l, bit vh_dn, longint left, longint right, bit dn, string file, int line);\n    {elem} vh_t[];\n    longint vh_n, vh_r;\n    int vh_off;\n    vh_n = dn ? left - right + 1 : right - left + 1;\n    if (vh_n <= 0) return {name}_mk(left, right, dn, vh_t);\n    if (dn != vh_dn) vh_fatal($sformatf(\"slice direction mismatch at %s:%0d\", file, line));\n    vh_r = vh_dn ? vh_l - {m} : vh_l + {m};\n    vh_off = vh_ixs(left, right, vh_l, vh_r, vh_dn, file, line);\n    vh_t = new[vh_n];\n    for (int vh_i = 0; vh_i < vh_n; vh_i++) vh_t[vh_i] = vh_v[{w} * ({m} - vh_off - vh_i) +: {w}];\n    return {name}_from(left, dn, vh_t);\n  endfunction\n",
+                hi = w as i64 * n - 1,
+                m = n - 1
+            );
+        }
+        fname
+    }
+
     /// The function packing struct `name` (checked to have `n` elements).
     fn fat_to_pk_fn(&mut self, name: &str, w: u32, n: i64) -> String {
         let fname = format!("vh_pk{}_{}_{}", w, n, name);

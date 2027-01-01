@@ -192,6 +192,9 @@ impl Design {
                 self.errors.truncate(n);
                 if let Some(Sym::Type(t)) = ts {
                     self.declare(r, &key, Sym::Type(t));
+                    // With aliases of its predefined operations.
+                    let b = self.base(t);
+                    self.regions[r].op_types.push(b);
                     return;
                 }
                 let e = ast::Expr {
@@ -955,9 +958,13 @@ impl Design {
             && matches!(self.types[prev].kind, TypeKind::Incomplete)
         {
             self.types[prev] = self.types[t].clone();
+            let b = self.base(prev);
+            self.regions[r].op_types.push(b);
             return;
         }
         self.declare(r, &name, Sym::Type(t));
+        let b = self.base(t);
+        self.regions[r].op_types.push(b);
         if let TypeKind::File(elem) = self.types[t].kind {
             self.file_ops(r, t, elem);
         }
@@ -1326,6 +1333,9 @@ impl Design {
             .filter(|(k, _)| **k != gp.name)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        // With the types come their predefined operators (§12.3).
+        let ops = self.regions[rb].op_types.clone();
+        self.regions[ir].op_types.extend(ops);
         let saved = (
             std::mem::replace(&mut self.cur_lib, gp.lib.clone()),
             self.cur_file,
@@ -2193,17 +2203,24 @@ impl Design {
         Some((id, pr))
     }
 
+    /// The parameters of a subprogram that a call can associate and that its
+    /// profile has: not the hidden last one for a return identifier.
+    pub(super) fn own_params(&self, id: SubId) -> &[ObjId] {
+        let all = &self.subprograms[id].params;
+        &all[..all.len() - usize::from(self.ret_params.contains_key(&id))]
+    }
+
     /// Whether two subprograms have the same parameter and result type
     /// profile (§4.5.1).
     pub(super) fn same_profile(&self, a: SubId, b: SubId) -> bool {
         let (sa, sb) = (&self.subprograms[a], &self.subprograms[b]);
+        let (pa, pb) = (self.own_params(a), self.own_params(b));
         sa.is_function == sb.is_function
-            && sa.params.len() == sb.params.len()
+            && pa.len() == pb.len()
             && sa.ret.map(|t| self.base(t)) == sb.ret.map(|t| self.base(t))
-            && sa
-                .params
+            && pa
                 .iter()
-                .zip(&sb.params)
+                .zip(pb)
                 .all(|(x, y)| self.base(self.objects[*x].ty) == self.base(self.objects[*y].ty))
     }
 
@@ -2230,10 +2247,13 @@ impl Design {
             }
             reg = self.regions[rr].parent;
         }
-        if let Some(prev) = cands
-            .into_iter()
-            .find(|&c| self.same_profile(c, new_id) && self.subprograms[c].body.is_none())
-        {
+        // A return identifier is in both or in neither (§4.10).
+        let has_ret_id = |id| self.ret_params.contains_key(&id);
+        if let Some(prev) = cands.into_iter().find(|&c| {
+            self.same_profile(c, new_id)
+                && has_ret_id(c) == has_ret_id(new_id)
+                && self.subprograms[c].body.is_none()
+        }) {
             // Use the declaration's parameter objects in the body.
             let decl_params = self.subprograms[prev].params.clone();
             for (p, dp) in self.subprograms[new_id]
