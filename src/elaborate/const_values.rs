@@ -713,12 +713,19 @@ pub(super) fn eval_const_expr_val_with_ctx<P: ParamLookup>(
             }
             // §20.6.2, §7.2: a member of a declared variable by its declared
             // type first, see `$bits` in `const_eval_i64_with_params`.
-            if let ExprKind::Index { .. } = &inner.kind {
+            if matches!(&inner.kind, ExprKind::Index { .. } | ExprKind::MemberAccess(_))
+                || matches!(&inner.kind, ExprKind::Ident(h) if h.path.len() > 1)
+            {
                 let mut keys = Vec::new();
                 const_index_base_keys(inner, Some(params), &mut keys);
                 if let Some(value) = keys.iter().find_map(|key| params.get(key)) {
                     return Value::from_u64(value.width as u64, 32);
                 }
+            }
+            if matches!(&inner.kind, ExprKind::MemberAccess(_))
+                && let Some(width) = decl_var_query("$bits", std::slice::from_ref(inner), Some(params))
+            {
+                return Value::from_u64(width as u64, 32);
             }
             let declared =
                 decl_member_bits(inner, Some(params)).and_then(|b| u32::try_from(b).ok());

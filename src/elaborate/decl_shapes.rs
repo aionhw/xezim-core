@@ -489,6 +489,30 @@ impl Drop for DeclShapesGuard {
     }
 }
 
+/// §25.3: size an interface member in the connected instance, then
+/// expose the fixed shape under the port name for constant queries.
+pub(super) fn bind_interface_shapes(
+    formal: &str, bound: &str, def: Definition, elab: &mut ElaboratedModule,
+) {
+    let mut params = HashMap::default();
+    let prefix = format!("{bound}.");
+    elab.for_each_parameter_with_prefix(&prefix, |name, value| {
+        params.insert(name.to_string(), value.clone());
+    });
+    let (shapes, _) = collect_decl_shapes(def.ports(), def.items(), def.params(), &HashSet::default());
+    for (member, stored) in shapes {
+        let mut shape = stored.into_decl_shape();
+        if shape.param || !elab.signals.contains_key(&format!("{prefix}{member}")) {
+            continue;
+        }
+        lsdd_data_type(&mut shape.data_type, &params);
+        DECL_SHAPE_LAYERS_TLS.with(|c| {
+            c.borrow_mut().left.insert(format!("{formal}.{member}"),
+                StoredDeclShape::new(&shape.data_type, &shape.unpacked, false, false));
+        });
+    }
+}
+
 /// The declared shape of `name` in the scope being elaborated: the innermost
 /// generate block that declares it, else the module or instance.
 pub(super) fn decl_shape_of(name: &str) -> Option<DeclShape> {

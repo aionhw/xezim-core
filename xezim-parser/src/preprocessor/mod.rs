@@ -75,6 +75,7 @@ const PASTE_SEPARATOR: char = '\u{1}';
 
 pub struct Preprocessor {
     defines: HashMap<String, MacroDef>,
+    command_line: std::collections::HashSet<String>,
     /// Directories to search for `include files (in order).
     /// Explicit `-I` / `+incdir+` directories are searched before the including
     /// file's own directory so include-path overrides take effect (§22.4).
@@ -510,6 +511,7 @@ impl Preprocessor {
         Self::seed_predefined(&mut defines);
         Self {
             defines,
+            command_line: Default::default(),
             include_dirs: Vec::new(),
             source_parent_dirs: Vec::new(),
             include_depth: 0,
@@ -1023,7 +1025,7 @@ impl Preprocessor {
     pub fn with_defines(defines: HashMap<String, String>) -> Self {
         let mut pp = Self::new();
         for (k, v) in defines {
-            pp.defines.insert(
+            pp.define_command_line(
                 k.clone(),
                 MacroDef {
                     name: k,
@@ -1033,6 +1035,13 @@ impl Preprocessor {
             );
         }
         pp
+    }
+
+    /// Command-line definitions take precedence over source definitions.
+    /// An explicit undef releases the name for subsequent source definitions.
+    pub fn define_command_line(&mut self, name: String, value: MacroDef) {
+        self.command_line.insert(name.clone());
+        self.defines.insert(name, value);
     }
 
     pub fn define(&mut self, name: String, value: MacroDef) {
@@ -1775,12 +1784,12 @@ impl Preprocessor {
                 continue;
             }
 
-            // IEEE 1800-2023 §22.5.2: `undefineall — clear every user-defined
+            // IEEE 1800-2023 §22.5.3: `undefineall removes each source-defined
             // macro. Predefined `SV_COV_*` system constants stay (re-seeded).
             // Check BEFORE `undef so the longer name wins token match.
             if directive_word(trimmed, "`undefineall") {
                 if ifdef_stack.iter().all(|s| s.active) {
-                    self.defines.clear();
+                    self.defines.retain(|name, _| self.command_line.contains(name));
                     Self::seed_predefined(&mut self.defines);
                 }
                 output.push('\n');
@@ -1790,6 +1799,7 @@ impl Preprocessor {
             if directive_word(trimmed, "`undef") {
                 if ifdef_stack.iter().all(|s| s.active) {
                     let name = trimmed[6..].trim().to_string();
+                    self.command_line.remove(&name);
                     self.defines.remove(&name);
                 }
                 output.push('\n');
@@ -2919,7 +2929,9 @@ impl Preprocessor {
                     ));
                 }
             }
-            // eprintln!("[PP] defining macro '{}'", name);
+            if self.command_line.contains(&name) {
+                return;
+            }
             self.defines
                 .insert(name.clone(), MacroDef { name, params, body });
         }
@@ -3880,6 +3892,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(x), Ok(y)) => x == y,
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use super::Preprocessor;
+
+    #[test]
+    fn command_line_precedence_and_undefineall() {
+        let mut pp = Preprocessor::with_defines([("WIDTH".into(), "8".into())].into());
+        let text = pp.preprocess(
+            "`define WIDTH 4\n`define SOURCE 1\n`WIDTH\n`undefineall\n`WIDTH\n",
+        );
+        assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["8", "8"]);
+        assert!(!pp.is_defined("SOURCE"));
+        let text = pp.preprocess("`undef WIDTH\n`define WIDTH 3\n`WIDTH\n");
+        assert_eq!(text.trim(), "3");
     }
 }
 

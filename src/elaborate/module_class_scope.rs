@@ -730,6 +730,23 @@ pub(super) fn bind_enclosing_dimensions(
     for item in &mut class.items {
         match item {
             ClassItem::Parameter(decl) => bind_param(decl),
+            // §8.23: signatures capture the same enclosing parameters as properties.
+            ClassItem::Method(method) => {
+                let ports = match &mut method.kind {
+                    ClassMethodKind::Function(f) | ClassMethodKind::Extern(f)
+                    | ClassMethodKind::PureVirtual(f) => {
+                        f.return_type = bind_type(&f.return_type);
+                        &mut f.ports
+                    }
+                    ClassMethodKind::Task(t) => &mut t.ports,
+                };
+                for port in ports {
+                    port.data_type = bind_type(&port.data_type);
+                    port.dimensions = rewrite_unpacked_dims_genvar(
+                        &port.dimensions, &values, &names, &interfaces,
+                    );
+                }
+            }
             ClassItem::Property(prop) => {
                 prop.data_type = rewrite_data_type_genvar(&prop.data_type, &values, &names, &interfaces);
                 for decl in &mut prop.declarators {

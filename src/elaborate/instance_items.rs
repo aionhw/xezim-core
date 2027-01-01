@@ -1557,6 +1557,13 @@ pub(super) fn inline_instantiation_items(
                 // `$bits(v)` / `$size(v)`. The parameter overrides above were
                 // the parent's.
                 let _child_shapes = install_decl_shapes(sub_mod);
+                for (formal, bound) in &sub_interface_map {
+                    if let Some(inst) = elab.instances.iter().rev().find(|i| &*i.path == bound.as_str())
+                        && let Some(def @ Definition::Interface(_)) = definitions.get(&*inst.def_name)
+                    {
+                        decl_shapes::bind_interface_shapes(formal, bound, *def, elab);
+                    }
+                }
                 let (sub_decl_types, sub_decl_elem_types) = {
                     let mut m = HashMap::default();
                     let mut e = HashMap::default();

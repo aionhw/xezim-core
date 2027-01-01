@@ -1100,7 +1100,28 @@ pub(super) fn eval_const_user_function<P: ParamLookup>(
         strings.insert(fname.clone());
     }
     for (i, port) in fd.ports.iter().enumerate() {
-        let mut v = arg_vals.get(i).cloned().unwrap_or_else(|| Value::zero(32));
+        let mut v = match arg_vals.get(i) {
+            Some(v) => v.clone(),
+            // §13.5.3: "arguments with defaults can be omitted from the
+            // call, and the compiler shall insert their corresponding
+            // values" — in a constant call (§13.4.3) too. An omitted
+            // trailing actual bound 0, so `localparam int L = cf();` for
+            // `cf(input int n = 4)` elaborated as 0. The default reads
+            // the declaration scope (the module parameter table under
+            // the locals bound so far, so it may name a parameter or an
+            // earlier formal) and may itself call a constant function.
+            None => match &port.default {
+                Some(default) => {
+                    let scope = ParamEnv::Overlay {
+                        base: &elab.parameters,
+                        top: &locals,
+                    };
+                    let folded = substitute_const_fn_calls(default, Some(&scope), elab, depth + 1)?;
+                    const_function_actual(Some(port), &folded, Some(&scope), elab)
+                }
+                None => Value::zero(32),
+            },
+        };
         // §13.3: the actual CONVERTS to the formal's declared type — a REAL
         // formal bound to the integer literal `5` otherwise did integer
         // arithmetic throughout (`x /= 2` gave 2, not 2.5).

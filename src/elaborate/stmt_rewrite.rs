@@ -1041,7 +1041,16 @@ fn rewrite_event_control(
             {
                 return EventControl::EventExpr(terms);
             }
-            let name = if let Some(mapped) = port_map.get(&id.name) {
+            let name = if id.name == "__xz_default_clocking" || id.name == "__xz_default_clocking0" {
+                // §14.11/§14.12: a cycle delay resolves against the default
+                // clocking of its own module/interface/program scope, so the
+                // marker carries the instance scope it was written in.
+                if prefix.is_empty() {
+                    id.name.clone()
+                } else {
+                    cat2(prefix, &id.name)
+                }
+            } else if let Some(mapped) = port_map.get(&id.name) {
                 whole_net_ident_name(mapped).unwrap_or_else(|| id.name.clone())
             } else if local_names.contains(&id.name) {
                 cat2(prefix, &id.name)

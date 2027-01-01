@@ -1571,7 +1571,7 @@ fn new_design_preprocessor(
         pp.add_include_dir(std::path::PathBuf::from(dir));
     }
     for (name, val) in defines {
-        pp.define(
+        pp.define_command_line(
             name.clone(),
             preprocessor::MacroDef {
                 name: name.clone(),
@@ -2602,6 +2602,69 @@ fn parse_and_elaborate(
     // source order, as the fallback for modules with no timescale of their
     // own.
     let mut unit_scope_ts: (Option<i32>, Option<i32>) = (None, None);
+    // §3.14.2.3(a): a nested module/interface definition inherits the time
+    // unit (and, by the same precedence, the time precision) of the enclosing
+    // definition; its own declaration overrides the inherited field. Nested
+    // definitions are hoisted under the qualified key `<parent>::<inner>`
+    // (see `hoist_nested` below), so register that key here — without an
+    // entry they fell back to the global tick as both unit and precision and
+    // their delays scaled by the tick (a `#2` under an enclosing 1ns/1ps ran
+    // 2ps). Registering before the tick is chosen also lets a nested
+    // definition's own finer precision refine the global tick (§3.14.2.3).
+    fn register_nested_timescales(
+        items: &[ast::decl::ModuleItem],
+        parent: &str,
+        parent_exp: (i32, i32),
+        force: Option<(i32, i32)>,
+        eff_ts: &mut crate::hasher::HashMap<String, (f64, f64)>,
+    ) {
+        use ast::decl::ModuleItem;
+        for item in items {
+            match item {
+                ModuleItem::NestedModule(inner) => {
+                    let mut local_u: Option<i32> = None;
+                    let mut local_p: Option<i32> = None;
+                    for it in &inner.items {
+                        if let ModuleItem::TimeunitsDecl(td) = it {
+                            if let Some(u) = &td.unit {
+                                local_u = Some(elaborate::time_literal_to_exp(u));
+                            }
+                            if let Some(p) = &td.precision {
+                                local_p = Some(elaborate::time_literal_to_exp(p));
+                            }
+                        }
+                    }
+                    let exp = force.unwrap_or((
+                        local_u.unwrap_or(parent_exp.0),
+                        local_p.unwrap_or(parent_exp.1),
+                    ));
+                    let key = format!("{}::{}", parent, inner.name.name);
+                    eff_ts.insert(
+                        key.clone(),
+                        (elaborate::exp_to_secs(exp.0), elaborate::exp_to_secs(exp.1)),
+                    );
+                    register_nested_timescales(&inner.items, &key, exp, force, eff_ts);
+                }
+                ModuleItem::GenerateRegion(gr) => {
+                    register_nested_timescales(&gr.items, parent, parent_exp, force, eff_ts)
+                }
+                ModuleItem::GenerateIf(gi) => {
+                    for (_, branch) in &gi.branches {
+                        register_nested_timescales(branch, parent, parent_exp, force, eff_ts);
+                    }
+                }
+                ModuleItem::GenerateCase(gc) => {
+                    for arm in &gc.arms {
+                        register_nested_timescales(&arm.items, parent, parent_exp, force, eff_ts);
+                    }
+                }
+                ModuleItem::GenerateFor(gf) => {
+                    register_nested_timescales(&gf.items, parent, parent_exp, force, eff_ts)
+                }
+                _ => {}
+            }
+        }
+    }
     for desc in &all_descriptions {
         if let ast::Description::TimeunitsDecl(td) = desc {
             if let Some(u) = &td.unit {
@@ -2708,6 +2771,7 @@ fn parse_and_elaborate(
                     name.clone(),
                     (elaborate::exp_to_secs(u), elaborate::exp_to_secs(p)),
                 );
+                register_nested_timescales(ts_items, name, (u, p), cli.force, &mut eff_ts);
             }
         }
     }
@@ -2746,6 +2810,7 @@ fn parse_and_elaborate(
         });
         if let Some((u, p)) = effective {
             eff_ts.insert(name.clone(), (elaborate::exp_to_secs(u), elaborate::exp_to_secs(p)));
+            register_nested_timescales(items, name, (u, p), cli.force, &mut eff_ts);
         }
     }
     // §3.14.2.2 — a design that MIXES timed and untimed modules is a common
@@ -4880,6 +4945,10 @@ fn parse_and_elaborate(
     }
     elaborate::validate_inlined_procedural_drivers(&elab)?;
     elaborate::validate_pending_cont_assigns(&elab)?;
+    // §14.11/§14.12: cycle delays resolve against the default clocking of
+    // their own scope. After inlining, every instance scope, pending
+    // block, and scope's clocking blocks are registered.
+    elaborate::resolve_default_clocking_scopes(&mut elab)?;
     elab_phase("inline instantiations", &mut phase_t);
     // §26.3: a bare `$unit` enum member that a package also declares reads
     // the `$unit` value at run time, not the last package registered.

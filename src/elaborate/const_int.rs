@@ -1269,12 +1269,21 @@ pub fn const_eval_i64_with_params_env<P: ParamLookup>(
                 // may be that of another module's variable.
                 // §20.6.2: an unpacked parameter element has its own
                 // declared width, including a package-qualified element.
-                if let ExprKind::Index { .. } = &inner.kind && let Some(p) = params {
-                    let mut keys = Vec::new();
-                    const_index_base_keys(inner, Some(p), &mut keys);
-                    if let Some(v) = keys.iter().find_map(|k| p.get(k)) {
-                        return Some(v.width as i64);
+                if matches!(&inner.kind, ExprKind::Index { .. } | ExprKind::MemberAccess(_))
+                    || matches!(&inner.kind, ExprKind::Ident(h) if h.path.len() > 1)
+                {
+                    if let Some(p) = params {
+                        let mut keys = Vec::new();
+                        const_index_base_keys(inner, Some(p), &mut keys);
+                        if let Some(v) = keys.iter().find_map(|k| p.get(k)) {
+                            return Some(v.width as i64);
+                        }
                     }
+                }
+                if matches!(&inner.kind, ExprKind::MemberAccess(_))
+                    && let Some(width) = decl_var_query("$bits", std::slice::from_ref(inner), params)
+                {
+                    return Some(width);
                 }
                 let declared = decl_member_bits(inner, params);
                 match &inner.kind {

@@ -1932,6 +1932,12 @@ pub(super) fn prebind_bits_of_signals(
 ) -> Expression {
     let mut out = e.clone();
     if let ExprKind::SystemCall(bx_system_call4) = &e.kind {let (name, args) = (&bx_system_call4.name, &bx_system_call4.args);
+        // §20.7: resolve the parent's dimensions before evaluating the
+        // override in the child's environment.
+        if name == "$size" && let Some(n) = decl_var_query(name, args, Some(params)) {
+            out.kind = lsdd_literal(n);
+            return out;
+        }
         if name == "$bits" && args.len() == 1 {
             // A typedef may be visible only in this generate scope. Freeze its
             // width before the elaborator's type context is discarded (§20.6.2).
