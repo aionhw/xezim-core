@@ -2280,6 +2280,9 @@ impl Preprocessor {
                 }
                 self.timescale = None;
                 self.delay_mode = None;
+                // §22.9: `resetall includes the effects of
+                // `nounconnected_drive.
+                self.unconnected_pull = None;
                 output.push('\n');
                 continue;
             }
