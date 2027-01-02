@@ -18,3 +18,4 @@ mod event_formal_actuals;
 mod sva_default_actuals;
 mod sva_property_operators_parse;
 mod sva_repetition_precedence;
+mod event_variable_inferred_clock;
