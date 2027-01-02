@@ -8,6 +8,14 @@ thread_local! {
     /// consulted by the interface-map arm of `rewrite_expr_impl`.
     pub(super) static MODPORT_EXPR_TLS: std::cell::RefCell<HashMap<String, Expression>> =
         std::cell::RefCell::new(HashMap::default());
+    /// §25.5.4: the same members bound to one child instance's interface
+    /// port, keyed `<child prefix><port>.<member>`. Two modports of one
+    /// interface may give the same member name different expressions
+    /// (`A(output .P(r[3:0]))`, `B(output .P(r[7:4]))`); the instance key
+    /// above cannot tell them apart, so the port binding recorded when the
+    /// child is connected wins at the reference.
+    pub(super) static MODPORT_PORT_EXPR_TLS: std::cell::RefCell<HashMap<String, Expression>> =
+        std::cell::RefCell::new(HashMap::default());
     /// Set by the three substitution sites when they return a modport
     /// expression, so the `Index` arm knows its base is a packed
     /// part-select it may fold (an unpacked array SLICE keeps its original
@@ -96,14 +104,53 @@ fn register_modport_expressions(
                         let Some(e) = &p.expr else { continue };
                         let rewritten = rewrite_expr(e, &inst_prefix, &empty_pm, &names, &empty_if);
                         MODPORT_EXPR_TLS.with(|m| {
-                            m.borrow_mut()
-                                .insert(format!("{}.{}", inst_name, p.name.name), rewritten);
+                            let mut m = m.borrow_mut();
+                            // Modport-qualified key: the one a port binding
+                            // for this modport copies from.
+                            m.insert(
+                                format!("{}.{}.{}", inst_name, mp.name.name, p.name.name),
+                                rewritten.clone(),
+                            );
+                            // Unqualified key for references that carry no
+                            // modport: first registration wins, so a second
+                            // modport reusing the member name does not
+                            // silently replace the first one's expression.
+                            m.entry(format!("{}.{}", inst_name, p.name.name))
+                                .or_insert(rewritten);
                         });
                     }
                 }
             }
         }
     }
+}
+
+/// §25.5.4: bind the expression members of `modport` of the interface
+/// instance `bound` to the interface port `port` of the child instance at
+/// `child_prefix`, so a reference `<port>.<member>` in that child
+/// substitutes this modport's expression even when another modport of the
+/// same interface reuses the member name for a different expression.
+pub(super) fn bind_modport_port_expressions(child_prefix: &str, port: &str, bound: &str, modport: &str) {
+    let src = format!("{bound}.{modport}.");
+    let dst = format!("{child_prefix}{port}.");
+    let hits: Vec<(String, Expression)> = MODPORT_EXPR_TLS.with(|m| {
+        m.borrow()
+            .iter()
+            .filter_map(|(k, v)| {
+                k.strip_prefix(&src)
+                    .map(|member| (member.to_string(), v.clone()))
+            })
+            .collect()
+    });
+    if hits.is_empty() {
+        return;
+    }
+    MODPORT_PORT_EXPR_TLS.with(|m| {
+        let mut m = m.borrow_mut();
+        for (member, e) in hits {
+            m.insert(format!("{dst}{member}"), e);
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

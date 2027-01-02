@@ -641,8 +641,16 @@ pub(super) fn rewrite_expr_impl<'a>(
                 // `register_modport_expressions`), applying any selects the
                 // reference carried on the member.
                 if hier.path.len() == 2 && hier.path[0].selects.is_empty() {
-                    let key = format!("{}.{}", if_prefix, hier.path[1].name.name);
-                    let hit = MODPORT_EXPR_TLS.with(|m| m.borrow().get(&key).cloned());
+                    // §25.5.4: this port's modport binding wins over the
+                    // instance-wide key (another modport may reuse the
+                    // member name for a different expression).
+                    let port_key = format!("{}{}.{}", prefix, name, hier.path[1].name.name);
+                    let hit = MODPORT_PORT_EXPR_TLS
+                        .with(|m| m.borrow().get(&port_key).cloned())
+                        .or_else(|| {
+                            let key = format!("{}.{}", if_prefix, hier.path[1].name.name);
+                            MODPORT_EXPR_TLS.with(|m| m.borrow().get(&key).cloned())
+                        });
                     if let Some(mut e) = hit {
                         for sel in &hier.path[1].selects {
                             e = Expression::new(
@@ -719,8 +727,15 @@ pub(super) fn rewrite_expr_impl<'a>(
                     // `register_modport_expressions`).
                     if hier.path.len() == 2 && hier.path[0].selects.is_empty() {
                         if let Some(inst) = whole_net_ident_name(mapped) {
-                            let key = format!("{}.{}", inst, hier.path[1].name.name);
-                            let hit = MODPORT_EXPR_TLS.with(|m| m.borrow().get(&key).cloned());
+                            let port_key =
+                                format!("{}{}.{}", prefix, name, hier.path[1].name.name);
+                            let hit = MODPORT_PORT_EXPR_TLS
+                                .with(|m| m.borrow().get(&port_key).cloned())
+                                .or_else(|| {
+                                    let key =
+                                        format!("{}.{}", inst, hier.path[1].name.name);
+                                    MODPORT_EXPR_TLS.with(|m| m.borrow().get(&key).cloned())
+                                });
                             if let Some(mut e) = hit {
                                 for sel in &hier.path[1].selects {
                                     e = Expression::new(
@@ -1233,6 +1248,15 @@ pub(super) fn rewrite_expr_impl<'a>(
                 let _h = &**bx_ident2;
                 return Cow::Owned(mapped.clone());
             }
+            // §25.5.4: the port name as written, before the base rewrites
+            // to the bound interface instance — the port binding for a
+            // same-named modport expression member is keyed by it.
+            let orig_base_name = match &base.kind {
+                ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                    Some(h.path[0].name.name.clone())
+                }
+                _ => None,
+            };
             let rewritten_base =
                 rewrite_expr_impl(base, prefix, port_map, local_names, interface_map);
             // §8.15: `super.m` names the parent's `m` and nothing else, also when
@@ -1272,8 +1296,21 @@ pub(super) fn rewrite_expr_impl<'a>(
                     // instance and `b` is a modport EXPRESSION member —
                     // substitute the registered expression.
                     if hier.path.len() == 1 && hier.path[0].selects.is_empty() {
-                        let key = format!("{}.{}", hier.path[0].name.name, member.name);
-                        let hit = MODPORT_EXPR_TLS.with(|m| m.borrow().get(&key).cloned());
+                        // This port's modport binding wins over the
+                        // instance-wide key (another modport may reuse the
+                        // member name for a different expression).
+                        let hit = orig_base_name
+                            .as_ref()
+                            .and_then(|port| {
+                                let port_key = format!("{}{}.{}", prefix, port, member.name);
+                                MODPORT_PORT_EXPR_TLS
+                                    .with(|m| m.borrow().get(&port_key).cloned())
+                            })
+                            .or_else(|| {
+                                let key =
+                                    format!("{}.{}", hier.path[0].name.name, member.name);
+                                MODPORT_EXPR_TLS.with(|m| m.borrow().get(&key).cloned())
+                            });
                         if let Some(e) = hit {
                             MODPORT_SUBST_FLAG.with(|f| f.set(true));
                             return Cow::Owned(e);

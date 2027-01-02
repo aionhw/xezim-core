@@ -1919,6 +1919,29 @@ pub(super) fn iface_conn_path(
     walk(e, params).map(|full| strip_modport_suffix(&full, definitions))
 }
 
+/// §25.5.4: the modport an interface connection actual selects
+/// (`ua(i.A)`), when it names one. The bound instance path strips it
+/// (`iface_conn_path`), but a modport expression member's identity needs
+/// it: two modports may reuse one member name for different expressions.
+pub(super) fn iface_conn_modport(
+    e: &Expression,
+    definitions: &HashMap<String, Definition>,
+) -> Option<String> {
+    let last = match &e.kind {
+        ExprKind::Ident(h) if h.path.len() >= 2 => h.path.last()?.name.name.clone(),
+        ExprKind::MemberAccess(m) => m.member.name.clone(),
+        ExprKind::Paren(inner) => return iface_conn_modport(inner, definitions),
+        _ => return None,
+    };
+    let is_modport = definitions.values().any(|def| {
+        matches!(def, Definition::Interface(idef) if idef.items.iter().any(|item| {
+            matches!(item, ModuleItem::ModportDeclaration(md)
+                if md.items.iter().any(|mp| mp.name.name == last))
+        }))
+    });
+    is_modport.then_some(last)
+}
+
 fn strip_modport_suffix(full_path: &str, definitions: &HashMap<String, Definition>) -> String {
     let Some((head, last)) = full_path.rsplit_once('.') else {
         return full_path.to_string();
