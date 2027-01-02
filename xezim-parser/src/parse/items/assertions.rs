@@ -238,8 +238,11 @@ impl<'a> Parser<'a> {
     /// §16.14.6: the clock a procedural concurrent assertion infers from
     /// its procedure, `always @(<edge> <expr> [iff <guard>] ...) <body>`, when
     /// the body has no other timing control: the event expression's only
-    /// edge event, or, among several (`posedge clk or negedge rst_n`), the
-    /// only one whose expression the body does not read.
+    /// qualifying event, or, among several (`posedge clk or negedge rst_n`),
+    /// the only one whose expression the body does not read. A qualifying
+    /// event is an edge form or one consisting solely of an event variable
+    /// or clocking block identifier (§16.14.6(c)(1)), which the parser sees
+    /// as a bare identifier with no edge.
     pub fn infer_procedural_assertion_clocks(stmt: &mut crate::ast::stmt::Statement) {
         use crate::ast::stmt::{EventControl, StatementKind, TimingControl};
         let StatementKind::TimingControl {
@@ -249,18 +252,40 @@ impl<'a> Parser<'a> {
         else {
             return;
         };
-        if events.is_empty() || events.iter().any(|e| e.edge.is_none()) {
+        if events.is_empty() {
             return;
         }
         if Self::stmt_has_timing(body) {
             return;
         }
+        // §16.14.6(c): a candidate is an edge form, or a bare identifier
+        // (solely an event variable or clocking block identifier), whose
+        // names the body does not read. A lone edge form keeps inferring
+        // as before; a lone bare identifier must also be unread in the
+        // body (§16.14.6(c)(2)).
+        let qualifies = |e: &crate::ast::stmt::EventExpr| {
+            e.edge.is_some() || matches!(e.expr.kind, ExprKind::Ident(_))
+        };
         let clock = if events.len() == 1 {
-            events[0].clone()
+            let e = &events[0];
+            if !qualifies(e) {
+                return;
+            }
+            if e.edge.is_none() {
+                let mut names = Vec::new();
+                Self::expr_idents(&e.expr, &mut names);
+                if names.iter().any(|n| Self::stmt_mentions(body, n)) {
+                    return;
+                }
+            }
+            e.clone()
         } else {
             let free: Vec<_> = events
                 .iter()
                 .filter(|e| {
+                    if !qualifies(e) {
+                        return false;
+                    }
                     let mut names = Vec::new();
                     Self::expr_idents(&e.expr, &mut names);
                     !names.iter().any(|n| Self::stmt_mentions(body, n))
