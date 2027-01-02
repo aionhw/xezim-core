@@ -23,6 +23,7 @@ mod port_decl_escaped_name_after_type;
 mod prototype_return_packed_dims;
 mod randsequence_case_production;
 mod randsequence_production_values;
+mod typed_parameter_after_type_parameter;
 mod wait_order_event_names;
 mod size_probe;
 mod solve_before_size;
