@@ -1427,29 +1427,37 @@ pub(super) fn process_import(
                         }
                         PackageItem::Function(fd) if fd.name.scopes.is_empty() && !inline_only => {
                             fork_checks::check_function_fork_rules(&fd.ports, &fd.items)?;
-                            elab.func_decl_scope
-                                .insert(fd.name.name.name.clone(), pkg_name.clone());
-                            elab.functions
-                                .insert(fd.name.name.name.clone(), fd.as_ref().clone());
+                            // §26.3: as for a package variable above, a
+                            // local subroutine of the same name wins over
+                            // the wildcard import; the package one stays
+                            // reachable as `pkg::name`.
+                            if !elab.local_decl_displaces(&fd.name.name.name) {
+                                elab.func_decl_scope
+                                    .insert(fd.name.name.name.clone(), pkg_name.clone());
+                                elab.functions
+                                    .insert(fd.name.name.name.clone(), fd.as_ref().clone());
+                                elab.pkg_subr_owner
+                                    .insert(fd.name.name.name.clone(), pkg_name.clone());
+                            }
                             elab.functions.insert(
                                 format!("{}::{}", pkg_name, fd.name.name.name),
                                 fd.as_ref().clone(),
                             );
-                            elab.pkg_subr_owner
-                                .insert(fd.name.name.name.clone(), pkg_name.clone());
                         }
                         PackageItem::Task(td) if td.name.scopes.is_empty() && !inline_only => {
                             fork_checks::check_task_fork_rules(&td.ports, &td.items)?;
-                            elab.func_decl_scope
-                                .insert(td.name.name.name.clone(), pkg_name.clone());
-                            elab.tasks
-                                .insert(td.name.name.name.clone(), td.as_ref().clone());
+                            if !elab.local_decl_displaces(&td.name.name.name) {
+                                elab.func_decl_scope
+                                    .insert(td.name.name.name.clone(), pkg_name.clone());
+                                elab.tasks
+                                    .insert(td.name.name.name.clone(), td.as_ref().clone());
+                                elab.pkg_subr_owner
+                                    .insert(td.name.name.name.clone(), pkg_name.clone());
+                            }
                             elab.tasks.insert(
                                 format!("{}::{}", pkg_name, td.name.name.name),
                                 td.as_ref().clone(),
                             );
-                            elab.pkg_subr_owner
-                                .insert(td.name.name.name.clone(), pkg_name.clone());
                         }
                         PackageItem::DPIImport(di) if !inline_only => {
                             register_dpi_import(di, elab, Some(pkg_name.as_str()))?;
@@ -1586,17 +1594,31 @@ pub(super) fn process_import(
                                 {
                                     continue;
                                 }
-                                if is_string {
+                                // §26.3: a local declaration of the same name
+                                // wins over the wildcard import, wherever it
+                                // sits relative to the import. Registering
+                                // the package variable under the bare name
+                                // here overwrote a local declared BEFORE
+                                // the import (the parameter arm above
+                                // already guards this); keep the package
+                                // variable reachable only as `pkg::name`.
+                                let displaced = elab.local_decl_displaces(&decl.name.name);
+                                let key = if displaced {
+                                    qualified.clone()
+                                } else {
+                                    decl.name.name.clone()
+                                };
+                                if is_string && !displaced {
                                     elab.string_signals.insert(decl.name.name.clone());
                                 }
-                                if let Some(members) = &anon_members {
+                                if let Some(members) = &anon_members && !displaced {
                                     elab.enum_members
                                         .entry(decl.name.name.clone())
                                         .or_insert_with(|| members.clone());
                                 }
                                 // Packed multi-D shape (`reg [1:0][7:0] y`):
                                 // element selects `P::y[i]` need these maps.
-                                if let Some(ew) = packed_inner_elem_width(
+                                if !displaced && let Some(ew) = packed_inner_elem_width(
                                     &dd.data_type,
                                     &elab.parameters,
                                     &elab.typedefs,
@@ -1605,7 +1627,7 @@ pub(super) fn process_import(
                                         .entry(decl.name.name.clone())
                                         .or_insert(ew);
                                 }
-                                if let Some(fd) =
+                                if !displaced && let Some(fd) =
                                     packed_full_dims_of(&dd.data_type, &elab.parameters)
                                 {
                                     elab.packed_full_dims
@@ -1637,10 +1659,10 @@ pub(super) fn process_import(
                                 signals_insert_traced(
                                     &mut elab.signals,
                                     line!(),
-                                    decl.name.name.clone(),
+                                    key.clone(),
                                     Signal {
                                         is_const: dd.const_kw,
-                                        name: decl.name.name.clone().into(),
+                                        name: key.clone().into(),
                                         width,
                                         is_signed,
                                         is_real,
@@ -1662,12 +1684,12 @@ pub(super) fn process_import(
                                     DataType::Struct(su)
                                         if !su.packed && matches!(su.kind, StructUnionKind::Struct)
                                 );
-                                if !unpacked_struct && let Some(fields) = &struct_fields {
+                                if !displaced && !unpacked_struct && let Some(fields) = &struct_fields {
                                     tls_register_struct_layout(&decl.name.name, fields);
                                     elab.packed_struct_fields
                                         .insert(decl.name.name.clone(), fields.clone());
                                 }
-                                if matches!(
+                                if !displaced && matches!(
                                     resolve_typedef_chain(&dd.data_type, &elab.typedef_types),
                                     DataType::Struct(su) if !su.packed
                                 ) {

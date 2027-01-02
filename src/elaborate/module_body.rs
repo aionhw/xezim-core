@@ -4938,6 +4938,14 @@ pub fn elaborate_module_with_defs(
                         stmt_rewrite::stamp_automatic_function(&mut owned);
                     }
                     elab.functions.insert(fd.name.name.name.clone(), owned);
+                    // §26.3: a local function displacing a wildcard-imported
+                    // (or merely hoisted) package function of the same name
+                    // owns the bare name; the package owner/scope records
+                    // would otherwise route a bare call to `pkg::name`.
+                    if elab.local_decl_displaces(&fd.name.name.name) {
+                        elab.pkg_subr_owner.remove(&fd.name.name.name);
+                        elab.func_decl_scope.remove(&fd.name.name.name);
+                    }
                 }
             }
             ModuleItem::TaskDeclaration(td) => {
@@ -5002,6 +5010,12 @@ pub fn elaborate_module_with_defs(
                         stmt_rewrite::stamp_automatic_task(&mut owned);
                     }
                     elab.tasks.insert(td.name.name.name.clone(), owned);
+                    // §26.3: as for a local function above, the bare name
+                    // is the local task's, not the package task's.
+                    if elab.local_decl_displaces(&td.name.name.name) {
+                        elab.pkg_subr_owner.remove(&td.name.name.name);
+                        elab.func_decl_scope.remove(&td.name.name.name);
+                    }
                 }
             }
             ModuleItem::AliasDecl(terms) => {
