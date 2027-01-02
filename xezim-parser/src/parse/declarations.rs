@@ -90,7 +90,10 @@ impl<'a> Parser<'a> {
                 // `string` begins a new typed value parameter, not another type
                 // assignment. A comma followed by a bare identifier stays a
                 // type-assignment continuation (`type A = int, B = bit`).
+                // A user type followed by a name starts a value parameter too:
+                // `#(type T = int, T V = 0)`.
                 if self.at(TokenKind::Comma)
+                    && !self.comma_starts_user_typed_parameter()
                     && !matches!(
                         self.peek_kind(),
                         TokenKind::KwParameter
@@ -210,18 +213,7 @@ impl<'a> Parser<'a> {
                 {
                     break;
                 }
-                // A USER-DEFINED type also begins a new typed parameter:
-                //   #(parameter int N = 1, u32_t A[N] = '{0}, pkg::t B = 0)
-                // `Ident Ident` / `Ident ::` can only be `<type> <name>`, never a
-                // continuation assignment (`#(int A, B)` has `)` after `B`).
-                if matches!(next, TokenKind::Identifier | TokenKind::EscapedIdentifier)
-                    && matches!(
-                        self.peek_kind_n(2),
-                        TokenKind::Identifier
-                            | TokenKind::EscapedIdentifier
-                            | TokenKind::DoubleColon
-                    )
-                {
+                if self.comma_starts_user_typed_parameter() {
                     break;
                 }
                 self.bump(); // consume comma
@@ -238,6 +230,35 @@ impl<'a> Parser<'a> {
             },
             span: self.span_from(start),
         }
+    }
+
+    /// §A.1.3: whether the comma at the cursor is followed by a parameter of a
+    /// user-defined type (`T V`, `pkg::t V`, `c#(8) V`, `T [3:0] V`) and not by
+    /// another assignment of the declaration being read (`B`, `B = 1`,
+    /// `B [2] = ...`).
+    fn comma_starts_user_typed_parameter(&self) -> bool {
+        let is_name = |k| matches!(k, TokenKind::Identifier | TokenKind::EscapedIdentifier);
+        if !is_name(self.peek_kind()) {
+            return false;
+        }
+        let mut n = 2;
+        while self.peek_kind_n(n) == TokenKind::LBracket {
+            let mut depth = 0usize;
+            loop {
+                match self.peek_kind_n(n) {
+                    TokenKind::LBracket => depth += 1,
+                    TokenKind::RBracket => depth -= 1,
+                    TokenKind::Eof => return false,
+                    _ => {}
+                }
+                n += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        is_name(self.peek_kind_n(n))
+            || (n == 2 && matches!(self.peek_kind_n(n), TokenKind::DoubleColon | TokenKind::Hash))
     }
 
     fn looks_like_parameter_type_reference(&self) -> bool {
