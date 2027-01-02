@@ -102,6 +102,21 @@ pub(crate) fn checker_apply_clock_context(items: &mut [ModuleItem]) {
     }
 }
 
+/// Flat storage name of one unpacked-array element expression
+/// (`u.x[0]`, `arr[5]`), when every index is constant. Used to alias a
+/// `ref` formal's elements onto the actual's elements (§23.3.3.2).
+fn ref_element_flat_name(e: &Expression, elab: &ElaboratedModule) -> Option<String> {
+    match &e.kind {
+        ExprKind::Index { expr, index } => {
+            let base = ref_element_flat_name(expr, elab)?;
+            let i = const_eval_i64_with_params(index, Some(&elab.parameters))?;
+            Some(format!("{base}[{i}]"))
+        }
+        ExprKind::Paren(inner) => ref_element_flat_name(inner, elab),
+        _ => ident_flat_name(e),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inline_instantiation_items(
     elab: &mut ElaboratedModule,
@@ -6646,6 +6661,14 @@ pub(super) fn inline_instantiation_items(
                                 })
                                 .collect(),
                         };
+                        if matches!(
+                            prepared_sub.port_directions.get(port_name),
+                            Some(PortDirection::Ref)
+                        ) && let Some(actual) = whole_net_ident_name(parent_expr)
+                        {
+                            elab.port_aliases
+                                .insert(sub_sig_name.clone(), actual.as_str().into());
+                        }
                         for (sub_expr, parent_elem) in pairs {
                             match prepared_sub.port_directions.get(port_name) {
                                 Some(PortDirection::Input) | Some(PortDirection::Inout) => {
@@ -6662,6 +6685,22 @@ pub(super) fn inline_instantiation_items(
                                         parent_elem,
                                         sub_expr,
                                     ));
+                                }
+                                Some(PortDirection::Ref) => {
+                                    // §23.3.3.2: a ref port is an alias of the
+                                    // connected variable, not a copy in either
+                                    // direction. Alias each formal element
+                                    // onto the actual element (the whole-array
+                                    // alias below the shape branch is skipped
+                                    // by its `continue`, which left ref
+                                    // unpacked-array ports unconnected).
+                                    if let (Some(formal), Some(actual)) = (
+                                        ref_element_flat_name(&sub_expr, elab),
+                                        ref_element_flat_name(&parent_elem, elab),
+                                    ) {
+                                        elab.port_aliases
+                                            .insert(formal, actual.as_str().into());
+                                    }
                                 }
                                 _ => {}
                             }
@@ -6905,7 +6944,17 @@ pub(super) fn inline_instantiation_items(
                 for (pname, actual) in port_map.iter() {
                     // §23.3.3: an unpacked formal keeps its own index range.
                     let array_formal = cat2(&inst_prefix, pname);
-                    if cache.own_storage(
+                    // §23.3.3.2: a `ref` formal is an alias of the
+                    // connected variable, so its body references substitute
+                    // the actual even when the formal is an unpacked array;
+                    // keeping its own storage would need a copy in each
+                    // direction, and the element aliases recorded at the
+                    // connection do not fold body references onto the
+                    // actual. Other directions keep their own index range.
+                    if !matches!(
+                        prepared_sub.port_directions.get(pname.as_str()),
+                        Some(PortDirection::Ref)
+                    ) && (cache.own_storage(
                         elab,
                         sub_mod_name,
                         &array_formal,
@@ -6914,7 +6963,7 @@ pub(super) fn inline_instantiation_items(
                         actual,
                     ) || elab.arrays.contains_key(&array_formal)
                         || elab.arrays_2d.contains_key(&array_formal)
-                        || elab.arrays_nd.contains_key(&array_formal)
+                        || elab.arrays_nd.contains_key(&array_formal))
                     {
                         no_subst_ports.insert(pname.clone());
                     }
