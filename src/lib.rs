@@ -1421,6 +1421,18 @@ impl SourceDefinition {
         }
     }
 
+    /// §23.4: a definition declared inside another module. It is not a
+    /// top-level module (§23.3.1): a portless one is implicitly
+    /// instantiated in its enclosing module, and a ported one that is
+    /// not explicitly instantiated is ignored.
+    pub fn is_nested_definition(&self) -> bool {
+        match self {
+            SourceDefinition::Module(m) => m.lexical_parent.is_some(),
+            SourceDefinition::Interface(i) => i.lexical_parent.is_some(),
+            _ => false,
+        }
+    }
+
     pub fn items(&self) -> &[ast::decl::ModuleItem] {
         match self {
             SourceDefinition::Module(m) => &m.items,
@@ -3038,12 +3050,62 @@ fn parse_and_elaborate(
                         }
                     }
                     bind_nested_types(&mut m.items, &local);
+                    // §23.4: "Nested modules with no ports that are not
+                    // explicitly instantiated shall be implicitly
+                    // instantiated once with an instance name identical to
+                    // the module name. Otherwise, if they have ports and
+                    // are not explicitly instantiated, they are ignored."
+                    // The hoisted definition alone must not run: synthesize
+                    // the implicit instance for the portless form here, in
+                    // the enclosing module, and keep every nested
+                    // definition out of the top-level candidates below.
+                    let mut explicit = std::collections::HashSet::new();
+                    collect_instantiated_modules(&m.items, &mut explicit);
                     let mut kept = Vec::with_capacity(m.items.len());
                     for item in m.items.drain(..) {
                         if let ast::decl::ModuleItem::NestedModule(inner) = item {
                             let mut inner = *inner;
+                            let plain_name = inner.name.name.clone();
                             inner.lexical_parent = Some(m.name.name.clone());
                             inner.name.name = local[&inner.name.name].clone();
+                            let portless = matches!(
+                                &inner.ports,
+                                ast::module::PortList::Empty
+                            ) || matches!(
+                                &inner.ports,
+                                ast::module::PortList::Ansi(p) if p.is_empty()
+                            ) || matches!(
+                                &inner.ports,
+                                ast::module::PortList::NonAnsi(p) if p.is_empty()
+                            );
+                            if portless
+                                && inner.kind != ast::module::ModuleKind::Interface
+                                && !explicit.contains(&inner.name.name)
+                            {
+                                kept.push(ast::decl::ModuleItem::ModuleInstantiation(
+                                    ast::decl::ModuleInstantiation {
+                                        strength: None,
+                                        module_name: ast::Identifier {
+                                            name: inner.name.name.clone(),
+                                            span: inner.span,
+                                        },
+                                        params: None,
+                                        instances: vec![ast::decl::HierarchicalInstance {
+                                            decl: crate::ast::binding::Bound::UNSET,
+                                            name: ast::Identifier {
+                                                name: plain_name,
+                                                span: inner.span,
+                                            },
+                                            dimensions: vec![],
+                                            connections: vec![],
+                                            gen_indices: vec![],
+                                            span: inner.span,
+                                        }],
+                                        scope: None,
+                                        span: inner.span,
+                                    },
+                                ));
+                            }
                             hoist_nested(&mut inner, &local, out);
                             out.push(inner);
                         } else {
@@ -3465,7 +3527,11 @@ fn parse_and_elaborate(
         // retain one deterministic module-like carrier for unit bodies.
         definitions
             .iter()
-            .filter(|(name, d)| !instantiated.contains(name.as_str()) && carrier_eligible(d))
+            .filter(|(name, d)| {
+                !instantiated.contains(name.as_str())
+                    && carrier_eligible(d)
+                    && !d.is_nested_definition()
+            })
             .min_by(|(a, _), (b, _)| {
                 let ap = def_source_pos
                     .get(a.as_str())
@@ -4690,6 +4756,11 @@ fn parse_and_elaborate(
                 // §29: a UDP is never a hierarchy root — exclude it so a
                 // trailing/unused primitive can't pin auto-top-detection.
                 && !matches!(definitions.get(n.as_str()), Some(SourceDefinition::Udp(_)))
+                // §23.4: a nested definition is not a top-level module.
+                // Hoisting it into `definitions` made an uninstantiated
+                // ported nested module a multi-top candidate, so its
+                // processes ran; it shall be ignored instead.
+                && !definitions.get(n.as_str()).is_some_and(|d| d.is_nested_definition())
             })
             .cloned()
             .collect();
